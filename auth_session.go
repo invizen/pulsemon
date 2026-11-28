@@ -45,16 +45,28 @@ func (a *AuthState) CreateSession(ctx context.Context, username, password string
 	}
 	a.mu.Lock()
 	now := time.Now()
-	// Re-verify the account STILL exists, under the session-map lock,
-	// BEFORE minting: VerifyUser's bcrypt check ran
-	// against the hash as of a moment ago; a concurrent RemoveUser in that
-	// gap used to mint a live 30-day session for an already-deleted user.
-	// This is a live check (no cache): the mint path is cold (login rate),
-	// and the first validation of the new token is live too (CreateSession
-	// never populates userOKCache), so the race window is zero.
-	if !a.userExists(user) {
-		a.mu.Unlock()
+	gen := a.removeGen
+	a.mu.Unlock()
+	// Re-verify the account STILL exists BEFORE minting, but OUTSIDE
+	// a.mu: userExists is a live SQLite query and a.mu is taken on every
+	// authenticated request in authGate — under write contention
+	// (15s busy_timeout) one login used to stall the whole API. A
+	// concurrent RemoveUser landing in the query gap bumps removeGen
+	// (via dropUserSessions), forcing the re-check below. Mirrors
+	// IsAdmin's out-of-lock query + post-query re-validation.
+	// History: docs/DECISIONS.md → createsession-userexists-out-of-lock.
+	if !userExistsQuery(a, user) {
 		return "", false, true
+	}
+	a.mu.Lock()
+	if a.removeGen != gen {
+		// A user-session drop landed during the check: re-verify with
+		// the lock released before minting.
+		a.mu.Unlock()
+		if !userExistsQuery(a, user) {
+			return "", false, true
+		}
+		a.mu.Lock()
 	}
 	// Opportunistic GC: see sweepExpiredSessions. Bounded O(n) work, run
 	// only once the map is large enough that abandoned sessions are the
@@ -265,6 +277,9 @@ func (a *AuthState) DropSession(tok string) {
 	a.mu.Unlock()
 }
 
+// dropUserSessions drops every live session for username and bumps
+// removeGen (M6: CreateSession's out-of-lock existence check re-verifies
+// when it changes).
 func (a *AuthState) dropUserSessions(username string) {
 	a.mu.Lock()
 	for tok, s := range a.sessions {
@@ -272,6 +287,7 @@ func (a *AuthState) dropUserSessions(username string) {
 			delete(a.sessions, tok)
 		}
 	}
+	a.removeGen++
 	a.mu.Unlock()
 }
 

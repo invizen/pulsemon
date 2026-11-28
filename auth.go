@@ -196,6 +196,12 @@ type AuthState struct {
 	mu       sync.Mutex
 	sessions map[string]authSession // session token → owner + expiry
 
+	// removeGen: monotonic counter bumped in dropUserSessions under mu
+	// (M6) — CreateSession runs its live userExists query OUTSIDE mu and
+	// re-verifies when this changes mid-query (catches a concurrent
+	// RemoveUser). Guarded by mu.
+	removeGen uint64
+
 	// userOKCache: username → last time we confirmed the account exists
 	// in the users table (see userOKTTL). Guarded by mu. Sessions are
 	// in-memory, so an out-of-band `pulsemon auth-user remove` (a separate
