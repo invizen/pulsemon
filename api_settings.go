@@ -362,6 +362,19 @@ func (s *Server) applySettingsTx(w http.ResponseWriter, r *http.Request, req *se
 			return false
 		}
 	}
+	if req.AlertScope != nil || req.AlertFilter != nil {
+		// In-tx effective-state re-check (TOCTOU): the pre-flight guard
+		// ran on a pre-BeginTx snapshot; this one sees the serialized
+		// write state (write-lock pin + this request's own writes above),
+		// so two racing admin PUTs — one setting alert_scope="tags", one
+		// clearing alert_filter=[] — can no longer jointly commit a
+		// non-"all" scope with an empty filter. 400; deferred rollback
+		// leaves the store untouched.
+		if err := guardDeadAlertFilterInTx(r.Context(), tx); err != nil {
+			respondWithError(w, http.StatusBadRequest, err.Error())
+			return false
+		}
+	}
 	if req.AllowUnauth != nil {
 		// In-tx re-check: the pre-flight guard's s.auth.Enabled() is a
 		// 2s-TTL cache — an out-of-band last-account removal stays
@@ -811,6 +824,69 @@ func guardSMTPNoCredsOverTLSInTx(ctx context.Context, tx *sql.Tx, incoming map[s
 		return errSMTPNoneWithCreds
 	}
 	return nil
+}
+
+// guardDeadAlertFilterInTx re-applies the alert_scope/alert_filter
+// dead-alert invariant against the LIVE in-tx settings state (mirrors
+// guardSMTPNoCredsOverTLSInTx): the handler's pre-flight guard evaluated
+// the EFFECTIVE pair against a PRE-BeginTx snapshot, so two concurrent
+// admin PUTs — one setting alert_scope="tags", one clearing
+// alert_filter=[] — each passed against the pre-other-commit snapshot and
+// JOINTLY committed a non-"all" scope with an empty filter: shouldAlert
+// matches no sensor, the monitor silently stops alerting for everything.
+// The write-lock pin serializes the PUTs, so the later committer's in-tx
+// read sees the earlier write and takes the 400 with the store untouched
+// (deferred rollback).
+//
+// It runs AFTER the routing-field writes in applySettingsTx, so the in-tx
+// state is exactly what this commit would publish (incoming value if sent,
+// else the serialized stored value). Read failures FAIL CLOSED:
+// sql.ErrNoRows means "key absent → empty value" (normal on a fresh DB),
+// any other scan error is returned, so the guard can never answer "no
+// problem" off a read that never ran (a canceled ctx, disk I/O) and wave a
+// dead filter through. A malformed stored filter is an error too — an
+// unparseable filter can't be proven non-empty, so the save is refused
+// rather than committed over it.
+func guardDeadAlertFilterInTx(ctx context.Context, tx *sql.Tx) error {
+	scope, err := settingInTx(ctx, tx, "alert_scope")
+	if err != nil {
+		return err
+	}
+	if scope == "" {
+		scope = "all"
+	}
+	if scope == "all" {
+		return nil
+	}
+	filterJSON, err := settingInTx(ctx, tx, "alert_filter")
+	if err != nil {
+		return err
+	}
+	filter := []string{}
+	if filterJSON != "" {
+		if err := json.Unmarshal([]byte(filterJSON), &filter); err != nil {
+			return fmt.Errorf("stored alert_filter is not a JSON array: %v", err)
+		}
+	}
+	if len(filter) == 0 {
+		return errors.New("alert_filter cannot be empty when alert_scope is tags or sensors")
+	}
+	return nil
+}
+
+// settingInTx reads one settings row on the caller's transaction
+// (fail-loud twin of the SMTP guard's stored() closure): sql.ErrNoRows is
+// "key absent → empty value", any other error is returned.
+func settingInTx(ctx context.Context, tx *sql.Tx, key string) (string, error) {
+	var v string
+	err := tx.QueryRowContext(ctx, "SELECT value FROM settings WHERE setting_key = ?", key).Scan(&v)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	return v, nil
 }
 
 // applyProviderUpdate persists one provider's URL / enabled flag in its own
