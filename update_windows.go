@@ -5,9 +5,7 @@ package main
 import (
 	"fmt"
 	"os"
-	"strings"
 	"time"
-	"unsafe"
 
 	"golang.org/x/sys/windows"
 	"golang.org/x/sys/windows/svc"
@@ -234,39 +232,6 @@ func windowsServiceState() (string, error) {
 		// stopping) before touching the DB.
 		return "pending", nil
 	}
-}
-
-// serviceBinPathFn reads the service's binPath from the registry
-// (HKLM\SYSTEM\CurrentControlSet\Services\Pulsemon\ImagePath) — the same
-// value `sc create` stored, readable with plain KEY_READ and no SCM
-// rights at all. os.Executable() would also be the new binary for the
-// updating service, but the rollback WATCHDOG runs from <exe>.prev, which
-// is renamed out from under it during a rollback — its PEB path then
-// points at a file that no longer exists. The registry value is stable in
-// both cases. Var so the windows test can stub it.
-var serviceBinPathFn = func() (string, error) {
-	var k windows.Handle
-	if err := windows.RegOpenKeyEx(windows.HKEY_LOCAL_MACHINE,
-		windows.StringToUTF16Ptr(`SYSTEM\CurrentControlSet\Services\`+serviceName),
-		0, windows.KEY_READ, &k); err != nil {
-		return "", fmt.Errorf("open service registry key: %w", err)
-	}
-	defer windows.RegCloseKey(k)
-	// sc create stores the binPath quoted; strip the surrounding quotes.
-	var (
-		valType uint32
-		bufLen  uint32
-	)
-	if err := windows.RegQueryValueEx(k, windows.StringToUTF16Ptr(`ImagePath`), nil, &valType, nil, &bufLen); err != nil {
-		return "", fmt.Errorf("read service ImagePath: %w", err)
-	}
-	buf := make([]byte, bufLen)
-	if err := windows.RegQueryValueEx(k, windows.StringToUTF16Ptr(`ImagePath`), nil, &valType, &buf[0], &bufLen); err != nil {
-		return "", fmt.Errorf("read service ImagePath: %w", err)
-	}
-	// REG_SZ is UTF-16.
-	path := windows.UTF16ToString((*[1 << 20]uint16)(unsafe.Pointer(&buf[0]))[:bufLen/2])
-	return strings.Trim(path, `"`), nil
 }
 
 // stopWindowsServiceFn stops the pulsemon service and WAITS for the clean
