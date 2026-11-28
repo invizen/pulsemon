@@ -190,7 +190,7 @@ func (s *Server) handleUpdate(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	client := &http.Client{Timeout: 30 * time.Second}
+	client := newUpdaterClient(30 * time.Second)
 	rel, err := fetchRelease(client, version)
 	if err != nil {
 		// Upstream failure detail (URL/DNS/proxy) stays in the log

@@ -9,9 +9,11 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"strconv"
 	"strings"
+	"time"
 )
 
 // releaseCheckRedirect is the updater client's redirect policy. The bare
@@ -23,16 +25,61 @@ import (
 // it must stay on HTTPS and land on a GitHub release host. The initial
 // request is already pinned to api.github.com by the callers, so only the
 // hops after it reach here.
+// permittedReleaseHosts is the https+GitHub-host allowlist shared by the
+// redirect guard and the initial-asset-URL validation (CheckRedirect does
+// NOT run on the first request, so the initial URL must be checked by hand).
+var permittedReleaseHosts = map[string]bool{
+	"api.github.com":                true,
+	"github.com":                    true,
+	"objects.githubusercontent.com": true,
+	"codeload.github.com":           true,
+}
+
+// releaseURLAllowed reports whether u is a https URL on a permitted
+// GitHub host — the exact rule redirects must pass. It is a package var
+// (not a plain func) so tests that exercise the full runUpdate/handleUpdate
+// flow over plain http httptest servers can stub it; production keeps the
+// real implementation.
+var releaseURLAllowed = func(u string) bool {
+	p, err := url.Parse(u)
+	if err != nil || p.Scheme != "https" {
+		return false
+	}
+	return permittedReleaseHosts[p.Hostname()]
+}
+
+// releaseCheckRedirect is the updater client's redirect policy. The bare
+// http.DefaultTransport follows up to 10 redirects of ANY scheme and ANY
+// host, so a compromised GitHub asset (or a MITM that wins the initial
+// TLS handshake) could 302 the release download to http:// (cleartext) or
+// to an internal host — and the swap would proceed to install those bytes
+// before the signature check ever ran. Every redirect is re-validated:
+// it must stay on HTTPS and land on a GitHub release host. The initial
+// request is pinned to api.github.com by the callers, so only the
+// hops after it reach here. The hop cap bounds a redirect loop between
+// allowed hosts (e.g. github.com -> objects.githubusercontent.com ->
+// github.com ...) that the scheme/host rule alone cannot stop.
 func releaseCheckRedirect(req *http.Request, via []*http.Request) error {
+	if len(via) >= 10 {
+		return fmt.Errorf("refusing redirect: too many hops (>10) to %s", req.URL.Hostname())
+	}
 	if req.URL.Scheme != "https" {
 		return fmt.Errorf("refusing non-https redirect to %s", req.URL)
 	}
 	host := req.URL.Hostname()
-	switch host {
-	case "api.github.com", "github.com", "objects.githubusercontent.com", "codeload.github.com":
+	if permittedReleaseHosts[host] {
 		return nil
 	}
 	return fmt.Errorf("refusing redirect to non-GitHub host %s", host)
+}
+
+// newUpdaterClient is the single client constructor for every updater
+// path (CLI runUpdate, handleUpdate, handleUpdateCheck): a bare
+// &http.Client{Timeout: ...} omits CheckRedirect and silently follows
+// arbitrary redirects — an SSRF/cleartext-downgrade vector the CLI path
+// guards against. History: docs/DECISIONS.md → updater-client-constructor.
+func newUpdaterClient(timeout time.Duration) *http.Client {
+	return &http.Client{Timeout: timeout, CheckRedirect: releaseCheckRedirect}
 }
 
 func fetchRelease(client *http.Client, version string) (*ghRelease, error) {
@@ -87,28 +134,31 @@ type releaseSelection struct {
 // prefer the browser download URL; the API asset endpoint only works with
 // Accept: application/octet-stream and carries no asset name.
 func selectAssets(rel *ghRelease) releaseSelection {
-	sel := releaseSelection{tag: rel.TagName, asset: targetAsset()}
+	asset := targetAsset()
+	sel := releaseSelection{tag: rel.TagName, asset: asset}
+	// The release JSON is fetched over TLS but still comes from an
+	// untrusted release feed: selectAssets must validate the INITIAL asset
+	// URLs against the same https+GitHub-host allowlist the redirect guard
+	// enforces (CheckRedirect does NOT run on the first request), so a
+	// compromised release cannot point the download at http:// or an
+	// internal host. An invalid candidate leaves its field empty, which
+	// the callers already treat as a hard failure.
 	for _, a := range rel.Assets {
+		u := a.BrowserDownloadURL
+		if u == "" {
+			u = a.URL
+		}
+		if !releaseURLAllowed(u) {
+			continue
+		}
 		switch a.Name {
-		case targetAsset():
+		case asset:
 			sel.sha = strings.TrimPrefix(a.Digest, "sha256:")
-			if a.BrowserDownloadURL != "" {
-				sel.assetURL = a.BrowserDownloadURL
-			} else {
-				sel.assetURL = a.URL
-			}
-		case targetAsset() + ".sha256":
-			if a.BrowserDownloadURL != "" {
-				sel.sidecarURL = a.BrowserDownloadURL
-			} else {
-				sel.sidecarURL = a.URL
-			}
-		case targetAsset() + ".sig":
-			if a.BrowserDownloadURL != "" {
-				sel.sigURL = a.BrowserDownloadURL
-			} else {
-				sel.sigURL = a.URL
-			}
+			sel.assetURL = u
+		case asset + ".sha256":
+			sel.sidecarURL = u
+		case asset + ".sig":
+			sel.sigURL = u
 		}
 	}
 	return sel

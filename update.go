@@ -9,7 +9,6 @@ import (
 	"errors"
 	"fmt"
 	"log"
-	"net/http"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -406,10 +405,7 @@ func runUpdate(args []string) int {
 		return handleRollbackRestart(exe, restart)
 	}
 
-	client := &http.Client{
-		Timeout:       30 * time.Second,
-		CheckRedirect: releaseCheckRedirect,
-	}
+	client := newUpdaterClient(30 * time.Second)
 
 	rel, err := fetchRelease(client, version)
 	if err != nil {

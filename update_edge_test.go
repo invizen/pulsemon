@@ -33,6 +33,7 @@ import (
 // copies through a 32 KiB buffer, so the fixture size is deliberately
 // multi-chunk — a 512 MiB fixture would be absurd in a unit test.)
 func TestVerifyDownloadedAsset_StreamsSinglePassDigest(t *testing.T) {
+	stubReleaseURLAllowed(t)
 	_, priv, _ := sigTestSetup(t)
 	payload := make([]byte, 1<<20)
 	if _, err := rand.Read(payload); err != nil {
@@ -62,6 +63,7 @@ func TestVerifyDownloadedAsset_StreamsSinglePassDigest(t *testing.T) {
 // the fetch error text unavoidably carries the dead server's
 // 127.0.0.1:PORT address, which must NOT appear in the 502 body.
 func TestUpdateAPIVerifyFetchFailureRedacted(t *testing.T) {
+	stubReleaseURLAllowed(t)
 	dead := deadUpstream()
 	t.Cleanup(dead.Close)
 	sigTestSetup(t) // trusted key embedded (irrelevant — the fetch fails first)
@@ -116,6 +118,7 @@ func TestUpdateAPIVerifyFetchFailureRedacted(t *testing.T) {
 // wrong) is operator-actionable and must REMAIN visible in the 502 body —
 // redaction applies to fetch failures only.
 func TestUpdateAPIVerifyVerdictStillSurfaced(t *testing.T) {
+	stubReleaseURLAllowed(t)
 	srv := updateServer(t)
 	_ = setupUpdateHarness(t, false)
 	base, _ := serveRelease(t, "v9.9.9", "sha256:0000000000000000000000000000000000000000000000000000000000000000")

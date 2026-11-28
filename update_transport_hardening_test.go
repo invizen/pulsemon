@@ -62,8 +62,8 @@ func TestUpdaterClientWiresRedirectGuard(t *testing.T) {
 	if !ok {
 		t.Fatal("runUpdate not found in update.go")
 	}
-	if !strings.Contains(fn, "CheckRedirect: releaseCheckRedirect") {
-		t.Fatal("runUpdate's http.Client must set CheckRedirect: releaseCheckRedirect")
+	if !strings.Contains(fn, "newUpdaterClient(") {
+		t.Fatal("runUpdate must build its client via newUpdaterClient (the single constructor carrying CheckRedirect)")
 	}
 }
 

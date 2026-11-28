@@ -121,6 +121,7 @@ func stubHealthzDB(t *testing.T, db *store.Store) {
 // running version (the ordering rule passes it) but BELOW the floor (the
 // guard refuses it). Nothing is downloaded.
 func TestRunUpdateRefusesDowngradeBelowMaxSeen(t *testing.T) {
+	stubReleaseURLAllowed(t)
 	base, _ := serveRelease(t, "v0.4.5", "")
 	oldBase := releaseBase
 	releaseBase = base
@@ -147,6 +148,7 @@ func TestRunUpdateRefusesDowngradeBelowMaxSeen(t *testing.T) {
 // (deliberately broken) SHA check — proving the guard, not the sha, was the
 // blocker.
 func TestRunUpdateAllowDowngradePassesGuard(t *testing.T) {
+	stubReleaseURLAllowed(t)
 	base, _ := serveRelease(t, "v0.4.5", "sha256:0000000000000000000000000000000000000000000000000000000000000000")
 	oldBase := releaseBase
 	releaseBase = base
@@ -175,6 +177,7 @@ func TestRunUpdateAllowDowngradePassesGuard(t *testing.T) {
 // un-pinned "latest" update for a tag below the floor is a 409 and nothing
 // is installed.
 func TestUpdateRefusesDowngradeBelowMaxSeen(t *testing.T) {
+	stubReleaseURLAllowed(t)
 	db := newTestDB(t)
 	if err := db.SetSetting(maxVersionSeenSetting, "v0.4.6"); err != nil {
 		t.Fatal(err)
@@ -240,6 +243,7 @@ func servePinnedReleaseVerified(t *testing.T, tag string) string {
 // v0.4.5 is newer than running — the ordering rule passes it — but below
 // the floor, so the API must 409 and point at "allow_downgrade".
 func TestUpdateExplicitPinRefusedWithoutOptOut(t *testing.T) {
+	stubReleaseURLAllowed(t)
 	db := newTestDB(t)
 	if err := db.SetSetting(maxVersionSeenSetting, "v0.4.6"); err != nil {
 		t.Fatal(err)
@@ -269,6 +273,7 @@ func TestUpdateExplicitPinRefusedWithoutOptOut(t *testing.T) {
 // TestUpdateExplicitPinWithAllowDowngradeInstalls: the explicit twin of the
 // CLI's --allow-downgrade lifts the floor and runs the full install path.
 func TestUpdateExplicitPinWithAllowDowngradeInstalls(t *testing.T) {
+	stubReleaseURLAllowed(t)
 	db := newTestDB(t)
 	if err := db.SetSetting(maxVersionSeenSetting, "v0.4.6"); err != nil {
 		t.Fatal(err)

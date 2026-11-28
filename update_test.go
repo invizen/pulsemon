@@ -137,6 +137,7 @@ func serveReleaseVerified(t *testing.T, tag string) (string, string) {
 // check` reports a newer release with exit code 2 WITHOUT downloading or
 // installing anything, so no temp file may be left behind.
 func TestRunUpdateCheckOnlyNoLeak(t *testing.T) {
+	stubReleaseURLAllowed(t)
 	base, _ := serveRelease(t, "v9.9.9", "")
 	oldBase := releaseBase
 	releaseBase = base
@@ -161,6 +162,7 @@ func TestRunUpdateCheckOnlyNoLeak(t *testing.T) {
 // and its multi-megabyte temp binary must not be orphaned. Before the fix this
 // path called os.Exit(1), skipping the deferred os.Remove and leaking the file.
 func TestRunUpdateSHARefusedNoLeak(t *testing.T) {
+	stubReleaseURLAllowed(t)
 	// Advertise a digest that is valid 64-hex but does not match the payload,
 	// so verification fails and the install is refused.
 	base, _ := serveRelease(t, "v9.9.9", "sha256:0000000000000000000000000000000000000000000000000000000000000000")
@@ -185,6 +187,7 @@ func TestRunUpdateSHARefusedNoLeak(t *testing.T) {
 // TestRunUpdateUpToDate pins the already-current path: a release no newer than
 // the running version is a no-op with exit 0 and no download.
 func TestRunUpdateUpToDate(t *testing.T) {
+	stubReleaseURLAllowed(t)
 	// Advertise a digest matching nothing is fine — we never download here.
 	base, _ := serveRelease(t, "v9.9.9", "")
 	oldBase := releaseBase
@@ -208,6 +211,7 @@ func TestRunUpdateUpToDate(t *testing.T) {
 // TestRunUpdateMissingAsset pins the "release has no matching asset" failure:
 // it must return 1, not panic or leak.
 func TestRunUpdateMissingAsset(t *testing.T) {
+	stubReleaseURLAllowed(t)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		rel := ghRelease{TagName: "v9.9.9", Assets: []releaseAsset{{Name: "pulsemon-windows-amd64"}}}
 		json.NewEncoder(w).Encode(rel)
@@ -230,6 +234,7 @@ func TestRunUpdateMissingAsset(t *testing.T) {
 // TestRunUpdateHelpNoLeak pins that -h/--help prints usage and returns 0
 // without doing any network or filesystem work.
 func TestRunUpdateHelpNoLeak(t *testing.T) {
+	stubReleaseURLAllowed(t)
 	before := tempLeakBefore()
 	if got := runUpdate([]string{"--help"}); got != 0 {
 		t.Fatalf("runUpdate(--help) = %d, want 0", got)
@@ -366,6 +371,7 @@ func captureStderr(t *testing.T, fn func() int) (int, string) {
 // sidecar resolution all the way to the SHA-256 mismatch (the served sidecar
 // deliberately advertises a wrong digest).
 func TestRunUpdateSidecarViaAPIURL(t *testing.T) {
+	stubReleaseURLAllowed(t)
 	bin := "sidecar-path binary payload\n"
 	sigHex := signFixture(t, []byte(bin), "v9.9.9", targetAsset())
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -420,6 +426,7 @@ func TestRunUpdateSidecarViaAPIURL(t *testing.T) {
 // exit 1 with a formatted diagnostic naming the missing sidecar asset — not
 // the old "sidecar fetch failed: HTTP 404" from a munged URL.
 func TestRunUpdateNoSidecarRefused(t *testing.T) {
+	stubReleaseURLAllowed(t)
 	sigHex := signFixture(t, []byte("payload\n"), "v9.9.9", targetAsset())
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if strings.HasSuffix(r.URL.Path, "/releases/latest") {
@@ -461,6 +468,7 @@ func TestRunUpdateNoSidecarRefused(t *testing.T) {
 // version ... is not newer" and exit 0 — NOT "new version available" (exit
 // 2), which would mislead automation into treating a downgrade as an update.
 func TestRunUpdateOlderPinCheck(t *testing.T) {
+	stubReleaseURLAllowed(t)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if strings.HasSuffix(r.URL.Path, "/tags/v0.1.5") {
 			json.NewEncoder(w).Encode(ghRelease{TagName: "v0.1.5", Assets: []releaseAsset{
@@ -498,6 +506,7 @@ func TestRunUpdateOlderPinCheck(t *testing.T) {
 // pin that IS newer than the running version still exits 2 with the
 // "new version available" warning.
 func TestRunUpdateNewerPinCheck(t *testing.T) {
+	stubReleaseURLAllowed(t)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if strings.HasSuffix(r.URL.Path, "/tags/v9.9.9") {
 			json.NewEncoder(w).Encode(ghRelease{TagName: "v9.9.9", Assets: []releaseAsset{
@@ -570,20 +579,20 @@ func TestSelectAssetsARM64(t *testing.T) {
 	amdName := "pulsemon-" + runtime.GOOS + "-amd64"
 	armName := "pulsemon-" + runtime.GOOS + "-arm64"
 	rel := &ghRelease{TagName: "v9.9.9", Assets: []releaseAsset{
-		{Name: amdName, BrowserDownloadURL: "http://x/amd64", Digest: "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},
-		{Name: amdName + ".sha256", BrowserDownloadURL: "http://x/amd64.sha256"},
-		{Name: armName, BrowserDownloadURL: "http://x/arm64", Digest: "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"},
-		{Name: armName + ".sha256", BrowserDownloadURL: "http://x/arm64.sha256"},
+		{Name: amdName, BrowserDownloadURL: "https://objects.githubusercontent.com/x/amd64", Digest: "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},
+		{Name: amdName + ".sha256", BrowserDownloadURL: "https://objects.githubusercontent.com/x/amd64.sha256"},
+		{Name: armName, BrowserDownloadURL: "https://objects.githubusercontent.com/x/arm64", Digest: "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"},
+		{Name: armName + ".sha256", BrowserDownloadURL: "https://objects.githubusercontent.com/x/arm64.sha256"},
 	}}
 
 	sel := selectAssets(rel)
-	if sel.assetURL != "http://x/arm64" {
+	if sel.assetURL != "https://objects.githubusercontent.com/x/arm64" {
 		t.Fatalf("assetURL = %q, want the arm64 binary URL", sel.assetURL)
 	}
 	if sel.sha != "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" {
 		t.Fatalf("sha = %q, want the arm64 digest", sel.sha)
 	}
-	if sel.sidecarURL != "http://x/arm64.sha256" {
+	if sel.sidecarURL != "https://objects.githubusercontent.com/x/arm64.sha256" {
 		t.Fatalf("sidecarURL = %q, want the arm64 sidecar URL", sel.sidecarURL)
 	}
 }
@@ -595,7 +604,7 @@ func TestSelectAssetsMissing(t *testing.T) {
 	t.Setenv("GOARCH", "arm64")
 	amdName := "pulsemon-" + runtime.GOOS + "-amd64"
 	rel := &ghRelease{TagName: "v9.9.9", Assets: []releaseAsset{
-		{Name: amdName, BrowserDownloadURL: "http://x/amd64"},
+		{Name: amdName, BrowserDownloadURL: "https://objects.githubusercontent.com/x/amd64"},
 	}}
 	sel := selectAssets(rel)
 	if sel.assetURL != "" {
@@ -637,6 +646,7 @@ func TestFetchReleaseSendsUserAgent(t *testing.T) {
 // the SHA-mismatch refusal (exit 1), which is the last network step before
 // install, so both request sites are exercised.
 func TestRunUpdateSendsUserAgentOnAllRequests(t *testing.T) {
+	stubReleaseURLAllowed(t)
 	var mu sync.Mutex
 	seenUA := map[string]string{} // path -> User-Agent
 	sigHex := signFixture(t, []byte("binary bytes\n"), "v9.9.9", targetAsset())
@@ -760,6 +770,7 @@ func TestFetchChecksumSidecarHexCase(t *testing.T) {
 // The sidecar digest is the uppercase hash of a DIFFERENT payload, so the
 // mismatch fires before any install happens.
 func TestRunUpdateUppercaseSidecarAccepted(t *testing.T) {
+	stubReleaseURLAllowed(t)
 	bin := "uppercase sidecar binary payload\n"
 	other := sha256.Sum256([]byte("some other payload\n"))
 	upperHex := strings.ToUpper(hex.EncodeToString(other[:]))
@@ -919,6 +930,7 @@ func TestUpdateLockSecondAcquireRejected(t *testing.T) {
 // TestWatchdogRestoresPrevOnUnhealthy pins I2: with no healthy service
 // answering, the watchdog restores <prev> over <dst>.
 func TestWatchdogRestoresPrevOnUnhealthy(t *testing.T) {
+	stubReleaseURLAllowed(t)
 	tmp := t.TempDir()
 	t.Setenv("PULSEMON_DB", filepath.Join(tmp, "x.db"))
 	// Port 1 is closed: every healthz candidate fails fast.
@@ -951,6 +963,7 @@ func TestWatchdogRestoresPrevOnUnhealthy(t *testing.T) {
 // TestWatchdogNoopWhenHealthy pins I2's success path: a healthy service
 // means the watchdog leaves the new binary in place.
 func TestWatchdogNoopWhenHealthy(t *testing.T) {
+	stubReleaseURLAllowed(t)
 	tmp := t.TempDir()
 	t.Setenv("PULSEMON_DB", filepath.Join(tmp, "x.db"))
 

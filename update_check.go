@@ -142,7 +142,7 @@ func (s *Server) handleUpdateCheck(w http.ResponseWriter, r *http.Request) {
 		updateCheckAttemptAt = time.Now()
 		updateCheckMu.Unlock()
 
-		client := &http.Client{Timeout: 10 * time.Second}
+		client := newUpdaterClient(10 * time.Second)
 		rel, err := fetchRelease(client, "latest")
 
 		updateCheckMu.Lock()
