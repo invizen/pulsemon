@@ -441,7 +441,12 @@ func (s *Server) authGate() http.Handler {
 				// Set-Cookies for one name, and a re-issued token for a
 				// session about to die. Self-delete (DELETE
 				// /api/auth/users/<this user>) is the third session-ender:
-				// the handler clears the cookie after RemoveUser.
+				// the handler clears the cookie after RemoveUser. m8: the
+				// check above must NOT stamp cookieIssued for these
+				// requests — a FAILED disable/self-delete leaves the
+				// session live, and a stamped check would delay the next
+				// real renewal by half a TTL. The stamp happens on the
+				// emit below. History: docs/DECISIONS.md → no-renew-cookie-stamp.
 				noRenew := r.URL.Path == "/api/auth/logout" || r.URL.Path == "/api/auth/disable"
 				if !noRenew && r.Method == http.MethodDelete {
 					if name, ok := strings.CutPrefix(r.URL.Path, "/api/auth/users/"); ok && strings.ToLower(name) == user {
@@ -450,6 +455,7 @@ func (s *Server) authGate() http.Handler {
 				}
 				if due && !noRenew {
 					s.setAuthCookieLifetime(w, r, tok, pinSecure, renewAge)
+					s.auth.stampCookieIssued(tok)
 				}
 				s.mux.ServeHTTP(w, r)
 				return

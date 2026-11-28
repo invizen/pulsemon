@@ -219,7 +219,13 @@ func (a *AuthState) SessionUserAndRenewal(tok string, renew bool) (user string, 
 			maxAge = rem
 		}
 		if maxAge > 0 && time.Since(s.cookieIssued) >= authSessionTTL/2 {
-			due, pinSecure, s.cookieIssued = true, s.cookieSecure, now
+			// m8: report due WITHOUT stamping s.cookieIssued — the gate
+			// may skip the emit (noRenew: logout/disable/self-delete),
+			// and a stamped-without-emit check on a FAILED disable
+			// delayed the next real renewal by half a TTL. The stamp
+			// belongs to the emit (stampCookieIssued).
+			// History: docs/DECISIONS.md → no-renew-cookie-stamp.
+			due, pinSecure = true, s.cookieSecure
 		}
 	}
 	a.sessions[tok] = s
@@ -268,6 +274,19 @@ func (a *AuthState) CookieRenewalDue(tok string) (due bool, pinSecure bool, maxA
 	s.cookieIssued = time.Now()
 	a.sessions[tok] = s
 	return true, s.cookieSecure, maxAge
+}
+
+// stampCookieIssued records that the browser cookie was re-issued (m8:
+// the stamp belongs to the EMIT, not the check — SessionUserAndRenewal
+// reports due without stamping, so a noRenew request never advances the
+// renewal timer).
+func (a *AuthState) stampCookieIssued(tok string) {
+	a.mu.Lock()
+	if s, ok := a.sessions[tok]; ok {
+		s.cookieIssued = time.Now()
+		a.sessions[tok] = s
+	}
+	a.mu.Unlock()
 }
 
 // DropSession removes one session (logout).

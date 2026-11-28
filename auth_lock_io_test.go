@@ -110,8 +110,10 @@ func TestSessionUserDeletedUserRejected(t *testing.T) {
 
 // TestSessionUserAndRenewalOnePass: the gate's combined check decides the
 // sliding-cookie renewal in the SAME pass that validates (pre-fix two
-// separate a.mu acquisitions), stamps cookieIssued exactly once, and the
-// renew=false form (/api/auth/status) never stamps.
+// separate a.mu acquisitions), reports due WITHOUT stamping cookieIssued
+// (m8 — the stamp belongs to the emit, so a noRenew request never
+// advances the renewal timer), and the renew=false form
+// (/api/auth/status) never reports due.
 func TestSessionUserAndRenewalOnePass(t *testing.T) {
 	a, tok := newAuthSessionFixture(t)
 
@@ -127,12 +129,20 @@ func TestSessionUserAndRenewalOnePass(t *testing.T) {
 		t.Fatalf("combined = %q, %v, due=%v, pin=%v, maxAge=%v; want admin, true, true, false, %v",
 			u, ok, due, pin, maxAge, authSessionTTL)
 	}
-	// The stamp landed: an immediately-following renewal is NOT due.
-	if _, ok, due, _, _ := a.SessionUserAndRenewal(tok, true); !ok || due {
-		t.Fatalf("second renewal due=%v; want false (cookieIssued stamped)", due)
+	// m8: the check must NOT stamp: an immediately-following renewal is
+	// STILL due (pre-fix it reported not-due, because the check had
+	// already advanced cookieIssued).
+	if _, ok, due, _, _ := a.SessionUserAndRenewal(tok, true); !ok || !due {
+		t.Fatalf("second renewal due=%v; want true (the check does not stamp; the emit does)", due)
 	}
-	// renew=false must NOT stamp: age again, call with renew=false, then
-	// a renew=true call must report due again.
+	// The emit stamps: after stampCookieIssued (what the gate calls
+	// alongside setAuthCookieLifetime), the renewal is no longer due.
+	a.stampCookieIssued(tok)
+	if _, ok, due, _, _ := a.SessionUserAndRenewal(tok, true); !ok || due {
+		t.Fatalf("after the emit-stamp: due=%v; want false (cookieIssued stamped on emit)", due)
+	}
+	// renew=false: no due — age again, call with renew=false, then a
+	// renew=true call must report due again.
 	a.mu.Lock()
 	s = a.sessions[tok]
 	s.cookieIssued = time.Now().Add(-authSessionTTL)
