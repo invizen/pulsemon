@@ -1004,7 +1004,8 @@ func TestRejectedLoginIsSlowed(t *testing.T) {
 //   - trusted peer (in PULSEMON_TRUSTED_PROXIES): the rightmost XFF entry
 //     that is not itself a trusted proxy wins (2026-10-19 review M3a —
 //     entries left of it are client-supplied and rotatable).
-//   - unparseable XFF entries are skipped; if none parse, the peer is used.
+//   - an unparseable XFF entry ends the walk (M7 — fail closed to the
+//     peer): entries left of it are client-supplied and rotatable.
 func TestClientIP(t *testing.T) {
 	newReq := func(remote, xff string) *http.Request {
 		r := httptest.NewRequest("POST", "/api/auth/login", nil)
@@ -1036,9 +1037,10 @@ func TestClientIP(t *testing.T) {
 	if got := proxied.ClientIP(newReq("127.0.0.1:999", "")); got != "127.0.0.1" {
 		t.Errorf("trusted peer, no XFF = %q, want 127.0.0.1", got)
 	}
-	// Malformed XFF entries are skipped (even from a trusted peer).
-	if got := proxied.ClientIP(newReq("127.0.0.1:999", "10.0.0.1, garbage")); got != "10.0.0.1" {
-		t.Errorf("malformed trusted XFF = %q, want 10.0.0.1", got)
+	// Unparseable entry ends the walk (M7): 10.0.0.1 sits LEFT of the
+	// malformed hop, so it is client-supplied — fail closed to the peer.
+	if got := proxied.ClientIP(newReq("127.0.0.1:999", "10.0.0.1, garbage")); got != "127.0.0.1" {
+		t.Errorf("unparseable-hop trusted XFF = %q, want peer 127.0.0.1 (fail closed)", got)
 	}
 	// Entirely unparseable XFF: fall back to the peer.
 	if got := proxied.ClientIP(newReq("127.0.0.1:999", "garbage, nonsense")); got != "127.0.0.1" {

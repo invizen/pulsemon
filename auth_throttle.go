@@ -99,20 +99,14 @@ func peerIP(r *http.Request) string {
 	return host
 }
 
-// ClientIP resolves the client's IP for the login throttle. The default is
-// the direct TCP peer (peerIP) — a spoofed X-Forwarded-For from an untrusted
-// peer is IGNORED, so an attacker cannot rotate it to reset the per-IP
-// counter and brute-force past loginFailMax. When the immediate TCP peer is
-// in PULSEMON_TRUSTED_PROXIES, XFF is walked RIGHT to LEFT and the first
-// entry that parses and is NOT itself a trusted proxy is used (proxies
-// APPEND, so everything left of our hop is client-supplied and rotatable).
-// Trusting the header is gated on the PEER being in a trusted CIDR, so the
-// header is only ever read from a connection we know is our proxy; a direct
-// attacker (peer not in the list) gets the peer address and their rotation
-// attempt is pointless.
-//
-// X-Forwarded-For is trusted ONLY for rate-limiting, never authentication.
-// History: docs/DECISIONS.md → login-throttle-per-username.
+// ClientIP resolves the client's IP for the login throttle. Default is the
+// direct TCP peer: a spoofed X-Forwarded-For from an untrusted peer is
+// IGNORED, so it cannot be rotated to reset the per-IP counter. When the
+// peer is in PULSEMON_TRUSTED_PROXIES, XFF is walked RIGHT to LEFT and the
+// first entry that parses and is NOT itself a trusted proxy is used
+// (proxies APPEND, so everything left of our hop is client-supplied).
+// XFF is trusted ONLY for rate-limiting, never authentication.
+// History: docs/DECISIONS.md → login-throttle-per-username, xff-unparseable-hop.
 func (a *AuthState) ClientIP(r *http.Request) string {
 	peer := peerIP(r)
 	if a.trustedPeer(peer) {
@@ -127,9 +121,17 @@ func (a *AuthState) ClientIP(r *http.Request) string {
 			parts := strings.Split(xf, ",")
 			var leftmost net.IP
 			for i := len(parts) - 1; i >= 0; i-- {
-				ip := net.ParseIP(strings.TrimSpace(parts[i]))
+				// Hops can carry a port ("203.0.113.5:54321" — Azure App
+				// Gateway / IIS ARR): strip it before parsing. A hop that
+				// still won't parse ends the walk — everything left of it
+				// is client-supplied; fail closed, never into that prefix.
+				hop := strings.TrimSpace(parts[i])
+				if h, _, err := net.SplitHostPort(hop); err == nil {
+					hop = h
+				}
+				ip := net.ParseIP(hop)
 				if ip == nil {
-					continue
+					break
 				}
 				if !a.trustedIP(ip) {
 					return ip.String()
