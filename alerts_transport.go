@@ -72,8 +72,15 @@ func resolveDestsGet(get settingGet) ([]dest, error) {
 			// fail the load (and keep the previous snapshot), never post
 			// an empty chat_id (Telegram 400).
 			chatID, err = get("telegram_chat_id")
-			if err != nil || chatID == "" {
+			if err != nil {
 				return nil, err
+			}
+			if chatID == "" {
+				// Missing chat_id means this provider is not configured
+				// yet — skip it, but keep the other providers (the old
+				// `return nil, err` aborted the whole loop on an empty
+				// chat_id and dropped every other configured provider).
+				continue
 			}
 		}
 		d := dest{p: p, url: url, chatID: chatID}
@@ -508,24 +515,32 @@ func (pw *ProbeWorker) deliverOne(d dest, name, target, oldState, state string, 
 			log.Printf("smtp alert to %s: dest carries no resolved config", url)
 			return false
 		}
-		err := pw.retryAlert(func() (bool, time.Duration, error) {
-			err := pw.sendSMTPWith(pw.stopCtx, *d.smtp, subject, body)
-			// A configuration gap and a permanent 5xx refusal (535 auth,
-			// 550, 554) cannot succeed on retry — a 535 re-hit is a
-			// fail2ban/lockout factory. SMTP has no Retry-After: 0 keeps
-			// the fixed alertRetryDelays.
-			if err != nil && (errors.Is(err, errSMTPNotConfigured) || smtpPermanent(err)) {
-				return false, 0, err
-			}
-			return err != nil, 0, err
-		})
-		if err != nil {
-			log.Printf("smtp alert to %s: %v", url, err)
-			return false
-		}
-		return true
+		return pw.sendSMTPWithRetry(*d.smtp, url, subject, body)
 	}
 	return false
+}
+
+// sendSMTPWithRetry delivers via sendSMTPWith, retrying transient failures
+// through the shared retry loop. A configuration gap and a permanent 5xx
+// refusal (535 auth, 550, 554) cannot succeed on retry — a 535 re-hit is a
+// fail2ban/lockout factory. SMTP has no Retry-After: 0 keeps the fixed
+// alertRetryDelays. Used by BOTH the single-sensor delivery path and the
+// coalesced storm summary (deliverStormSummary must not call sendSMTPWith
+// directly — it used to, silently dropping the retry path and misreporting
+// storm-retry behavior).
+func (pw *ProbeWorker) sendSMTPWithRetry(cfg smtpConfig, url, subject, body string) bool {
+	err := pw.retryAlert(func() (bool, time.Duration, error) {
+		err := pw.sendSMTPWith(pw.stopCtx, cfg, subject, body)
+		if err != nil && (errors.Is(err, errSMTPNotConfigured) || smtpPermanent(err)) {
+			return false, 0, err
+		}
+		return err != nil, 0, err
+	})
+	if err != nil {
+		log.Printf("smtp alert to %s: %v", url, err)
+		return false
+	}
+	return true
 }
 
 // TestWebhook sends a test message to ONE provider and reports whether it
