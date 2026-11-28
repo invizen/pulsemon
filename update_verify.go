@@ -107,8 +107,11 @@ func fetchRelease(client *http.Client, version string) (*ghRelease, error) {
 	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("GitHub API returned HTTP %d for %s", resp.StatusCode, url)
 	}
+	// History: docs/DECISIONS.md -> m10-body-limit — cap the decoded release
+	// JSON so a hostile/hogged GitHub response cannot fill RAM. 2 MiB is far
+	// past any plausible release payload.
 	var rel ghRelease
-	if err := json.NewDecoder(resp.Body).Decode(&rel); err != nil {
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 2<<20)).Decode(&rel); err != nil {
 		return nil, err
 	}
 	return &rel, nil
@@ -209,6 +212,17 @@ func fetchChecksumSidecar(client *http.Client, url string) (string, error) {
 }
 
 func downloadAsset(client *http.Client, url, dir string) (string, error) {
+	// History: docs/DECISIONS.md -> m10-download-budget — the binary download
+	// gets its own 90s budget (with ResponseHeaderTimeout) separate from the
+	// short fetchRelease client: handleUpdate's write deadline is 90s, and a
+	// 30s client timeout would cut off a slow WAN transfer despite that.
+	downloadClient := &http.Client{
+		Timeout:       90 * time.Second,
+		CheckRedirect: releaseCheckRedirect,
+		Transport: &http.Transport{
+			ResponseHeaderTimeout: 10 * time.Second,
+		},
+	}
 	req, err := http.NewRequest("GET", url, nil)
 	if err != nil {
 		return "", err
@@ -222,7 +236,7 @@ func downloadAsset(client *http.Client, url, dir string) (string, error) {
 	req.Header.Set("User-Agent", userAgent())
 	req.Header.Set("Accept-Encoding", "identity")
 	req.Header.Set("Accept", "application/octet-stream")
-	resp, err := client.Do(req)
+	resp, err := downloadClient.Do(req)
 	if err != nil {
 		return "", err
 	}
@@ -240,7 +254,6 @@ func downloadAsset(client *http.Client, url, dir string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	defer f.Close()
 	// Hard byte cap: the Content-Length cross-check below only catches
 	// truncation, not a lying CDN that streams an enormous body (or a
 	// mismatched-but-claimed-large one), which would fill the temp
@@ -249,18 +262,27 @@ func downloadAsset(client *http.Client, url, dir string) (string, error) {
 	const maxAssetBytes = 512 << 20
 	var got int64
 	if got, err = io.Copy(f, io.LimitReader(resp.Body, maxAssetBytes+1)); err != nil {
+		// History: docs/DECISIONS.md -> m10-download-budget — close before
+		// os.Remove: on Windows the remove fails while the handle is open.
+		_ = f.Close()
 		os.Remove(f.Name())
 		return "", err
 	}
 	if got > maxAssetBytes {
+		_ = f.Close()
 		os.Remove(f.Name())
 		return "", fmt.Errorf("release asset exceeds %d bytes", maxAssetBytes)
 	}
 	if cl := resp.Header.Get("Content-Length"); cl != "" {
 		if want, perr := strconv.ParseInt(cl, 10, 64); perr == nil && got != want {
+			_ = f.Close()
 			os.Remove(f.Name())
 			return "", fmt.Errorf("downloaded %d bytes, header said %d (connection truncated?)", got, want)
 		}
+	}
+	if err := f.Close(); err != nil {
+		os.Remove(f.Name())
+		return "", err
 	}
 	return f.Name(), nil
 }
