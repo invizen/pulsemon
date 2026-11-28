@@ -504,10 +504,11 @@ func waitSensorCount(db *store.Store, timeout time.Duration) (count int, ok bool
 				resp.Body.Close()
 				if resp.StatusCode < 400 && healthzPayloadOK(string(body)) {
 					var hz struct {
-						Sensors int `json:"sensors"`
+						Sensors *int `json:"sensors"`
 					}
-					if jerr := json.Unmarshal(body, &hz); jerr == nil {
-						return hz.Sensors, true, target
+					// History: docs/DECISIONS.md -> wait-sensor-count-nil-check
+					if jerr := json.Unmarshal(body, &hz); jerr == nil && hz.Sensors != nil {
+						return *hz.Sensors, true, target
 					}
 					lastErr = fmt.Errorf("pulsemon healthz payload without a sensors field: %s", body)
 				} else {
