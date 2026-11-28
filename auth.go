@@ -366,10 +366,8 @@ var userExistsQuery = func(a *AuthState, username string) bool { return a.userEx
 // so the 5s dashboard poll doesn't pay a SELECT COUNT(*) per request.
 // In-app mutations call refreshEnabledNow (never stale in-app); out-of-band
 // CLI changes are honored within enabledTTL. The count-and-fallback rules
-// live in refreshEnabledLocked (a COUNT error keeps the last known value;
-// the first read fails closed). The atomic mirror is the lock-free fast
-// path: a fresh cache answer never takes enabledMu. History:
-// docs/DECISIONS.md → auth-lock-io-split.
+// live in refreshEnabledLocked; the atomic mirror is the lock-free fast
+// path, and the mutex path is double-checked (a queued waiter refreshed).
 func (a *AuthState) Enabled() bool {
 	if at := a.enabledAtFast.Load(); at != 0 &&
 		time.Now().UnixNano()-at < enabledTTL.Nanoseconds() {
@@ -377,6 +375,12 @@ func (a *AuthState) Enabled() bool {
 	}
 	a.enabledMu.Lock()
 	defer a.enabledMu.Unlock()
+	// Double-check: a queued waiter may have refreshed while we waited
+	// on the mutex (N concurrent misses used to run N COUNT(*)s).
+	// History: docs/DECISIONS.md → enabled-double-check.
+	if time.Since(a.enabledAt) < enabledTTL {
+		return a.enabled
+	}
 	a.refreshEnabledLocked()
 	return a.enabled
 }
