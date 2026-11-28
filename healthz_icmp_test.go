@@ -172,10 +172,28 @@ func TestHealthzVersionGated(t *testing.T) {
 		}
 	})
 
-	t.Run("auth disabled (no users): version present", func(t *testing.T) {
-		s := newServer(t) // no user added: auth is disabled, no session to gate on
+	t.Run("auth disabled (never bootstrapped): version absent", func(t *testing.T) {
+		s := newServer(t) // no user added: fresh install, setup mode — the
+		// dashboard is CLOSED (bootstrap surface only), so the version is
+		// a pure targeting signal and must stay hidden (n2).
+		if _, present := healthz(t, s, "")["version"]; present {
+			t.Fatal("fresh-install healthz leaked the version — pre-bootstrap the dashboard is closed, so an anonymous LAN host must not fingerprint the exact version")
+		}
+	})
+
+	t.Run("auth disabled (bootstrapped, then disabled): version present", func(t *testing.T) {
+		s := newServer(t)
+		if err := s.auth.AddUser(context.Background(), "admin", "secretpw"); err != nil {
+			t.Fatalf("AddUser: %v", err)
+		}
+		if err := s.auth.Disable(); err != nil {
+			t.Fatalf("Disable: %v", err)
+		}
+		// Deliberately disabled: the auth_bootstrapped latch stays, the
+		// whole dashboard is open to the LAN, and the version pill depends
+		// on this reveal.
 		if v := healthz(t, s, "")["version"]; v != Version {
-			t.Fatalf("auth-disabled healthz version = %v, want %q (the dashboard's version pill would be blank)", v, Version)
+			t.Fatalf("intentionally-disabled healthz version = %v, want %q (the dashboard's version pill would be blank)", v, Version)
 		}
 	})
 }

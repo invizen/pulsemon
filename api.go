@@ -168,10 +168,16 @@ func (s *Server) handleHealthz(w http.ResponseWriter, r *http.Request) {
 	}
 	// The exact version is a targeting signal for known bugs: reveal it only to
 	// an authenticated session, not to any unauthenticated LAN host polling
-	// /api/healthz. When auth is disabled there is no session to check (and the
+	// /api/healthz. When auth is deliberately disabled (an account existed and
+	// was later removed — Bootstrapped) there is no session to check (and the
 	// whole dashboard is open to the LAN anyway), so reveal it — otherwise the
-	// dashboard's version pill is blank on auth-disabled installs.
-	if !s.auth.Enabled() {
+	// dashboard's version pill is blank on auth-disabled installs. A FRESH
+	// install (never bootstrapped) is NOT open: the setup-mode allowlist 403s
+	// everything except the bootstrap surface, so the "dashboard is open"
+	// rationale doesn't hold — and a pre-bootstrap host must not be able to
+	// fingerprint the exact version (the operator hasn't even set a password
+	// yet). History: docs/DECISIONS.md -> n2-healthz-version-pre-bootstrap.
+	if !s.auth.Enabled() && s.auth.Bootstrapped() {
 		hz["version"] = Version
 	} else if _, ok := s.sessionCookieFrom(r); ok {
 		hz["version"] = Version
