@@ -241,6 +241,14 @@ func (ps *probeSeries) snapshot() []probeEntry {
 // graph's `manual = 0`. Returns points oldest-first with T = bucket start
 // (epoch seconds), the same shape the SQL path returned.
 func (ps *probeSeries) graphPoints(bucketSecs, rangeSecs int, nowUnix int64) []GraphPoint {
+	// Degenerate bucket guard: bucketSecs <= 0 divides by zero in the
+	// bucket math below (and a negative bucket inverts the window), so
+	// answer "no data" like an empty series. rangeSecs <= 0 degrades
+	// gracefully to an empty window, so it needs no guard.
+	// History: docs/DECISIONS.md → n5-graphpoints-bucket-guard.
+	if bucketSecs <= 0 {
+		return nil
+	}
 	cutoff := nowUnix - int64(rangeSecs)
 	bucketSize := int64(bucketSecs)
 	type agg struct {
