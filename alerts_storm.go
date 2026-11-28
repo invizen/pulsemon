@@ -193,7 +193,7 @@ func (pw *ProbeWorker) flushStorm(recovery bool) {
 		return
 	}
 	pw.launchAlert(func() {
-		pw.deliverStormSummary(still, recovery)
+		pw.deliverStormSummary(still, recovery, false)
 	})
 }
 
@@ -201,7 +201,7 @@ func (pw *ProbeWorker) flushStorm(recovery bool) {
 // active provider in parallel (same fan-out contract as sendWebhookDeliver).
 // It is a global meta-alert — NOT queued on any sensor's alertGate — so it
 // cannot disturb a sensor's per-sensor ordering guarantee (F4).
-func (pw *ProbeWorker) deliverStormSummary(entries []stormEntry, recovery bool) {
+func (pw *ProbeWorker) deliverStormSummary(entries []stormEntry, recovery bool, retried bool) {
 	// Maintenance can begin between flushStorm's check and this delivery
 	// (launchAlert queues the job, it does not run it inline): re-check so
 	// a summary never lands in a chat silenced in the gap.
@@ -271,7 +271,7 @@ func (pw *ProbeWorker) deliverStormSummary(entries []stormEntry, recovery bool) 
 					"parse_mode": "HTML",
 				}) == nil
 			case "smtp":
-				ok = d.smtp != nil && pw.sendSMTPWith(pw.stopCtx, *d.smtp, subject, body) == nil
+				ok = d.smtp != nil && pw.sendSMTPWithRetry(*d.smtp, d.url, subject, body)
 			}
 			if ok {
 				delivered.Store(true)
@@ -281,14 +281,38 @@ func (pw *ProbeWorker) deliverStormSummary(entries []stormEntry, recovery bool) 
 	wg.Wait()
 	if len(dests) > 0 && !delivered.Load() {
 		// Every provider failed (a brief WAN outage takes out the targets
-		// AND the egress together): re-offer each entry through the normal
-		// path instead of discarding the batch. On a realert_min == 0
-		// install no re-alert tick ever comes, so the coalesced sensors
-		// (#11..#N) would never alert — exactly the visibility the storm
-		// path exists to preserve.
-		log.Printf("alert: storm summary (%d sensors) failed on all %d providers; re-offering each entry", len(entries), len(dests))
-		for _, e := range entries {
-			pw.scheduleStormRetry(e.id, e.name, e.target, e.oldState, e.state, e.rttMs)
+		// AND the egress together). Retry the COALESCED SUMMARY as a single
+		// batch — NOT N per-entry goroutines that each re-enter sendAlert
+		// and stormAdmit (N goroutines, ceil(N/10) cascading waves — ~1.5
+		// hours for 500 sensors). At most one retry (retried guard): a
+		// second total failure is logged and dropped — the state rows are
+		// correct, only the notification is lost, and an endless loop
+		// against a dead provider is worse.
+		log.Printf("alert: storm summary (%d sensors) failed on all %d providers", len(entries), len(dests))
+		if !retried {
+			pw.scheduleStormSummaryRetry(entries, recovery)
+		} else {
+			log.Printf("alert: storm summary retry also failed; notification dropped (state rows are correct)")
 		}
 	}
+}
+
+// scheduleStormSummaryRetry re-offers the whole coalesced storm summary
+// once, jittered, through the same delivery path. Mirrors
+// scheduleRecoveryRetry: one deferred re-offer, guarded at fire time by
+// alertsEnabled (a silenced chat must not get a late summary). The
+// retried=true downstream guard bounds the whole loop to two attempts.
+func (pw *ProbeWorker) scheduleStormSummaryRetry(entries []stormEntry, recovery bool) {
+	delay := retryJitter(recoveryRetryDelay)
+	pw.launchAlert(func() {
+		select {
+		case <-time.After(delay):
+		case <-pw.stopCtx.Done():
+			return
+		}
+		if !pw.alertsEnabled() {
+			return
+		}
+		pw.deliverStormSummary(entries, recovery, true)
+	})
 }

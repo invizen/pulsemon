@@ -165,7 +165,7 @@ func TestStormSummarySilencedInMaintenance(t *testing.T) {
 		pw.reloadAlertSettings()
 		// Exactly what flushStorm hands to launchAlert for a still-down
 		// sensor — with maintenance on in the gap.
-		pw.deliverStormSummary([]stormEntry{{id: "g0", name: "g0", target: "127.0.0.1", oldState: "up", state: "error"}}, false)
+		pw.deliverStormSummary([]stormEntry{{id: "g0", name: "g0", target: "127.0.0.1", oldState: "up", state: "error"}}, false, false)
 		if bodies := getBodies(); len(bodies) != 0 {
 			t.Errorf("maintenance: storm summary delivered (%d bodies), want 0", len(bodies))
 		}
@@ -269,7 +269,7 @@ func TestStormSummaryDropsMovedOnBeforePost(t *testing.T) {
 		pw.deliverStormSummary([]stormEntry{
 			{id: "q0", name: "q0", target: "127.0.0.1", oldState: "up", state: "error"},
 			{id: "q1", name: "q1", target: "127.0.0.1", oldState: "up", state: "error"},
-		}, false)
+		}, false, false)
 		bodies := getBodies()
 		if len(bodies) != 1 {
 			t.Fatalf("deliveries = %d, want 1 (q1 still down)", len(bodies))
