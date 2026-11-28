@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"path/filepath"
 	"pulsemon/internal/store"
+	"sync"
 	"testing"
 	"time"
 )
@@ -327,5 +328,90 @@ func TestDeleteSensorRestoresStateOnBatchedDeleteFailure(t *testing.T) {
 	pw.mu.Unlock()
 	if !respawned {
 		t.Error("the restored sensor was not respawned by syncSensors after a failed delete")
+	}
+}
+
+// TestDeleteSensorRejectsOverlappingDelete pins the overlapping-DELETE
+// refusal: a DELETE landing while another delete's cascade is in flight
+// (row already 'deleting') must be refused with 409 and must not run a
+// second cascade — the old unconditional 'deleting' mark let both proceed,
+// and a failed first delete's restoreState would restore 'active' while the
+// second was mid-cascade (reviving a sensor whose rows are being deleted).
+func TestDeleteSensorRejectsOverlappingDelete(t *testing.T) {
+	db, _, srv := seedSensorWithHistory(t, "del7", "del7")
+	var del7sk int64
+	if err := db.QueryRow(`SELECT sk FROM sensors WHERE id = 'del7'`).Scan(&del7sk); err != nil {
+		t.Fatal(err)
+	}
+	// Simulate the in-flight window: the first DELETE has claimed the mark
+	// and is mid-cascade.
+	if _, err := db.Exec(`UPDATE sensors SET state = 'deleting' WHERE id = 'del7'`); err != nil {
+		t.Fatalf("mark deleting: %v", err)
+	}
+
+	req := httptest.NewRequest(http.MethodDelete, "/api/sensors/del7", nil)
+	w := httptest.NewRecorder()
+	srv.Mux().ServeHTTP(w, req)
+	if w.Code != http.StatusConflict {
+		t.Fatalf("delete of an in-flight (state='deleting') sensor: %d, want 409, body %s", w.Code, w.Body.String())
+	}
+	// The refused DELETE must not have run a second cascade.
+	var probes int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM probes WHERE sk = ?`, del7sk).Scan(&probes); err != nil {
+		t.Fatalf("count probes: %v", err)
+	}
+	if probes != 50 {
+		t.Errorf("probes rows = %d, want 50 (the refused delete must not touch the cascade footprint)", probes)
+	}
+	var state string
+	if err := db.QueryRow(`SELECT state FROM sensors WHERE id = 'del7'`).Scan(&state); err != nil {
+		t.Fatalf("read state: %v", err)
+	}
+	if state != "deleting" {
+		t.Errorf("state = %q, want 'deleting' (the in-flight cascade's mark is untouched)", state)
+	}
+}
+
+// TestDeleteSensorConcurrentOnlyOneCascade pins the race directly: two
+// overlapping DELETEs must produce exactly ONE cascade (one 204) — the
+// loser gets 409 (or 404 if the winner already removed the row), never a
+// second 204. The old unconditional 'deleting' mark let both proceed into
+// deleteRowsBatched at once.
+func TestDeleteSensorConcurrentOnlyOneCascade(t *testing.T) {
+	db, _, srv := seedSensorWithHistory(t, "del8", "del8")
+	codes := make([]int, 2)
+	var wg sync.WaitGroup
+	for i := 0; i < 2; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			req := httptest.NewRequest(http.MethodDelete, "/api/sensors/del8", nil)
+			w := httptest.NewRecorder()
+			srv.Mux().ServeHTTP(w, req)
+			codes[i] = w.Code
+		}(i)
+	}
+	wg.Wait()
+	var ok204, loser int
+	for _, c := range codes {
+		switch c {
+		case http.StatusNoContent:
+			ok204++
+		case http.StatusConflict, http.StatusNotFound:
+			loser++
+		default:
+			t.Fatalf("concurrent delete: unexpected status %d (codes %v)", c, codes)
+		}
+	}
+	if ok204 != 1 || loser != 1 {
+		t.Fatalf("concurrent deletes: codes = %v, want exactly one 204 and one 409/404 (one cascade, not two)", codes)
+	}
+	// The single cascade removed the row.
+	var n int
+	if err := db.QueryRow("SELECT COUNT(*) FROM sensors WHERE id = 'del8'").Scan(&n); err != nil {
+		t.Fatalf("count: %v", err)
+	}
+	if n != 0 {
+		t.Errorf("sensor row = %d, want 0 (the winning cascade must have removed it)", n)
 	}
 }

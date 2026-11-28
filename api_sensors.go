@@ -724,18 +724,29 @@ func (s *Server) handleSensorByID(w http.ResponseWriter, r *http.Request) {
 			respondInternal(w, "delete sensor "+id, err)
 			return
 		}
-		// Mark the row 'deleting' BEFORE stopping the loop and cascading the rows:
-		// the batched deletes take seconds (a 5s sensor carries ~17k probe rows),
-		// and a 5s syncSensors tick (or a syncReq) landing mid-delete would see the
-		// row still 'active' and RESPAWN the loop Remove had just dropped — the
-		// respawned loop wrote new probes/alerts, repopulated statsCache, and then
-		// logged FK errors once the sensor row finally went away. 'deleting' is
-		// excluded from every state filter (syncSensors, stats rescan, maintenance
-		// enter, ActiveSensorIDs) and from the dashboard list, so the sensor is
-		// dead to the whole system for the entire cascade window.
+		// Claim the 'deleting' mark ATOMICALLY (UPDATE … WHERE state <> 'deleting',
+		// RowsAffected decides): two overlapping DELETEs must not both cascade —
+		// the loser's restoreState would restore 'active' while the winner is
+		// mid-cascade (reviving a sensor whose rows are being deleted, then
+		// double-deleting the same probes/events). A 0-row claim means an in-flight
+		// cascade already owns the row — 409 (the pre-SELECT above owns the 404).
+		// The mark lands BEFORE the loop stop and cascade: the batched deletes take
+		// seconds (a 5s sensor carries ~17k probe rows), and a 5s syncSensors tick
+		// (or a syncReq) landing mid-delete would see the row still 'active' and
+		// RESPAWN the loop Remove had just dropped — the respawned loop wrote new
+		// probes/alerts, repopulated statsCache, and then logged FK errors once
+		// the sensor row finally went away. 'deleting' is excluded from every state
+		// filter (syncSensors, stats rescan, maintenance enter, ActiveSensorIDs)
+		// and from the dashboard list, so the sensor is dead to the whole system
+		// for the entire cascade window.
 		// History: docs/DECISIONS.md → sensor-delete-deleting-state
-		if _, err := s.db.ExecContext(ctx, "UPDATE sensors SET state = 'deleting' WHERE id = ?", id); err != nil {
+		claim, err := s.db.ExecContext(ctx, "UPDATE sensors SET state = 'deleting' WHERE id = ? AND state <> 'deleting'", id)
+		if err != nil {
 			respondInternal(w, "mark sensor deleting", err)
+			return
+		}
+		if n, _ := claim.RowsAffected(); n == 0 {
+			respondWithError(w, http.StatusConflict, "sensor is being deleted")
 			return
 		}
 		// restoreState puts the sensor back to its pre-delete state if any cascade
