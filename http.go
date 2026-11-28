@@ -501,6 +501,7 @@ var certFreshness = 10 * time.Minute
 var (
 	certReadMu        sync.Mutex
 	certReadTimes     = make(map[string]time.Time)
+	certFingerprints  = make(map[string]string)
 	certReadLastPrune time.Time
 )
 
@@ -853,21 +854,13 @@ func probeHTTP(ctx context.Context, target string, timeout time.Duration) httpPr
 		lastRead, ok := certReadTimes[hostKey]
 		certReadMu.Unlock()
 		if !ok || time.Since(lastRead) > certFreshness {
+			// Forced fresh handshake to keep the displayed cert current.
+			// We must NOT CloseIdleConnections() here: a single unreachable
+			// or TLS-failing host never updates certReadTimes and would
+			// wipe the whole fleet's idle pool every tick. Actual pool
+			// eviction happens in the write gate below — ONLY after a
+			// fresh handshake reports a different cert (a real renewal).
 			req.Close = true
-			// This probe forces a fresh handshake because the cert is
-			// stale, and the pre-renewal keep-alive conn is still sitting
-			// in probeTransport's idle pool. Evict it: without the
-			// eviction the NEXT probe (certReadTimes now fresh ->
-			// req.Close = false) reuses that conn and reports the cert
-			// from its ORIGINAL handshake - the dashboard's cert_expiry
-			// flips back to the pre-renewal cert for up to
-			// IdleConnTimeout (10 min) after every renewal, oscillating
-			// until the target closes the socket. Cost: one extra
-			// handshake per other host per 10-min freshness cycle; the
-			// displayed RTT is unaffected (measured from GotConn, after
-			// the handshake).
-			// History: docs/DECISIONS.md -> cert-freshness-pool-eviction
-			probeTransport.CloseIdleConnections()
 		}
 	}
 	start := time.Now()
@@ -939,6 +932,23 @@ func probeHTTP(ctx context.Context, target string, timeout time.Duration) httpPr
 			certReadMu.Lock()
 			now := time.Now()
 			certReadTimes[hostKey] = now
+			// Cert fingerprint (serial + notAfter) of the leaf this
+			// probe actually saw.
+			presented0 := presented[0]
+			fp := fmt.Sprintf("%s|%s", presented0.SerialNumber.String(), presented0.NotAfter.UTC().Format(time.RFC3339))
+			prevFP, havePrev := certFingerprints[hostKey]
+			certFingerprints[hostKey] = fp
+			// Evict the whole idle pool ONLY on an actual cert renewal:
+			// the write gate proves the fresh handshake saw a DIFFERENT
+			// cert, so the pool still holds the pre-renewal conn and must
+			// not be reused (the next probe would reuse it and keep
+			// reporting the stale cert for up to IdleConnTimeout).
+			// This is rare: a 90-day Let's Encrypt / 1-year CA renewal per
+			// host, so a 600-sensor fleet evicts ~7 pools per renewal
+			// cycle, not every stale probe.
+			if havePrev && prevFP != fp {
+				probeTransport.CloseIdleConnections()
+			}
 			// Prune at most once per certFreshness window: a full map
 			// scan under the global lock on every HTTPS probe is O(N)
 			// per probe at fleet scale, and stale entries are
@@ -948,6 +958,7 @@ func probeHTTP(ctx context.Context, target string, timeout time.Duration) httpPr
 				for k, v := range certReadTimes {
 					if now.Sub(v) > certFreshness {
 						delete(certReadTimes, k)
+						delete(certFingerprints, k)
 					}
 				}
 			}
