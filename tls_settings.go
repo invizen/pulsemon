@@ -304,7 +304,7 @@ func (s *Server) handleTLSSettingsPut(w http.ResponseWriter, r *http.Request) {
 	}
 	dec := json.NewDecoder(r.Body)
 	dec.DisallowUnknownFields()
-	if err := dec.Decode(&req); err != nil {
+	if err := decodeJSONBody(dec, &req); err != nil {
 		code, msg := requestBodyErr(err)
 		respondWithError(w, code, msg)
 		return

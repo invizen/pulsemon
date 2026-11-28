@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
 	"log"
 	"net"
 	"net/http"
@@ -74,6 +76,24 @@ func requestBodyErr(err error) (int, string) {
 		return http.StatusRequestEntityTooLarge, "request body too large (limit 1 MiB)"
 	}
 	return http.StatusBadRequest, "invalid request body: " + err.Error()
+}
+
+// decodeJSONBody decodes EXACTLY one JSON value from the body's decoder.
+// json.Decoder.Decode stops at the first value, so `{"a":1} garbage`
+// would otherwise decode cleanly and the trailing bytes ride along
+// unchecked; a trailing token is malformed input and 400s via
+// requestBodyErr at every call site, like a decode error. io.EOF (an
+// empty body) is returned unchanged so callers that legitimately accept
+// no fields keep that path.
+// History: docs/DECISIONS.md → n5-json-trailing-tokens.
+func decodeJSONBody(dec *json.Decoder, v any) error {
+	if err := dec.Decode(v); err != nil {
+		return err
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		return fmt.Errorf("trailing data after JSON value")
+	}
+	return nil
 }
 
 func respondWithJSON(w http.ResponseWriter, code int, payload any) {

@@ -171,7 +171,7 @@ func (s *Server) handleUpdate(w http.ResponseWriter, r *http.Request) {
 	// couple of hundred bytes at most.
 	dec := json.NewDecoder(io.LimitReader(r.Body, 4<<10))
 	dec.DisallowUnknownFields()
-	if err := dec.Decode(&body); err != nil && !errors.Is(err, io.EOF) {
+	if err := decodeJSONBody(dec, &body); err != nil && !errors.Is(err, io.EOF) {
 		respondWithError(w, http.StatusBadRequest, `invalid JSON body: expected {"version":"...","allow_downgrade":bool} or an empty body`)
 		return
 	}
