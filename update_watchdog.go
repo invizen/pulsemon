@@ -24,6 +24,8 @@ import (
 //
 // Exit codes: 0 = the new binary is healthy, or a rollback was performed
 // successfully; 1 = the rollback itself failed (the box needs a human).
+//
+// History: docs/DECISIONS.md -> watchdog-restore-ordering
 func runWatchdog(prev, dst, bus string, timeout time.Duration, oldPid int) int {
 	if prev == "" || dst == "" {
 		uErr("watchdog: --prev and --dst are required")
@@ -61,9 +63,6 @@ func runWatchdog(prev, dst, bus string, timeout time.Duration, oldPid int) int {
 	defer lockFile.Close()
 
 	db := openHealthzDB()
-	if db != nil {
-		defer db.Close()
-	}
 	ok, detail := waitHealthyWithTimeout(db, timeout)
 	if ok {
 		uInfo("watchdog: service is healthy after restart (" + detail + ")")
@@ -75,6 +74,9 @@ func runWatchdog(prev, dst, bus string, timeout time.Duration, oldPid int) int {
 		return 0
 	}
 	uErr("watchdog: service not healthy after restart (" + detail + "); restoring " + prev)
+	if db != nil {
+		db.Close()
+	}
 	if err := rollbackBinaryFile(prev, dst); err != nil {
 		uErr("watchdog: rollback failed: " + err.Error())
 		return 1
@@ -181,23 +183,25 @@ var restartSensorWait = func(db *store.Store, timeout time.Duration) (int, bool,
 
 // restoreDatabaseFile replaces the live DB with a copy of backup (a
 // consistent VACUUM INTO snapshot). The service is STOPPED when this runs,
-// so nobody has the DB open. The live -wal/-shm files belong to the live
-// DB's last session and must NOT replay over the restored file: remove
-// them first (SQLite would replay them on the next open, mixing stale WAL
-// pages into the snapshot).
+// so nobody has the DB open. The copy is STREAMED to a temp file in the
+// live file's directory (never read wholesale into RAM — the backup is
+// hundreds of MB at the declared fleet) and fsynced + closed BEFORE any
+// live -wal/-shm is removed or the live file is renamed into place: a
+// copy/disk-full failure leaves the live WAL data intact instead of
+// destroyed by a premature deletion, and the rename is atomic (the live
+// path sees the old file whole or the new one whole, never a prefix).
+// The live -wal/-shm files belong to the live DB's last session and must
+// not replay over the restored file, so they are removed only after the
+// staged temp file is complete and synced. The .preupdate backup survives
+// either way.
 //
-// The copy is STREAMED to a temp file in the live file's directory and
-// then renamed into place — never read wholesale into RAM (the backup is
-// hundreds of MB at the declared fleet), and never written in place
-// (an in-place rewrite truncates the live file first, so a power loss
-// mid-write strands a truncated DB; this path already runs only after
-// the watchdog proved data loss, which is exactly when a second failure
-// is least acceptable). Same-directory temp + rename is what makes the
-// swap atomic: the live path sees the old file whole or the new one
-// whole, never a prefix. The .preupdate backup survives either way.
+// History: docs/DECISIONS.md -> watchdog-restore-ordering
 func restoreDatabaseFile(backup, live string) error {
-	_ = os.Remove(live + "-wal")
-	_ = os.Remove(live + "-shm")
+	// Stage the copy completely (stream + Chmod + Sync + Close) BEFORE
+	// touching the live -wal/-shm or the live file: a copy/disk-full error
+	// must leave the live WAL data intact, not destroyed by a premature
+	// deletion. Same-directory temp + atomic rename is what makes the swap
+	// atomic: the live path sees the old file whole or the new one whole.
 	src, err := os.Open(backup)
 	if err != nil {
 		return err
@@ -208,18 +212,23 @@ func restoreDatabaseFile(backup, live string) error {
 		return err
 	}
 	defer os.Remove(tmp.Name()) // no-op after a successful rename
-	if _, err = io.Copy(tmp, src); err == nil {
-		err = tmp.Chmod(0o600)
-	}
-	if err == nil {
-		err = tmp.Sync()
-	}
-	if cerr := tmp.Close(); err == nil {
-		err = cerr
-	}
-	if err != nil {
+	if _, err = io.Copy(tmp, src); err != nil {
 		return err
 	}
+	if err = tmp.Chmod(0o600); err != nil {
+		return err
+	}
+	if err = tmp.Sync(); err != nil {
+		return err
+	}
+	if cerr := tmp.Close(); err != nil {
+		return cerr
+	}
+	// The staged temp file is complete and synced — only now may the live
+	// -wal/-shm be removed (they replay over the snapshot otherwise) and the
+	// temp file renamed into place.
+	_ = os.Remove(live + "-wal")
+	_ = os.Remove(live + "-shm")
 	return os.Rename(tmp.Name(), live)
 }
 
@@ -254,6 +263,12 @@ func restoreDatabaseFile(backup, live string) error {
 //
 //	windows-recovery-restart
 func verifySensorsIntactWatchdog(db *store.Store, prevBin, dstBin, bus string) {
+	// Close the live handle on every exit path (the healthy path's restore
+	// closes it even earlier, right after the live count is in hand, so the
+	// -wal/-shm deletion and rename are not blocked by a live handle).
+	if db != nil {
+		defer db.Close()
+	}
 	dbPath := healthzDBPath()
 	backup := filepath.Join(filepath.Dir(dbPath), "pulsemon.db.preupdate")
 	logLine := func(format string, a ...any) {
@@ -298,6 +313,13 @@ func verifySensorsIntactWatchdog(db *store.Store, prevBin, dstBin, bus string) {
 	if !ok {
 		logLine("live sensor count unavailable (%s) — the watchdog's unhealthy path owns a service that will not answer; leaving data as-is", detail)
 		return
+	}
+	// Close the live handle before the service can be stopped and the
+	// staged backup renamed over the live path: a live handle makes the
+	// -wal/-shm deletion and the rename fail on Windows (sharing violation)
+	// and lets the deferred checkpoint on Linux target the unlinked inode.
+	if db != nil {
+		db.Close()
 	}
 	rest, reason := sensorRestoreDecision(live, want, true)
 	if !rest {
