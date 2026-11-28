@@ -298,6 +298,7 @@ func (a *AuthState) beginAttempt(ip string) (bool, time.Duration) {
 	// History: docs/DECISIONS.md → knowngood-bound.
 	if (len(a.loginThrottle.fails) > throttleSweepThreshold ||
 		len(a.loginThrottle.userFails) > throttleSweepThreshold ||
+		len(a.loginThrottle.userHour) > throttleSweepThreshold ||
 		len(a.loginThrottle.knownGood) > throttleSweepThreshold) && !now.Before(a.loginThrottle.nextSweep) {
 		a.sweepThrottle(now)
 		a.loginThrottle.nextSweep = now.Add(throttleSweepInterval)
@@ -326,6 +327,14 @@ func (a *AuthState) beginAttempt(ip string) (bool, time.Duration) {
 		if len(a.loginThrottle.userFails) > throttleHardCap {
 			a.loginThrottle.userFails = map[string][]time.Time{}
 			a.loginThrottle.userLock = map[string]time.Time{}
+			a.loginThrottle.userHour = map[string]*userHourBudget{}
+		}
+		// userHour is ALSO capped on its own: its entries survive up to
+		// a full hour (the sweep's window rule), so a name-spray
+		// outlives the userFails layer — capping it through userFails
+		// alone left the map unbounded.
+		// History: docs/DECISIONS.md → throttle-hourly-sweep-window.
+		if len(a.loginThrottle.userHour) > throttleHardCap {
 			a.loginThrottle.userHour = map[string]*userHourBudget{}
 		}
 		if len(a.loginThrottle.knownGood) > throttleHardCap {
@@ -588,24 +597,21 @@ func (a *AuthState) sweepThrottle(now time.Time) {
 		delete(a.loginThrottle.userFails, u)
 		delete(a.loginThrottle.userLock, u)
 	}
-	// The hourly budget: the same drop rule as userFails — an account
-	// with no in-window failures and no active lockout has nothing left
-	// to spend, and (now that unknown names are counted) the key space
-	// is attacker-chosen, so stale entries must go. An ACTIVE-lockout
-	// account keeps its budget (the lockout check mirrors userFails'),
-	// which is the persist-across-rolling-lockouts contract.
-	for u := range a.loginThrottle.userHour {
+	// The hourly budget: evict ONLY once its OWN 1-hour window has fully
+	// elapsed — at that instant recordUserFail's re-anchor rule has
+	// already zeroed the count, so the entry is spent and the drop is a
+	// semantic no-op. The old rule (no in-window userFails + no active
+	// lockout) let a 1025-bogus-name spray every 61s sweep a paced
+	// attacker's budget mid-hour — 29 fails spread over the hour, none
+	// in the last 60s, counter reset, the 30/hr cap never fired. An
+	// active-lockout account keeps its budget (persist-across-rolling-
+	// lockouts contract).
+	// History: docs/DECISIONS.md → throttle-hourly-sweep-window.
+	for u, b := range a.loginThrottle.userHour {
 		if until, ok := a.loginThrottle.userLock[u]; ok && now.Before(until) {
 			continue // active lockout: keep
 		}
-		recent := false
-		for _, t := range a.loginThrottle.userFails[u] {
-			if t.After(cutoff) {
-				recent = true
-				break
-			}
-		}
-		if !recent {
+		if now.Sub(b.start) >= loginHourWindow {
 			delete(a.loginThrottle.userHour, u)
 		}
 	}
