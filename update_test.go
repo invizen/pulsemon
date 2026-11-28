@@ -81,6 +81,14 @@ func signFixture(t *testing.T, bin []byte, tag, asset string) string {
 // use the dedicated sig tests in update_sig_test.go.
 func serveRelease(t *testing.T, tag, digest string) (string, string) {
 	t.Helper()
+	// The release fixtures point their assets at the local httptest server
+	// (http://127.0.0.1:port), which the production releaseURLAllowed allowlist
+	// (https + GitHub hosts only) correctly refuses — C1's initial-URL guard.
+	// Stub it here so the download path is exercised; the C1 security pin tests
+	// the REAL allowlist directly (selectAssets with http:// / metadata / evil
+	// hosts), not via this helper, so the guard stays pinned.
+	// History: docs/DECISIONS.md → c1-update-test-allowlist-stub
+	stubReleaseURLAllowed(t)
 	bin := []byte("fake pulsemon binary payload\n")
 	real := sha256.Sum256(bin)
 	realHex := hex.EncodeToString(real[:])
