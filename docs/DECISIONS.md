@@ -3955,3 +3955,10 @@ The load-bearing discovery: **Go 1.24+ snapshots the response header map at `Wri
 **Evidence:** non-test `targetAsset()` call sites: update.go:419 (1), update_api.go:230 (1), update_verify.go:140 inside `selectAssets` (1). `targetAsset()` is a cheap pure function (os.Getenv + fmt.Sprintf); even the 2-per-flow calls are negligible. Nothing to hoist.
 
 **Gate:** docs-only (this entry), no code changed — no Go gate.
+
+## n5-close-idle-connections (update_install.go, close_idle_conns_test.go, 2026-11-28)
+
+**Decision:** n5 sub-item 2 — VALID, fixed. The two short-lived healthz poll clients (`waitHealthyWithTimeout`, `waitSensorCount`) built a bare `&http.Client{}` with a custom TLS transport and never closed its idle connections; the poll loop returns as soon as the monitor answers, leaving half-open TLS sessions in the transport pool until GC. Both now `defer client.CloseIdleConnections()`.
+**Why:** the update flow polls healthz after every restart — each poll against a TLS port leaked an idle TLS connection that stays open indefinitely (transport idle conns are released only by CloseIdleConnections/Close or GC). Minor hygiene, zero behavioral change.
+**Pinned by:** `close_idle_conns_test.go` — `TestHealthzClientsCloseIdleConnections` (source-shape pin, line-anchored: exactly 2 `defer client.CloseIdleConnections()` lines in update_install.go; a behavioral "server observes the close" test is racy because GC eventually reaps the old shape's conns, so the deferred call IS the fix). Sabotage-verified: removing one defer → the pin reds ("got 1"); tree MD5-verified restored.
+**Gate:** gofmt clean, `go vet . ./internal/store` clean, FULL `go test -race -count=1 .` green (ok pulsemon 468.813s) on esthero-zentest (Go 1.27.4). No release, tag, or deploy — the user cuts releases.

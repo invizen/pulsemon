@@ -397,6 +397,10 @@ func waitHealthyWithTimeout(db *store.Store, timeout time.Duration) (bool, strin
 			TLSClientConfig: &tls.Config{InsecureSkipVerify: true},
 		},
 	}
+	// Short-lived client (one healthz poll): a bare &http.Client{} leaks its
+	// transport's idle TLS connections until GC, so close them on the way out.
+	// History: docs/DECISIONS.md → n5-close-idle-connections.
+	defer client.CloseIdleConnections()
 	var lastErr error
 	for {
 		for _, target := range targets {
@@ -495,6 +499,10 @@ func waitSensorCount(db *store.Store, timeout time.Duration) (count int, ok bool
 			TLSClientConfig: &tls.Config{InsecureSkipVerify: true},
 		},
 	}
+	// Same short-lived client as waitHealthyWithTimeout: close idle TLS
+	// connections on the way out. History: docs/DECISIONS.md →
+	// n5-close-idle-connections.
+	defer client.CloseIdleConnections()
 	var lastErr error
 	for {
 		for _, target := range targets {
