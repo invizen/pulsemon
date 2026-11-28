@@ -3947,3 +3947,11 @@ The load-bearing discovery: **Go 1.24+ snapshots the response header map at `Wri
 **Why:** The C1 targeted light-gate ran only the new pins + adjacent and never the full `update_api_test.go` suite, so the regression slipped to full CI and turned every commit from C1 onward red (the CI failure flood). Stubbing the seam in the helper (not weakening the guard) is the minimal fix: the C1 security pin tests the REAL allowlist directly (`selectAssets` with `http://`, `https://169.254.169.254` metadata, `https://evil.example.com`) and does not use this helper, so the guard stays fully pinned.
 **Pinned by:** the four update API tests now pass (positive controls); the C1 pin `update_client_constructor_test.go` (constructor + selectAssets URL-rejection subtests) is unchanged and still reds if the real allowlist is weakened.
 **Gate:** gofmt clean, `go vet .` clean, all `TestUpdate*` green under `-race` on esthero-zentest (Go 1.27.4). No release, tag, or deploy — the user cuts releases.
+
+## n5-targetasset-not-4x (INVALID, 2026-11-28)
+
+**Decision:** n5 sub-item 1 — INVALID, no patch. The finding cited `update_verify.go:89-115` as the site where `targetAsset()` is "computed 4x". In the live tree (base a537595) that line range is `fetchRelease`, which contains ZERO `targetAsset()` calls. The central resolver `selectAssets` (update_verify.go) computes `targetAsset()` exactly ONCE (`asset := targetAsset()`); the only other production call sites are one-per-function error-message strings — `runUpdate` (update.go, `uErr("release has no " + targetAsset() + " asset")`) and `handleUpdate` (update_api.go, the 409 "has no … asset" message). No single function computes it 4x; the cited line numbers are stale (the file moved since the review).
+
+**Evidence:** non-test `targetAsset()` call sites: update.go:419 (1), update_api.go:230 (1), update_verify.go:140 inside `selectAssets` (1). `targetAsset()` is a cheap pure function (os.Getenv + fmt.Sprintf); even the 2-per-flow calls are negligible. Nothing to hoist.
+
+**Gate:** docs-only (this entry), no code changed — no Go gate.
