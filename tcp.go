@@ -49,8 +49,7 @@ func validTCPTarget(t string) bool {
 	if err != nil {
 		return false
 	}
-	port, err := strconv.Atoi(portStr)
-	if err != nil || port < 1 || port > 65535 {
+	if !strictPort(portStr) {
 		return false
 	}
 	// validTarget is IPv4-only (net.ParseIP + To4 check), matching the

@@ -1058,6 +1058,31 @@ func certNotAfterFromErr(err error) *time.Time {
 // the resolver's search domain, and the probe's deadline-bounded resolver
 // makes an unresolvable name a loss row, not a wedged tick. The port
 // override below predates that change and stays.
+// strictPort validates a port literal: 1-5 ASCII digits, 1..65535, no
+// leading zero ("0080" is rejected even though strconv.Atoi would read it
+// as 80), no sign or other punctuation ("+80" rejected). The same rules
+// apply to the URL port and the host:port TCP target.
+func strictPort(s string) bool {
+	if s == "" || len(s) > 5 {
+		return false
+	}
+	if s[0] == '0' && len(s) > 1 {
+		return false // "0" and every "00xx" form
+	}
+	n := 0
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c < '0' || c > '9' {
+			return false
+		}
+		n = n*10 + int(c-'0')
+		if n > 65535 {
+			return false
+		}
+	}
+	return n >= 1
+}
+
 func validURL(t string) bool {
 	// Length bound (same as validTarget): the URL
 	// target is echoed on every poll and into every alert body. 2048 is
@@ -1074,18 +1099,29 @@ func validURL(t string) bool {
 	if scheme != "http" && scheme != "https" {
 		return false
 	}
+	// An EXPLICIT port must pass the shared strict port check (the URL
+	// parser's own error message is not a save-time gate — net/http will
+	// happily dial a URL with a syntactically-valid-but-out-of-range port,
+	// and a malformed one is a loss row waiting to happen).
+	if portStr := u.Port(); portStr != "" && !strictPort(portStr) {
+		return false
+	}
 	host := u.Hostname() // strips the port, keeps IPv6 brackets off
 	if host == "" || len(host) > 253 {
 		return false
 	}
-	// A dotted host, a bracketed/IPv6 host, a host with an EXPLICIT port,
-	// or a bare single-label host (validSingleLabel) is accepted. IPv6 is
-	// accepted here ON PURPOSE, unlike validTarget (ICMP/TCP are IPv4-only
-	// engine decisions): HTTP targets dial through net/http, which speaks
-	// IPv6 end-to-end for free — refusing a bracketed host here would cut
-	// a working probe path for symmetry's sake (DEFERRED: ipv6).
-	if strings.Contains(host, ".") || strings.Contains(host, ":") || u.Port() != "" {
+	// A bracketed IPv6 literal must be a valid IP literal, not a garbage
+	// string that happens to contain a colon.
+	if strings.Contains(host, ":") {
+		if ip, err := netip.ParseAddr(host); err != nil || !ip.IsValid() {
+			return false
+		}
 		return true
 	}
-	return validSingleLabel(host)
+	// IPv4 / dotted / bare single-label hostname: the same rules the
+	// ICMP/TCP target validator applies (validTarget), not a bespoke
+	// single-label-vs-dotted split. This rejects "http://.", "http://host:notaport"
+	// (url.Parse actually errors, but a bespoke path must not rely on it),
+	// and out-of-range octets like "999.999.999.999".
+	return validTarget(host)
 }

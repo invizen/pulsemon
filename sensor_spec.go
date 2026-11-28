@@ -121,18 +121,28 @@ func (e *crossFieldError) Unwrap() error { return e.code }
 // PATCH in-tx path (which overlays request fields on current DB values
 // before calling it). Every rejection carries its sentinel (crossFieldError).
 func (s *sensorSpec) validateCrossField() error {
-	if s.Type == "http" {
+	switch s.Type {
+	case "http":
 		if !validURL(s.Target) {
 			return &crossFieldError{"target must be an http:// or https:// URL (e.g. https://example.com/health)", errPatchTargetNotURL}
 		}
-	} else if s.Type == "tcp" {
+	case "tcp":
 		if !validTCPTarget(s.Target) {
 			// TCP and ICMP target failures share the TargetInvalid sentinel
 			// — same fall-through the old mapping's default branch produced.
 			return &crossFieldError{"target must be host:port with an explicit port 1-65535 (e.g. 10.0.0.5:5432)", errPatchTargetInvalid}
 		}
-	} else if !validTarget(s.Target) {
-		return &crossFieldError{"target must be an IPv4 address or hostname", errPatchTargetInvalid}
+	case "icmp":
+		if !validTarget(s.Target) {
+			return &crossFieldError{"target must be an IPv4 address or hostname", errPatchTargetInvalid}
+		}
+	default:
+		// An unknown probe type must NOT silently be treated as icmp —
+		// the probe dispatch would then fall through to the ICMP path and
+		// probe an unvalidated target as if it were pinged. Reject at write
+		// time with a distinct message; the sentinel maps to the generic
+		// 400 (target-invalid family) so no new sentinel is needed here.
+		return &crossFieldError{fmt.Sprintf("unknown sensor type %q — expected icmp, http or tcp", s.Type), errPatchTargetInvalid}
 	}
 	if s.TimeoutMS > s.IntervalS*1000 {
 		return &crossFieldError{"timeout_ms must not exceed interval_s*1000", errPatchTimeoutExceedsInterval}
