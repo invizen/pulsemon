@@ -3962,3 +3962,33 @@ The load-bearing discovery: **Go 1.24+ snapshots the response header map at `Wri
 **Why:** the update flow polls healthz after every restart — each poll against a TLS port leaked an idle TLS connection that stays open indefinitely (transport idle conns are released only by CloseIdleConnections/Close or GC). Minor hygiene, zero behavioral change.
 **Pinned by:** `close_idle_conns_test.go` — `TestHealthzClientsCloseIdleConnections` (source-shape pin, line-anchored: exactly 2 `defer client.CloseIdleConnections()` lines in update_install.go; a behavioral "server observes the close" test is racy because GC eventually reaps the old shape's conns, so the deferred call IS the fix). Sabotage-verified: removing one defer → the pin reds ("got 1"); tree MD5-verified restored.
 **Gate:** gofmt clean, `go vet . ./internal/store` clean, FULL `go test -race -count=1 .` green (ok pulsemon 468.813s) on esthero-zentest (Go 1.27.4). No release, tag, or deploy — the user cuts releases.
+
+## m1-storm-retry-coalesce (alerts_storm.go, alerts_state.go, storm_summary_retry_test.go, 2026-11-28)
+
+**Decision:** m1 — `deliverStormSummary` now retries the coalesced storm summary as a SINGLE re-offer with a `retried` bool guard, instead of spawning N retry goroutines that re-enter `sendAlert`/`stormAdmit` (first 10 tried individually, remaining N-10 re-entered the storm queue and fanned out another wave — ~ceil(N/10) waves, ~1.5h for 500 sensors).
+**Pinned by:** `storm_summary_retry_test.go` — `TestStormSummaryTotalFailureRetriesOnce`.
+**Gate:** full `go test -race -count=1 .` green on esthero-zentest (Go 1.27.4) at m11/final. No release, tag, or deploy.
+
+## m11-storm-smtp-retry-and-resolvedests (alerts_storm.go, alerts_transport.go, alerts_transport_pin_test.go, 2026-11-28)
+
+**Decision:** m11 — shared `sendSMTPWithRetry` helper so storm retries route through the retry path like `deliverOne`; `resolveDestsGet` splits err handling from empty `telegram_chat_id` (`continue` instead of aborting the loop and dropping every other configured provider).
+**Pinned by:** `alerts_transport_pin_test.go` — `TestResolveDestsGetSkipsEmptyTelegramChatID`, `TestResolveDestsGetTelegramReadErrorFailsLoud`.
+**Gate:** full `go test -race -count=1 .` green on esthero-zentest (Go 1.27.4) at m11. No release, tag, or deploy.
+
+## M3-closeidleconns-cert-renewal (http.go, http_pool_pin_test.go, 2026-11-28)
+
+**Decision:** M3 — `probeTransport.CloseIdleConnections()` is now called only AFTER a fresh HTTPS handshake succeeds and returns a DIFFERENT certificate (actual renewal), instead of on every stale/missing certReadTimes entry; a single unreachable HTTPS sensor no longer wipes the fleet keep-alive pool every tick.
+**Pinned by:** `http_pool_pin_test.go` — `TestStaleCertProbeDoesNotEvictFleetPool`.
+**Gate:** full `go test -race -count=1 .` green on esthero-zentest (Go 1.27.4). No release, tag, or deploy.
+
+## m14-validation-strict-ports-and-type-allowlist (http.go, tcp.go, sensor_spec.go, http_validate_pin_test.go, 2026-11-28)
+
+**Decision:** m14 — shared strict ASCII-digit 1..65535 port validator; `validURL` host validation via netip/validTarget; `sensorSpec.validateCrossField` allowlists Type in {"icmp","http","tcp"} (unknown/empty Type rejected, not silently treated as icmp).
+**Pinned by:** `http_validate_pin_test.go` — `TestValidURLRejectsDotHost`, `TestValidURLRejectsOutOfRangePort`, `TestValidTCPTargetRejectsAtoiForms`, `TestValidateCrossFieldRejectsUnknownType`, `TestValidateCrossFieldRejectsEmptyType`.
+**Gate:** full `go test -race -count=1 .` green on esthero-zentest (Go 1.27.4). No release, tag, or deploy.
+
+## M8-per-series-rwmutex (stats.go, stats_series_lock_pin_test.go, 2026-11-28)
+
+**Decision:** M8 — each `probeSeries` gets its own `sync.RWMutex`; `pw.statsMu` only guards the statsCache map lookup/insert/delete, then is released before locking `series.mu`, removing global contention between probe ingestion and dashboard/graph reads.
+**Pinned by:** `stats_series_lock_pin_test.go` — `TestStatsMuNotHeldForDistinctSeriesReads`.
+**Gate:** full `go test -race -count=1 .` green on esthero-zentest (Go 1.27.4). No release, tag, or deploy.
