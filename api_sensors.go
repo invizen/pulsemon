@@ -309,7 +309,7 @@ func (s *Server) handleSensors(w http.ResponseWriter, r *http.Request) {
 			respondInternal(w, "create sensor", err)
 			return
 		}
-		log.Printf("API: created sensor %s (%s) [%s] [paused]", spec.Name, id, spec.Type)
+		log.Printf("API: created sensor %s (%s) [%s] [paused]", logSafe(spec.Name), logSafe(id), spec.Type)
 		respondWithJSON(w, http.StatusCreated, Sensor{
 			ID: id, Name: spec.Name, Target: spec.Target, Type: spec.Type, Tags: spec.Tags,
 			IntervalS: spec.IntervalS, TimeoutMS: spec.TimeoutMS,
@@ -762,7 +762,7 @@ func (s *Server) handleSensorByID(w http.ResponseWriter, r *http.Request) {
 			rctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
 			if _, err := s.db.ExecContext(rctx, "UPDATE sensors SET state = ? WHERE id = ? AND state = 'deleting'", curState, id); err != nil {
-				log.Printf("delete sensor %s: restore state failed: %v", id, err)
+				log.Printf("delete sensor %s: restore state failed: %v", logSafe(id), err)
 			}
 		}
 		// Stop the probe loop FIRST so no new probe/event/alert rows land
@@ -944,7 +944,7 @@ func (s *Server) handleSensorHistory(w http.ResponseWriter, r *http.Request) {
 			// bad edit/migration) must be visible in the service log,
 			// not a silently truncated history with a 200 — same
 			// contract as fetchSensors' per-row scan log.
-			log.Printf("API: skipping corrupt probe row for %s: %v", id, err)
+			log.Printf("API: skipping corrupt probe row for %s: %v", logSafe(id), err)
 			continue
 		}
 		// ts_ms is epoch ms: the API's ts resolution is now millisecond
@@ -1038,7 +1038,7 @@ func (s *Server) handleSensorClearHistory(w http.ResponseWriter, r *http.Request
 	// there); if the reset failed, the next tick rebuilds the cache entry.
 	s.probeWorker.ResetStatsFor(id)
 
-	log.Printf("API: cleared history for %s (%d probes, %d events)", name, probes, events)
+	log.Printf("API: cleared history for %s (%d probes, %d events)", logSafe(name), probes, events)
 	respondWithJSON(w, http.StatusOK, map[string]any{
 		"sensor":  name,
 		"cleared": map[string]int64{"probes": probes, "events": events},
@@ -1276,7 +1276,7 @@ func (s *Server) handleSensorClone(w http.ResponseWriter, r *http.Request) {
 			// A skipped name is safe (a taken name that reaches the
 			// INSERT is rejected by the UNIQUE index and the retry
 			// advances), but log it like the other per-row scans.
-			log.Printf("API: skipping corrupt clone name row for %s: %v", id, err)
+			log.Printf("API: skipping corrupt clone name row for %s: %v", logSafe(id), err)
 		} else {
 			taken[n] = true
 		}

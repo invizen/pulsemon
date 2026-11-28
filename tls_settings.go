@@ -502,7 +502,7 @@ func (s *Server) handleTLSSettingsPut(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		log.Printf("TLS: certificate installed (%s, expires %s, %d PEM block(s))",
-			parsed.Subject.CommonName, parsed.NotAfter.Format("2006-01-02"), countPEMBlocks(certFile))
+			logSafe(parsed.Subject.CommonName), parsed.NotAfter.Format("2006-01-02"), countPEMBlocks(certFile))
 	}
 
 	// Persist the port ONLY after the pair is in place (or when only the
