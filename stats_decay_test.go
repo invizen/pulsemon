@@ -23,13 +23,13 @@ import (
 
 // decayWorker builds a ProbeWorker whose cache already holds the given
 // series, so statsFor reads it exactly like production does.
-func decayWorker(t *testing.T, id string, s probeSeries) *ProbeWorker {
+func decayWorker(t *testing.T, id string, s *probeSeries) *ProbeWorker {
 	t.Helper()
 	return &ProbeWorker{
 		sensors:    make(map[string]*ProbeState),
 		loops:      make(map[string]context.CancelFunc),
 		db:         nil,
-		statsCache: map[string]*probeSeries{id: &s},
+		statsCache: map[string]*probeSeries{id: s},
 	}
 }
 
@@ -67,7 +67,7 @@ func TestStatsForDecays24hUptimeToNow(t *testing.T) {
 	if s.total24 != n || s.lost24 != 4320 {
 		t.Fatalf("fixture counters = %d/%d, want %d/4320", s.total24, s.lost24, n)
 	}
-	pw := decayWorker(t, "paused", s)
+	pw := decayWorker(t, "paused", &s)
 
 	cases := []struct {
 		name string
@@ -117,7 +117,7 @@ func TestStatsForDecaysSlowSensorDrift(t *testing.T) {
 	if s.total24 != 25 || s.lost24 != 1 {
 		t.Fatalf("fixture counters = %d/%d, want 25/1", s.total24, s.lost24)
 	}
-	pw := decayWorker(t, "hourly", s)
+	pw := decayWorker(t, "hourly", &s)
 
 	st := pw.statsFor("hourly", testNowUnix+1800)
 	if st == nil {
@@ -167,7 +167,7 @@ func TestStatsForDecaySkipsManualRows(t *testing.T) {
 	if s.total24 != n || s.lost24 != 36 {
 		t.Fatalf("fixture counters = %d/%d, want %d/36", s.total24, s.lost24, n)
 	}
-	pw := decayWorker(t, "manual", s)
+	pw := decayWorker(t, "manual", &s)
 
 	st := pw.statsFor("manual", testNowUnix+23*3600+1800)
 	if st == nil {
