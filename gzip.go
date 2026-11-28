@@ -90,12 +90,19 @@ func headerOnly(status int) bool {
 	return status == http.StatusNoContent || status == http.StatusNotModified || (status >= 100 && status < 200)
 }
 
-// WriteHeader records the status. A 1xx/204/304 is forwarded immediately
-// (no Content-Encoding — there is no body to decode); a final status is
-// recorded but deferred to beginBody (a body is coming: CE goes into the
-// header snapshot) or Close (bodyless: forwarded without CE), so the
-// snapshot semantics of net/http's WriteHeader are honored.
+// WriteHeader records the status. The FIRST final status (>= 200) wins:
+// a later WriteHeader is ignored, matching net/http's superfluous-
+// WriteHeader semantics. Without the guard, a 500 after a forwarded 204
+// would reset g.bypass/g.forwarded, and the next Write would re-emit the
+// headers with Content-Encoding: gzip on top of the already-sent 204 —
+// gzip bytes on a bodyless status, a protocol violation. A 1xx is
+// forwarded immediately (no Content-Encoding — there is no body to
+// decode); a later final status then defers as usual and clears the
+// bypass (1xx < 200, so it does not trip the guard).
 func (g *gzipResponseWriter) WriteHeader(status int) {
+	if g.status >= 200 {
+		return
+	}
 	g.status = status
 	if headerOnly(status) {
 		g.bypass = true
@@ -145,9 +152,19 @@ func (g *gzipResponseWriter) ensureGz() *gzip.Writer {
 // Write streams the body through gzip. Writes after a bodyless status are
 // discarded (matching net/http's checkWrite: 0, nil) WITHOUT touching the
 // compressor, so no trailer can appear after a 204.
+//
+// If the handler never set a Content-Type, the FIRST write sniffs one
+// (http.DetectContentType) BEFORE the headers are forwarded: flushHeaders
+// calls the underlying WriteHeader explicitly (the deferred CE snapshot
+// requires it), and net/http only sniffs on an implicit first write —
+// the explicit WriteHeader would otherwise leave Content-Type unset on
+// every body this wrapper forwards.
 func (g *gzipResponseWriter) Write(b []byte) (int, error) {
 	if g.bypass {
 		return 0, nil
+	}
+	if !g.forwarded && len(b) > 0 && g.ResponseWriter.Header().Get("Content-Type") == "" {
+		g.ResponseWriter.Header().Set("Content-Type", http.DetectContentType(b))
 	}
 	g.beginBody()
 	return g.ensureGz().Write(b)

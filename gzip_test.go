@@ -640,3 +640,72 @@ func TestGzipBodylessStatusCarriesNoEncoding(t *testing.T) {
 		}
 	}
 }
+
+// TestGzipDuplicateWriteHeaderIsIgnored pins m7 (v1.2.3 batch): the FIRST
+// final status (>= 200) wins. Pre-fix a 500 after a forwarded 204 reset
+// g.bypass/g.forwarded, and the next Write re-emitted the headers with
+// Content-Encoding: gzip on top of the already-sent 204 — gzip bytes on a
+// bodyless status, a protocol violation.
+func TestGzipDuplicateWriteHeaderIsIgnored(t *testing.T) {
+	rec := httptest.NewRecorder()
+	gzw := &gzipResponseWriter{ResponseWriter: rec}
+	gzw.WriteHeader(http.StatusNoContent) // forwarded immediately
+	gzw.WriteHeader(http.StatusInternalServerError) // superfluous: must be ignored
+	n, _ := gzw.Write([]byte("x"))
+	if n != 0 {
+		t.Fatalf("Write after a final 204: %d, want 0 (the 500 must not have cleared the bypass)", n)
+	}
+	if err := gzw.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if rec.Code != http.StatusNoContent {
+		t.Fatalf("status = %d, want 204 (the first final status wins — the recorder saw the superfluous 500)", rec.Code)
+	}
+	if ce := rec.Header().Get("Content-Encoding"); ce != "" {
+		t.Fatalf("Content-Encoding = %q, want empty (no body may ride a 204)", ce)
+	}
+	if rec.Body.Len() != 0 {
+		t.Fatalf("%d body bytes, want 0 (gzip bytes on a 204 are a protocol violation)", rec.Body.Len())
+	}
+}
+
+// TestGzipSniffsContentTypeWhenUnset pins m7's second half: net/http only
+// sniffs Content-Type on an implicit first write, and this wrapper's
+// deferred-CE design calls the underlying WriteHeader EXPLICITLY before
+// the first byte — so a handler that sets no Content-Type used to serve
+// every body with the header unset. The first Write must sniff
+// (http.DetectContentType) before the headers go out. (The body is HTML:
+// Go's WHATWG-spec sniffer detects HTML signatures and has no JSON rule —
+// JSON bodies sniff to text/plain, which is still a CONCRETE header, so
+// the assertion keys on the HTML case, the sniffer's discriminating one.)
+func TestGzipSniffsContentTypeWhenUnset(t *testing.T) {
+	rec := httptest.NewRecorder()
+	gzw := &gzipResponseWriter{ResponseWriter: rec}
+	const body = `<html><body>dashboard</body></html>`
+	if _, err := gzw.Write([]byte(body)); err != nil {
+		t.Fatalf("Write: %v", err)
+	}
+	if err := gzw.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if ct := rec.Header().Get("Content-Type"); ct != "text/html; charset=utf-8" {
+		t.Fatalf("Content-Type = %q, want text/html (the wrapper must sniff when the handler set none)", ct)
+	}
+}
+
+// TestGzipKeepsExplicitContentType pins the other side of the m7 sniff:
+// a handler-set Content-Type must survive the wrapper untouched.
+func TestGzipKeepsExplicitContentType(t *testing.T) {
+	rec := httptest.NewRecorder()
+	gzw := &gzipResponseWriter{ResponseWriter: rec}
+	rec.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	if _, err := gzw.Write([]byte(`{"a":1}`)); err != nil {
+		t.Fatalf("Write: %v", err)
+	}
+	if err := gzw.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if ct := rec.Header().Get("Content-Type"); ct != "text/plain; charset=utf-8" {
+		t.Fatalf("Content-Type = %q, want the handler's explicit value (sniffing must not override it)", ct)
+	}
+}
