@@ -4135,3 +4135,10 @@ The load-bearing discovery: **Go 1.24+ snapshots the response header map at `Wri
 **Pinned by:** `update_watchdog_tmp_close_test.go` — `TestRestoreDatabaseFileTmpCloseDiscipline` (source-shape: the `cerr != nil` self-check and the close-before-remove defer are present; the Windows sharing-violation behavior is unreachable from the Linux box, so the shape is the teeth). `update_watchdog_restore_order_test.go` — `TestRestoreDatabaseFileStagesBeforeWalDeletion` gained a no-orphan assertion: after a forced copy failure, no `.pulsemon-restore-*` file may remain (behavioral proof of the close-before-remove discipline on every platform).
 **Gate:** full `go test -race -count=1 .` green on esthero-zentest (Go 1.27.4). No release, tag, or deploy.
 
+## recentfromcache-series-rlock (status.go, status_recentfromcache_race_test.go, 2026-11-28)
+
+**Decision:** M8 residual — `recentFromCache` now mirrors `statsFor`'s two-lock discipline: `pw.statsMu` guards only the map lookup (released immediately after), and the series is read under its own per-series `s.mu.RLock`. The pre-fix shape held only `statsMu.RLock` while reading `s.raw`/`s.rawStart` — but `recordProbe` (the M8 fix, 40b77c2) RELEASES statsMu before taking `s.mu` to append, so holding statsMu excludes nothing: the read raced every concurrent PingNow / scheduled recordProbe on the same sensor.
+**Why:** an unsynchronized read of the probe slice while a writer appends is a data race — corrupted RTT reads into status derivation, and a -race-detector landmine for any future test that touches both paths.
+**Pinned by:** `status_recentfromcache_race_test.go` — `TestRecentFromCacheConcurrentWithRecordProbe` (recordProbe writer + recentFromCache reader hammered concurrently on the SAME sensor under -race; the pre-fix shape's reader access has no happens-before edge with the writer's append, so the detector flags it; the series is pre-seeded so the reader iterates real data from round one).
+**Gate:** full `go test -race -count=1 .` green on esthero-zentest (Go 1.27.4). No release, tag, or deploy.
+

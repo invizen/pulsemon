@@ -164,10 +164,21 @@ func (pw *ProbeWorker) deriveStatus(c sensorConfig, lastStatus string, ctx conte
 // NaN = lost) from the in-memory series. ok is false when the series holds
 // fewer than limit entries, in which case the DB may know more history.
 func (pw *ProbeWorker) recentFromCache(id string, limit int) ([]float32, bool) {
+	// Mirror statsFor's two-lock discipline: statsMu guards only the map
+	// lookup; the series is read under its own per-series lock.
+	// recordProbe releases statsMu BEFORE taking s.mu, so holding statsMu
+	// here does not exclude a concurrent append — the series must be read
+	// under s.mu like statsFor does.
+	// History: docs/DECISIONS.md → recentfromcache-series-rlock
 	pw.statsMu.RLock()
-	defer pw.statsMu.RUnlock()
 	s, ok := pw.statsCache[id]
-	if !ok || s.len() < limit {
+	pw.statsMu.RUnlock()
+	if !ok {
+		return nil, false
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.len() < limit {
 		return nil, false
 	}
 	out := make([]float32, 0, limit)
