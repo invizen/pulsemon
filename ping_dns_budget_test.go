@@ -24,7 +24,13 @@ import (
 // IP is served in both shapes — the discriminator is the time spent.
 //
 // The lower elapsed bound (>=50ms) guards against a vacuous pass from a
-// resolver that fails instantly (the pin would then defend nothing).
+// resolver that fails instantly (the pin would defend nothing).
+//
+// The ctx.Err() check is the direct invariant: when the fallback fires,
+// the parent budget must STILL be alive — a pre-fix fixed 500ms
+// sub-budget outlives the 200ms parent, so the lookup returns only after
+// the parent deadline has fired (ctx.Err() = DeadlineExceeded) and the
+// sensor's probe window is already gone.
 //
 // History: docs/DECISIONS.md → dns-subbudget-remaining-cap
 func TestResolveICMPTargetDNSBudgetCappedByRemaining(t *testing.T) {
@@ -56,6 +62,14 @@ func TestResolveICMPTargetDNSBudgetCappedByRemaining(t *testing.T) {
 	}
 	if !got.Equal(good) {
 		t.Fatalf("stale IP = %v, want the last good %v", got, good)
+	}
+	// The fallback fired — and the parent budget must still be alive, so
+	// the probe keeps its remaining window. Pre-fix (fixed 500ms
+	// sub-budget) the 200ms parent deadline fires first: the stale IP is
+	// still served, but with ctx.Err() = DeadlineExceeded, i.e. zero time
+	// left to probe.
+	if ctx.Err() != nil {
+		t.Fatalf("parent ctx exhausted by DNS re-resolution (ctx.Err() = %v) — cap the sub-budget to the parent's remaining time so the fallback fires with the probe window intact", ctx.Err())
 	}
 	if elapsed < 50*time.Millisecond {
 		t.Fatalf("resolveICMPTarget returned in %v — the resolver failed before the sub-budget could be measured (the pin would defend nothing)", elapsed)
