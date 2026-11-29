@@ -70,6 +70,17 @@ func releaseCheckRedirect(req *http.Request, via []*http.Request) error {
 	if permittedReleaseHosts[host] {
 		return nil
 	}
+	// GitHub rotates asset-CDN hosts without notice — 2026-11-29 asset
+	// delivery moved to release-assets.githubusercontent.com and the
+	// exact-host map silently broke every self-update. The
+	// githubusercontent.com zone is entirely GitHub-owned, so any host
+	// INSIDE it (dotted suffix) stays within GitHub infrastructure.
+	// Dotted-suffix match: a bare HasSuffix would admit the lookalike
+	// evilgithubusercontent.com.
+	// History: docs/DECISIONS.md → release-redirect-cdn-zone
+	if host == "githubusercontent.com" || strings.HasSuffix(host, ".githubusercontent.com") {
+		return nil
+	}
 	return fmt.Errorf("refusing redirect to non-GitHub host %s", host)
 }
 

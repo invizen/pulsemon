@@ -26,6 +26,10 @@ func TestReleaseCheckRedirectPolicy(t *testing.T) {
 		"https://github.com/invizen/pulsemon/releases/download/v1/pulsemon",
 		"https://objects.githubusercontent.com/assets/123",
 		"https://codeload.github.com/invizen/pulsemon/legacy.zip",
+		// The 2026-11-29 CDN rotation: asset downloads now 302 here.
+		// Pre-zone-rule this host was refused and every self-update
+		// failed ("binary download failed; try again later").
+		"https://release-assets.githubusercontent.com/github-production-release-asset/123",
 	}
 	for _, u := range allowed {
 		req, err := http.NewRequest("GET", u, nil)
@@ -42,6 +46,10 @@ func TestReleaseCheckRedirectPolicy(t *testing.T) {
 		"https://192.168.1.1/internal",                    // internal host
 		"https://github.com.evil.com/lookalike",           // lookalike suffix
 		"http://objects.githubusercontent.com/assets/123", // cleartext CDN
+		// The zone rule must be a DOTTED-suffix match: this host ends in
+		// the literal string "githubusercontent.com" but is not inside
+		// the zone (a bare HasSuffix would admit it).
+		"https://evilgithubusercontent.com/steal",
 	}
 	for _, u := range refused {
 		req, err := http.NewRequest("GET", u, nil)
