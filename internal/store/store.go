@@ -1552,18 +1552,33 @@ func (db *Store) SeedSensors() error {
 // place, which a later integrity check would restore over a
 // legitimately smaller live DB). A VACUUM that dies mid-flight leaves
 // only a .tmp orphan (cleaned below), never a truncated dst.
+// The temp name carries a fresh id per backup: two concurrent backups of
+// the same dst must not share one .tmp (a second VACUUM INTO would fail
+// on the in-progress file, and a stray Remove from the first would delete
+// the second's snapshot mid-write).
 // History: docs/DECISIONS.md → preupdate-vacuum-into-replace
 func (s *Store) BackupTo(dst string) error {
-	tmp := dst + ".tmp"
-	_ = os.Remove(tmp)
+	tmp := dst + ".tmp." + NewID()
 	if _, err := s.Exec("VACUUM INTO ?", tmp); err != nil {
 		_ = os.Remove(tmp)
 		return err
 	}
 	// VACUUM INTO creates the file with umask-filtered permissions; the
-	// snapshot holds the full DB (users, history) — pin 0600.
-	_ = os.Chmod(tmp, 0o600)
-	return os.Rename(tmp, dst)
+	// snapshot holds the full DB (users, history) — pin 0600. A chmod
+	// failure is fatal: the snapshot must not be renamed into place
+	// world-readable.
+	if err := os.Chmod(tmp, 0o600); err != nil {
+		_ = os.Remove(tmp)
+		return fmt.Errorf("chmod backup %s: %w", tmp, err)
+	}
+	if err := os.Rename(tmp, dst); err != nil {
+		// Never leave a full DB copy (secrets included) orphaned at the
+		// temp name: the rename is the last step, and a failed rename
+		// would otherwise strand the snapshot on disk.
+		_ = os.Remove(tmp)
+		return err
+	}
+	return nil
 }
 
 // NewStoreReadOnly opens a VACUUM INTO snapshot strictly read-only, for

@@ -3,6 +3,8 @@ package store
 import (
 	"os"
 	"path/filepath"
+	"strings"
+	"sync"
 	"testing"
 )
 
@@ -64,9 +66,125 @@ func TestStoreBackupToReplacesExistingSnapshot(t *testing.T) {
 		t.Fatalf("backup SensorCount = %d, want 2 (the replaced snapshot must carry the new state, not the stale one)", got)
 	}
 
-	// No .tmp orphan may survive a successful backup.
-	if _, err := os.Stat(backup + ".tmp"); !os.IsNotExist(err) {
-		t.Errorf("a .tmp orphan survived the backup (stat err=%v)", err)
+	// No tmp orphan may survive a successful backup. The tmp name is
+	// unique per backup (dst + ".tmp." + id — m9), so scan for ANY
+	// remnant, not just the old fixed name (a check for the exact old
+	// name now passes vacuously and would miss a leaked unique tmp).
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range entries {
+		if strings.HasPrefix(e.Name(), filepath.Base(backup)+".tmp.") {
+			t.Errorf("a tmp orphan survived the backup: %s", e.Name())
+		}
+	}
+}
+
+// m9: the tmp name was FIXED (dst + ".tmp"), so two concurrent backups
+// raced the same file — the second VACUUM INTO failed with "output file
+// already exists" (a missed pre-update snapshot), and a rename failure
+// left a full DB copy orphaned. The tmp is now unique per backup:
+// concurrent backups must ALL succeed and leave no orphans.
+func TestStoreBackupToConcurrentBackups(t *testing.T) {
+	dir := t.TempDir()
+	src := filepath.Join(dir, "pulsemon.db")
+	s, err := NewStore(src)
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	defer s.Close()
+	if err := s.InitSchema(); err != nil {
+		t.Fatalf("InitSchema: %v", err)
+	}
+	for _, name := range []string{"a", "b", "c"} {
+		id := NewID()
+		if _, err := s.Exec(`INSERT INTO sensors (id, name, target, interval_s, timeout_ms, loss_warn, down_after, state, status, created_at)
+			VALUES (?, ?, ?, 60, 1000, 25, 2, 'paused', 'up', ?)`, id, name, "127.0.0.1", Now()); err != nil {
+			t.Fatalf("seed %s: %v", name, err)
+		}
+	}
+	backup := filepath.Join(dir, "pulsemon.db.preupdate")
+
+	const N = 8
+	var wg sync.WaitGroup
+	errs := make(chan error, N)
+	for i := 0; i < N; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			errs <- s.BackupTo(backup)
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		if err != nil {
+			t.Fatalf("concurrent BackupTo failed: %v (the fixed-.tmp collision)", err)
+		}
+	}
+
+	// The snapshot is a valid DB carrying the current state.
+	b, err := NewStore(backup)
+	if err != nil {
+		t.Fatalf("NewStore(backup): %v", err)
+	}
+	got, err := b.SensorCount()
+	b.Close()
+	if err != nil {
+		t.Fatalf("backup SensorCount: %v", err)
+	}
+	if got != 3 {
+		t.Fatalf("backup SensorCount = %d, want 3", got)
+	}
+
+	// No tmp orphans after the race settles.
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range entries {
+		if strings.HasPrefix(e.Name(), filepath.Base(backup)+".tmp.") {
+			t.Errorf("a tmp orphan survived the concurrent backups: %s", e.Name())
+		}
+	}
+}
+
+// m9: a FAILED rename must remove the tmp — the old shape left a full DB
+// copy (bcrypt hashes + plaintext webhook/SMTP secrets) orphaned on disk.
+// The dst-as-directory case makes the rename fail deterministically
+// (a file cannot replace a directory).
+func TestStoreBackupToRenameFailureLeavesNoOrphan(t *testing.T) {
+	dir := t.TempDir()
+	src := filepath.Join(dir, "pulsemon.db")
+	s, err := NewStore(src)
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	defer s.Close()
+	if err := s.InitSchema(); err != nil {
+		t.Fatalf("InitSchema: %v", err)
+	}
+	id := NewID()
+	if _, err := s.Exec(`INSERT INTO sensors (id, name, target, interval_s, timeout_ms, loss_warn, down_after, state, status, created_at)
+		VALUES (?, ?, ?, 60, 1000, 25, 2, 'paused', 'up', ?)`, id, "a", "127.0.0.1", Now()); err != nil {
+		t.Fatalf("seed: %v", err)
+	}
+	backup := filepath.Join(dir, "pulsemon.db.preupdate")
+	if err := os.Mkdir(backup, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.BackupTo(backup); err == nil {
+		t.Fatal("BackupTo over a directory dst: expected the rename to fail")
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range entries {
+		if strings.HasPrefix(e.Name(), filepath.Base(backup)+".tmp.") {
+			t.Errorf("a full-DB tmp copy was orphaned by the failed rename: %s", e.Name())
+		}
 	}
 }
 
