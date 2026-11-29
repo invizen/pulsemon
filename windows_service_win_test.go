@@ -99,7 +99,8 @@ func TestWindowsUpdateStagedSeams(t *testing.T) {
 // TestEnsureDataDirSidGrants pins the data-dir ACL grants at runtime:
 // icacls must receive locale-independent SID grants (the English
 // "Administrators" display name only resolves on English-locale Windows),
-// and a successful hardening leaves the dir in place.
+// each carrying the * prefix that forces SID interpretation, and a
+// successful hardening leaves the dir in place.
 func TestEnsureDataDirSidGrants(t *testing.T) {
 	var granted []string
 	oldICACLS, oldSID := runICACLS, currentUserSID
@@ -118,7 +119,10 @@ func TestEnsureDataDirSidGrants(t *testing.T) {
 	if _, err := os.Stat(dir); err != nil {
 		t.Errorf("the hardened dir must exist after a successful pass: %v", err)
 	}
-	want := []string{"*S-1-5-32-544:(OI)(CI)F", "S-1-5-21-1111-2222-3333-1001:(OI)(CI)F"}
+	// Both grants carry the * prefix: icacls resolves a bare S-1-5-... as a
+	// domain\account name, so the owner grant must force SID interpretation
+	// exactly like the well-known Administrators SID does.
+	want := []string{"*S-1-5-32-544:(OI)(CI)F", "*S-1-5-21-1111-2222-3333-1001:(OI)(CI)F"}
 	if len(granted) != len(want) {
 		t.Fatalf("icacls grants = %v, want %v", granted, want)
 	}

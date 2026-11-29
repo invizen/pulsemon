@@ -4121,3 +4121,10 @@ The load-bearing discovery: **Go 1.24+ snapshots the response header map at `Wri
 **Why:** the RW phantom is data-loss-adjacent: a PULSEMON_DB path containing '?' would run the whole server against an empty database created beside the intended one. The nit's own mechanism (PathEscape breaking multi-segment paths) does not occur on this driver — shipping the EscapedPath rewrite would have changed nothing.
 **Pinned by:** `store_readonly_uri_test.go` — `TestNewStoreReadOnlyEscapesURIPath` (mechanism: DSN built via url.PathEscape; contract 1: NewStore refuses a '?' path loudly and creates neither the file nor the truncated 'd' fragment; contract 2: NewStoreReadOnly on a '?' path fails loudly).
 **Gate:** gofmt/vet clean; full `go test -race -count=1 ./internal/store` green on esthero-zentest (Go 1.27.4). No release, tag, or deploy.
+## windows-icacls-user-sid-star (main_windows.go, windows_datadir_sid_star_test.go, windows_service_win_test.go, 2026-11-28)
+
+**Decision:** M5 residual — `ensureDataDir`'s icacls user grant now carries the `*` SID prefix: `"*"+userSID+":(OI)(CI)F"`. icacls interprets a bare `S-1-5-...` as a domain\account NAME to resolve; only the `*` prefix forces SID interpretation (the Administrators grant on the line above already had it).
+**Why:** the original M5 fix (12b03b0) converted both grants to SID form but left the user grant bare — real icacls rejects a bare SID grant, so the data-dir hardening pass fails closed and every portable Windows run breaks.
+**Pinned by:** `windows_datadir_sid_star_test.go` — `TestEnsureDataDirUserGrantCarriesStarPrefix` (source-shape: the `*`+userSID grant form present AND the bare-SID line form absent; carries the gate-side teeth on the Linux box where the windows file never compiles). `windows_service_win_test.go` — `TestEnsureDataDirSidGrants` updated to expect the `*`-prefixed user grant (the old pin encoded the buggy string; runtime teeth on the Windows QA box).
+**Gate:** gofmt/vet clean + `GOOS=windows GOARCH=amd64 go build .` clean; full `go test -race -count=1 .` green on esthero-zentest (Go 1.27.4). No release, tag, or deploy.
+

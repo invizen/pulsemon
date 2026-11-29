@@ -80,7 +80,11 @@ func ensureDataDir() error {
 	// History: docs/DECISIONS.md → windows-datadir-acl-sids
 	if out, err := runICACLS(dir,
 		"*S-1-5-32-544:(OI)(CI)F", // Administrators (well-known SID)
-		userSID+":(OI)(CI)F"); err != nil {
+		// The * prefix forces icacls to read the value as a SID; a bare
+		// S-1-5-... is resolved as a domain\account name and rejected,
+		// which would fail the hardening pass on every portable run.
+		// History: docs/DECISIONS.md → windows-icacls-user-sid-star
+		"*"+userSID+":(OI)(CI)F"); err != nil {
 		// The dir is empty here (the DB file is written only after this
 		// returns), so Remove is sufficient.
 		os.Remove(dir)
