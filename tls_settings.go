@@ -620,6 +620,14 @@ func fullchainPEM(in string) (string, error) {
 			if b.Type != "CERTIFICATE" {
 				return "", fmt.Errorf("unexpected PEM type %q in certificate", b.Type)
 			}
+			// Every block must PARSE, not just carry the header: a
+			// corrupt intermediate (garbage bytes under a valid
+			// CERTIFICATE header) passed the type-only check, got
+			// written to disk, and failed later at the post-write
+			// re-validation with a 500 instead of a clean 400 at upload.
+			if _, err := x509.ParseCertificate(b.Bytes); err != nil {
+				return "", fmt.Errorf("corrupt certificate in block %d: %v", len(blocks)+1, err)
+			}
 			blocks = append(blocks, b)
 		}
 		if len(blocks) == 0 {
@@ -632,8 +640,13 @@ func fullchainPEM(in string) (string, error) {
 		return string(out), nil
 	}
 	// Raw base64 DER (no headers at all — the common "export" format):
-	// exactly one certificate.
+	// exactly one certificate. Parsed for the same reason as the PEM
+	// blocks above — a garbage blob must be a 400 at upload, not a 500
+	// at the post-write re-validation.
 	if der, err := base64.StdEncoding.DecodeString(in); err == nil && len(der) > 100 {
+		if _, err := x509.ParseCertificate(der); err != nil {
+			return "", fmt.Errorf("corrupt certificate: %v", err)
+		}
 		return string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})), nil
 	}
 	return "", errors.New("no PEM CERTIFICATE block found")

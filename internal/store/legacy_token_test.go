@@ -228,3 +228,46 @@ func TestLegacyTokenClearedWhenUsersExist(t *testing.T) {
 		t.Errorf("duplicate admin inserted despite existing users")
 	}
 }
+
+// m13: the write phase is ONE transaction. A FAILED admin-promotion
+// statement must roll back the whole phase — the old shape ran the
+// promotion on a pool connection and then cleared the token ANYWAY,
+// leaving a zero-admin install with no credential (the open-dashboard
+// downgrade this migration exists to prevent).
+func TestLegacyTokenKeptWhenPromotionFails(t *testing.T) {
+	db := legacyTokenFixture(t)
+	const tok = "$2a$10$dummybchashvalue"
+	// A non-admin user exists → the promotion path (n > 0).
+	if _, err := db.Exec(`INSERT INTO users (username, password_hash, created_at) VALUES ('ops', 'h', ?)`,
+		time.Now().UTC().Format(time.RFC3339Nano)); err != nil {
+		t.Fatalf("insert user: %v", err)
+	}
+	if err := db.SetSetting("auth_token", tok); err != nil {
+		t.Fatalf("set token: %v", err)
+	}
+	// Fail the promotion statement: the whole write phase must roll back.
+	orig := userAdminPromoteSQL
+	userAdminPromoteSQL = `UPDATE nonexistent_table SET x = 1`
+	err := MigrateLegacyAuthToken(db)
+	userAdminPromoteSQL = orig
+	if err != nil {
+		t.Fatalf("a failed promotion must defer, not fail boot: %v", err)
+	}
+	if got := db.GetSetting("auth_token"); got != tok {
+		t.Fatalf("token cleared despite a failed promotion (got %q) — a zero-admin install with no credential is a fully open dashboard", got)
+	}
+	// Recovery: the next boot's pass runs whole and succeeds.
+	if err := MigrateLegacyAuthToken(db); err != nil {
+		t.Fatalf("replayed migration: %v", err)
+	}
+	if got := db.GetSetting("auth_token"); got != "" {
+		t.Fatalf("token not cleared after the replayed migration (got %q)", got)
+	}
+	var admins int
+	if err := db.QueryRow("SELECT COUNT(*) FROM users WHERE is_admin = 1").Scan(&admins); err != nil {
+		t.Fatalf("count: %v", err)
+	}
+	if admins != 1 {
+		t.Fatalf("admins after the replayed migration = %d, want 1 (the promotion guarantee)", admins)
+	}
+}

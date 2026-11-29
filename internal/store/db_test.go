@@ -2,7 +2,9 @@ package store
 
 import (
 	"context"
+	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -441,5 +443,116 @@ func TestSeedSensorsSkipsNonEmptyDB(t *testing.T) {
 	}
 	if intervalS != 60 {
 		t.Errorf("existing sensor's interval_s = %d, want 60 (must not be clobbered)", intervalS)
+	}
+}
+
+// m13: a per-row scan error is a real Store failure, not "no tags". The
+// old `if rows.Scan(...) == nil` shape swallowed the error and rendered
+// a corrupt row as an empty list — a lie to the operator (a 200 with "no
+// tags" where a 500 belongs). With modernc.org/sqlite every value
+// storable in the TEXT tag column scans to a string without error (TEXT
+// affinity converts numerics to text, and the driver stringifies BLOBs —
+// probed live: a BLOB row scans to a string, err=nil), so the failure is
+// not data-reachable in a behavioral pin; the contract is pinned by
+// source shape (the n3 precedent): the Scan error must be RETURNED, and
+// the swallow-to-empty pattern must be gone.
+func TestSensorTagsScanErrorSurfaces(t *testing.T) {
+	src, err := os.ReadFile("store.go")
+	if err != nil {
+		t.Fatalf("read store.go: %v", err)
+	}
+	body := funcBody(string(src), "func (db *Store) SensorTags")
+	if strings.Contains(body, "if rows.Scan(&t) == nil") {
+		t.Fatal("SensorTags swallows the per-row scan error (the `if rows.Scan(...) == nil` shape renders a corrupt row as an empty list — a 200 where a 500 belongs)")
+	}
+	if !strings.Contains(body, "if err := rows.Scan(&t); err != nil {") || !strings.Contains(body, "return nil, err") {
+		t.Fatal("SensorTags must return the per-row scan error (a Store failure, not \"no tags\")")
+	}
+}
+
+// m13: the same contract for the fleet-wide tag-count map — a failed
+// read must not render as "the fleet has no tags". Source-shape pin for
+// the same reason as TestSensorTagsScanErrorSurfaces (the failure is not
+// data-reachable with this driver).
+func TestAllTagsScanErrorSurfaces(t *testing.T) {
+	src, err := os.ReadFile("store.go")
+	if err != nil {
+		t.Fatalf("read store.go: %v", err)
+	}
+	body := funcBody(string(src), "func (db *Store) AllTags")
+	if strings.Contains(body, "if rows.Scan(&t, &n) == nil") {
+		t.Fatal("AllTags swallows the per-row scan error (the `if rows.Scan(...) == nil` shape rendered a corrupt row as \"the fleet has no tags\")")
+	}
+	if !strings.Contains(body, "if err := rows.Scan(&t, &n); err != nil {") || !strings.Contains(body, "return nil, err") {
+		t.Fatal("AllTags must return the per-row scan error (a Store failure, not \"the fleet has no tags\")")
+	}
+}
+
+// funcBody returns the source of the named top-level function — the
+// source-shape pins read the contract out of the code (the n3
+// precedent).
+func funcBody(src, sig string) string {
+	i := strings.Index(src, sig)
+	if i < 0 {
+		return ""
+	}
+	rest := src[i+len(sig):]
+	if j := strings.Index(rest, "\nfunc "); j >= 0 {
+		return rest[:j]
+	}
+	return rest
+}
+
+// m13: the seed's multi-step writes (two sensors + tags) must run in ONE
+// transaction — a mid-seed failure used to leave a half-seeded install
+// (one demo sensor, no tags), and the count>0 guard then skipped the seed
+// on every later boot. A BEFORE-INSERT trigger aborts the SECOND seed row
+// (after 'router' has landed), exactly the mid-seed failure shape.
+func TestSeedSensorsAtomic(t *testing.T) {
+	db, err := NewStore(filepath.Join(t.TempDir(), "seed-atomic.db"))
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	defer db.Close()
+	if err := db.InitSchema(); err != nil {
+		t.Fatalf("InitSchema: %v", err)
+	}
+	if _, err := db.Exec(`CREATE TRIGGER seedblock BEFORE INSERT ON sensors
+		FOR EACH ROW WHEN NEW.name = 'server'
+		BEGIN SELECT RAISE(ABORT, 'boom'); END`); err != nil {
+		t.Fatalf("create trigger: %v", err)
+	}
+	defer db.Exec(`DROP TRIGGER IF EXISTS seedblock`)
+
+	if err := db.SeedSensors(); err == nil {
+		t.Fatal("SeedSensors with a failing second insert: expected an error")
+	}
+	var count int
+	if err := db.QueryRow("SELECT COUNT(*) FROM sensors").Scan(&count); err != nil {
+		t.Fatalf("count: %v", err)
+	}
+	if count != 0 {
+		t.Fatalf("sensors after a failed seed = %d, want 0 (the seed must roll back as a unit — a half-seeded install is the defect)", count)
+	}
+	var nTags int
+	if err := db.QueryRow("SELECT COUNT(*) FROM sensor_tags").Scan(&nTags); err != nil {
+		t.Fatalf("tag count: %v", err)
+	}
+	if nTags != 0 {
+		t.Fatalf("sensor_tags after a failed seed = %d, want 0", nTags)
+	}
+
+	// Recovery: the next boot's seed replays as a unit.
+	if _, err := db.Exec(`DROP TRIGGER seedblock`); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.SeedSensors(); err != nil {
+		t.Fatalf("replayed SeedSensors: %v", err)
+	}
+	if err := db.QueryRow("SELECT COUNT(*) FROM sensors").Scan(&count); err != nil {
+		t.Fatalf("count: %v", err)
+	}
+	if count != 2 {
+		t.Fatalf("sensors after the replayed seed = %d, want 2", count)
 	}
 }

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -764,9 +765,13 @@ func (db *Store) SensorTags(ctx context.Context, id string) ([]string, error) {
 	out := []string{}
 	for rows.Next() {
 		var t string
-		if rows.Scan(&t) == nil {
-			out = append(out, t)
+		if err := rows.Scan(&t); err != nil {
+			// A per-row scan error is a real Store failure, not "no
+			// tags": the old swallow-to-empty shape rendered a corrupt
+			// row as an empty list — a lie rendered to the operator.
+			return nil, err
 		}
+		out = append(out, t)
 	}
 	if err := rows.Err(); err != nil {
 		// Mid-stream iteration error (Store file I/O failure): same
@@ -1058,9 +1063,13 @@ func (db *Store) AllTags(ctx context.Context) (map[string]int, error) {
 	for rows.Next() {
 		var t string
 		var n int
-		if rows.Scan(&t, &n) == nil {
-			out[t] = n
+		if err := rows.Scan(&t, &n); err != nil {
+			// A per-row scan error is a real Store failure, not "no
+			// tags": the old swallow-to-empty shape rendered a corrupt
+			// row as "the fleet has no tags".
+			return nil, err
 		}
+		out[t] = n
 	}
 	if err := rows.Err(); err != nil {
 		// Mid-stream iteration error: same contract as the query error
@@ -1164,11 +1173,27 @@ var legacyTokenUserCount = func(db *Store) (int, error) { return db.UserCount() 
 // the INSERT committed): on a UserCount error or an INSERT failure the
 // token stays in place and the next boot retries.
 //
+// The write phase is ONE transaction: the admin INSERT (or the zero-admin
+// promotion guarantee) and the bootstrapped flag commit as a unit; the
+// token clear follows as a separate step. A failure mid-phase rolls back
+// WHOLE — a half-migrated state (a user without the flag, a zero-admin
+// install with no credential) is the open-dashboard downgrade this
+// migration exists to prevent. A token-clear failure keeps the token
+// live — the gate stays on token auth, the safe direction — and retries
+// next start. The token READ is also checked: a settings read failure
+// must defer (an unreadable table with a live token is an open
+// dashboard), not read as "no token".
+//
 // The migrated 'admin' is inserted with is_admin = 1 directly: this step
 // runs AFTER InitSchema's migration list, so slot 12's oldest-user
 // promotion (which the token user used to ride) has already passed.
 func MigrateLegacyAuthToken(db *Store) error {
-	if db.GetSetting("auth_token") == "" {
+	tok, err := db.GetSettingErr("auth_token")
+	if err != nil {
+		log.Printf("WARNING: legacy auth_token migration deferred (token read failed: %v); token kept, retried next start", err)
+		return nil
+	}
+	if tok == "" {
 		return nil
 	}
 	n, err := legacyTokenUserCount(db)
@@ -1176,32 +1201,59 @@ func MigrateLegacyAuthToken(db *Store) error {
 		log.Printf("WARNING: legacy auth_token migration deferred (user count failed: %v); token kept, retried next start", err)
 		return nil
 	}
-	if n == 0 {
-		if _, err := db.Exec(`INSERT INTO users (username, password_hash, is_admin, created_at)
-			VALUES ('admin', (SELECT value FROM settings WHERE setting_key = 'auth_token'), 1, ?)`,
-			Now()); err != nil {
-			log.Printf("WARNING: legacy auth_token migration to users table failed: %v; token kept, retried next start", err)
-			return nil
+	migratedNewAdmin := false
+	err = db.ImmediateTx(context.Background(), func(c *sql.Conn) error {
+		if n == 0 {
+			migratedNewAdmin = true
+			// Seed the admin with the legacy token as its hash so the
+			// install stays authenticated (the user is told to set a new
+			// password in Settings).
+			if _, err := c.ExecContext(context.Background(), `INSERT INTO users (username, password_hash, is_admin, created_at)
+				VALUES ('admin', (SELECT value FROM settings WHERE setting_key = 'auth_token'), 1, ?)`,
+				Now()); err != nil {
+				return err
+			}
+			// This install has been set up — mark it so the gate doesn't
+			// treat a later auth-off state as a fresh install.
+			return setSettingConn(c, "auth_bootstrapped", "1")
 		}
-		// This install has been set up — mark it so the gate doesn't
-		// treat a later auth-off state as a fresh install.
-		if err := db.SetSetting("auth_bootstrapped", "1"); err != nil {
-			log.Println("WARNING: failed to set auth_bootstrapped flag:", err)
-		}
-		log.Println("Migrated legacy auth token to the 'admin' user; set a new password in Settings")
-	} else {
 		// The token's owner may already exist as a plain (non-admin)
 		// user — e.g. created via the CLI before any server boot, when
 		// slot 12's promotion pass had no rows to promote. An existing
 		// install must never end up with zero admins, so guarantee one.
-		if _, err := db.Exec(userAdminPromoteSQL); err != nil {
-			log.Printf("WARNING: legacy auth_token migration: admin promotion failed: %v", err)
-		}
+		_, err := c.ExecContext(context.Background(), userAdminPromoteSQL)
+		return err
+	})
+	if err != nil {
+		// The whole write phase rolled back — the token is untouched and
+		// this boot keeps serving with it (no open setup mode). Retry on
+		// the next start.
+		log.Printf("WARNING: legacy auth_token migration deferred (%v); token kept, retried next start", err)
+		return nil
 	}
+	// Clear the token from settings so the gate sees auth off. A
+	// separate step after the tx: a failure here keeps the user row +
+	// flag committed AND the token live — the gate stays on token auth
+	// (the safe direction, never an open dashboard) and retries next start.
 	if err := db.SetSetting("auth_token", ""); err != nil {
+		// The user row + flag committed but the token is still live. The
+		// gate stays on (token auth) and this retries on the next start.
 		return err
 	}
+	if migratedNewAdmin {
+		log.Println("Migrated legacy auth token to the 'admin' user; set a new password in Settings")
+	}
 	return nil
+}
+
+// setSettingConn is SetSetting's upsert run on a pinned connection — the
+// transactional paths (MigrateLegacyAuthToken) must execute their settings
+// writes on the tx conn so they commit with the tx.
+func setSettingConn(c *sql.Conn, key, value string) error {
+	_, err := c.ExecContext(context.Background(), `INSERT INTO settings (setting_key, value, updated_at) VALUES (?, ?, ?)
+		ON CONFLICT(setting_key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
+		key, value, Now())
+	return err
 }
 
 // DeleteTag removes one tag from every sensor; returns how many sensors lost it.
@@ -1517,23 +1569,29 @@ func (db *Store) SeedSensors() error {
 		{"server", "127.0.0.1", "Servers"},
 	}
 
-	for _, s := range sensors {
-		// A real UUID id (not the name) so seeded sensors carry the same id
-		// format as every API-created sensor.
-		id := NewID()
-		if _, err := db.Exec(`
-			INSERT INTO sensors (id, name, target, interval_s, timeout_ms, loss_warn, down_after, spike_mult, state, status, created_at)
-			VALUES (?, ?, ?, 60, 1000, 25, 2, 3, 'paused', 'up', ?)`,
-			id, s.name, s.target, Now()); err != nil {
-			return err
-		}
-		if s.tags != "" {
-			if _, err := db.Exec("INSERT OR IGNORE INTO sensor_tags (sensor_id, tag) VALUES (?, ?)", id, s.tags); err != nil {
+	// ONE transaction: a mid-seed failure must roll back the WHOLE seed,
+	// not leave a half-seeded install (one demo sensor and no tags) — the
+	// count>0 guard above re-runs the seed on the next boot only when the
+	// table is empty, so a partial seed would poison every later boot.
+	return db.ImmediateTx(context.Background(), func(c *sql.Conn) error {
+		for _, s := range sensors {
+			// A real UUID id (not the name) so seeded sensors carry the same id
+			// format as every API-created sensor.
+			id := NewID()
+			if _, err := c.ExecContext(context.Background(), `
+				INSERT INTO sensors (id, name, target, interval_s, timeout_ms, loss_warn, down_after, spike_mult, state, status, created_at)
+				VALUES (?, ?, ?, 60, 1000, 25, 2, 3, 'paused', 'up', ?)`,
+				id, s.name, s.target, Now()); err != nil {
 				return err
 			}
+			if s.tags != "" {
+				if _, err := c.ExecContext(context.Background(), "INSERT OR IGNORE INTO sensor_tags (sensor_id, tag) VALUES (?, ?)", id, s.tags); err != nil {
+					return err
+				}
+			}
 		}
-	}
-	return nil
+		return nil
+	})
 }
 
 // BackupTo writes a consistent, self-contained snapshot of the database
@@ -1600,7 +1658,12 @@ func (s *Store) BackupTo(dst string) error {
 // No pragmas at all: journal_mode(WAL) would fail on a read-only open,
 // and a one-off COUNT(*) needs no pool tuning.
 func NewStoreReadOnly(path string) (*Store, error) {
-	dsn := "file:" + filepath.ToSlash(path) + "?mode=ro"
+	// The path is a URI component: escape it, or a path containing '?'
+	// (or '#') splits the DSN — "file:/d?a?b/pulsemon.db?mode=ro" parses
+	// as path "/d" with query "a?b/pulsemon.db?mode=ro" and opens the
+	// WRONG file (or fails obscurely). PathEscape leaves ordinary
+	// separators intact and encodes the URI metacharacters.
+	dsn := "file:" + filepath.ToSlash(url.PathEscape(path)) + "?mode=ro"
 	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, err
