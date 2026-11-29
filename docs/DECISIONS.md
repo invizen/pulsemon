@@ -4149,3 +4149,9 @@ The load-bearing discovery: **Go 1.24+ snapshots the response header map at `Wri
 **Pinned by:** `probe_cadence_subtract_test.go` — `TestSensorLoopCadenceSubtractsProbeTime` (real sensorLoop, interval=1s — the API minimum — with a 300ms probeTarget stub: every start-to-start gap must stay in [900ms, 1150ms]; the pre-fix shape's ~1.3s gaps red on the upper bound).
 **Gate:** full `go test -race -count=1 .` green on esthero-zentest (Go 1.27.4). No release, tag, or deploy.
 
+## dns-subbudget-remaining-cap (ping.go, ping_dns_budget_test.go, 2026-11-28)
+
+**Decision:** M2 residual — the stale-IP re-resolution sub-budget is capped by the parent ctx's REMAINING time: `min(remaining/2, 500ms)` (floored at 1ms). The pre-fix shape used a fixed `context.WithTimeout(ctx, 500ms)` — fine for timeout_ms >= 1s, but sensor_spec allows timeout_ms down to 100ms, so for short-timeout sensors the parent ctx expired FIRST and the lookup burned the sensor's entire probe budget (a 200ms-timeout sensor spent 200ms in DNS and 0ms probing).
+**Why:** a sensor whose whole budget is consumed by the re-resolution phase can never probe — a blackholing resolver turned every short-timeout sensor into a permanent loss with zero probe evidence.
+**Pinned by:** `ping_dns_budget_test.go` — `TestResolveICMPTargetDNSBudgetCappedByRemaining` (200ms parent ctx + stale-fresh entry + a blackholing resolver that blocks until its ctx fires: the time resolveICMPTarget takes to return IS the budget granted — pre-fix ~200ms (the full parent), post-fix ~100ms (remaining/2); the stale IP must still be served, and a >=50ms lower bound guards against a vacuous pass from an instantly-failing resolver).
+**Gate:** full `go test -race -count=1 .` green on esthero-zentest (Go 1.27.4). No release, tag, or deploy.

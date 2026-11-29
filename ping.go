@@ -783,7 +783,22 @@ func resolveICMPTarget(ctx context.Context, target string) (net.IP, error) {
 	var err error
 	staleFresh := stale.ip != nil && time.Since(stale.expires) < dnsStaleMaxAge
 	if staleFresh {
-		lctx, cancel := context.WithTimeout(ctx, 500*time.Millisecond)
+		// Cap the sub-budget by the parent's REMAINING time: sensor_spec
+		// allows timeout_ms down to 100ms, so a fixed 500ms budget would
+		// outlive the parent ctx — the lookup would burn the sensor's
+		// entire probe budget and leave zero time for the probe itself.
+		// Half the remaining time keeps the "a blackholing resolver must
+		// not burn the whole probe timeout" property at any timeout
+		// (floor 1ms: an already-expired parent fails the lookup
+		// promptly and the stale fallback below decides).
+		// History: docs/DECISIONS.md → dns-subbudget-remaining-cap
+		budget := 500 * time.Millisecond
+		if dl, ok := ctx.Deadline(); ok {
+			if half := time.Until(dl) / 2; half < budget {
+				budget = max(half, time.Millisecond)
+			}
+		}
+		lctx, cancel := context.WithTimeout(ctx, budget)
 		defer cancel()
 		ip, err = dnsLookup(lctx, target)
 	} else {
