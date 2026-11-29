@@ -60,6 +60,16 @@ func TestRestoreDatabaseFileStagesBeforeWalDeletion(t *testing.T) {
 	if got, _ := os.ReadFile(shmPath); string(got) != "STALE-SHM" {
 		t.Errorf("-shm = %q, want %q (must survive a failed restore)", got, "STALE-SHM")
 	}
+	// No staged temp file may be left behind by the failed copy.
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range entries {
+		if strings.HasPrefix(e.Name(), ".pulsemon-restore-") {
+			t.Errorf("a failed restore must not leave a staged temp file behind: %s", e.Name())
+		}
+	}
 }
 
 // Positive control: a successful restore removes the live -wal/-shm and the

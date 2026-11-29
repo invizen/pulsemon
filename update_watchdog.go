@@ -211,7 +211,18 @@ func restoreDatabaseFile(backup, live string) error {
 	if err != nil {
 		return err
 	}
-	defer os.Remove(tmp.Name()) // no-op after a successful rename
+	tmpName := tmp.Name()
+	// Every early return must Close before the deferred Remove runs: on
+	// Windows an open handle makes the Remove a sharing violation and the
+	// staged copy (a full DB with secrets) leaks.
+	// History: docs/DECISIONS.md → watchdog-restore-tmp-close-discipline
+	closed := false
+	defer func() {
+		if !closed {
+			_ = tmp.Close()
+		}
+		_ = os.Remove(tmpName) // no-op after a successful rename
+	}()
 	if _, err = io.Copy(tmp, src); err != nil {
 		return err
 	}
@@ -221,7 +232,10 @@ func restoreDatabaseFile(backup, live string) error {
 	if err = tmp.Sync(); err != nil {
 		return err
 	}
-	if cerr := tmp.Close(); err != nil {
+	closed = true
+	// Checked against its OWN error — the previous shape tested the prior
+	// step's (always-nil) result and swallowed flush/close failures.
+	if cerr := tmp.Close(); cerr != nil {
 		return cerr
 	}
 	// The staged temp file is complete and synced — only now may the live
@@ -229,7 +243,7 @@ func restoreDatabaseFile(backup, live string) error {
 	// temp file renamed into place.
 	_ = os.Remove(live + "-wal")
 	_ = os.Remove(live + "-shm")
-	return os.Rename(tmp.Name(), live)
+	return os.Rename(tmpName, live)
 }
 
 // verifySensorsIntactWatchdog is the post-restart data-integrity check the
