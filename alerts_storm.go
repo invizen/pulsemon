@@ -184,7 +184,7 @@ func (pw *ProbeWorker) flushStorm(recovery bool) {
 	// History: docs/DECISIONS.md → storm-summary-caps-maintenance-gate-and-moved-on-filter.
 	still := q[:0]
 	for _, id := range order {
-		if s, err := pw.currentStatus(id); err == nil && s != latest[id].state {
+		if s, err := pw.currentStatus(id, pw.stopCtx); err == nil && s != latest[id].state {
 			continue
 		}
 		still = append(still, latest[id])
@@ -218,7 +218,7 @@ func (pw *ProbeWorker) deliverStormSummary(entries []stormEntry, recovery bool, 
 	// History: docs/DECISIONS.md → storm-summary-recheck-before-post.
 	still := make([]stormEntry, 0, len(entries))
 	for _, e := range entries {
-		if s, err := pw.currentStatus(e.id); err == nil && s != e.state {
+		if s, err := pw.currentStatus(e.id, pw.stopCtx); err == nil && s != e.state {
 			continue
 		}
 		still = append(still, e)

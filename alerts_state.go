@@ -270,7 +270,7 @@ func (pw *ProbeWorker) scheduleRecoveryRetry(id, name, target, oldStatus, newSta
 		case <-pw.stopCtx.Done():
 			return
 		}
-		if cur, err := pw.currentStatus(id); err != nil || cur != newStatus {
+		if cur, err := pw.currentStatus(id, pw.stopCtx); err != nil || cur != newStatus {
 			return // flapped back (or deleted): the newer transition owns the chat
 		}
 		if !pw.alertsEnabled() {

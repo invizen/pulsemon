@@ -152,7 +152,6 @@ func (pw *ProbeWorker) warmStats(ctx context.Context) {
 		log.Printf("stats warm: failed to list sensors: %v", err)
 		return
 	}
-	defer rows.Close()
 	var keys []warmKey
 	for rows.Next() {
 		var k warmKey
@@ -160,8 +159,10 @@ func (pw *ProbeWorker) warmStats(ctx context.Context) {
 			keys = append(keys, k)
 		}
 	}
-	if err := rows.Err(); err != nil {
-		log.Printf("stats warm: sensor list ended early: %v", err)
+	listErr := rows.Err()
+	rows.Close() // hold the connection only for the list; backfill uses separate queries
+	if listErr != nil {
+		log.Printf("stats warm: sensor list ended early: %v", listErr)
 	}
 	skByID := make(map[int64]string, len(keys))
 	for _, k := range keys {

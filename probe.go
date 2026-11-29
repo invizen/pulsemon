@@ -652,7 +652,7 @@ func (pw *ProbeWorker) syncSensors(ctx context.Context) {
 	// drops their loop + state explicitly (what the vanished pass did
 	// implicitly when they were filtered out) and records wasPaused, so the
 	// first spawn after a resume is capped like any other respawn.
-	rows, err := pw.db.Query(`SELECT id, sk, name, target, type, interval_s, timeout_ms, loss_warn, down_after, state
+	rows, err := pw.db.QueryContext(ctx, `SELECT id, sk, name, target, type, interval_s, timeout_ms, loss_warn, down_after, state
 		FROM sensors WHERE state IN ('active', 'paused')`)
 	if err != nil {
 		log.Printf("ProbeWorker: failed to query sensors: %v", err)
@@ -1150,7 +1150,7 @@ func (pw *ProbeWorker) PingNow(ctx context.Context, id string) (probeOutcome, er
 	var target, probeType, state string
 	var timeoutMS int
 	var sk int64
-	if err := pw.db.QueryRow("SELECT target, type, timeout_ms, state, sk FROM sensors WHERE id = ?", id).Scan(&target, &probeType, &timeoutMS, &state, &sk); err != nil {
+	if err := pw.db.QueryRowContext(ctx, "SELECT target, type, timeout_ms, state, sk FROM sensors WHERE id = ?", id).Scan(&target, &probeType, &timeoutMS, &state, &sk); err != nil {
 		return probeOutcome{}, err // sql.ErrNoRows for an unknown sensor
 	}
 	if state == "deleting" {
@@ -1383,12 +1383,12 @@ func (pw *ProbeWorker) doProbe(ctx context.Context, c sensorConfig) {
 	// recovering from ERROR flips to up on one good probe). Memory is
 	// authoritative once the sensor has ticked in this process; the DB (which
 	// survives restarts) is read only on the first tick or after a history clear.
-	oldStatus, err := pw.currentStatus(c.id)
+	oldStatus, err := pw.currentStatus(c.id, ctx)
 	if err != nil {
 		return
 	}
 
-	newStatus := pw.deriveStatus(c, oldStatus)
+	newStatus := pw.deriveStatus(c, oldStatus, ctx)
 
 	// Keep the fast-retry flag and, for HTTP sensors, the status code + cert
 	// expiry in lockstep so sensorLoop picks the next-tick cadence and the card
@@ -1469,7 +1469,7 @@ func (pw *ProbeWorker) doProbe(ctx context.Context, c sensorConfig) {
 // currentStatus returns the sensor's last known derived status: the in-memory
 // value when the sensor has already been derived in this process, else the
 // durable one from the sensors table.
-func (pw *ProbeWorker) currentStatus(id string) (string, error) {
+func (pw *ProbeWorker) currentStatus(id string, ctx context.Context) (string, error) {
 	pw.mu.Lock()
 	if ps, ok := pw.sensors[id]; ok && ps.lastStatus != "" {
 		s := ps.lastStatus
@@ -1478,7 +1478,7 @@ func (pw *ProbeWorker) currentStatus(id string) (string, error) {
 	}
 	pw.mu.Unlock()
 	var s string
-	if err := pw.db.QueryRow("SELECT status FROM sensors WHERE id = ?", id).Scan(&s); err != nil {
+	if err := pw.db.QueryRowContext(ctx, "SELECT status FROM sensors WHERE id = ?", id).Scan(&s); err != nil {
 		return "", err
 	}
 	return s, nil
