@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"golang.org/x/sys/windows"
 	"golang.org/x/sys/windows/svc"
 )
 
@@ -52,6 +53,14 @@ func ensureDataDir() error {
 		// strip grants the installer manages.
 		return nil
 	}
+	// Resolve the owner's SID BEFORE creating the dir: a dir we cannot
+	// lock down is a dir we must not leave behind (the removal below
+	// works on an empty dir, and a SID failure must not plant an
+	// unhardened dir at all).
+	userSID, err := currentUserSID()
+	if err != nil {
+		return fmt.Errorf("resolve the current user's SID for the data dir ACL: %w", err)
+	}
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return fmt.Errorf("create data dir %s: %w", dir, err)
 	}
@@ -59,26 +68,55 @@ func ensureDataDir() error {
 	// that is BUILTIN\Users:(RX), which would leave pulsemon.db (bcrypt
 	// hashes, webhook/SMTP secrets) readable by every local user on a
 	// portable run. Lock it down to Administrators + the running user
-	// BEFORE the DB file is written (2026-11-25 external review MINOR-26).
-	// The installer grants the VSA additively on service installs. A
-	// hardening failure is fatal: a world-readable secret store must not
-	// run silently.
-	if out, err := exec.Command("icacls", dir, "/inheritance:r",
-		"/grant", "Administrators:(OI)(CI)F",
-		"/grant", currentWindowsUser()+":(OI)(CI)F").CombinedOutput(); err != nil {
+	// BEFORE the DB file is written. The grants are SIDs, never display
+	// names: icacls resolves display names only on the matching locale,
+	// so the name form is locale-bound. The installer grants the VSA
+	// additively on service installs.
+	// A hardening failure is fatal AND removes the dir it created: a
+	// world-readable secret store must not run silently, and a leftover
+	// dir would make the next boot's os.Stat early-return skip the
+	// hardening forever (a transient icacls failure would persist as a
+	// permanent world-readable store).
+	// History: docs/DECISIONS.md → windows-datadir-acl-sids
+	if out, err := runICACLS(dir,
+		"*S-1-5-32-544:(OI)(CI)F", // Administrators (well-known SID)
+		userSID+":(OI)(CI)F"); err != nil {
+		// The dir is empty here (the DB file is written only after this
+		// returns), so Remove is sufficient.
+		os.Remove(dir)
 		return fmt.Errorf("harden data dir %s ACL: %v: %s", dir, err, strings.TrimSpace(string(out)))
 	}
 	return nil
 }
 
-// currentWindowsUser is "DOMAIN\user" from whoami (present on every
-// supported Windows): icacls's grant target for the portable-run owner.
-func currentWindowsUser() string {
-	out, err := exec.Command("whoami").Output()
-	if err != nil {
-		return ""
+// runICACLS applies icacls to dir: breaks inheritance and applies the
+// given grants. Var seam so the Windows test can stub the ACL pass (the
+// real icacls is unreachable from the gate box, and a stubbed failure is
+// exactly the fail-closed scenario under test).
+var runICACLS = func(dir string, grants ...string) (string, error) {
+	args := []string{dir, "/inheritance:r"}
+	for _, g := range grants {
+		args = append(args, "/grant", g)
 	}
-	return strings.TrimSpace(string(out))
+	out, err := exec.Command("icacls", args...).CombinedOutput()
+	return string(out), err
+}
+
+// currentUserSID is the running user's security identifier (S-1-5-...) —
+// icacls's locale-independent grant target for the portable-run owner
+// (whoami's DOMAIN\user display form is usable by icacls only on the
+// matching locale). Var seam so the Windows test can stub it.
+var currentUserSID = func() (string, error) {
+	var token windows.Token
+	if err := windows.OpenProcessToken(windows.CurrentProcess(), windows.TOKEN_QUERY, &token); err != nil {
+		return "", err
+	}
+	defer token.Close()
+	user, err := token.GetTokenUser()
+	if err != nil {
+		return "", err
+	}
+	return user.User.Sid.String(), nil
 }
 
 // hardenDataPath is a no-op on Windows: there is no umask, and the data

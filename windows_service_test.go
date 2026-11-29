@@ -356,33 +356,58 @@ func TestServiceReportsRunningOnlyWhenListening(t *testing.T) {
 	}
 }
 
-// TestEnsureDataDirHardensNewDirs pins MINOR-26 (2026-11-25 external
-// review): a newly created data dir must be ACL-hardened (icacls
-// /inheritance:r + explicit grants) BEFORE the DB file is written — a
-// fresh %ProgramData% dir inherits BUILTIN\Users:(RX), leaving bcrypt
-// hashes and provider secrets readable by every local user on a portable
-// run. Existing dirs keep the installer's/prior run's ACL (no re-icacls).
+// TestEnsureDataDirHardensNewDirs pins the data-dir ACL contract: a newly
+// created dir must be ACL-hardened (icacls /inheritance:r + explicit
+// grants) BEFORE the DB file is written — a fresh %ProgramData% dir
+// inherits BUILTIN\Users:(RX), leaving bcrypt hashes and provider secrets
+// readable by every local user on a portable run. Existing dirs keep the
+// installer's/prior run's ACL (no re-icacls). The grants are SIDs, never
+// display names (icacls resolves display names only on the matching
+// locale — the "Administrators" name form broke non-English installs),
+// the owner SID is resolved before the dir is created, and a hardening
+// failure REMOVES the dir it created (fail-closed: a leftover dir would
+// make the next boot's os.Stat early-return skip the hardening forever).
 func TestEnsureDataDirHardensNewDirs(t *testing.T) {
 	src := stripGoComments(readSource(t, "main_windows.go"))
 	body, ok := funcBody(src, "ensureDataDir")
 	if !ok {
 		t.Fatal("main_windows.go must define ensureDataDir")
 	}
-	if !strings.Contains(body, `exec.Command("icacls", dir, "/inheritance:r"`) {
-		t.Error("ensureDataDir must icacls a newly created dir with /inheritance:r (break the BUILTIN\\Users:(RX) inheritance)")
+	// The grants are SIDs, not display names: "Administrators" only
+	// resolves on English-locale Windows.
+	if !strings.Contains(body, `*S-1-5-32-544:(OI)(CI)F`) {
+		t.Error("the hardened ACL must grant the Administrators SID (*S-1-5-32-544) — locale-independent, unlike the display name")
 	}
-	if !strings.Contains(body, `Administrators:(OI)(CI)F`) {
-		t.Error("the hardened ACL must grant Administrators full control")
+	if strings.Contains(body, `Administrators:(OI)(CI)F`) {
+		t.Error("the hardened ACL must not grant the English display name 'Administrators' (icacls resolves it only on English-locale Windows)")
 	}
-	if !strings.Contains(body, `currentWindowsUser()`) {
-		t.Error("the hardened ACL must grant the running user full control (the portable-run owner)")
+	// The owner grant comes from the token's SID, not whoami (whose
+	// DOMAIN\user form is likewise locale-bound and swallows errors).
+	if strings.Contains(src, "whoami") {
+		t.Error("main_windows.go must not shell out to whoami (the owner grant is the token's SID)")
 	}
-	// Ordering: the existing-dir early return comes BEFORE the icacls —
-	// only NEWLY created dirs are hardened.
+	if !strings.Contains(body, "currentUserSID()") {
+		t.Error("the hardened ACL must grant the running user's SID (currentUserSID) full control")
+	}
+	// Fail-closed: a hardening failure removes the dir it created, so
+	// the next boot cannot early-return past a world-readable store.
+	icaIdx := strings.Index(body, "runICACLS(")
+	rmIdx := strings.Index(body, "os.Remove(dir)")
+	if icaIdx < 0 || rmIdx < 0 || rmIdx < icaIdx {
+		t.Errorf("a icacls failure must os.Remove the dir it created (Remove at idx %d after runICACLS at idx %d) — a leftover dir would skip the hardening on the next boot", rmIdx, icaIdx)
+	}
+	// The owner SID is resolved BEFORE the dir is created (a SID failure
+	// must not plant an unhardened dir).
+	sidIdx := strings.Index(body, "currentUserSID()")
+	mkdirIdx := strings.Index(body, "os.MkdirAll")
+	if sidIdx < 0 || mkdirIdx < 0 || sidIdx > mkdirIdx {
+		t.Errorf("currentUserSID must be resolved (idx %d) BEFORE os.MkdirAll (idx %d) — a SID failure must not create the dir", sidIdx, mkdirIdx)
+	}
+	// Ordering: the existing-dir early return comes BEFORE the hardening
+	// — only NEWLY created dirs are hardened.
 	statIdx := strings.Index(body, "os.Stat(dir)")
-	icaIdx := strings.Index(body, "exec.Command(\"icacls\"")
 	if statIdx < 0 || icaIdx < 0 || statIdx > icaIdx {
-		t.Errorf("ensureDataDir must early-return for an existing dir (os.Stat at idx %d) BEFORE the icacls pass (idx %d)", statIdx, icaIdx)
+		t.Errorf("ensureDataDir must early-return for an existing dir (os.Stat at idx %d) BEFORE the hardening pass (idx %d)", statIdx, icaIdx)
 	}
 }
 
