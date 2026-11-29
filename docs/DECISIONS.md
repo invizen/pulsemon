@@ -3992,3 +3992,34 @@ The load-bearing discovery: **Go 1.24+ snapshots the response header map at `Wri
 **Decision:** M8 — each `probeSeries` gets its own `sync.RWMutex`; `pw.statsMu` only guards the statsCache map lookup/insert/delete, then is released before locking `series.mu`, removing global contention between probe ingestion and dashboard/graph reads.
 **Pinned by:** `stats_series_lock_pin_test.go` — `TestStatsMuNotHeldForDistinctSeriesReads`.
 **Gate:** full `go test -race -count=1 .` green on esthero-zentest (Go 1.27.4). No release, tag, or deploy.
+
+## M1-alert-gate-final-recovery (probe.go, m1_gate_pin_test.go, 2026-11-28)
+
+**Decision:** M1 — `finalRecoveryFromWarning` is now gated behind `pw.alertGates(c)` as well as the ordinary alert path: `pw.alertGates(c) && (alertableTransition(oldStatus, newStatus) || pw.finalRecoveryFromWarning(c.id, oldStatus, newStatus))`. During maintenance mode or with the sensor excluded by `alert_scope`/`alert_filter`, no error→warning→up recovery notification fires.
+**Why:** previously the gate was evaluated only for the ordinary transition; a fully-recovered sensor could fire a recovery notification during maintenance mode / for excluded sensors.
+**Pinned by:** `m1_gate_pin_test.go` — `TestFinalRecoveryRespectsMaintenanceGate`, `TestFinalRecoveryRespectsScopeGate`. (Commit message names the pin; actual pin names above.)
+**Gate:** full `go test -race -count=1 .` green on esthero-zentest (Go 1.27.4) at M10. Commit fb499ee. No release, tag, or deploy.
+
+## M2-stale-dns-fallback-sub-budget (ping.go, m2_dns_pin_test.go, 2026-11-28)
+
+**Decision:** M2 — `resolveICMPTarget` never falls back to a stale IP when the parent context is cancelled (shutdown/delete); when a fresh stale IP exists, the re-resolution is capped to `min(timeout/2, 500ms)` via `context.WithTimeout`; the shared resolver is captured once at call time so the singleflight goroutine cannot race test cleanup or shutdown paths.
+**Pinned by:** `m2_dns_pin_test.go` — `TestResolveICMPTargetStaleFallbackBudget`, `TestResolveICMPTargetNeverFallsBackOnCancel`.
+**Gate:** full `go test -race -count=1 .` green on esthero-zentest (Go 1.27.4) at M10. Commit 98a8bfc. No release, tag, or deploy.
+
+## M10-interruptible-windows-boot-retry (ping.go, ping_windows.go, ping_linux.go, m10_retry_pin_test.go, 2026-11-28)
+
+**Decision:** M10 — Windows `openDgram` retries run inside `retryOpenDgram` with `ctx.Done()` abort and fatal-error bail (`isFatalWinsockErr`); the 500ms×attempt linear backoff is interruptible and returns `ctx.Err()` on shutdown. `SharedEngine` takes `ctx`, double-checked-locks `initMu`, and calls `NewEngine` WITHOUT holding the init lock (boot retry can sleep up to 22.5s; healthz reads must not block). Consts `dgramBootAttempts=10` / `dgramBootRetryBase=500ms` live in `ping_windows.go` (pin-required) and `ping_linux.go`.
+**Pinned by:** `m10_retry_pin_test.go` — `TestRetryOpenDgramAbortsOnCancel`, `TestRetryOpenDgramBailsOnFatal`, `TestRetryOpenDgramRecovers`.
+**Gate:** full `go test -race -count=1 .` green on esthero-zentest (Go 1.27.4) + `GOOS=windows GOARCH=amd64 go build .` clean. Commit 76c29c6. No release, tag, or deploy.
+
+## m3-sensorloop-rearm-once (probe.go, m3_rearm_pin_test.go, 2026-11-28)
+
+**Decision:** m3 — `sensorLoop` re-arms the next-tick timer exactly once from the post-probe state (`rearm` / `nextTick(s)`), instead of arming before the probe and re-arming after it (double-timer / premature-tick bug shape).
+**Pinned by:** `m3_rearm_pin_test.go` — `TestNextTickDelay`.
+**Gate:** full `go test -race -count=1 .` green on esthero-zentest (Go 1.27.4) at m3. Commit 910fab5. No release, tag, or deploy.
+
+## m12-query-context-and-stats-rows (status.go, stats.go, alerts_state.go, alerts_storm.go, probe.go, m12_ctx_pin_test.go, 2026-11-28)
+
+**Decision:** m12 — SQL reads on the probe/alert/dashboard path use `QueryContext`/`QueryRowContext` threaded through `currentStatus` / `deriveStatus` / `recentFromDB` / `syncSensors` / `PingNow` / `doProbe` / `scheduleRecoveryRetry`; `warmStats` closes `rows` immediately after the list loop instead of `defer` so backfill runs as separate queries.
+**Pinned by:** `m12_ctx_pin_test.go` — `TestDeriveStatusHonoursCancelledContext`, `TestSyncSensorsHonoursCancelledContext`.
+**Gate:** full `go test -race -count=1 .` green on esthero-zentest (Go 1.27.4) at m12 (469s). Commit 4fa35ee. No release, tag, or deploy.
