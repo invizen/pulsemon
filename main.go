@@ -358,10 +358,20 @@ func startListener(srv *http.Server, db *store.Store, stop <-chan struct{}) {
 		log.Println("Starting server on " + addr)
 	}
 	srv.Addr = addr // listener is created explicitly below; keep srv.Addr in sync
+	// bound signals the FIRST successful bind. startListener waits on it
+	// (or stop) before returning, so the onReady the caller fires right
+	// after startListener reports a LISTENING server: the Windows SCM
+	// gets Running only once the port is actually bound (a Running
+	// service with an unbound socket reads as healthy-but-unreachable).
+	// once: a re-exec retry can bind a second time after a failed serve,
+	// and a second close would panic.
+	bound := make(chan struct{})
+	var boundOnce sync.Once
+	signalBound := func() { boundOnce.Do(func() { close(bound) }) }
 	go func() {
 		if tlsOn {
 			bindServeWithRetry(retry, stop, "TLS: "+addr, func() error {
-				return listenTLS(srv, addr)
+				return listenTLS(srv, addr, signalBound)
 			})
 		} else {
 			bindServeWithRetry(retry, stop, addr, func() error {
@@ -369,6 +379,7 @@ func startListener(srv *http.Server, db *store.Store, stop <-chan struct{}) {
 				if err != nil {
 					return err
 				}
+				signalBound()    // the socket is bound — the server is reachable
 				defer ln.Close() // no leaked socket on a retry after a failed serve
 				errCh := make(chan error, 1)
 				go func() { errCh <- srv.Serve(ln) }()
@@ -376,18 +387,26 @@ func startListener(srv *http.Server, db *store.Store, stop <-chan struct{}) {
 			})
 		}
 	}()
+	select {
+	case <-bound:
+	case <-stop:
+		// Shutdown landed before the first bind: the goroutine exits on
+		// its own stop check; nothing left to wait for.
+	}
 }
 
 // listenTLS binds and serves TLS on a fresh listener; returns when the
 // server is shut down. ServeTLS(ln, "", "") uses srv.TLSConfig (set
 // synchronously by startListener) and natively advertises h2 + http/1.1
-// ALPN. The listener is always closed so a retry after a failed serve
-// does not leak a socket.
-func listenTLS(srv *http.Server, addr string) error {
+// ALPN. signalBound marks the first successful bind (startListener's
+// onReady gate waits on it). The listener is always closed so a retry
+// after a failed serve does not leak a socket.
+func listenTLS(srv *http.Server, addr string, signalBound func()) error {
 	ln, err := net.Listen("tcp", addr)
 	if err != nil {
 		return err
 	}
+	signalBound() // the socket is bound — the server is reachable
 	defer ln.Close()
 	errCh := make(chan error, 1)
 	go func() { errCh <- srv.ServeTLS(ln, "", "") }()

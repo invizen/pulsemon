@@ -190,7 +190,10 @@ func TestFix_m2_PlaintextFallbackEnv(t *testing.T) {
 	defer db.Close()
 
 	boundSrv, _ := newHTTPServer(http.NewServeMux())
-	startListener(boundSrv, db, make(chan struct{}))
+	// startListener now BLOCKS until the first bind (or stop) — the
+	// m6 onReady gate — so run it detached like the unreadable-pair
+	// test above and watch the fatal channel.
+	go startListener(boundSrv, db, make(chan struct{}))
 
 	select {
 	case msg := <-binds:
@@ -357,4 +360,65 @@ func TestTLSServeAdvertisesHTTP2(t *testing.T) {
 	if got := conn.ConnectionState().NegotiatedProtocol; got != "h2" {
 		t.Fatalf("ALPN negotiated %q, want h2 (without it the dashboard is forced onto HTTP/1.1)", got)
 	}
+}
+
+// TestStartListenerWaitsForFirstBind is the m6 pin: startListener must
+// not return until the socket is ACTUALLY bound — runServer fires
+// onReady right after it returns, and the Windows service handler
+// reports svc.Running from there. The pre-fix shape returned
+// immediately (the bind ran in a background goroutine), so the SCM saw
+// a Running service whose port was not yet listening. The port is held
+// by a blocker (the re-exec-parent scenario), so the first bind cannot
+// succeed: startListener must stay blocked while the port is held and
+// return only once it is bound.
+func TestStartListenerWaitsForFirstBind(t *testing.T) {
+	blocker, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer blocker.Close()
+	addr := blocker.Addr().String()
+	t.Setenv("PULSEMON_ADDR", addr)
+	t.Setenv("PULSEMON_RESTARTING", "1") // a held port must retry, not be fatal
+	origDeadline := reexecBindDeadline
+	reexecBindDeadline = 10 * time.Second
+	t.Cleanup(func() { reexecBindDeadline = origDeadline })
+
+	db, err := store.NewStore(filepath.Join(t.TempDir(), "m6.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	srv, _ := newHTTPServer(http.NewServeMux())
+	stop := make(chan struct{})
+	defer close(stop)
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		startListener(srv, db, stop)
+	}()
+
+	// While the port is held, startListener must NOT have returned.
+	select {
+	case <-done:
+		t.Fatal("startListener returned before the port was bound (onReady would post Running to the SCM with an unbound socket)")
+	case <-time.After(300 * time.Millisecond):
+	}
+
+	// Release the port: the bind succeeds and startListener must return.
+	blocker.Close()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("startListener did not return after the port was released")
+	}
+
+	// The socket is bound: a dial must connect.
+	conn, err := net.Dial("tcp", addr)
+	if err != nil {
+		t.Fatalf("the socket must be bound once startListener returns: %v", err)
+	}
+	conn.Close()
 }
