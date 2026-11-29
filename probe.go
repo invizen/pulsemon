@@ -988,6 +988,14 @@ func (pw *ProbeWorker) sensorLoop(ctx context.Context, c sensorConfig, resumed b
 		paused := ps.isPaused
 		pw.mu.Unlock()
 
+		// tickStart bounds the probe's elapsed time: the re-arm below
+		// subtracts it, so the inter-probe-START cadence stays at the
+		// configured interval. Re-arming with the full interval after a
+		// slow probe adds the probe's duration to every gap — a downed
+		// sensor with interval 5s + timeout 5s probed every ~10s, not
+		// ~5s, and the retention/status windows assume the configured
+		// pace.
+		tickStart := time.Now()
 		if !paused {
 			pw.safeProbe(ctx, c)
 		}
@@ -1008,6 +1016,16 @@ func (pw *ProbeWorker) sensorLoop(ctx context.Context, c sensorConfig, resumed b
 		fast := ps.fastRetry
 		pw.mu.Unlock()
 		nextDelay = nextTickDelay(paused, fast, interval)
+		// Subtract the probe's elapsed time (floor 1ms: a probe longer
+		// than the interval fires promptly without spinning). Paused
+		// ticks keep the full interval — no probe ran to subtract.
+		if !paused {
+			if rem := nextDelay - time.Since(tickStart); rem > 0 {
+				nextDelay = rem
+			} else {
+				nextDelay = time.Millisecond
+			}
+		}
 		timer.Reset(nextDelay)
 	}
 }

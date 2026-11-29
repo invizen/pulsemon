@@ -4142,3 +4142,10 @@ The load-bearing discovery: **Go 1.24+ snapshots the response header map at `Wri
 **Pinned by:** `status_recentfromcache_race_test.go` — `TestRecentFromCacheConcurrentWithRecordProbe` (recordProbe writer + recentFromCache reader hammered concurrently on the SAME sensor under -race; the pre-fix shape's reader access has no happens-before edge with the writer's append, so the detector flags it; the series is pre-seeded so the reader iterates real data from round one).
 **Gate:** full `go test -race -count=1 .` green on esthero-zentest (Go 1.27.4). No release, tag, or deploy.
 
+## sensorloop-cadence-subtracts-probe-time (probe.go, probe_cadence_subtract_test.go, 2026-11-28)
+
+**Decision:** m3 residual — `sensorLoop` records `tickStart` before `safeProbe` and re-arms the timer with `nextTickDelay - time.Since(tickStart)` (floored at 1ms when the probe outlives the interval; paused ticks keep the full interval — no probe ran to subtract). The pre-fix shape re-armed with the full interval AFTER the probe, so every inter-probe-START gap was interval + probe-elapsed: a downed sensor with interval 5s + timeout 5s probed every ~10s, not ~5s, while the retention/status windows and loss math assume the configured pace.
+**Why:** the cadence drift is invisible in a healthy fleet (up probes return in ms) but doubles the effective probe period for exactly the sensors that matter — the downed ones — slowing recovery detection and skewing every window that assumes the configured interval.
+**Pinned by:** `probe_cadence_subtract_test.go` — `TestSensorLoopCadenceSubtractsProbeTime` (real sensorLoop, interval=1s — the API minimum — with a 300ms probeTarget stub: every start-to-start gap must stay in [900ms, 1150ms]; the pre-fix shape's ~1.3s gaps red on the upper bound).
+**Gate:** full `go test -race -count=1 .` green on esthero-zentest (Go 1.27.4). No release, tag, or deploy.
+
