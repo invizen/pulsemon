@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"math"
 )
 
@@ -45,7 +46,7 @@ const statusWindow = 8
 // loss_warn is API-enforced to 1-100 (create and PATCH both reject 0), so
 // the threshold is always a real value. A hand-zeroed row (DB surgery)
 // reads warning by construction — it never reads up.
-func (pw *ProbeWorker) deriveStatus(c sensorConfig, lastStatus string) string {
+func (pw *ProbeWorker) deriveStatus(c sensorConfig, lastStatus string, ctx context.Context) string {
 	// Broken probe path (the ICMP engine is unusable): this probe never
 	// landed, so we cannot know the real state — flag warning, never up. An
 	// already-confirmed ERROR stays ERROR: a dead probe path must not fake a
@@ -68,7 +69,7 @@ func (pw *ProbeWorker) deriveStatus(c sensorConfig, lastStatus string) string {
 	recent, ok := pw.recentFromCache(c.id, limit)
 	if !ok {
 		var err error
-		recent, err = pw.recentFromDB(c.sk, limit)
+		recent, err = pw.recentFromDB(c.sk, limit, ctx)
 		if err != nil {
 			// Can't read the probe history, so we can't know the real state.
 			// Retain the last known status (lastStatus) rather than manufacturing a
@@ -193,8 +194,8 @@ func (pw *ProbeWorker) recentFromCache(id string, limit int) ([]float32, bool) {
 // recentFromDB is the durable equivalent of recentFromCache. manual = 0
 // excludes "Pulse Now" rows from status derivation (see PingNow). sk is
 // the sensor's INTEGER probes key (migration 14).
-func (pw *ProbeWorker) recentFromDB(sk int64, limit int) ([]float32, error) {
-	rows, err := pw.db.Query("SELECT rtt_ms FROM probes WHERE sk = ? AND manual = 0 ORDER BY ts_ms DESC LIMIT ?", sk, limit)
+func (pw *ProbeWorker) recentFromDB(sk int64, limit int, ctx context.Context) ([]float32, error) {
+	rows, err := pw.db.QueryContext(ctx, "SELECT rtt_ms FROM probes WHERE sk = ? AND manual = 0 ORDER BY ts_ms DESC LIMIT ?", sk, limit)
 	if err != nil {
 		return nil, err
 	}

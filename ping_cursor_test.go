@@ -137,8 +137,8 @@ func TestPoolDoesNotDrainUnderProbeLoad(t *testing.T) {
 			defer wg.Done()
 			for i := 0; i < iterations; i++ {
 				c := sensorConfig{id: "p" + string(rune('a'+(seed+i)%nSensors)), downAfter: 4}
-				_ = pw.deriveStatus(c, "up")                     // opens + must close a cursor each call
-				_ = sensorTagsForQuiet(db, []string{"pa", "pb"}) // batched cursor
+				_ = pw.deriveStatus(c, "up", context.Background()) // opens + must close a cursor each call
+				_ = sensorTagsForQuiet(db, []string{"pa", "pb"})   // batched cursor
 			}
 		}(w)
 	}

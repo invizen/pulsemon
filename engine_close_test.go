@@ -20,7 +20,7 @@ import (
 // proven alive first (a loopback ping is dispatched to it), then Close() must
 // bring the goroutine count back to baseline — the reader is gone.
 func TestEngineCloseWaitsForReader(t *testing.T) {
-	e, err := NewEngine()
+	e, err := NewEngine(context.Background())
 	if err != nil {
 		t.Skipf("ICMP engine unavailable on this host: %v", err)
 	}
@@ -87,7 +87,7 @@ func TestEngineCloseWaitsForReader(t *testing.T) {
 // started a reader must Close cleanly (no reader to wait for), without
 // hanging or panicking.
 func TestEngineCloseWithoutRun(t *testing.T) {
-	e, err := NewEngine()
+	e, err := NewEngine(context.Background())
 	if err != nil {
 		t.Skipf("ICMP engine unavailable on this host: %v", err)
 	}

@@ -4054,3 +4054,63 @@ The load-bearing discovery: **Go 1.24+ snapshots the response header map at `Wri
 **Why:** Shutdown's contract is "drain, then give up" — the give-up has to actually stop the connections, and a context-ignoring handler is exactly what outlives a drain. baseCancel alone is best-effort (it cancels contexts; it cannot close a socket a handler is blocking on). The DSN grammar, not the caller, decides which bytes are URI metacharacters — a filesystem path embedded in a file: URI is a URI component and must be escaped like one.
 **Pinned by:** `shutdown_close_test.go` — `TestShutdownForciblyClosesOnDrainTimeout` (source-shape pin, the n5.2 precedent: the Shutdown block must call srv.Close() between the Shutdown call and the following baseCancel — driving a real 5s drain timeout in a unit test is a slow, flaky way to pin a one-line teardown order); `store_readonly_uri_test.go` — `TestNewStoreReadOnlyEscapesURIPath` (mechanism pin: the DSN must build the path through url.PathEscape; contract pin: a DB inside a directory whose name carries '?' must NEVER open as a silent empty phantom — pre-fix the DSN split on the raw '?' and the open returned an empty database with no error (count 0), post-fix the open fails loudly. Driver note, probed on modernc.org/sqlite v1.29.1: the driver mangles %3F/%23 decoding (splits the raw DSN on those sequences before unescaping), so a '?'-bearing path cannot be opened at all with this driver version — the escape converts the silent phantom into the loud failure the pin encodes; safe paths are unaffected, PathEscape is a no-op for them). Sabotage-verified: removing srv.Close() from the Shutdown branch reds the source pin; removing url.PathEscape reds TestNewStoreReadOnlyEscapesURIPath (mechanism pin: no PathEscape in the body; contract: the empty phantom opens with count 0).
 **Gate:** gofmt clean, `go vet ./...` clean, `go build ./...` clean, `GOOS=windows GOARCH=amd64 go build .` clean, `GOOS=windows GOARCH=amd64 go vet .` clean, FULL `go test -race -count=1 .` green (ok pulsemon 475.616s) + `go test -race -count=1 ./internal/store` green (ok 6.005s) on esthero-zentest (Go 1.27.4) — the gate tree is byte-identical to this commit's source (diff -r: only docs/DECISIONS.md differs, appended after the gated tar). No release, tag, or deploy — the user cuts releases.
+## m1-storm-retry-coalesce (alerts_storm.go, alerts_state.go, storm_summary_retry_test.go, 2026-11-28)
+
+**Decision:** m1 — `deliverStormSummary` now retries the coalesced storm summary as a SINGLE re-offer with a `retried` bool guard, instead of spawning N retry goroutines that re-enter `sendAlert`/`stormAdmit` (first 10 tried individually, remaining N-10 re-entered the storm queue and fanned out another wave — ~ceil(N/10) waves, ~1.5h for 500 sensors).
+**Pinned by:** `storm_summary_retry_test.go` — `TestStormSummaryTotalFailureRetriesOnce`.
+**Gate:** full `go test -race -count=1 .` green on esthero-zentest (Go 1.27.4) at m11/final. No release, tag, or deploy.
+
+## m11-storm-smtp-retry-and-resolvedests (alerts_storm.go, alerts_transport.go, alerts_transport_pin_test.go, 2026-11-28)
+
+**Decision:** m11 — shared `sendSMTPWithRetry` helper so storm retries route through the retry path like `deliverOne`; `resolveDestsGet` splits err handling from empty `telegram_chat_id` (`continue` instead of aborting the loop and dropping every other configured provider).
+**Pinned by:** `alerts_transport_pin_test.go` — `TestResolveDestsGetSkipsEmptyTelegramChatID`, `TestResolveDestsGetTelegramReadErrorFailsLoud`.
+**Gate:** full `go test -race -count=1 .` green on esthero-zentest (Go 1.27.4) at m11. No release, tag, or deploy.
+
+## M3-closeidleconns-cert-renewal (http.go, http_pool_pin_test.go, 2026-11-28)
+
+**Decision:** M3 — `probeTransport.CloseIdleConnections()` is now called only AFTER a fresh HTTPS handshake succeeds and returns a DIFFERENT certificate (actual renewal), instead of on every stale/missing certReadTimes entry; a single unreachable HTTPS sensor no longer wipes the fleet keep-alive pool every tick.
+**Pinned by:** `http_pool_pin_test.go` — `TestStaleCertProbeDoesNotEvictFleetPool`.
+**Gate:** full `go test -race -count=1 .` green on esthero-zentest (Go 1.27.4). No release, tag, or deploy.
+
+## m14-validation-strict-ports-and-type-allowlist (http.go, tcp.go, sensor_spec.go, http_validate_pin_test.go, 2026-11-28)
+
+**Decision:** m14 — shared strict ASCII-digit 1..65535 port validator; `validURL` host validation via netip/validTarget; `sensorSpec.validateCrossField` allowlists Type in {"icmp","http","tcp"} (unknown/empty Type rejected, not silently treated as icmp).
+**Pinned by:** `http_validate_pin_test.go` — `TestValidURLRejectsDotHost`, `TestValidURLRejectsOutOfRangePort`, `TestValidTCPTargetRejectsAtoiForms`, `TestValidateCrossFieldRejectsUnknownType`, `TestValidateCrossFieldRejectsEmptyType`.
+**Gate:** full `go test -race -count=1 .` green on esthero-zentest (Go 1.27.4). No release, tag, or deploy.
+
+## M8-per-series-rwmutex (stats.go, stats_series_lock_pin_test.go, 2026-11-28)
+
+**Decision:** M8 — each `probeSeries` gets its own `sync.RWMutex`; `pw.statsMu` only guards the statsCache map lookup/insert/delete, then is released before locking `series.mu`, removing global contention between probe ingestion and dashboard/graph reads.
+**Pinned by:** `stats_series_lock_pin_test.go` — `TestStatsMuNotHeldForDistinctSeriesReads`.
+**Gate:** full `go test -race -count=1 .` green on esthero-zentest (Go 1.27.4). No release, tag, or deploy.
+
+## M1-alert-gate-final-recovery (probe.go, m1_gate_pin_test.go, 2026-11-28)
+
+**Decision:** M1 — `finalRecoveryFromWarning` is now gated behind `pw.alertGates(c)` as well as the ordinary alert path: `pw.alertGates(c) && (alertableTransition(oldStatus, newStatus) || pw.finalRecoveryFromWarning(c.id, oldStatus, newStatus))`. During maintenance mode or with the sensor excluded by `alert_scope`/`alert_filter`, no error→warning→up recovery notification fires.
+**Why:** previously the gate was evaluated only for the ordinary transition; a fully-recovered sensor could fire a recovery notification during maintenance mode / for excluded sensors.
+**Pinned by:** `m1_gate_pin_test.go` — `TestFinalRecoveryRespectsMaintenanceGate`, `TestFinalRecoveryRespectsScopeGate`. (Commit message names the pin; actual pin names above.)
+**Gate:** full `go test -race -count=1 .` green on esthero-zentest (Go 1.27.4) at M10. Commit fb499ee. No release, tag, or deploy.
+
+## M2-stale-dns-fallback-sub-budget (ping.go, m2_dns_pin_test.go, 2026-11-28)
+
+**Decision:** M2 — `resolveICMPTarget` never falls back to a stale IP when the parent context is cancelled (shutdown/delete); when a fresh stale IP exists, the re-resolution is capped to `min(timeout/2, 500ms)` via `context.WithTimeout`; the shared resolver is captured once at call time so the singleflight goroutine cannot race test cleanup or shutdown paths.
+**Pinned by:** `m2_dns_pin_test.go` — `TestResolveICMPTargetStaleFallbackBudget`, `TestResolveICMPTargetNeverFallsBackOnCancel`.
+**Gate:** full `go test -race -count=1 .` green on esthero-zentest (Go 1.27.4) at M10. Commit 98a8bfc. No release, tag, or deploy.
+
+## M10-interruptible-windows-boot-retry (ping.go, ping_windows.go, ping_linux.go, m10_retry_pin_test.go, 2026-11-28)
+
+**Decision:** M10 — Windows `openDgram` retries run inside `retryOpenDgram` with `ctx.Done()` abort and fatal-error bail (`isFatalWinsockErr`); the 500ms×attempt linear backoff is interruptible and returns `ctx.Err()` on shutdown. `SharedEngine` takes `ctx`, double-checked-locks `initMu`, and calls `NewEngine` WITHOUT holding the init lock (boot retry can sleep up to 22.5s; healthz reads must not block). Consts `dgramBootAttempts=10` / `dgramBootRetryBase=500ms` live in `ping_windows.go` (pin-required) and `ping_linux.go`.
+**Pinned by:** `m10_retry_pin_test.go` — `TestRetryOpenDgramAbortsOnCancel`, `TestRetryOpenDgramBailsOnFatal`, `TestRetryOpenDgramRecovers`.
+**Gate:** full `go test -race -count=1 .` green on esthero-zentest (Go 1.27.4) + `GOOS=windows GOARCH=amd64 go build .` clean. Commit 76c29c6. No release, tag, or deploy.
+
+## m3-sensorloop-rearm-once (probe.go, m3_rearm_pin_test.go, 2026-11-28)
+
+**Decision:** m3 — `sensorLoop` re-arms the next-tick timer exactly once from the post-probe state (`rearm` / `nextTick(s)`), instead of arming before the probe and re-arming after it (double-timer / premature-tick bug shape).
+**Pinned by:** `m3_rearm_pin_test.go` — `TestNextTickDelay`.
+**Gate:** full `go test -race -count=1 .` green on esthero-zentest (Go 1.27.4) at m3. Commit 910fab5. No release, tag, or deploy.
+
+## m12-query-context-and-stats-rows (status.go, stats.go, alerts_state.go, alerts_storm.go, probe.go, m12_ctx_pin_test.go, 2026-11-28)
+
+**Decision:** m12 — SQL reads on the probe/alert/dashboard path use `QueryContext`/`QueryRowContext` threaded through `currentStatus` / `deriveStatus` / `recentFromDB` / `syncSensors` / `PingNow` / `doProbe` / `scheduleRecoveryRetry`; `warmStats` closes `rows` immediately after the list loop instead of `defer` so backfill runs as separate queries.
+**Pinned by:** `m12_ctx_pin_test.go` — `TestDeriveStatusHonoursCancelledContext`, `TestSyncSensorsHonoursCancelledContext`.
+**Gate:** full `go test -race -count=1 .` green on esthero-zentest (Go 1.27.4) at m12 (469s). Commit 4fa35ee. No release, tag, or deploy.

@@ -3,10 +3,13 @@
 package main
 
 import (
+	"context"
 	"encoding/binary"
+	"errors"
 	"log"
 	"net"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"golang.org/x/sys/windows"
@@ -138,27 +141,45 @@ func (t *winDgram) readDgram(e *Engine) {
 // reader wait), so the post-wait close in Engine.Close must not run again.
 //
 // At boot a Windows service can start before the network stack is ready, and
-// the first ICMP datagram socket open then fails transiently. Retry with a
-// GROWING delay before giving up: the service runs as a virtual account that
-// CANNOT open the raw fallback (SOCK_RAW needs elevation), so this retry is
-// the effective last line for ICMP — a socket that never opens means no
-// probes at all, not a degraded transport.
+// the first ICMP datagram socket open then fails transiently. The retry loop
+// lives in retryOpenDgram (ping.go): it is interruptible by ctx and bails
+// immediately on non-transient Winsock errors. The service runs as a virtual
+// account that CANNOT open the raw fallback (SOCK_RAW needs elevation), so
+// this retry is the effective last line for ICMP — a socket that never opens
+// means no probes at all, not a degraded transport.
+// dgramBootAttempts and dgramBootRetryBase cap the boot-retry loop in
+// retryOpenDgram (ping.go): at boot a Windows service can start before the
+// network stack is ready, and the first ICMP datagram socket open then fails
+// transiently. Linear backoff (500ms * attempt) across 10 attempts tops out
+// at 22.5s — long enough for the stack, short enough to stay out of healthz.
 const (
 	dgramBootAttempts  = 10
 	dgramBootRetryBase = 500 * time.Millisecond
 )
 
-func openDgram() (dgramState, sendFunc, closeFunc, error) {
-	var lastErr error
-	for attempt := 0; attempt < dgramBootAttempts; attempt++ {
-		if attempt > 0 {
-			time.Sleep(dgramBootRetryBase * time.Duration(attempt))
-		}
+func openDgram(ctx context.Context) (dgramState, sendFunc, closeFunc, error) {
+	return retryOpenDgram(ctx, func() (dgramState, sendFunc, closeFunc, error) {
 		t, err := newWinDgram()
-		if err == nil {
-			return t, t.send, func() error { return nil }, nil
+		if err != nil {
+			return nil, nil, nil, err
 		}
-		lastErr = err
+		return t, t.send, func() error { return nil }, nil
+	}, isFatalWinsockErr)
+}
+
+// isFatalWinsockErr reports whether err is a non-transient Winsock error:
+// retrying would fail identically, so the boot retry loop aborts at once.
+// Transient boot errors (e.g. WSAETIMEDOUT, WSAECONNRESET) are NOT fatal.
+func isFatalWinsockErr(err error) bool {
+	for _, fatal := range []syscall.Errno{
+		windows.WSAEACCES,
+		windows.WSAEPROTONOSUPPORT,
+		windows.WSAEINVAL,
+		windows.WSAEAFNOSUPPORT,
+	} {
+		if errors.Is(err, fatal) {
+			return true
+		}
 	}
-	return nil, nil, nil, lastErr
+	return false
 }

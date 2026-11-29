@@ -577,7 +577,7 @@ func (pw *ProbeWorker) Run(ctx context.Context) {
 
 	// Warm the shared ICMP socket now so a socket-level failure is visible
 	// in healthz immediately instead of after the first probe tick.
-	if _, err := getSharedConn(); err != nil {
+	if _, err := getSharedConn(ctx); err != nil {
 		log.Printf("ProbeWorker: ICMP socket init: %v", err)
 	}
 	// Enforce the 24h retention ONCE at startup: the retention
@@ -660,7 +660,7 @@ func (pw *ProbeWorker) syncSensors(ctx context.Context) {
 	// drops their loop + state explicitly (what the vanished pass did
 	// implicitly when they were filtered out) and records wasPaused, so the
 	// first spawn after a resume is capped like any other respawn.
-	rows, err := pw.db.Query(`SELECT id, sk, name, target, type, interval_s, timeout_ms, loss_warn, down_after, state
+	rows, err := pw.db.QueryContext(ctx, `SELECT id, sk, name, target, type, interval_s, timeout_ms, loss_warn, down_after, state
 		FROM sensors WHERE state IN ('active', 'paused')`)
 	if err != nil {
 		log.Printf("ProbeWorker: failed to query sensors: %v", err)
@@ -986,34 +986,45 @@ func (pw *ProbeWorker) sensorLoop(ctx context.Context, c sensorConfig, resumed b
 			return
 		}
 		paused := ps.isPaused
-		fast := ps.fastRetry
 		pw.mu.Unlock()
-
-		if paused {
-			// Paused: hold the full interval (no packets, no rows, no
-			// alerts) — a paused sensor is not being watched.
-			nextDelay = interval
-		} else if fast {
-			nextDelay = min(errorRetryInterval(), interval) // never faster than the user's pace
-		} else {
-			nextDelay = interval
-		}
-		timer.Reset(nextDelay)
 
 		if !paused {
 			pw.safeProbe(ctx, c)
-			// The probe may have just flipped this sensor to error
-			// (fastRetry=true); the timer was armed above from the pre-probe
-			// value, so without this re-arm the first 30s recheck would not
-			// happen until a full interval later. Re-arming when already fast
-			// is a harmless no-op (same cadence).
-			pw.mu.Lock()
-			if p, ok := pw.sensors[c.id]; ok && p.fastRetry {
-				timer.Reset(min(errorRetryInterval(), interval))
-			}
-			pw.mu.Unlock()
 		}
+
+		// Re-arm the timer ONCE per tick, from the POST-probe state: the
+		// timer must not be armed from the pre-probe fastRetry value
+		// (arm-before-probe + re-arm-after-probe is double counting and
+		// shifts the next tick by timeout_ms). Recovery (fast → !fast)
+		// resets to the configured interval; the transition (!fast → fast)
+		// gets the error-retry cadence.
+		pw.mu.Lock()
+		ps, ok = pw.sensors[c.id]
+		if !ok {
+			pw.mu.Unlock()
+			return
+		}
+		paused = ps.isPaused
+		fast := ps.fastRetry
+		pw.mu.Unlock()
+		nextDelay = nextTickDelay(paused, fast, interval)
+		timer.Reset(nextDelay)
 	}
+}
+
+// nextTickDelay computes the delay until the next tick, from the
+// POST-probe state. paused holds the full interval; a sensor in ERROR
+// re-checks on the fast-retry cadence (capped at the configured
+// interval — never faster than the user's pace); everyone else reverts
+// to the configured interval.
+func nextTickDelay(paused, fast bool, interval time.Duration) time.Duration {
+	if paused {
+		return interval
+	}
+	if fast {
+		return min(errorRetryInterval(), interval)
+	}
+	return interval
 }
 
 // fnvHash is a 64-bit FNV-1a over the byte slice — cheap, deterministic, and
@@ -1147,7 +1158,7 @@ func (pw *ProbeWorker) PingNow(ctx context.Context, id string) (probeOutcome, er
 	var target, probeType, state string
 	var timeoutMS int
 	var sk int64
-	if err := pw.db.QueryRow("SELECT target, type, timeout_ms, state, sk FROM sensors WHERE id = ?", id).Scan(&target, &probeType, &timeoutMS, &state, &sk); err != nil {
+	if err := pw.db.QueryRowContext(ctx, "SELECT target, type, timeout_ms, state, sk FROM sensors WHERE id = ?", id).Scan(&target, &probeType, &timeoutMS, &state, &sk); err != nil {
 		return probeOutcome{}, err // sql.ErrNoRows for an unknown sensor
 	}
 	if state == "deleting" {
@@ -1380,12 +1391,12 @@ func (pw *ProbeWorker) doProbe(ctx context.Context, c sensorConfig) {
 	// recovering from ERROR flips to up on one good probe). Memory is
 	// authoritative once the sensor has ticked in this process; the DB (which
 	// survives restarts) is read only on the first tick or after a history clear.
-	oldStatus, err := pw.currentStatus(c.id)
+	oldStatus, err := pw.currentStatus(c.id, ctx)
 	if err != nil {
 		return
 	}
 
-	newStatus := pw.deriveStatus(c, oldStatus)
+	newStatus := pw.deriveStatus(c, oldStatus, ctx)
 
 	// Keep the fast-retry flag and, for HTTP sensors, the status code + cert
 	// expiry in lockstep so sensorLoop picks the next-tick cadence and the card
@@ -1444,7 +1455,7 @@ func (pw *ProbeWorker) doProbe(ctx context.Context, c sensorConfig) {
 	// from error (error -> warning -> up): without it the silent
 	// warning -> up gate leaves the chat's last word at "partial
 	// recovery" on a sensor that is fully up.
-	if pw.shouldAlertNow(c, oldStatus, newStatus) || pw.finalRecoveryFromWarning(c.id, oldStatus, newStatus) {
+	if pw.alertGates(c) && (alertableTransition(oldStatus, newStatus) || pw.finalRecoveryFromWarning(c.id, oldStatus, newStatus)) {
 		pw.launchAlert(func() {
 			if pw.sendAlert(c.id, c.name, c.target, oldStatus, newStatus, rttMs) {
 				return
@@ -1466,7 +1477,7 @@ func (pw *ProbeWorker) doProbe(ctx context.Context, c sensorConfig) {
 // currentStatus returns the sensor's last known derived status: the in-memory
 // value when the sensor has already been derived in this process, else the
 // durable one from the sensors table.
-func (pw *ProbeWorker) currentStatus(id string) (string, error) {
+func (pw *ProbeWorker) currentStatus(id string, ctx context.Context) (string, error) {
 	pw.mu.Lock()
 	if ps, ok := pw.sensors[id]; ok && ps.lastStatus != "" {
 		s := ps.lastStatus
@@ -1475,7 +1486,7 @@ func (pw *ProbeWorker) currentStatus(id string) (string, error) {
 	}
 	pw.mu.Unlock()
 	var s string
-	if err := pw.db.QueryRow("SELECT status FROM sensors WHERE id = ?", id).Scan(&s); err != nil {
+	if err := pw.db.QueryRowContext(ctx, "SELECT status FROM sensors WHERE id = ?", id).Scan(&s); err != nil {
 		return "", err
 	}
 	return s, nil

@@ -270,7 +270,7 @@ func (pw *ProbeWorker) scheduleRecoveryRetry(id, name, target, oldStatus, newSta
 		case <-pw.stopCtx.Done():
 			return
 		}
-		if cur, err := pw.currentStatus(id); err != nil || cur != newStatus {
+		if cur, err := pw.currentStatus(id, pw.stopCtx); err != nil || cur != newStatus {
 			return // flapped back (or deleted): the newer transition owns the chat
 		}
 		if !pw.alertsEnabled() {
@@ -278,38 +278,6 @@ func (pw *ProbeWorker) scheduleRecoveryRetry(id, name, target, oldStatus, newSta
 		}
 		if !pw.sendAlert(id, name, target, oldStatus, newStatus, rttMs) {
 			log.Printf("alert: recovery retry for sensor %s failed again; notification dropped (state rows are correct)", id)
-		}
-	})
-}
-
-// scheduleStormRetry re-offers one entry of a storm summary that failed on
-// ALL providers — a brief WAN outage takes out the targets and the egress
-// together, and the batch would otherwise be discarded: on a realert_min ==
-// 0 install no re-alert tick comes, so the coalesced sensors (#11..#N)
-// never alert. Mirrors scheduleRecoveryRetry: one jittered re-offer
-// through the normal path (sendAlert → stormAdmit) — if the providers are
-// still down the entry re-coalesces into the next window's summary, which
-// carries its own retry; guarded at fire time by currentStatus (a sensor
-// that moved on owns the chat); exactly one retry, a second failure is
-// logged. Works in BOTH directions: a dropped recovery storm summary has
-// no re-alert path either.
-// History: docs/DECISIONS.md → storm-summary-total-failure-retry.
-func (pw *ProbeWorker) scheduleStormRetry(id, name, target, oldState, state string, rttMs float64) {
-	delay := retryJitter(recoveryRetryDelay)
-	pw.launchAlert(func() {
-		select {
-		case <-time.After(delay):
-		case <-pw.stopCtx.Done():
-			return
-		}
-		if cur, err := pw.currentStatus(id); err != nil || cur != state {
-			return
-		}
-		if !pw.alertsEnabled() {
-			return
-		}
-		if !pw.sendAlert(id, name, target, oldState, state, rttMs) {
-			log.Printf("alert: storm retry for sensor %s failed again; notification dropped (state rows are correct)", id)
 		}
 	})
 }

@@ -3,6 +3,7 @@
 package main
 
 import (
+	"context"
 	"net"
 	"sync/atomic"
 	"testing"
@@ -17,7 +18,7 @@ import (
 // ReadFrom error (not net.ErrClosed) causes the reader to return, and the
 // supervisor loop in run() restarts it after readerRestartDelay.
 func TestFix_ICMPReaderRestartsAfterFatalError(t *testing.T) {
-	e, err := NewEngine()
+	e, err := NewEngine(context.Background())
 	if err != nil {
 		t.Skipf("ICMP engine unavailable: %v", err)
 	}

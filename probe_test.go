@@ -235,7 +235,7 @@ func TestDeriveStatus(t *testing.T) {
 		t.Run(tt.id, func(t *testing.T) {
 			pw := seedSensor(t, db, tt.id, tt.lossWarn, tt.downAfter, tt.spikeMult, tt.rtt)
 			c := sensorConfig{id: tt.id, sk: sensorSK(t, db, tt.id), lossWarn: tt.lossWarn, downAfter: tt.downAfter}
-			if got := pw.deriveStatus(c, tt.last); got != tt.want {
+			if got := pw.deriveStatus(c, tt.last, context.Background()); got != tt.want {
 				t.Errorf("deriveStatus(%s, last=%q): got %q, want %q", tt.id, tt.last, got, tt.want)
 			}
 		})

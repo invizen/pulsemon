@@ -472,7 +472,7 @@ func TestStormSummaryDropsRecoveredBeforePost(t *testing.T) {
 		// hands to launchAlert after its filter keeps r10. deliverStormSummary
 		// is synchronous here (no launchAlert), so the post is done by the
 		// time it returns.
-		pw.deliverStormSummary([]stormEntry{{id: "r10", name: "r10", target: "127.0.0.1", oldState: "up", state: "error"}}, false)
+		pw.deliverStormSummary([]stormEntry{{id: "r10", name: "r10", target: "127.0.0.1", oldState: "up", state: "error"}}, false, false)
 		bodies := getBodies()
 		for _, b := range bodies {
 			if strings.Contains(b, "r10") {

@@ -66,7 +66,7 @@ func TestPulseNowNeverAffectsStatus(t *testing.T) {
 	// scheduled loss is below down_after=2, so no "error". (100% loss in a
 	// 1-probe window reads "warning" via loss_warn — dashboard-only, never
 	// an alert. The assertion is "not error", which is the alert trigger.)
-	if st := pw.deriveStatus(cfg, "up"); st == "error" {
+	if st := pw.deriveStatus(cfg, "up", context.Background()); st == "error" {
 		t.Fatalf("deriveStatus = %q after 1 lost manual pulse + 1 lost scheduled probe — the manual pulse must not count toward down_after (would fire an alert)", st)
 	}
 
@@ -76,7 +76,7 @@ func TestPulseNowNeverAffectsStatus(t *testing.T) {
 		id, base.Add(time.Second).UnixMilli()); err != nil {
 		t.Fatalf("insert second scheduled loss: %v", err)
 	}
-	if st := pw.deriveStatus(cfg, "up"); st != "error" {
+	if st := pw.deriveStatus(cfg, "up", context.Background()); st != "error" {
 		t.Fatalf("deriveStatus = %q after 2 consecutive scheduled losses, want error (consecutive-loss logic regression)", st)
 	}
 
@@ -92,7 +92,7 @@ func TestPulseNowNeverAffectsStatus(t *testing.T) {
 	if err := db.QueryRow(`SELECT sk FROM sensors WHERE id = ?`, id).Scan(&sk); err != nil {
 		t.Fatalf("read sk: %v", err)
 	}
-	recent, err := pw.recentFromDB(sk, 8)
+	recent, err := pw.recentFromDB(sk, 8, context.Background())
 	if err != nil {
 		t.Fatalf("recentFromDB: %v", err)
 	}

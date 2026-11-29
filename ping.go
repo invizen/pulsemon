@@ -281,11 +281,40 @@ type Engine struct {
 	readerAlive int32 // atomic
 }
 
+// retryOpenDgram runs open attempt after attempt with a growing backoff,
+// aborting immediately when ctx is done (shutdown / cancel) and bailing
+// immediately when isFatal reports a non-transient error — a configuration
+// error must not burn the full boot retry budget while SharedEngine holds
+// the init lock. Returns the last error.
+func retryOpenDgram(ctx context.Context, open func() (dgramState, sendFunc, closeFunc, error), isFatal func(error) bool) (dgramState, sendFunc, closeFunc, error) {
+	var lastErr error
+	for attempt := 0; attempt < dgramBootAttempts; attempt++ {
+		if attempt > 0 {
+			timer := time.NewTimer(dgramBootRetryBase * time.Duration(attempt))
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return nil, nil, nil, ctx.Err()
+			case <-timer.C:
+			}
+		}
+		t, send, closeFn, err := open()
+		if err == nil {
+			return t, send, closeFn, nil
+		}
+		lastErr = err
+		if isFatal(err) {
+			return nil, nil, nil, err
+		}
+	}
+	return nil, nil, nil, lastErr
+}
+
 // NewEngine opens the shared ICMP socket: datagram (unprivileged) first,
 // raw (root/CAP_NET_RAW) as fallback. Failing both means ICMP cannot work
 // on this host at all.
-func NewEngine() (*Engine, error) {
-	if d, send, closeFn, err := openDgram(); err == nil {
+func NewEngine(ctx context.Context) (*Engine, error) {
+	if d, send, closeFn, err := openDgram(ctx); err == nil {
 		return &Engine{send: send, closeFn: closeFn, isDgram: true, mode: "unprivileged-datagram", dgram: d, done: make(chan struct{})}, nil
 	} else {
 		fmt.Fprintf(os.Stderr, "pulsemon: datagram ICMP socket unavailable (%v); falling back to raw\n", err)
@@ -558,6 +587,7 @@ var (
 	sharedEngineMu   sync.RWMutex
 	sharedEngineInst *Engine
 	sharedEngineErr  error
+	initMu           sync.Mutex
 )
 
 // SharedEngine returns the process-wide ICMP engine, opening it on first use.
@@ -567,27 +597,45 @@ var (
 // they must never participate in the one-shot init, because a read that wins
 // the race would leave (nil engine, nil error) behind.
 // History: docs/DECISIONS.md → shared-engine-init
-func SharedEngine() (*Engine, error) {
-	sharedEngineMu.Lock()
-	defer sharedEngineMu.Unlock()
-	if sharedEngineInst == nil && sharedEngineErr == nil {
-		e, err := NewEngine()
-		if err != nil {
-			sharedEngineErr = err
-			return nil, err
-		}
-		sharedEngineInst = e
-		e.run()
+func SharedEngine(ctx context.Context) (*Engine, error) {
+	sharedEngineMu.RLock()
+	inst, err := sharedEngineInst, sharedEngineErr
+	sharedEngineMu.RUnlock()
+	if inst != nil || err != nil {
+		return inst, err
 	}
-	return sharedEngineInst, sharedEngineErr
+	initMu.Lock()
+	defer initMu.Unlock()
+	sharedEngineMu.RLock()
+	inst, err = sharedEngineInst, sharedEngineErr
+	sharedEngineMu.RUnlock()
+	if inst != nil || err != nil {
+		return inst, err
+	}
+	// NewEngine runs WITHOUT the init lock held: the Windows boot-retry
+	// loop sleeps up to 22.5s, and a healthz read must not wait on it.
+	e, err := NewEngine(ctx)
+	if err != nil {
+		sharedEngineMu.Lock()
+		if sharedEngineErr == nil {
+			sharedEngineErr = err
+		}
+		sharedEngineMu.Unlock()
+		return nil, err
+	}
+	sharedEngineMu.Lock()
+	sharedEngineInst = e
+	sharedEngineMu.Unlock()
+	e.run()
+	return e, nil
 }
 
 // getSharedConn is kept for the probe worker's startup warm-up. It ensures
 // the shared engine (and its reader) is open; in raw mode it returns the
 // underlying *icmp.PacketConn, in unprivileged-datagram mode nil with a nil
 // error. Callers should only inspect the error.
-func getSharedConn() (*icmp.PacketConn, error) {
-	e, err := SharedEngine()
+func getSharedConn(ctx context.Context) (*icmp.PacketConn, error) {
+	e, err := SharedEngine(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -684,10 +732,14 @@ var dnsLookups singleflight.Group
 // / remove must not wait out an in-flight lookup. The shared call keeps
 // running to completion for the other callers.
 func dnsLookup(ctx context.Context, target string) (*net.IPAddr, error) {
+	// Capture the resolver once, before the shared goroutine is spawned: the
+	// shared call outlives this caller (tests and shutdown paths), so it must
+	// not read a mutable global after the caller has returned.
+	fn := resolveIPAddrWithTimeout
 	ch := dnsLookups.DoChan(target, func() (any, error) {
 		lctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		return resolveIPAddrWithTimeout(lctx, target, 5*time.Second)
+		return fn(lctx, target, 5*time.Second)
 	})
 	select {
 	case r := <-ch:
@@ -724,7 +776,19 @@ func resolveICMPTarget(ctx context.Context, target string) (net.IP, error) {
 	}
 	dnsCacheMu.Unlock()
 
-	ip, err := dnsLookup(ctx, target)
+	// When a fresh stale IP exists, cap the re-resolution to a sub-budget:
+	// a blackholing resolver must not burn the whole probe timeout before
+	// we fall back to the stale IP (M2).
+	var ip *net.IPAddr
+	var err error
+	staleFresh := stale.ip != nil && time.Since(stale.expires) < dnsStaleMaxAge
+	if staleFresh {
+		lctx, cancel := context.WithTimeout(ctx, 500*time.Millisecond)
+		defer cancel()
+		ip, err = dnsLookup(lctx, target)
+	} else {
+		ip, err = dnsLookup(ctx, target)
+	}
 	if err == nil {
 		v4 := ip.IP.To4()
 		if v4 == nil {
@@ -748,8 +812,9 @@ func resolveICMPTarget(ctx context.Context, target string) (net.IP, error) {
 		return v4, nil
 	}
 	// Bounded staleness: re-resolution failed — serve the last good IP
-	// while it is young enough to trust.
-	if stale.ip != nil && time.Since(stale.expires) < dnsStaleMaxAge {
+	// while it is young enough to trust. Never fall back on a parent-
+	// cancellation: shutdown/delete must abort, not probe a stale address.
+	if staleFresh && !errors.Is(ctx.Err(), context.Canceled) {
 		dnsCacheMu.Lock()
 		if e, ok := dnsCache[target]; ok && e.ip.Equal(stale.ip) {
 			if now := time.Now(); now.Sub(e.lastStaleLog) >= dnsStaleLogInterval {
@@ -786,7 +851,7 @@ func pingHost(ctx context.Context, target string, timeout time.Duration) PingRes
 		// IPv6-only result — ICMP is IPv4-only by design; count as loss.
 		return PingResult{Lost: true}
 	}
-	e, err := SharedEngine()
+	e, err := SharedEngine(ctx)
 	if err != nil {
 		probeErrCount.Add(1)
 		return PingResult{Lost: true, Error: err, ResolvedIP: dst.String(), Broken: true}

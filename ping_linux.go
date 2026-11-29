@@ -3,6 +3,7 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"log"
 	"net"
@@ -11,6 +12,15 @@ import (
 
 	"golang.org/x/net/icmp"
 	"golang.org/x/net/ipv4"
+)
+
+// dgramBootAttempts / dgramBootRetryBase cap the boot retry loop in
+// retryOpenDgram (ping.go). They live per-platform: Windows defines them in
+// ping_windows.go (the boot-retry path is Windows-only; Linux carries them
+// so retryOpenDgram compiles everywhere).
+const (
+	dgramBootAttempts  = 10
+	dgramBootRetryBase = 500 * time.Millisecond
 )
 
 // linuxDgram: unprivileged SOCK_DGRAM ICMP via x/net/icmp (the Linux
@@ -159,7 +169,7 @@ func (t *linuxDgram) readDgram(e *Engine) {
 // by stop() (before the reader wait), so the post-wait close in
 // Engine.Close must not run again (same pattern as the Windows datagram
 // path).
-func openDgram() (dgramState, sendFunc, closeFunc, error) {
+func openDgram(ctx context.Context) (dgramState, sendFunc, closeFunc, error) {
 	t, err := newLinuxDgram()
 	if err != nil {
 		return nil, nil, nil, err

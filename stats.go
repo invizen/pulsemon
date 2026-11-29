@@ -7,6 +7,7 @@ import (
 	"pulsemon/internal/store"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -92,6 +93,10 @@ type minuteBucket struct {
 // slack). Slow-interval sensors (whose last-60 window already spans >1h) fold
 // nothing and stay at ~60 raw entries + no buckets, as before.
 type probeSeries struct {
+	// Per-series RWMutex: statsMu only guards the statsCache map itself,
+	// not the series. A full series scan by a dashboard read no longer
+	// blocks recordProbe on another sensor (and vice versa).
+	mu       sync.RWMutex
 	raw      []probeEntry
 	rawStart int // index (into raw) of the oldest live raw entry
 	// raw24Start is the first live raw index inside the 24h window (ts >=
@@ -147,7 +152,6 @@ func (pw *ProbeWorker) warmStats(ctx context.Context) {
 		log.Printf("stats warm: failed to list sensors: %v", err)
 		return
 	}
-	defer rows.Close()
 	var keys []warmKey
 	for rows.Next() {
 		var k warmKey
@@ -155,8 +159,10 @@ func (pw *ProbeWorker) warmStats(ctx context.Context) {
 			keys = append(keys, k)
 		}
 	}
-	if err := rows.Err(); err != nil {
-		log.Printf("stats warm: sensor list ended early: %v", err)
+	listErr := rows.Err()
+	rows.Close() // hold the connection only for the list; backfill uses separate queries
+	if listErr != nil {
+		log.Printf("stats warm: sensor list ended early: %v", listErr)
 	}
 	skByID := make(map[int64]string, len(keys))
 	for _, k := range keys {
@@ -326,11 +332,13 @@ func (pw *ProbeWorker) warmStats(ctx context.Context) {
 		// (append keeps counters coherent).
 		if old := pw.statsCache[sid]; old != nil && a.series.len() > 0 {
 			newest := a.series.lastTs()
+			old.mu.RLock()
 			for _, e := range old.snapshot() {
 				if e.ts > newest {
 					a.series.append(e)
 				}
 			}
+			old.mu.RUnlock()
 		}
 		pw.statsCache[sid] = a.series
 		built += a.series.len()
@@ -344,14 +352,12 @@ func (pw *ProbeWorker) warmStats(ctx context.Context) {
 // map is created lazily so a ProbeWorker built by a test without
 // NewProbeWorker (which leaves statsCache nil) can't panic.
 //
-// The write lock is held across the whole read-create-append so the series is
-// never observed or mutated in a half-built state. This is what keeps
-// recordProbe's append and statsFor's snapshot mutually exclusive: an
-// RWMutex's write lock excludes its read locks, so a dashboard read can't
-// snapshot mid-append even though probeSeries carries no lock of its own.
+// The per-series write lock is held across the whole clamp+append so the
+// series is never observed or mutated in a half-built state. This is what
+// keeps recordProbe's append and statsFor's snapshot mutually exclusive on
+// the SAME series; distinct series proceed in parallel.
 func (pw *ProbeWorker) recordProbe(id string, e probeEntry) {
 	pw.statsMu.Lock()
-	defer pw.statsMu.Unlock()
 	if pw.statsCache == nil {
 		pw.statsCache = make(map[string]*probeSeries)
 	}
@@ -361,6 +367,9 @@ func (pw *ProbeWorker) recordProbe(id string, e probeEntry) {
 		s = &probeSeries{}
 		pw.statsCache[id] = s
 	}
+	pw.statsMu.Unlock()
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	// Monotonic ts clamp: probeEntry.ts is captured
 	// OUTSIDE statsMu (each path stamps the time before calling in), so a
 	// manual pulse and a scheduled tick racing can append out of order by
@@ -379,15 +388,20 @@ func (pw *ProbeWorker) recordProbe(id string, e probeEntry) {
 // it directly with a fixed now so the time-window fields (1h, 24h, sparkline)
 // compare deterministically against the DB reference.
 func (pw *ProbeWorker) statsFor(id string, nowUnix int64) *SensorStats {
-	// Compute under the read lock directly over the live slice: appends take
-	// the write lock, so the series cannot mutate mid-read, and
+	// Compute under the per-series read lock: appends take the per-series
+	// write lock, so the series cannot mutate mid-read, and
 	// computeSensorStats only reads (the *float64 API values it derives are
-	// per-read copies). This avoids copying up to 24h of entries (276 KB for
-	// a 5s sensor) per sensor per dashboard poll.
+	// per-read copies). The global statsMu is only held for the map lookup —
+	// a full-series scan no longer blocks recordProbe on another sensor.
 	pw.statsMu.RLock()
-	defer pw.statsMu.RUnlock()
 	s, ok := pw.statsCache[id]
-	if !ok || s.len() == 0 {
+	pw.statsMu.RUnlock()
+	if !ok {
+		return nil
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.len() == 0 {
 		return nil
 	}
 	// computeSensorStats reads only the raw tier: the 60-probe inspector
@@ -688,10 +702,12 @@ func computeSensorStats(entries []probeEntry, nowUnix int64, total24, lost24 int
 // added after boot that has not been probed yet.
 func (pw *ProbeWorker) Graph(sensorID string, bucketSecs, rangeSecs int) []GraphPoint {
 	pw.statsMu.RLock()
-	defer pw.statsMu.RUnlock()
 	ser, ok := pw.statsCache[sensorID]
+	pw.statsMu.RUnlock()
 	if !ok {
 		return nil
 	}
+	ser.mu.RLock()
+	defer ser.mu.RUnlock()
 	return ser.graphPoints(bucketSecs, rangeSecs, time.Now().Unix())
 }
