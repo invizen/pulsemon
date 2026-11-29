@@ -183,15 +183,15 @@ func TestHealthzVersionGated(t *testing.T) {
 // TestEngineReadsBeforeInitDoNotConsumeInit pins the startup ordering:
 // startListener is up before the probe worker's first warm-up pass, so a
 // healthz poll (EngineMode/EngineDead) can land BEFORE the first
-// SharedEngine() call. A read in that window must observe "not started"
-// without consuming the one-shot init — SharedEngine() afterwards must
+// SharedEngine(context.Background()) call. A read in that window must observe "not started"
+// without consuming the one-shot init — SharedEngine(context.Background()) afterwards must
 // still open the engine (or report a transport failure), never the
-// (nil, nil) state that made getSharedConn() dereference a nil engine and
+// (nil, nil) state that made getSharedConn(context.Background()) dereference a nil engine and
 // crash the server on boot. History: docs/DECISIONS.md → shared-engine-init
 func TestEngineReadsBeforeInitDoNotConsumeInit(t *testing.T) {
 	resetSharedEngine(t, "", nil) // fresh, never-opened state
 
-	// The healthz window: reads land before any SharedEngine() call.
+	// The healthz window: reads land before any SharedEngine(context.Background()) call.
 	if m := EngineMode(); m != "" {
 		t.Fatalf("EngineMode before init = %q, want \"\"", m)
 	}
@@ -199,7 +199,7 @@ func TestEngineReadsBeforeInitDoNotConsumeInit(t *testing.T) {
 		t.Fatal("EngineDead before init = true, want false (no open attempted yet)")
 	}
 
-	e, err := SharedEngine() // must still initialize
+	e, err := SharedEngine(context.Background()) // must still initialize
 	if e == nil && err == nil {
 		t.Fatal("SharedEngine returned (nil, nil) — the read consumed the one-shot init")
 	}
@@ -221,7 +221,7 @@ func TestEngineReadsBeforeInitDoNotConsumeInit(t *testing.T) {
 	}
 	// getSharedConn is the warm-up's entry point: in the poisoned
 	// (nil, nil) state it dereferenced a nil engine and panicked.
-	if _, cerr := getSharedConn(); cerr != nil {
+	if _, cerr := getSharedConn(context.Background()); cerr != nil {
 		t.Fatalf("getSharedConn: %v", cerr)
 	}
 }
@@ -239,7 +239,7 @@ func TestSharedEngineConcurrentInit(t *testing.T) {
 			defer wg.Done()
 			_ = EngineMode()
 			_ = EngineDead()
-			e, err := SharedEngine()
+			e, err := SharedEngine(context.Background())
 			if e == nil && err == nil {
 				t.Error("SharedEngine: (nil, nil) — a reader consumed the one-shot init")
 			}
@@ -249,7 +249,7 @@ func TestSharedEngineConcurrentInit(t *testing.T) {
 		}()
 	}
 	wg.Wait()
-	e, err := SharedEngine()
+	e, err := SharedEngine(context.Background())
 	if e == nil && err == nil {
 		t.Fatal("settled SharedEngine: (nil, nil)")
 	}

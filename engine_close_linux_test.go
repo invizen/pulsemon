@@ -29,7 +29,7 @@ func TestEngineReaderSurvivesSignalInterrupt(t *testing.T) {
 	if runtime.GOOS != "linux" {
 		t.Skip("SIGURG/EINTR behavior is Linux-specific here")
 	}
-	e, err := NewEngine()
+	e, err := NewEngine(context.Background())
 	if err != nil {
 		t.Skipf("ICMP engine unavailable on this host: %v", err)
 	}

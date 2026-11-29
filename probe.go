@@ -569,7 +569,7 @@ func (pw *ProbeWorker) Run(ctx context.Context) {
 
 	// Warm the shared ICMP socket now so a socket-level failure is visible
 	// in healthz immediately instead of after the first probe tick.
-	if _, err := getSharedConn(); err != nil {
+	if _, err := getSharedConn(ctx); err != nil {
 		log.Printf("ProbeWorker: ICMP socket init: %v", err)
 	}
 	// Enforce the 24h retention ONCE at startup: the retention
