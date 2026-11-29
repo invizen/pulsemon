@@ -684,10 +684,14 @@ var dnsLookups singleflight.Group
 // / remove must not wait out an in-flight lookup. The shared call keeps
 // running to completion for the other callers.
 func dnsLookup(ctx context.Context, target string) (*net.IPAddr, error) {
+	// Capture the resolver once, before the shared goroutine is spawned: the
+	// shared call outlives this caller (tests and shutdown paths), so it must
+	// not read a mutable global after the caller has returned.
+	fn := resolveIPAddrWithTimeout
 	ch := dnsLookups.DoChan(target, func() (any, error) {
 		lctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		return resolveIPAddrWithTimeout(lctx, target, 5*time.Second)
+		return fn(lctx, target, 5*time.Second)
 	})
 	select {
 	case r := <-ch:
@@ -724,7 +728,19 @@ func resolveICMPTarget(ctx context.Context, target string) (net.IP, error) {
 	}
 	dnsCacheMu.Unlock()
 
-	ip, err := dnsLookup(ctx, target)
+	// When a fresh stale IP exists, cap the re-resolution to a sub-budget:
+	// a blackholing resolver must not burn the whole probe timeout before
+	// we fall back to the stale IP (M2).
+	var ip *net.IPAddr
+	var err error
+	staleFresh := stale.ip != nil && time.Since(stale.expires) < dnsStaleMaxAge
+	if staleFresh {
+		lctx, cancel := context.WithTimeout(ctx, 500*time.Millisecond)
+		defer cancel()
+		ip, err = dnsLookup(lctx, target)
+	} else {
+		ip, err = dnsLookup(ctx, target)
+	}
 	if err == nil {
 		v4 := ip.IP.To4()
 		if v4 == nil {
@@ -748,8 +764,9 @@ func resolveICMPTarget(ctx context.Context, target string) (net.IP, error) {
 		return v4, nil
 	}
 	// Bounded staleness: re-resolution failed — serve the last good IP
-	// while it is young enough to trust.
-	if stale.ip != nil && time.Since(stale.expires) < dnsStaleMaxAge {
+	// while it is young enough to trust. Never fall back on a parent-
+	// cancellation: shutdown/delete must abort, not probe a stale address.
+	if staleFresh && !errors.Is(ctx.Err(), context.Canceled) {
 		dnsCacheMu.Lock()
 		if e, ok := dnsCache[target]; ok && e.ip.Equal(stale.ip) {
 			if now := time.Now(); now.Sub(e.lastStaleLog) >= dnsStaleLogInterval {
