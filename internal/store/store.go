@@ -72,6 +72,14 @@ func NewStoreForTest(db, probeDB *sql.DB) *Store {
 }
 
 func NewStore(dsn string) (*Store, error) {
+	// A '?' in the path is unparseable: the driver splits the DSN query at
+	// the FIRST '?', so a path like "…/we?ird.db" (pragmas appended with
+	// '&') truncates the filename at the '?' and silently opens/creates the
+	// phantom "…/we" (probe-verified 2026-11-28). Refuse loudly before any
+	// open. History: docs/DECISIONS.md → readonly-dsn-adjudication-2026-11-28
+	if i := strings.IndexByte(dsn, '?'); i >= 0 {
+		return nil, fmt.Errorf("database path %q must not contain '?' (the sqlite DSN query starts at the first '?')", dsn)
+	}
 	// Pragma settings go in the DSN query string so modernc.org/sqlite applies
 	// them to EVERY connection the pool opens. Setting them via db.Exec() would
 	// only configure the single connection that call happened to use — the
@@ -186,10 +194,10 @@ func NewStore(dsn string) (*Store, error) {
 //
 // History: docs/DECISIONS.md → sqlite-scalability-container-hazards.
 func dsnWithPragmas(dsn string, busyMs int64) string {
+	// NewStore rejects '?' in the path (its guard), so the first '?' in the
+	// returned DSN is always the query separator — the driver's query split
+	// can never truncate the filename.
 	q := fmt.Sprintf("_pragma=busy_timeout(%d)&_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=foreign_keys(1)&_pragma=temp_store(MEMORY)&_pragma=journal_size_limit(67108864)&_pragma=cache_size(-8000)", busyMs)
-	if strings.Contains(dsn, "?") {
-		return dsn + "&" + q
-	}
 	return dsn + "?" + q
 }
 
@@ -1658,15 +1666,19 @@ func (s *Store) BackupTo(dst string) error {
 // No pragmas at all: journal_mode(WAL) would fail on a read-only open,
 // and a one-off COUNT(*) needs no pool tuning.
 func NewStoreReadOnly(path string) (*Store, error) {
-	// The path is a URI component: escape it, or a path containing '?'
-	// (or '#') splits the DSN — "file:/d?a?b/pulsemon.db?mode=ro" parses
-	// as path "/d" with query "a?b/pulsemon.db?mode=ro" and opens the
-	// WRONG file (the driver even creates the phantom despite mode=ro —
-	// a silent empty database). PathEscape leaves ordinary separators
-	// intact and encodes the URI metacharacters. modernc.org/sqlite
-	// v1.29.1 cannot decode %3F/%23 (it splits the raw DSN on those
-	// sequences), so a '?'-bearing path fails loudly here instead of
-	// opening the phantom — the loud failure is the contract.
+	// The path is a URI component: escape it, or a raw '?' in the path
+	// splits the DSN query — "file:/d?a/pulsemon.db?mode=ro" parses as
+	// path "/d" with query "a/pulsemon.db?mode=ro" and the open lands on
+	// the wrong file.
+	//
+	// Driver note (probe-verified on modernc.org/sqlite v1.29.1,
+	// 2026-11-28): for a `file:` DSN the driver hands the WHOLE string to
+	// SQLite's URI parser (SQLITE_OPEN_URI), which percent-decodes the
+	// path — PathEscape's %2F/%20/%23/%25 all resolve to the real file
+	// (nested dirs, spaces, '#', '%' verified), and a '?'-bearing path
+	// (%3F) fails loudly instead of opening a phantom. The RW constructor
+	// refuses '?' paths outright (NewStore guard) because its bare-DSN
+	// query split would truncate the filename.
 	dsn := "file:" + filepath.ToSlash(url.PathEscape(path)) + "?mode=ro"
 	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
