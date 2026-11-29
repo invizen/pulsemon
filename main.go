@@ -868,6 +868,13 @@ func runServer(stop <-chan struct{}, onReady func()) {
 	// state the next boot has to recover from.
 	if err := srv.Shutdown(shutdownCtx); err != nil {
 		log.Printf("Server shutdown error: %v", err)
+		// The drain budget expired with handlers still in flight:
+		// Shutdown alone leaves those connections OPEN — force-close the
+		// listener and every remaining connection so no handler can
+		// outlive the shutdown (baseCancel below aborts their request
+		// contexts; Close makes the sockets go away even for a handler
+		// that ignores them).
+		srv.Close()
 	}
 	// A handler that outlived the 5s drain (a 30s-timeout sensor ping
 	// mid-probe, a settings test on a hanging relay) would otherwise run

@@ -1661,8 +1661,12 @@ func NewStoreReadOnly(path string) (*Store, error) {
 	// The path is a URI component: escape it, or a path containing '?'
 	// (or '#') splits the DSN — "file:/d?a?b/pulsemon.db?mode=ro" parses
 	// as path "/d" with query "a?b/pulsemon.db?mode=ro" and opens the
-	// WRONG file (or fails obscurely). PathEscape leaves ordinary
-	// separators intact and encodes the URI metacharacters.
+	// WRONG file (the driver even creates the phantom despite mode=ro —
+	// a silent empty database). PathEscape leaves ordinary separators
+	// intact and encodes the URI metacharacters. modernc.org/sqlite
+	// v1.29.1 cannot decode %3F/%23 (it splits the raw DSN on those
+	// sequences), so a '?'-bearing path fails loudly here instead of
+	// opening the phantom — the loud failure is the contract.
 	dsn := "file:" + filepath.ToSlash(url.PathEscape(path)) + "?mode=ro"
 	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
