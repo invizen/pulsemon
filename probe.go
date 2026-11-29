@@ -978,34 +978,45 @@ func (pw *ProbeWorker) sensorLoop(ctx context.Context, c sensorConfig, resumed b
 			return
 		}
 		paused := ps.isPaused
-		fast := ps.fastRetry
 		pw.mu.Unlock()
-
-		if paused {
-			// Paused: hold the full interval (no packets, no rows, no
-			// alerts) — a paused sensor is not being watched.
-			nextDelay = interval
-		} else if fast {
-			nextDelay = min(errorRetryInterval(), interval) // never faster than the user's pace
-		} else {
-			nextDelay = interval
-		}
-		timer.Reset(nextDelay)
 
 		if !paused {
 			pw.safeProbe(ctx, c)
-			// The probe may have just flipped this sensor to error
-			// (fastRetry=true); the timer was armed above from the pre-probe
-			// value, so without this re-arm the first 30s recheck would not
-			// happen until a full interval later. Re-arming when already fast
-			// is a harmless no-op (same cadence).
-			pw.mu.Lock()
-			if p, ok := pw.sensors[c.id]; ok && p.fastRetry {
-				timer.Reset(min(errorRetryInterval(), interval))
-			}
-			pw.mu.Unlock()
 		}
+
+		// Re-arm the timer ONCE per tick, from the POST-probe state: the
+		// timer must not be armed from the pre-probe fastRetry value
+		// (arm-before-probe + re-arm-after-probe is double counting and
+		// shifts the next tick by timeout_ms). Recovery (fast → !fast)
+		// resets to the configured interval; the transition (!fast → fast)
+		// gets the error-retry cadence.
+		pw.mu.Lock()
+		ps, ok = pw.sensors[c.id]
+		if !ok {
+			pw.mu.Unlock()
+			return
+		}
+		paused = ps.isPaused
+		fast := ps.fastRetry
+		pw.mu.Unlock()
+		nextDelay = nextTickDelay(paused, fast, interval)
+		timer.Reset(nextDelay)
 	}
+}
+
+// nextTickDelay computes the delay until the next tick, from the
+// POST-probe state. paused holds the full interval; a sensor in ERROR
+// re-checks on the fast-retry cadence (capped at the configured
+// interval — never faster than the user's pace); everyone else reverts
+// to the configured interval.
+func nextTickDelay(paused, fast bool, interval time.Duration) time.Duration {
+	if paused {
+		return interval
+	}
+	if fast {
+		return min(errorRetryInterval(), interval)
+	}
+	return interval
 }
 
 // fnvHash is a 64-bit FNV-1a over the byte slice — cheap, deterministic, and
