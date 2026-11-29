@@ -649,7 +649,7 @@ func TestGzipBodylessStatusCarriesNoEncoding(t *testing.T) {
 func TestGzipDuplicateWriteHeaderIsIgnored(t *testing.T) {
 	rec := httptest.NewRecorder()
 	gzw := &gzipResponseWriter{ResponseWriter: rec}
-	gzw.WriteHeader(http.StatusNoContent) // forwarded immediately
+	gzw.WriteHeader(http.StatusNoContent)           // forwarded immediately
 	gzw.WriteHeader(http.StatusInternalServerError) // superfluous: must be ignored
 	n, _ := gzw.Write([]byte("x"))
 	if n != 0 {

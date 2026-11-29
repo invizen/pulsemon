@@ -908,23 +908,21 @@ func (s *Server) handleSensorHistory(w http.ResponseWriter, r *http.Request) {
 		n = 500
 	}
 
-	var exists int
-	if err := s.db.QueryRowContext(r.Context(), "SELECT COUNT(*) FROM sensors WHERE id = ?", id).Scan(&exists); err != nil {
-		// A DB error (canceled ctx, SQLITE_BUSY, I/O) is a transient 500,
-		// not "sensor not found" — only a zero count means the sensor is
-		// genuinely gone (the handleSensorByID/handleSensorPing contract).
-		respondInternal(w, "sensor history existence "+id, err)
-		return
-	}
-	if exists == 0 {
-		respondWithError(w, http.StatusNotFound, "sensor not found")
-		return
-	}
-	// probes are keyed by the INTEGER sk (migration 14); the row is
-	// known to exist from the check above.
+	// One query, not two: the old COUNT-then-SELECT-sk shape had a TOCTOU
+	// gap — a sensor deleted between the two reads (a concurrent DELETE
+	// cascade finishing) made the second query return sql.ErrNoRows, which
+	// fell into the 500 arm. The single lookup maps ErrNoRows to 404 like
+	// every other existence check (the handleSensorClearHistory contract);
+	// probes are keyed by the INTEGER sk (migration 14).
 	var sk int64
 	if err := s.db.QueryRowContext(r.Context(), "SELECT sk FROM sensors WHERE id = ?", id).Scan(&sk); err != nil {
-		respondInternal(w, "sensor history sk "+id, err)
+		if errors.Is(err, sql.ErrNoRows) {
+			respondWithError(w, http.StatusNotFound, "sensor not found")
+		} else {
+			// A DB error (canceled ctx, SQLITE_BUSY, I/O) is a transient
+			// 500, not "sensor not found" (the handleSensorByID contract).
+			respondInternal(w, "sensor history sk "+id, err)
+		}
 		return
 	}
 
