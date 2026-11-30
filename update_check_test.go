@@ -85,13 +85,6 @@ func TestUpdateCheckStaleOnFailure(t *testing.T) {
 // can't be used to hammer the GitHub API by repeated refreshes. A refresh
 // once the interval has elapsed DOES force a fresh fetch. Pre-fix, every
 // ?refresh=1 bypassed the cache and forced a fetchRelease.
-
-// TestUpdateCheckRefreshThrottled pins the ?refresh=1 throttle: a refresh
-// younger than updateCheckRefreshMinInterval since the last fetch attempt is
-// ignored and served from the cache (no new upstream hit), so the endpoint
-// can't be used to hammer the GitHub API by repeated refreshes. A refresh
-// once the interval has elapsed DOES force a fresh fetch. Pre-fix, every
-// ?refresh=1 bypassed the cache and forced a fetchRelease.
 func TestUpdateCheckRefreshThrottled(t *testing.T) {
 	var hits int
 	gh := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -114,7 +107,10 @@ func TestUpdateCheckRefreshThrottled(t *testing.T) {
 	updateCheckCached, updateCheckFailed = nil, false
 	updateCheckAt, updateCheckAttemptAt = time.Time{}, time.Time{}
 	updateCheckTTL = time.Hour // normal polls served from cache, not re-fetched
-	updateCheckRefreshMinInterval = 50 * time.Millisecond
+	// Hour-scale window: the throttle check measures from the START of the
+	// first fetch, so a window shorter than the worst-case fetch time
+	// (slow CI under -race) lets the immediate refresh through.
+	updateCheckRefreshMinInterval = time.Hour
 
 	db := newTestDB(t)
 	srv := NewServer(db, NewProbeWorker(db))
@@ -152,7 +148,12 @@ func TestUpdateCheckRefreshThrottled(t *testing.T) {
 	}
 
 	// 3. After the min interval elapses: ?refresh=1 forces a fresh fetch.
-	time.Sleep(60 * time.Millisecond)
+	// Rewind the attempt timestamp past the interval instead of sleeping —
+	// the throttle is a property of the timestamp, and a sleep would make
+	// the test duration depend on the window.
+	updateCheckMu.Lock()
+	updateCheckAttemptAt = time.Now().Add(-2 * time.Hour)
+	updateCheckMu.Unlock()
 	code, res = get(true)
 	if code != 200 || res.Cached {
 		t.Fatalf("post-interval refresh: code=%d res=%+v", code, res)
