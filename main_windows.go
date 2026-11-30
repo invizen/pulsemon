@@ -33,10 +33,10 @@ func defaultDBPath() string {
 // installer also creates it (and locks its ACL down — see M1 in
 // installer/pulsemon.iss); this makes a manual/console run work without
 // it. It operates on the directory of the DB actually in use
-// (dbPathFromEnv — PULSEMON_DB when set): the old code hardcoded
-// defaultDBPath(), so an operator who pointed PULSEMON_DB elsewhere was
-// left with a DB whose parent nothing ever created, and a RELATIVE
-// PULSEMON_DB would have planted the database in the process's working
+// (dbPathFromEnv — PULSEMON_DB when set): a hardcoded defaultDBPath()
+// would leave an operator who pointed PULSEMON_DB elsewhere
+// with a DB whose parent nothing ever created, and a RELATIVE
+// PULSEMON_DB would plant the database in the process's working
 // directory (the "%ProgramData% is always absolute" reasoning only
 // covered the default path). MkdirAll failures are returned: a data dir
 // that cannot be created means the server cannot start, and that must be
@@ -77,13 +77,11 @@ func ensureDataDir() error {
 	// dir would make the next boot's os.Stat early-return skip the
 	// hardening forever (a transient icacls failure would persist as a
 	// permanent world-readable store).
-	// History: docs/DECISIONS.md → windows-datadir-acl-sids
 	if out, err := runICACLS(dir,
 		"*S-1-5-32-544:(OI)(CI)F", // Administrators (well-known SID)
 		// The * prefix forces icacls to read the value as a SID; a bare
 		// S-1-5-... is resolved as a domain\account name and rejected,
 		// which would fail the hardening pass on every portable run.
-		// History: docs/DECISIONS.md → windows-icacls-user-sid-star
 		"*"+userSID+":(OI)(CI)F"); err != nil {
 		// The dir is empty here (the DB file is written only after this
 		// returns), so Remove is sufficient.
@@ -138,9 +136,9 @@ func icmpHint() string {
 // Control Manager. svc.IsWindowsService() (x/sys/windows/svc) checks BOTH
 // the session-0 AND the parent being services.exe — the session-0-only
 // check this file used misclassified Task Scheduler / WinRM / NSSM / CI
-// runner launches into the service path, where svc.Run then fatals
-// (2026-11-25 external review MINOR-26). Var so a windows test can stub
-// it: a test process must not be reclassified as the service.
+// runner launches into the service path, where svc.Run then fatals.
+// Var so a windows test can stub it: a test process must not be
+// reclassified as the service.
 var isWindowsService = func() bool {
 	ok, err := svc.IsWindowsService()
 	return err == nil && ok
@@ -185,9 +183,9 @@ func (h *pulsemonHandler) Execute(args []string, r <-chan svc.ChangeRequest, s c
 	ready := make(chan struct{})
 	// Report Running ONLY once the server is actually listening: a DB/TLS
 	// init fatal then exits the process while the SCM still sees
-	// StartPending — a start failure, not a runtime crash (2026-11-25
-	// external review MINOR-26: the old shape posted Running before
-	// runServer began, masking startup config errors as runtime crashes).
+	// StartPending — a start failure, not a runtime crash (posting
+	// Running before runServer began would mask startup config errors as
+	// runtime crashes).
 	go func() {
 		defer close(done)
 		runServer(stop, func() { close(ready) })

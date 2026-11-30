@@ -16,12 +16,12 @@ import (
 	"time"
 )
 
-// TestWantsStartTLSMatrix locks the finding-23 SMTP guard: wantsStartTLS is
+// TestWantsStartTLSMatrix locks the SMTP guard: wantsStartTLS is
 // the exact predicate the sendSMTPWith switch uses to decide whether to
 // attempt a STARTTLS upgrade. The critical case is auto+465 → false: auto on
 // the implicit-TLS port must NOT attempt a nested STARTTLS on the
-// already-encrypted wire (pre-fix it did, and a relay advertising STARTTLS
-// would make the send fail).
+// already-encrypted wire (attempting one would make the send fail on a relay
+// advertising STARTTLS).
 func TestWantsStartTLSMatrix(t *testing.T) {
 	cases := []struct {
 		tls  string
@@ -106,7 +106,7 @@ func plaintextSMTPServer(t *testing.T, advertiseStartTLS bool) (addr string, don
 	return ln.Addr().String(), done
 }
 
-// TestSendSMTPUnknownTLSModeFailsClosed locks the finding-23 fail-closed
+// TestSendSMTPUnknownTLSModeFailsClosed locks the fail-closed
 // default: an unknown tls_mode (a legacy/corrupt stored value that slipped
 // past save-time validation) must return a hard error, never silently fall
 // through to plaintext. The server advertises STARTTLS so the ONLY reason

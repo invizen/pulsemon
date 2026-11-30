@@ -196,7 +196,6 @@ func TestVerifyDownloadedAsset_ForeignSig(t *testing.T) {
 // trust decision is the FORMAT (manifest-bound), not just the key. Accepting
 // the raw form re-opened a replay hole (a compromised account re-uploading an
 // old signed binary under a newer tag).
-// History: docs/DECISIONS.md → testing-benchmark-gaps
 func TestVerifyReleaseSignatureRejectsLegacyRawSig(t *testing.T) {
 	_, priv, binBytes := sigTestSetup(t)
 	// A raw signature over the binary (NOT a manifest) from the TRUSTED key.

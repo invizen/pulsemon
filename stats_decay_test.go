@@ -12,10 +12,10 @@ import (
 // statsFor reads them for a nowUnix that can be HOURS after that newest
 // probe — a paused sensor, an hourly sensor between ticks, a process that
 // just warmed from the DB. computeSensorStats documents that the counters
-// "must count the entries with ts >= nowUnix-86400"; pre-fix, statsFor
-// passed the newest-anchored values through, so a sensor paused for 30h
-// reported the 24h uptime from 30h ago while graphPoints("24h") (anchored
-// at time.Now()) showed a different window entirely. The fix decays the
+// "must count the entries with ts >= nowUnix-86400"; passing the
+// newest-anchored values through would let a sensor paused for 30h
+// report the 24h uptime from 30h ago while graphPoints("24h") (anchored
+// at time.Now()) shows a different window entirely. The contract decays the
 // counters to nowUnix at read time (local copies, read-only under RLock).
 //
 // These pins compare statsFor's Uptime24h against the window the contract
@@ -45,7 +45,7 @@ func decayWorker(t *testing.T, id string, s *probeSeries) *ProbeWorker {
 //   - now = newest + 30h: EVERY probe is >24h old → no 24h data at all →
 //     0 (no uptime), matching an empty graphPoints("24h")
 //
-// Pre-fix, all three reads returned 75.0% (the stale anchor). The final
+// An un-decayed read would return 75.0% on all three (the stale anchor). The final
 // check pins the read-only contract: a decayed read must not mutate the
 // series (an in-place "optimization" would corrupt the steady-state read
 // that follows — and race with appends under RLock).
@@ -103,7 +103,8 @@ func TestStatsForDecays24hUptimeToNow(t *testing.T) {
 // newest-anchored window counts 25 entries (ages 0..24h, inclusive) with
 // one loss at exactly age 24h → 96.0%; the now-anchored window
 // [now-24h, now] with now = newest+30m excludes that age-24h entry →
-// 24 entries, no losses → 100.0%. Pre-fix: 96.0% (stale by one interval).
+// 24 entries, no losses → 100.0%. Without the now-anchor: 96.0% (stale by
+// one interval).
 func TestStatsForDecaysSlowSensorDrift(t *testing.T) {
 	var s probeSeries
 	for i := 0; i < 60; i++ {
@@ -139,7 +140,7 @@ func TestStatsForDecaysSlowSensorDrift(t *testing.T) {
 // At now = newest + 23.5h the now-anchored window is exactly the newest
 // 30 minutes: 360 entries, 36 losses → 90.0%. The 54 manual rows sit in
 // the decay band; if the walk subtracted them, the denominator would
-// shrink to 306 → 88.24%. (Pre-fix, no decay at all, reads 99.79%.)
+// shrink to 306 → 88.24%. (Without decay, it would read 99.79%.)
 func TestStatsForDecaySkipsManualRows(t *testing.T) {
 	const n = 17280
 	type entry = probeEntry

@@ -63,7 +63,8 @@ func TestTimestampWritersAreUniform(t *testing.T) {
 	// Round-trip: the writer layout is FIXED width (store.TSLayout), so formatting
 	// the parsed instant with it must give back the identical string - even
 	// when the nanoseconds end in zeros, where time.RFC3339Nano would trim
-	// them (the old, order-breaking behaviour this test used to encode).
+	// them (the order-breaking behaviour a variable-width layout would
+	// produce).
 	if got := parsed.UTC().Format(store.TSLayout); got != s {
 		t.Errorf("store.Now() round-trip: %q -> %q, want unchanged", s, got)
 	}

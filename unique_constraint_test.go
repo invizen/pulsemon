@@ -8,7 +8,7 @@ import (
 	"testing"
 )
 
-// TestIsUniqueConstraintErr pins finding #10: uniqueness-constraint detection
+// TestIsUniqueConstraintErr pins the uniqueness detection: uniqueness-constraint detection
 // is by SQLite RESULT CODE, not by driver message text. It covers BOTH
 // extended codes the old text match caught — a UNIQUE-index violation
 // (SQLITE_CONSTRAINT_UNIQUE, 2067) and a PRIMARY KEY violation

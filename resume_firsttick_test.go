@@ -21,8 +21,8 @@ import (
 )
 
 // hourlyStaggerID returns a deterministic sensor id whose first-tick
-// phase at a 1h interval exceeds one minute (so the pre-fix full-stagger
-// path is observably distinct from the 1s cap within the test's budget).
+// phase at a 1h interval exceeds one minute (so a full-stagger resume
+// would be observably distinct from the 1s cap within the test's budget).
 func hourlyStaggerID(t *testing.T) string {
 	t.Helper()
 	for i := 0; ; i++ {
@@ -37,8 +37,8 @@ func hourlyStaggerID(t *testing.T) string {
 // resume: a sensor INSERTed with state='paused' (POST creates paused by
 // design), never spawned, then resumed, must probe within ~cap+slack —
 // not sit dark for its staggered phase (up to an hour on an hourly
-// sensor). Pre-fix the resume was a first spawn: spawnedIDs is false and
-// the full phase applied.
+// sensor). Treating the resume as a first spawn (spawnedIDs false) would
+// apply the full phase.
 func TestResumeCreatedPausedSensorProbesPromptly(t *testing.T) {
 	db := newTestDB(t)
 	ctx, cancel := context.WithCancel(context.Background())

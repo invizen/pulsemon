@@ -14,7 +14,7 @@ import (
 )
 
 // TestFix_SettingsAlertFilterBounded pins the alert_filter input gate in
-// PUT /api/settings: the field used to be marshaled into the settings
+// PUT /api/settings: the field would be marshaled into the settings
 // table with no validation of count, length, or charset — a near-1 MiB
 // body could store thousands of unbounded strings that GET /api/settings
 // and every shouldAlert decision unmarshal on each read. Entries are now
@@ -22,7 +22,7 @@ import (
 // ids both do), capped at 500 entries. An invalid or oversized list 400s
 // the whole save and leaves the store untouched — including the other
 // fields in the same request (the validate-everything-first contract).
-// Fails pre-fix (200 + the garbage stored).
+// A regression fails (200 + the garbage stored).
 func TestFix_SettingsAlertFilterBounded(t *testing.T) {
 	srv, db := fixServerWithDB(t)
 
@@ -92,7 +92,7 @@ func TestFix_SettingsAlertFilterBounded(t *testing.T) {
 // the monitor silently stops alerting for everything, the worst failure
 // mode for a monitor. The UI can save exactly this state (scope switched
 // to "tags" with no tag selected), so the server 400s it before any write;
-// scope=all keeps the filter optional. Fails pre-fix (200 + the dead
+// scope=all keeps the filter optional. A regression fails (200 + the dead
 // state stored).
 func TestSettingsPutRejectsEmptyFilterWhenScopeIsNotAll(t *testing.T) {
 	srv, db := fixServerWithDB(t)
@@ -143,7 +143,7 @@ func TestSettingsPutRejectsEmptyFilterWhenScopeIsNotAll(t *testing.T) {
 	}
 }
 
-// TestSettingsPutRejectsAllowUnauthWhenAuthOff pins the finding-4 guard in
+// TestSettingsPutRejectsAllowUnauthWhenAuthOff pins the allow-unauth guard in
 // PUT /api/settings: allow_unauth_update re-allows the in-dashboard
 // self-update button on an auth-off install — i.e. it hands any LAN host the
 // power to download a binary, overwrite the running one, and restart the
@@ -153,7 +153,7 @@ func TestSettingsPutRejectsEmptyFilterWhenScopeIsNotAll(t *testing.T) {
 // exists (auth on): a 403 when auth is off, a 200 (both directions) when an
 // account exists. The stored VALUE is untouched — only the change is gated —
 // and a save that does NOT send the field (the general "save alerts" flow) is
-// unaffected. Fails pre-fix (200 + the value written while auth is off).
+// unaffected. A regression fails (200 + the value written while auth is off).
 func TestSettingsPutRejectsAllowUnauthWhenAuthOff(t *testing.T) {
 	srv, db := fixServerWithDB(t)
 
@@ -253,8 +253,8 @@ func TestSettingsPutAllowUnauthLiveUserCountInTx(t *testing.T) {
 	}
 }
 
-// TestSettingsPutLogUsesEffectiveValuesFromEcho (2026-11-17 external review
-// #8) pins the tail of handleSettingsPut: the "settings updated" log line is
+// TestSettingsPutLogUsesEffectiveValuesFromEcho pins the tail of
+// handleSettingsPut: the "settings updated" log line is
 // sourced from the response echo (settingsPayload) instead of three
 // redundant GetSetting re-reads of the exact keys settingsPayload() just
 // read. The observable contract: the log shows the VALIDATED/DEFAULTED

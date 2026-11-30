@@ -44,8 +44,7 @@ func (s *Server) settingsPayload() (map[string]any, error) {
 	// /api/settings could land between reads and mix pre- and
 	// post-update values in one payload (e.g. alert_scope "tagged"
 	// beside a stale empty alert_filter). GetAllSettings is a single
-	// statement — one consistent row-set, one round trip. History:
-	// docs/DECISIONS.md → db-ctx-torn-reads-resources
+	// statement — one consistent row-set, one round trip.
 	settings, err := s.db.GetAllSettings()
 	if err != nil {
 		return nil, fmt.Errorf("read settings: %w", err)
@@ -155,8 +154,7 @@ type settingsPutReq struct {
 // the pre-flight settings snapshot (pre) plus the per-provider stored extras
 // the apply pass reuses, so validation and apply evaluate the same effective
 // state (the two paths can't drift). It 400s w and returns ok=false on the
-// first invalid field; the store is untouched. History:
-// docs/DECISIONS.md → settings-put-validate-first
+// first invalid field; the store is untouched.
 func (s *Server) validateSettingsPut(w http.ResponseWriter, r *http.Request, req *settingsPutReq) (pre map[string]string, storedExtras []map[string]string, ok bool) {
 	// allow_unauth_update re-allows the in-dashboard self-update button on an
 	// auth-off install (update_api.go) — i.e. it hands any LAN host the power
@@ -174,11 +172,11 @@ func (s *Server) validateSettingsPut(w http.ResponseWriter, r *http.Request, req
 		return nil, nil, false
 	}
 
-	// Validate EVERYTHING before any write: the old code applied provider
-	// writes as it went and reset alert_scope/alert_filter unconditionally
-	// (a partial save like {"realert_min":10} silently wiped the tag
-	// routing), and one bad field could leave a partial save behind. Now a
-	// 400 leaves the store exactly as it was.
+	// Validate EVERYTHING before any write: a write-as-it-goes path that
+	// resets alert_scope/alert_filter unconditionally would let a partial
+	// save like {"realert_min":10} silently wipe the tag routing, and one
+	// bad field would leave a partial save behind. A 400 leaves the store
+	// exactly as it was.
 	if req.AlertScope != nil && *req.AlertScope != "all" && *req.AlertScope != "tags" && *req.AlertScope != "sensors" {
 		respondWithError(w, http.StatusBadRequest, "alert_scope must be all, tags or sensors")
 		return nil, nil, false
@@ -439,10 +437,9 @@ func (s *Server) applyMaintenanceTransition(w http.ResponseWriter, r *http.Reque
 				// Swap the alert snapshot BEFORE the pause is visible to the
 				// loops: in-flight probes that finish after the swap read
 				// maintenance:true from the fresh snapshot and stay silent.
-				// The old order reloaded only in the handler-exit defer, so
-				// those probes fired under a stale maintenance:false — an
+				// A handler-exit-defer-only reload would leave
+				// those probes firing under a stale maintenance:false — an
 				// alert during a maintenance the operator just asked for.
-				// History: docs/DECISIONS.md → maintenance-transition-ordering.
 				s.probeWorker.reloadAlertSettings()
 				// Flip the in-memory pause flag immediately — the same
 				// SetPaused fast path the single-sensor PATCH uses: without
@@ -474,8 +471,7 @@ func (s *Server) applyMaintenanceTransition(w http.ResponseWriter, r *http.Reque
 			// snapshot is read INSIDE the resume tx
 			// (LeaveMaintenanceFromSnapshot): a failed read/decode 500s
 			// with mode still ON and the snapshot intact — banner up,
-			// alerts gated, the operator's retry can succeed. History:
-			// docs/DECISIONS.md → maintenance-leave-fails-loud.
+			// alerts gated, the operator's retry can succeed.
 			ids, err := leaveMaintenance(s.db, r.Context())
 			if err != nil {
 				respondInternal(w, "leave maintenance mode", err)
@@ -483,12 +479,11 @@ func (s *Server) applyMaintenanceTransition(w http.ResponseWriter, r *http.Reque
 			}
 			// Reset the alert state and swap the alert snapshot BEFORE
 			// the resume: SetPaused(false) kicks the loops, and a fast
-			// sensor recovering in the old window (between the resume
-			// and the handler-exit deferred reload) read a stale
-			// maintenance:true from the snapshot and dropped its
+			// sensor recovering in that window (between the resume
+			// and the handler-exit deferred reload) would read a stale
+			// maintenance:true from the snapshot and drop its
 			// recovery alert permanently. The sensors are still paused
 			// here, so nothing can recover before the gate opens.
-			// History: docs/DECISIONS.md → maintenance-transition-ordering.
 			s.probeWorker.ResetAlertStates()
 			s.probeWorker.reloadAlertSettings()
 			// Flip the in-memory unpause immediately (symmetric fast path, see
@@ -523,8 +518,8 @@ func (s *Server) handleSettingsPut(w http.ResponseWriter, r *http.Request) {
 	}
 	// Maintenance-mode entry validation runs BEFORE the settings tx
 	// opens: "no active sensors to pause" is a derived check, and a 400
-	// must leave the store exactly as it was — the old order committed
-	// the other settings first, then 400'd on the empty snapshot. The ids
+	// must leave the store exactly as it was — a commit-first order would
+	// apply the other settings, then 400 on the empty snapshot. The ids
 	// read here are the 400 pre-check only; the authoritative snapshot
 	// is taken inside the pause tx below.
 	//
@@ -559,8 +554,7 @@ func (s *Server) handleSettingsPut(w http.ResponseWriter, r *http.Request) {
 	// realertMin, resolveDestinations) reads this snapshot lock-free;
 	// reloadAlertSettings keeps the last good snapshot on a read error,
 	// so a hiccup here leaves the previous snapshot in place rather than
-	// installing a half-read state. History: docs/DECISIONS.md →
-	// alert-settings-snapshot, settings-put-snapshot-reload-deferred.
+	// installing a half-read state.
 	// The maintenance transitions below ALSO reload explicitly at the
 	// point their pause/resume ordering requires it; this defer is then
 	// an idempotent re-read of the same committed state.
@@ -606,7 +600,7 @@ func validateProviderUpdate(kind string, url *string, enabled *bool, extra, stor
 }
 
 // validateProviderUpdateNoDNS is the format-only twin for the
-// in-transaction save path (see N6 above). DNS reachability is already
+// in-transaction save path (the DNS check above). DNS reachability is already
 // enforced by the pre-transaction pass in handleSettingsPut, so a URL that
 // cannot be resolved is rejected before the write begins.
 func validateProviderUpdateNoDNS(kind string, url *string, enabled *bool, extra, storedExtra map[string]string) error {
@@ -1045,7 +1039,6 @@ func (s *Server) handleSettingsTest(w http.ResponseWriter, r *http.Request) {
 	// budget (~15s), which plus the pre-flight reads can graze the 30s
 	// server WriteTimeout: extend this connection's write deadline the way
 	// handleUpdate does, so the response lands instead of a broken pipe.
-	// History: docs/DECISIONS.md → slow-handler-write-deadlines.
 	if rc := http.NewResponseController(w); rc != nil {
 		_ = rc.SetWriteDeadline(time.Now().Add(45 * time.Second))
 	}

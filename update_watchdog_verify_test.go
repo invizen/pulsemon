@@ -1,4 +1,4 @@
-// Watchdog data-integrity check (windows-recovery-restart, 2026-11-23): the
+// Watchdog data-integrity check: the
 // HEALTHY path of runWatchdog runs verifySensorsIntactWatchdog — when the
 // live sensor count dropped below the pre-update backup, restore the
 // pre-update DB and roll the binary back. The restore is gated on service
@@ -258,7 +258,7 @@ func TestVerifySensorsLiveCountUnavailableSkips(t *testing.T) {
 	}
 }
 
-// CRITICAL-2 (2026-11-25): a VERIFIED update (sensors intact) must remove
+// A VERIFIED update (sensors intact) must remove
 // the pre-update backup. A surviving snapshot is the stale-baseline trap:
 // months of legitimate sensor deletion later, a future watchdog comparing
 // the lower live count against THIS months-old backup would declare data
@@ -296,7 +296,7 @@ func TestVerifySensorsDataLossKeepsBackup(t *testing.T) {
 	}
 }
 
-// CRITICAL-2 (2026-11-25): the watchdog must open the backup READ-ONLY.
+// The watchdog must open the backup READ-ONLY.
 // Source-shape pin: the behavioral discriminator is invisible to a
 // post-run directory check — a read-write WAL open DOES create -wal/-shm
 // sidecars, but the watchdog's own Close() (last connection) checkpoints
@@ -305,7 +305,7 @@ func TestVerifySensorsDataLossKeepsBackup(t *testing.T) {
 // in internal/store/store_backup_replace_test.go; this pin proves the
 // watchdog is the consumer of it.
 func TestVerifySensorsOpensBackupReadOnly(t *testing.T) {
-	src, err := os.ReadFile("update_watchdog.go") // verifySensorsIntactWatchdog moved there in the NIT-33 split
+	src, err := os.ReadFile("update_watchdog.go") // verifySensorsIntactWatchdog moved there in the file split
 	if err != nil {
 		t.Fatalf("read update_watchdog.go: %v", err)
 	}

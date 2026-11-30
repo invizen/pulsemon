@@ -5,7 +5,7 @@ import (
 	"time"
 )
 
-// Regression tests for the alert-gate enqueue fix (review 2026-10-24):
+// Regression tests for the alert-gate enqueue fix:
 // enqueueAlert must DROP (return false) when the sensor's 8-slot FIFO is
 // full instead of blocking while holding the GLOBAL alertMu. A blocking
 // send under that lock stalled every other sensor's enqueue AND every idle
@@ -36,8 +36,9 @@ func fillGateFull(t *testing.T, pw *ProbeWorker) (release chan struct{}) {
 
 // TestEnqueueAlertDropsWhenFull pins the core fix: with the 8-slot buffer
 // full, enqueueAlert returns false immediately instead of blocking on
-// `ch <- job` while holding alertMu. Pre-fix this test times out on the
-// 10th enqueue (the blocking send never completes because the consumer is
+// `ch <- job` while holding alertMu. A blocking send would time out
+// this test on the
+// 10th enqueue (the send never completes because the consumer is
 // parked on job 1).
 func TestEnqueueAlertDropsWhenFull(t *testing.T) {
 	pw := NewProbeWorker(nil)
@@ -52,15 +53,15 @@ func TestEnqueueAlertDropsWhenFull(t *testing.T) {
 			t.Fatal("10th job was accepted into a full buffer (want drop, got accept)")
 		}
 	case <-time.After(2 * time.Second):
-		t.Fatal("enqueueAlert blocked on a full buffer (pre-fix behavior) — it must drop, not block")
+		t.Fatal("enqueueAlert blocked on a full buffer — it must drop, not block")
 	}
 }
 
 // TestSendWebhookAbortsOnStop pins the shutdown escape: a sendWebhook whose
 // job is queued behind a blocked job must release its caller (and thus its
 // alertWG count) when stopCtx is cancelled, instead of parking on <-done for
-// the full DrainAlerts backstop. Pre-fix (plain `return <-done`) this test
-// times out because the blocked job 1 is not stopCtx-aware.
+// the full DrainAlerts backstop. A plain `return <-done` would
+// time out this test because the blocked job 1 is not stopCtx-aware.
 func TestSendWebhookAbortsOnStop(t *testing.T) {
 	pw := NewProbeWorker(nil)
 	release := fillGateFull(t, pw)

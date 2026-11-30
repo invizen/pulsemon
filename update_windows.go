@@ -18,7 +18,7 @@ func binaryOwner(dst string) (uid, gid uint32, ok bool) {
 	return 0, 0, false
 }
 
-// backupBinary keeps the running .exe at prev (the M4 rollback artifact)
+// backupBinary keeps the running .exe at prev (the rollback artifact)
 // before swapBinary. On Windows a RENAME, not a hardlink: NTFS permits
 // hardlinking a RUNNING exe, so os.Link(dst, prev) SUCCEEDS — leaving dst
 // mapped by the running process — and swapBinary's rename of the new
@@ -38,7 +38,7 @@ func backupBinary(dst, prev string) error {
 // swapBinary replaces the running .exe with tmpName. On Windows the running
 // exe is LOCKED — you cannot rename over or delete it — but you CAN rename
 // it aside. installBinary has ALREADY moved the running exe aside to
-// <dst>.prev (the M4 rollback artifact) before calling this, so the only
+// <dst>.prev (the rollback artifact) before calling this, so the only
 // step left is moving the new tmp file into place. The .prev stays put
 // (locked by the running process until it exits) so `pulsemon update
 // rollback` can restore it later.
@@ -76,7 +76,7 @@ func cleanupStaleBinary() {
 // (START/STOP) across that gap regardless of the DACL. No ACE the
 // installer can write changes that.
 //
-// Consequence (2026-11-24, decision windows-update-staged): the
+// Consequence: the
 // in-dashboard self-update is STAGED, not self-restarting. The dashboard
 // update runs INSIDE the service process, and the VSA cannot restart that
 // service, so there is no in-process restart path at all:
@@ -96,10 +96,6 @@ func cleanupStaleBinary() {
 // integrity and passes the check.
 //
 // No systemctl, no PowerShell.
-//
-// History: docs/DECISIONS.md -> windows-vsa-scm-rights,
-// windows-recovery-restart (superseded for the update flow by
-// windows-update-staged)
 func init() {
 	detectRestart = detectRestartWindows
 	performRestart = performRestartWindows
@@ -298,8 +294,8 @@ var startWindowsServiceFn = func() error {
 
 // restartWindowsServiceFn performs a synchronous stop→start of the pulsemon
 // service through the native SCM (raw windows.OpenService/ControlService):
-// no PowerShell child process (the old `powershell -Command
-// "Restart-Service"` spawned a second process and depended on the
+// no PowerShell child process (a `powershell -Command
+// "Restart-Service"` child would spawn a second process and depend on the
 // PowerShell install). Used by the `pulsemon restart` subcommand (via the
 // listener seam) and by external update callers — processes that SURVIVE
 // the restart and can block on it.

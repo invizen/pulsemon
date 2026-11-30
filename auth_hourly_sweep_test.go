@@ -6,14 +6,13 @@ import (
 	"time"
 )
 
-// TestSweepThrottleHourlyWindow pins the C2 fix: userHour is evicted by its
-// OWN 1-hour window (not by the 60s userFails rule), and len(userHour) is
-// part of the sweep trigger AND the hard cap. Pre-fix a 1025-bogus-name
-// spray every 61s swept a paced attacker's budget mid-hour (no fails in
-// the last 60s, no active lock → evicted), so the 30/hr cap never fired.
-// History: docs/DECISIONS.md → throttle-hourly-sweep-window.
+// TestSweepThrottleHourlyWindow pins the hourly eviction: userHour is
+// evicted by its OWN 1-hour window (not by the 60s userFails rule), and len(userHour) is
+// part of the sweep trigger AND the hard cap. Evicting on the 60s rule
+// would let a 1025-bogus-name spray every 61s sweep a paced attacker's budget mid-hour (no fails in
+// the last 60s, no active lock → evicted), so the 30/hr cap never fires.
 func TestSweepThrottleHourlyWindow(t *testing.T) {
-	// (1) The finding's attack shape: a victim at 29 fails spread over
+	// (1) The attack shape: a victim at 29 fails spread over
 	// the past hour (rolling window empty) + a 1025-bogus-name spray
 	// that trips the sweep. The victim's mid-hour budget must survive.
 	t.Run("sprayCannotResetMidHourBudget", func(t *testing.T) {
@@ -84,8 +83,8 @@ func TestSweepThrottleHourlyWindow(t *testing.T) {
 
 	// (4) The sweep trigger watches len(userHour) on its own: a spray
 	// that grows ONLY userHour (no userFails, no knownGood) must trip
-	// the sweep. Pre-fix the trigger watched fails/userFails/knownGood
-	// only, so userHour grew unbounded and its entries never got swept.
+	// the sweep. A trigger watching fails/userFails/knownGood
+	// only would let userHour grow unbounded and its entries never get swept.
 	t.Run("triggerWatchesUserHour", func(t *testing.T) {
 		old := throttleSweepThreshold
 		throttleSweepThreshold = 3
@@ -114,9 +113,9 @@ func TestSweepThrottleHourlyWindow(t *testing.T) {
 
 	// (5) The hard cap wipes userHour on its own. Isolation: the
 	// userFails layer trips the sweep trigger (4 > 3) but stays under
-	// its own cap (4 ≤ 5), so pre-fix NOTHING wiped userHour — and all
-	// six userHour entries survive the sweep under BOTH the old and the
-	// new rule (4 with in-window fails, 2 under active lockout), so
+	// its own cap (4 ≤ 5), so nothing in the sweep wipes userHour — and all
+	// six userHour entries survive the sweep under both
+	// rules (4 with in-window fails, 2 under active lockout), so
 	// only the cap can remove them.
 	t.Run("hardCapWipesUserHourAlone", func(t *testing.T) {
 		oldT, oldH := throttleSweepThreshold, throttleHardCap

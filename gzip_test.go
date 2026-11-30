@@ -16,7 +16,7 @@ import (
 	"time"
 )
 
-// TestGzipAPIResponses pins finding #8's cheap ceiling fix: /api/ responses
+// TestGzipAPIResponses pins the /api/ gzip ceiling: /api/ responses
 // are gzip-compressed for clients that accept it (every dashboard tab
 // re-pulls the whole fleet every 5s, so this cuts per-tab traffic) and served
 // raw for clients that don't. The client uses DisableCompression so the test
@@ -109,11 +109,10 @@ func (d *deadlineRecorder) SetWriteDeadline(t time.Time) error {
 }
 
 // TestGzipControllerReachesInnerWriter pins the Unwrap contract (a):
-// handleUpdate's 90s SetWriteDeadline used to fail silently with
-// ErrNotSupported when the response went through the gzip wrapper (no
-// Unwrap), leaving the 30s server WriteTimeout active on a ~60s
+// handleUpdate's 90s SetWriteDeadline fails silently with
+// ErrNotSupported when the response goes through a wrapper without
+// Unwrap, leaving the 30s server WriteTimeout active on a ~60s
 // self-update. With Unwrap, the controller must reach the inner writer.
-// History: docs/DECISIONS.md → gzip-lazy-pool-unwrap
 func TestGzipControllerReachesInnerWriter(t *testing.T) {
 	inner := &deadlineRecorder{ResponseRecorder: httptest.NewRecorder()}
 	gzw := &gzipResponseWriter{ResponseWriter: inner}
@@ -130,11 +129,10 @@ func TestGzipControllerReachesInnerWriter(t *testing.T) {
 	}
 }
 
-// TestGzipBodylessCarriesNoTrailer pins the 204/304 fix (b): a bodyless
-// response must get NO gzip trailer (the old unconditional defer
-// gz.Close() wrote a 20-byte footer after 204 No Content — a protocol
+// TestGzipBodylessCarriesNoTrailer pins the 204/304 contract (b): a bodyless
+// response must get NO gzip trailer (an unconditional defer
+// gz.Close() would write a 20-byte footer after 204 No Content — a protocol
 // violation — and after 304), and no Content-Encoding at all.
-// History: docs/DECISIONS.md → gzip-lazy-pool-unwrap
 func TestGzipBodylessCarriesNoTrailer(t *testing.T) {
 	for _, status := range []int{http.StatusNoContent, http.StatusNotModified} {
 		rec := httptest.NewRecorder()
@@ -196,7 +194,7 @@ func TestGzipWriterPooledAndReused(t *testing.T) {
 	// identity: under -race, sync.Pool.Put intentionally drops the item
 	// at random (~25%, "Randomly drop x on floor") to stress callers
 	// that don't rely on retention, so an identity assertion across
-	// Put/Get flakes (2026-11-19 CI failure on a 2-core runner). A
+	// Put/Get flakes (observed on a 2-core runner). A
 	// broken Close (no Put) calls New on every Get; a healthy pool
 	// returns a pooled writer within a few Put/Get cycles even with
 	// drops (P(32 straight drops) ≈ 3e-19).
@@ -288,7 +286,6 @@ func TestAcceptsGzipCaseInsensitive(t *testing.T) {
 // truncated gzip stream broke the client's decode of the 202
 // (ERR_CONTENT_DECODING_FAILED). Update responses must be identity, with
 // Vary: Accept-Encoding advertised on the other /api/ endpoints.
-// History: docs/DECISIONS.md → gzip-lazy-pool-unwrap
 func TestAPIUpdateResponsesAreNotGzipped(t *testing.T) {
 	db := newTestDB(t)
 	srv := NewServer(db, NewProbeWorker(db))
@@ -346,9 +343,8 @@ func (c *countingListener) Accept() (net.Conn, error) {
 // contract (f): an oversized body surfaces as a clean 413 AND the server
 // closes the connection — the requestTooLarge hook reaches the real
 // connection through the writer it was given (raw, pre-gzip) / Unwrap.
-// The old shape handed the hook the gzip wrapper (no Unwrap, and the body
-// was bound AFTER the gzip wrap), so the close silently failed.
-// History: docs/DECISIONS.md → gzip-lazy-pool-unwrap
+// A shape that hands the hook the gzip wrapper (no Unwrap, and the
+// body bound AFTER the gzip wrap) would fail the close silently.
 func TestOversizedBody413ClosesConnection(t *testing.T) {
 	db := newTestDB(t)
 	// Auth-enabled install so the request reaches the body-reading
@@ -422,14 +418,12 @@ func TestOversizedBody413ClosesConnection(t *testing.T) {
 
 // TestGzipHeadResponse pins the HEAD path: a HEAD request must COMPLETE
 // (a body-less response must not leave any writer blocked waiting to
-// flush a body). MINOR-23(c) added the wrap exclusion — HEAD skips the
+// flush a body). HEAD skips the
 // gzip wrapper entirely, so the response (405 here: the route's real
 // HEAD answer) must NOT declare Content-Encoding: gzip (a body the
 // client never receives) and the per-request ErrBodyNotAllowed log line
 // is gone with it. 204/304 are covered by
 // TestGzipBodylessCarriesNoTrailer.
-// History: docs/DECISIONS.md → testing-benchmark-gaps,
-// gzip-head-and-bodyless-fixes
 func TestGzipHeadResponse(t *testing.T) {
 	db := newTestDB(t)
 	if err := db.SetSetting("auth_bootstrapped", "1"); err != nil {
@@ -482,10 +476,10 @@ func (headlessWriter) Header() http.Header       { return http.Header{} }
 func (headlessWriter) WriteHeader(int)           {}
 func (headlessWriter) Write([]byte) (int, error) { return 0, http.ErrBodyNotAllowed }
 
-// TestRespondWithJSONIgnoresBodyNotAllowed pins the log-noise half of
-// MINOR-23(c): a writer that refuses the body (net/http's HEAD outcome)
-// must produce NO log line — pre-fix every HEAD /api/* request logged
-// "respondWithJSON: encode: http: response with ...". A genuine marshal
+// TestRespondWithJSONIgnoresBodyNotAllowed pins the log-noise contract:
+// a writer that refuses the body (net/http's HEAD outcome)
+// must produce NO log line — logging it would make every HEAD /api/* request
+// log "respondWithJSON: encode: http: response with ...". A genuine marshal
 // failure must STILL be logged.
 func TestRespondWithJSONIgnoresBodyNotAllowed(t *testing.T) {
 	var buf bytes.Buffer
@@ -547,9 +541,9 @@ func (s *serverishWriter) Write(b []byte) (int, error) {
 	return len(b), nil
 }
 
-// TestGzipOneShotThenFinalBody pins MINOR-23(a): a 1xx WriteHeader (102
-// Processing) used to set bypass permanently, so the final 200 + body
-// after it was silently discarded — the client got Content-Encoding: gzip
+// TestGzipOneShotThenFinalBody pins the 1xx-bypass contract: a 1xx WriteHeader (102
+// Processing) that set bypass permanently would let the final 200 + body
+// after it be silently discarded — the client got Content-Encoding: gzip
 // and an empty body (ERR_CONTENT_DECODING_FAILED). The final status must
 // clear the bypass, and the CE must land in the header SNAPSHOT (set
 // before the server's WriteHeader — Go 1.24+ drops later sets).
@@ -619,10 +613,10 @@ func TestGzipOneShotEndToEnd(t *testing.T) {
 	}
 }
 
-// TestGzipBodylessStatusCarriesNoEncoding pins MINOR-23(b): a status-only
+// TestGzipBodylessStatusCarriesNoEncoding pins the status-only contract: a status-only
 // response (WriteHeader, no body) must NOT declare Content-Encoding: gzip
-// — pre-fix the header was set at WriteHeader and Close saw g.gz == nil,
-// so the client got a 0-byte "gzip" body: an invalid stream
+// — setting the header at WriteHeader with Close seeing g.gz == nil would
+// give the client a 0-byte "gzip" body: an invalid stream
 // (ERR_CONTENT_DECODING_FAILED).
 func TestGzipBodylessStatusCarriesNoEncoding(t *testing.T) {
 	for _, status := range []int{http.StatusOK, http.StatusBadRequest, http.StatusUnauthorized} {
@@ -641,9 +635,10 @@ func TestGzipBodylessStatusCarriesNoEncoding(t *testing.T) {
 	}
 }
 
-// TestGzipDuplicateWriteHeaderIsIgnored pins m7 (v1.2.3 batch): the FIRST
-// final status (>= 200) wins. Pre-fix a 500 after a forwarded 204 reset
-// g.bypass/g.forwarded, and the next Write re-emitted the headers with
+// TestGzipDuplicateWriteHeaderIsIgnored pins the duplicate-WriteHeader contract:
+// the FIRST final status (>= 200) wins. A 500 after a forwarded 204 that
+// reset g.bypass/g.forwarded would let the next Write re-emit the headers
+// with
 // Content-Encoding: gzip on top of the already-sent 204 — gzip bytes on a
 // bodyless status, a protocol violation.
 func TestGzipDuplicateWriteHeaderIsIgnored(t *testing.T) {
@@ -669,10 +664,11 @@ func TestGzipDuplicateWriteHeaderIsIgnored(t *testing.T) {
 	}
 }
 
-// TestGzipSniffsContentTypeWhenUnset pins m7's second half: net/http only
+// TestGzipSniffsContentTypeWhenUnset pins the sniff-on-first-write contract:
+// net/http only
 // sniffs Content-Type on an implicit first write, and this wrapper's
 // deferred-CE design calls the underlying WriteHeader EXPLICITLY before
-// the first byte — so a handler that sets no Content-Type used to serve
+// the first byte — so a handler that sets no Content-Type would serve
 // every body with the header unset. The first Write must sniff
 // (http.DetectContentType) before the headers go out. (The body is HTML:
 // Go's WHATWG-spec sniffer detects HTML signatures and has no JSON rule —

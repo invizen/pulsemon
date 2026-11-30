@@ -31,12 +31,11 @@ const (
 // SOCK_DGRAM/IPPROTO_ICMP socket the `ping` binary uses as a normal user
 // (gated by the kernel's ping_group_range, NO CAP_NET_RAW, NO root). The
 // socket integrates with the netpoller: Close() wakes a blocked ReadFrom,
-// so no Poll loop is needed. This replaces the old hand-rolled
-// dgramTransport (raw syscall + SOCK_NONBLOCK + unix.Poll loop), which
-// existed because the comment in ping.go claimed Message.Marshal() cannot
-// write to the datagram socket — that claim was inaccurate (verified
-// empirically: the round-trip works, and the kernel overwrites the ID
-// exactly as the old code expected).
+// so no Poll loop is needed. A hand-rolled dgramTransport (raw syscall +
+// SOCK_NONBLOCK + unix.Poll loop) is unnecessary: it would exist because a
+// comment in ping.go claims Message.Marshal() cannot write to the datagram
+// socket — that claim is inaccurate (the round-trip works empirically, and
+// the kernel overwrites the ID as expected).
 //
 // This type implements the shared dgramState interface (run + stop), so
 // the portable Engine in ping.go drives it without knowing about sockets.

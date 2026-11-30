@@ -163,7 +163,7 @@ func (s *Server) handleUpdate(w http.ResponseWriter, r *http.Request) {
 		AllowDowngrade bool   `json:"allow_downgrade"`
 	}
 	// Decode UNCONDITIONALLY: a chunked body reports ContentLength -1 and
-	// the old `> 0` gate silently dropped it — a chunked version pin was
+	// a `> 0` gate would silently drop it — a chunked version pin
 	// treated as "latest". Only a truly empty body (io.EOF) is a valid
 	// no-fields request; malformed JSON is a 400 BEFORE any field is
 	// consulted, so a truncated body can never partially apply

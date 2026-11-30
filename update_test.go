@@ -87,7 +87,6 @@ func serveRelease(t *testing.T, tag, digest string) (string, string) {
 	// Stub it here so the download path is exercised; the C1 security pin tests
 	// the REAL allowlist directly (selectAssets with http:// / metadata / evil
 	// hosts), not via this helper, so the guard stays pinned.
-	// History: docs/DECISIONS.md → c1-update-test-allowlist-stub
 	stubReleaseURLAllowed(t)
 	bin := []byte("fake pulsemon binary payload\n")
 	real := sha256.Sum256(bin)
@@ -280,7 +279,7 @@ func TestInstallBinarySuccess(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Contract change (review 2026-10-24): dst mode is PRESERVED (forced
+	// Contract change: dst mode is PRESERVED (forced
 	// 0755 widened e.g. 0750), with owner-exec always guaranteed — this
 	// legacy 0600 dst comes back as 0700, not 0755.
 	if fi.Mode().Perm() != 0700 {
@@ -562,7 +561,7 @@ func TestTargetAssetFollowsRuntime(t *testing.T) {
 	}
 }
 
-// TestTargetAssetNameWindowsExe pins the 2026-10-19 fix: Windows release
+// TestTargetAssetNameWindowsExe pins the asset-name contract: Windows release
 // assets carry the .exe extension (the workflow uploads
 // pulsemon-windows-amd64.exe + .exe.sha256), so the updater must request
 // that exact name. The old bare os/arch join made the first real Windows
@@ -768,12 +767,13 @@ func TestFetchChecksumSidecarHexCase(t *testing.T) {
 	}
 }
 
-// TestRunUpdateUppercaseSidecarAccepted pins the fix end-to-end: a sidecar
+// TestRunUpdateUppercaseSidecarAccepted pins the uppercase sidecar
+// end-to-end: a sidecar
 // asset whose digest is the correct 64-hex length but uppercase must be
-// accepted, normalized, and used for verification. Pre-fix,
-// fetchChecksumSidecar rejected it ("not lowercase hex") and the update was
-// refused with "no trusted SHA-256 available" — the run never reached the
-// mismatch check. Post-fix, the same run reaches "SHA-256 MISMATCH" with
+// accepted, normalized, and used for verification. Rejecting it
+// ("not lowercase hex") would refuse the update with
+// "no trusted SHA-256 available" — the run never reaching the
+// mismatch check. The same run must reach "SHA-256 MISMATCH" with
 // the expected digest printed in lowercase (the sidecar's normalized value).
 // The sidecar digest is the uppercase hash of a DIFFERENT payload, so the
 // mismatch fires before any install happens.
@@ -838,7 +838,7 @@ func TestRunUpdateUppercaseSidecarAccepted(t *testing.T) {
 	}
 }
 
-// TestUnitEnvVarFakeUnit pins the F16 fallback (2026-10-19 review): with an
+// TestUnitEnvVarFakeUnit pins the fake-unit fallback: with an
 // empty shell env, the CLI reads PULSEMON_ADDR / PULSEMON_DB from the
 // pulsemon unit's Environment= lines (user unit first), and shell env still
 // wins when set.

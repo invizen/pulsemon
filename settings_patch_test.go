@@ -20,7 +20,7 @@ func fixServerWithDB(t *testing.T) (*Server, *store.Store) {
 }
 
 // TestFix_M7_PutSettingsKeepsRouting pins the M7(a) fix: a partial
-// PUT /api/settings used to reset alert_scope to "all" and alert_filter to
+// PUT /api/settings would reset alert_scope to "all" and alert_filter to
 // [] on EVERY save (repro: tags/["prod"] -> all/[] after saving
 // {"realert_min":10}). AlertScope/AlertFilter are now pointers: nil = keep.
 // Validation of scope/realert/filter also happens BEFORE any write, so a
@@ -76,7 +76,7 @@ func TestFix_M7_PutSettingsKeepsRouting(t *testing.T) {
 	}
 }
 
-// TestSettingsPutSwapsAlertSnapshot pins the finding-#5 snapshot swap:
+// TestSettingsPutSwapsAlertSnapshot pins the snapshot swap:
 // PUT /api/settings must reload the probe worker's alert settings snapshot
 // after the commit, so the gate (maintenance, routing) reads the NEW values
 // lock-free — not a stale pre-PUT snapshot. Pre-snapshot the gate re-read
@@ -142,16 +142,17 @@ func TestSettingsPutSwapsAlertSnapshot(t *testing.T) {
 	}
 }
 
-// TestSettingsPutReloadsSnapshotWhenMaintenanceTxFails (2026-11-10 review
-// #6): the settings tx commits FIRST; if the maintenance-mode tx (its own
-// transaction) then fails with a 500, the old handler returned BEFORE
-// reloadAlertSettings — the provider/routing/realert_min changes in the
-// same PUT stayed stale in pw.alertCfg until the next successful PUT or a
-// restart. The reload is now deferred at commit, so every committed save
-// converges memory to the store. Both 500 paths are pinned: entering
-// maintenance (enterMaintenance seam) and leaving (leaveMaintenance
-// seam). The leave case additionally pins the 2026-11-16 review M1
-// contract: a failed leave must touch NOTHING maintenance-related — mode
+// TestSettingsPutReloadsSnapshotWhenMaintenanceTxFails pins the
+// settings reload: the settings tx commits FIRST; if the maintenance-
+// mode tx (its own transaction) then fails with a 500, a handler that
+// returned BEFORE reloadAlertSettings would leave the
+// provider/routing/realert_min changes in the same PUT stale in
+// pw.alertCfg until the next successful PUT or a restart. The reload is
+// deferred at commit, so every committed save converges memory to the
+// store. Both 500 paths are pinned: entering maintenance
+// (enterMaintenance seam) and leaving (leaveMaintenance seam). The leave
+// case additionally pins the leave contract: a failed leave must touch
+// NOTHING maintenance-related — mode
 // stays ON (banner up, alerts gated) and the snapshot survives for the
 // retry.
 func TestSettingsPutReloadsSnapshotWhenMaintenanceTxFails(t *testing.T) {
@@ -239,7 +240,7 @@ func TestSettingsPutReloadsSnapshotWhenMaintenanceTxFails(t *testing.T) {
 }
 
 // TestFix_M7_PatchInvalidFieldDoesNotPersistTags pins the M7(b) fix: a PATCH
-// used to write the tags BEFORE validating the remaining fields, so a 400
+// would write the tags BEFORE validating the remaining fields, so a 400
 // left the tag set changed (repro: {"tags":["sneaky"],"interval_s":0} ->
 // 400 with tags persisted). The tag write now happens only after ALL
 // validation, in the same transaction as the UPDATE.
@@ -277,7 +278,7 @@ func TestFix_M7_PatchInvalidFieldDoesNotPersistTags(t *testing.T) {
 }
 
 // TestFix_M7_PatchDuplicateName409 pins the M7(c) fix: a PATCH rename (and a
-// clone) hitting the UNIQUE name constraint used to return 500 with raw SQL
+// clone) hitting the UNIQUE name constraint would return 500 with raw SQL
 // text. It must return 409 {"error":"sensor name already exists"}, exactly
 // like POST does.
 func TestFix_M7_PatchDuplicateName409(t *testing.T) {

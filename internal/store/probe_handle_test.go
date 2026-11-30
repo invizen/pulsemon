@@ -8,8 +8,8 @@ import (
 	"time"
 )
 
-// TestProbeHandleCarriesCappedBusyTimeout pins the mechanism behind finding
-// #4: probe-path writes run on a handle whose busy_timeout is
+// TestProbeHandleCarriesCappedBusyTimeout pins the probe-write cap:
+// probe-path writes run on a handle whose busy_timeout is
 // ProbeWriteTimeout, so the cap on a lock-parked write is real at the driver
 // (a ctx deadline cannot preempt a busy-parked write in modernc.org/sqlite
 // v1.29.1 — empirically verified), while the main pool keeps the tuned 15s

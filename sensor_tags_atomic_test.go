@@ -9,17 +9,17 @@ import (
 	"testing"
 )
 
-// TestFix_PostAndCloneTagsAtomic pins the atomic create+tag fix: POST
-// /api/sensors and POST /api/sensors/{id}/clone used to INSERT the sensor
-// row (autocommit) and ONLY THEN replace the tags in a separate
-// SetSensorTags transaction, logging and swallowing that error while still
+// TestFix_PostAndCloneTagsAtomic pins the atomic create+tag contract: POST
+// /api/sensors and POST /api/sensors/{id}/clone must NOT INSERT the sensor
+// row (autocommit) and only then replace the tags in a separate
+// SetSensorTags transaction, logging and swallowing that error while
 // returning 201 with the requested tags in the body. A failed tag write
 // left a sensor the API claimed was tagged but the DB had none — with
 // alert_scope='tags' that silently changes which sensors alert once the
-// user resumes the (paused) sensor. Both writes now commit in one
+// user resumes the (paused) sensor. Both writes commit in one
 // ImmediateTx: a tag-write failure rolls back the row and the request
-// fails, never a 201 with phantom tags. Fails on the pre-fix code (201 +
-// a tagless row left behind).
+// fails, never a 201 with phantom tags. A two-transaction
+// implementation fails this test (201 + a tagless row left behind).
 func TestFix_PostAndCloneTagsAtomic(t *testing.T) {
 	srv, db := fixServerWithDB(t)
 

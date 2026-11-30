@@ -5,7 +5,7 @@ import (
 	"time"
 )
 
-// TestNextTickDelay pins m3: the post-probe timer re-arm is a pure
+// TestNextTickDelay pins the re-arm contract: the post-probe timer re-arm is a pure
 // function of the post-probe state — paused holds the interval, error
 // uses the capped fast-retry cadence, and recovery (fast → !fast)
 // reverts to the configured interval.

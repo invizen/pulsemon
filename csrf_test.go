@@ -1,6 +1,6 @@
 package main
 
-// Cross-port CSRF regression tests (2026-10-13 external review, finding 13).
+// Cross-port CSRF regression tests.
 //
 // The session cookie is SameSite=Strict, but per RFC 6265bis "same-site" is
 // scheme+host — the PORT is not part of the site. In a homelab, every other
@@ -202,7 +202,7 @@ func TestOriginGateNullOriginRefused(t *testing.T) {
 	}
 }
 
-// TestOriginGateNullOriginEmptyHostRefused (2026-11-17 external review #7)
+// TestOriginGateNullOriginEmptyHostRefused
 // pins the degenerate corner of the Origin arm: Origin: null parses with an
 // EMPTY host, and an HTTP/1.0 request with no Host header (legal
 // pre-HTTP/1.1 — the Go server leaves r.Host == "") made
@@ -303,9 +303,9 @@ func TestOriginGateProxyPreservedHost(t *testing.T) {
 	}
 }
 
-// TestOriginGateSchemeMismatchRefused pins the finding-23 scheme arm: the
-// Origin's scheme must equal the request's EXTERNAL scheme. Pre-fix the gate
-// compared only the host, so an http:// page on the SAME host passed against
+// TestOriginGateSchemeMismatchRefused pins the scheme arm: the
+// Origin's scheme must equal the request's EXTERNAL scheme. A host-only
+// comparison would let an http:// page on the SAME host pass against
 // the (https) dashboard — a same-host, scheme-mismatch CSRF vector that
 // SameSite=Strict does not stop (a same-site http page can still fire a
 // credentials-including POST at the https origin on some deployments). The

@@ -116,9 +116,9 @@ func newTornWindowServer(t *testing.T) *Server {
 
 // TestGateTornWindowIsNotOpen is the load-bearing pin: in the torn state a
 // sessionless request for a data endpoint must be refused (401), not served
-// open. Pre-fix the gate read (Enabled=false, Bootstrapped=true) as "auth
-// off = fully open" and forwarded to s.mux, where requireAuth/requireAdmin
-// also stood down on the same stale cache — full admin access (sensor CRUD,
+// open. Reading (Enabled=false, Bootstrapped=true) as "auth
+// off = fully open" would forward to s.mux, where requireAuth/requireAdmin
+// also stand down on the same stale cache — full admin access (sensor CRUD,
 // settings, TLS upload, history wipes) for up to 2s at the moment auth is
 // enabled.
 func TestGateTornWindowIsNotOpen(t *testing.T) {
@@ -157,7 +157,7 @@ func newTornReEnableServer(t *testing.T) *Server {
 
 // TestGateTornReEnableIsNotOpen pins the re-enable variant end to end: with
 // the latch already latched, a sessionless data read in the 2s window after
-// a CLI re-add must be 401. Pre-fix (and without the gate guard) the open
+// a CLI re-add must be 401. Without the gate guard, the open
 // branch forwards to s.mux and requireAuth stands down on the same stale
 // cache — the dashboard is wide open to any LAN host for up to 2s.
 func TestGateTornReEnableIsNotOpen(t *testing.T) {

@@ -1,4 +1,4 @@
-// m2 (minor, 2026-11-28): waitSensorCount must NOT treat a missing
+// waitSensorCount must NOT treat a missing
 // "sensors" field as a legitimate 0. Old shape unmarshalled into `Sensors int`
 // (absent → 0) so the error path was unreachable and sensorRestoreDecision(0, ...)
 // rolled back a healthy release. Pin: absent sensors → ok=false; present → ok=true.

@@ -9,12 +9,11 @@ import (
 	"testing"
 )
 
-// M3 (as re-scoped by F15/N1, 2026-10-19 review): the data dir holds the
-// SQLite DB with bcrypt hashes and the settings table with plaintext
-// webhook/Telegram/SMTP secrets. A dir THIS process creates must land at
-// 0700 and the DB/WAL files at 0600. (The pre-F15 variant of this test
-// asserted that a PRE-EXISTING 0755 dir gets tightened to 0700 — that is
-// exactly the footgun F15 removes: a shared parent must keep its mode.)
+// M3: the data dir holds the SQLite DB with bcrypt hashes and the
+// settings table with plaintext webhook/Telegram/SMTP secrets. A dir
+// THIS process creates must land at 0700 and the DB/WAL files at 0600.
+// (A pre-existing 0755 dir must NOT get tightened — a shared parent
+// must keep its mode.)
 func TestFix_M3_DataDirHardened(t *testing.T) {
 	parent := t.TempDir()
 	dir := filepath.Join(parent, "datadir") // does not exist yet
@@ -50,9 +49,9 @@ func TestFix_M3_DataDirHardened(t *testing.T) {
 	}
 }
 
-// F15/N1: a PRE-EXISTING parent dir keeps its mode. The pre-fix code
-// tightened a shared /data (0755, other apps' files inside) to 0700,
-// locking out the other tenants. ensureDataDir must now leave it alone
+// A PRE-EXISTING parent dir keeps its mode. Tightening a shared /data
+// (0755, other apps' files inside) to 0700 would
+// lock out the other tenants. ensureDataDir must leave it alone
 // while still tightening the DB files it owns.
 func TestFix_M3_DataDirPreExistingParentKeepsMode(t *testing.T) {
 	dir := t.TempDir()
@@ -112,11 +111,9 @@ func TestFix_M3_DataDirNoWALFiles(t *testing.T) {
 	}
 }
 
-// M3b (as re-scoped by F15/N1): with PULSEMON_DB pointing at a non-default
-// path, ensureDataDir acts on the dir of the DB ACTUALLY in use. Pre-F15
-// this test asserted the pre-existing dir gets tightened to 0700; the
-// post-F15 contract is that it keeps its mode while the DB files are
-// tightened to 0600.
+// M3b: with PULSEMON_DB pointing at a non-default path, ensureDataDir
+// acts on the dir of the DB ACTUALLY in use. The pre-existing dir
+// keeps its mode while the DB files are tightened to 0600.
 func TestFix_M3b_HardensDirOfDBInUse(t *testing.T) {
 	dir := t.TempDir()
 	dbPath := filepath.Join(dir, "custom-name.db") // non-default base name
@@ -156,8 +153,8 @@ func TestFix_M3b_HardensDirOfDBInUse(t *testing.T) {
 	}
 }
 
-// F15/N1: a relative PULSEMON_DB is refused with a clean error and nothing
-// on disk is touched (in particular the CWD is not chmod'd).
+// A relative PULSEMON_DB is refused with a clean error and nothing on
+// disk is touched (in particular the CWD is not chmod'd).
 func TestFix_M3c_RelativeDBRefused(t *testing.T) {
 	// The chdir below moves the ENTIRE test process; restore the original
 	// CWD on cleanup or every later test that reads a package-relative

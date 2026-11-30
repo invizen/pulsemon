@@ -12,7 +12,7 @@ import (
 )
 
 // TestSensorLoopResetCadence pins the sensorLoop timer-reset behavior the
-// "drain the timer channel before Reset" review finding targets. It drives a
+// "drain the timer channel before Reset" hazard targets. It drives a
 // REAL sensorLoop (interval=1s) with a stubbed probeTarget, records each tick's
 // wall-clock time, and asserts the loop maintains its intended cadence:
 //
@@ -130,12 +130,13 @@ func TestSensorLoopResetCadence(t *testing.T) {
 // TestSensorLoopFastRetryMatchesInterval pins the fast-retry cadence of a
 // sub-30s sensor in ERROR: a 5s-interval sensor that is down must be
 // re-checked every 5s — min(errorRetryInterval, interval) — NOT every 10s.
-// The 10s floor that used to sit here made an erroring 5s sensor re-check
+// A 10s floor here would make an erroring 5s sensor re-check
 // HALF as often as its normal pace, slowing recovery detection and
 // contradicting the fast-retry contract (the fastRetry comment in probe.go
 // says "re-check on the shortened cadence"). The min() cap alone already
-// guarantees the fast path is never faster than the user's pace, so the
-// floor protected no load bound. Fails on the old code (gap ~10s).
+// guarantees the fast path is never faster than the user's pace, so a
+// floor protects no load bound. A regressed implementation fails this test
+// (gap ~10s).
 func TestSensorLoopFastRetryMatchesInterval(t *testing.T) {
 	dir := t.TempDir()
 	db, err := store.NewStore(filepath.Join(dir, "fast-retry.db"))
@@ -234,7 +235,7 @@ func TestSensorLoopFastRetryMatchesInterval(t *testing.T) {
 // without the post-probe re-arm the first fast recheck would not happen until
 // a full interval later. A 10s sensor (fast cadence shortened to 2s via the
 // errorRetryInterval var) must re-check ~2s after the flip, not ~10s. Fails
-// on the old code (gap ~10s).
+// on the pre-re-arm shape (gap ~10s).
 func TestSensorLoopFirstFastRetryNotDelayed(t *testing.T) {
 	dir := t.TempDir()
 	db, err := store.NewStore(filepath.Join(dir, "first-fast.db"))

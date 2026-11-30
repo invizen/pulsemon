@@ -126,7 +126,6 @@ func (pw *ProbeWorker) deriveStatus(c sensorConfig, lastStatus string, ctx conte
 	// warning until the window loss washes back under loss_warn. The
 	// c.lossWarn > 0 guard keeps a hand-zeroed row (DB surgery) degrading
 	// loudly — it never reads up.
-	// History: docs/DECISIONS.md → fastrecovery-no-warn-flap
 	upRule := false
 	if !isLost(recent[0]) {
 		switch {
@@ -180,7 +179,6 @@ func (pw *ProbeWorker) recentFromCache(id string, limit int) ([]float32, bool) {
 	// recordProbe releases statsMu BEFORE taking s.mu, so holding statsMu
 	// here does not exclude a concurrent append — the series must be read
 	// under s.mu like statsFor does.
-	// History: docs/DECISIONS.md → recentfromcache-series-rlock
 	pw.statsMu.RLock()
 	s, ok := pw.statsCache[id]
 	pw.statsMu.RUnlock()

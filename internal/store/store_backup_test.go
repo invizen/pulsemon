@@ -5,7 +5,7 @@ import (
 	"testing"
 )
 
-// Pre-update backup (windows-upgrade-safety, 2026-11-23): BackupTo must
+// Pre-update backup: BackupTo must
 // produce a consistent, SELF-CONTAINED snapshot (VACUUM INTO) that is
 // valid while the source store is actively serving, and that does not
 // drift from writes made AFTER the backup.

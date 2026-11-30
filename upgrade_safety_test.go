@@ -1,4 +1,4 @@
-// Windows upgrade safety (2026-11-23, items 2+4) — source-level pins for
+// Windows upgrade safety — source-level pins for
 // installer/pulsemon.iss (the .iss itself is compile-gated by ISCC on the
 // release workflow; these pins catch regressions of the two installer
 // behaviors on the Linux gate box, same pattern as TestInstallerRegistersVSA).
@@ -14,10 +14,10 @@ import (
 )
 
 // Item 2: the installer must not open the dashboard before the service
-// answers. The old behavior (ShellExec immediately after sc start) loaded
+// answers. Opening it immediately after sc start would load
 // a dead port ~4s before the service bound it, and the dashboard rendered
 // its empty "no sensors" state - on an upgrade that reads as "the sensors
-// were wiped" (nothing was lost). The fix: poll healthz (HealthzAlive) up
+// were wiped" (nothing was lost). The contract: poll healthz (HealthzAlive) up
 // to ~15s and open the browser only once the service answers.
 func TestInstallerDashboardHealthzGated(t *testing.T) {
 	iss := readSource(t, "installer/pulsemon.iss")
@@ -78,7 +78,7 @@ func TestInstallerPreStopDBBackup(t *testing.T) {
 // ordering pin (the behavior itself is pinned by update_preupdate_test.go).
 // The API path must back up through the LIVE store (s.db — the handler
 // runs inside the server; a second connection pool on the same file is
-// the CRITICAL-2 shape), and the CLI path passes nil (it has no
+// the second-pool shape), and the CLI path passes nil (it has no
 // in-process store).
 func TestSelfUpdateBacksUpDBBeforeSwap(t *testing.T) {
 	for _, file := range []string{"update_api.go", "update.go"} {
@@ -100,17 +100,16 @@ func TestSelfUpdateBacksUpDBBeforeSwap(t *testing.T) {
 	}
 }
 
-// MAJOR-8 (2026-11-25 review): all three installer stop sites used
-// asynchronous `sc.exe stop` + a fixed Sleep(2000), then immediately
-// copied pulsemon.db to .preupdate (upgrade/uninstall) and overwrote
-// pulsemon.exe / deleted the registration. Pulsemon's graceful shutdown
-// can drain up to 30s, so the fixed sleep raced it: the .preupdate copy
-// could capture the DB while its WAL was still open (a stale/corrupt
-// safety copy) and the overwrite/delete could hit a sharing violation
-// or be deferred by the SCM. The fix: WaitForServiceStopped() polls the
-// SCM until it reports STOPPED (or the service is absent), up to 35s,
-// at every stop site.
-// History: docs/DECISIONS.md -> windows-installer-stop-wait
+// All three installer stop sites must wait for a confirmed stop.
+// Asynchronous `sc.exe stop` + a fixed Sleep(2000), immediately followed
+// by copying pulsemon.db to .preupdate (upgrade/uninstall) and
+// overwriting pulsemon.exe / deleting the registration, would race
+// Pulsemon's graceful shutdown (which can drain up to 30s): the
+// .preupdate copy could capture the DB while its WAL was still open (a
+// stale/corrupt safety copy) and the overwrite/delete could hit a
+// sharing violation or be deferred by the SCM. WaitForServiceStopped()
+// polls the SCM until it reports STOPPED (or the service is absent), up
+// to 35s, at every stop site.
 func TestInstallerWaitsForServiceStopped(t *testing.T) {
 	iss := readSource(t, "installer/pulsemon.iss")
 

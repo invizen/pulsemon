@@ -2,7 +2,7 @@ package main
 
 import "testing"
 
-// TestEmbedSurfaceExcludesTests is the repro for the 2026-11-20 finding:
+// TestEmbedSurfaceExcludesTests is the repro for the embed surface:
 // //go:embed web/* also embedded web/test/*.mjs, so the frontend test
 // files were served at /test/... — the app's test harness (assertions,
 // DOM shims) shipped in the release binary and on every dashboard. The

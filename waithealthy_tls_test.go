@@ -12,12 +12,12 @@ import (
 	"time"
 )
 
-// TestWaitHealthyReachesTLSServer locks the Major fix: once a cert is
-// installed, pulsemon serves HTTPS ONLY (the plain-HTTP port is not
+// TestWaitHealthyReachesTLSServer locks the TLS-only contract: once a cert
+// is installed, pulsemon serves HTTPS ONLY (the plain-HTTP port is not
 // bound). waitHealthy must still find the service after `pulsemon update
-// --restart` on a TLS-only install. Before the fix it polled http:// only
-// -> connection refused -> false "service is down" after every cert
-// change. This test fails against the old code.
+// --restart` on a TLS-only install. An http://-only poll would hit
+// connection refused -> false "service is down" after every cert
+// change. A regression fails this test.
 func TestWaitHealthyReachesTLSServer(t *testing.T) {
 	hits := 0
 	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -43,7 +43,7 @@ func TestWaitHealthyReachesTLSServer(t *testing.T) {
 	}
 }
 
-// TestWaitHealthyReachesTLSOnConfiguredPort locks the finding-7 fix: the
+// TestWaitHealthyReachesTLSOnConfiguredPort locks the TLS-reach contract: the
 // production shape the old code could NEVER find. PULSEMON_ADDR is the
 // plain port — which a TLS install does NOT bind at all — and the healthz
 // answers on the CONFIGURED listener_https_port (custom, not 443). The old

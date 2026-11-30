@@ -29,7 +29,7 @@ func exhaustConns(t *testing.T, db *store.Store) func() {
 	}
 }
 
-// TestSyncSensorsGenerationSkip pins finding #6 (correctness): a Restart
+// TestSyncSensorsGenerationSkip pins the generation skip (correctness): a Restart
 // landing in the read→apply gap of an in-flight syncSensors pass is detected
 // via the per-sensor generation, so the pass SKIPS the sensor (no stale-config
 // spawn). The bumping op owns the re-sync.
@@ -75,7 +75,7 @@ func TestSyncSensorsGenerationSkip(t *testing.T) {
 	}
 }
 
-// TestSyncSensorsNoDBUnderLock pins finding #6 (performance): syncSensors does
+// TestSyncSensorsNoDBUnderLock pins the no-DB-under-lock contract (performance): syncSensors does
 // NOT hold pw.mu across its DB reads. While the config read is blocked on the
 // exhausted pool, pw.mu must stay acquirable — healthz ActiveCount and every
 // sensorLoop's twice-per-tick lock must not stall up to the 15s busy_timeout.

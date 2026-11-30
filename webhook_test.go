@@ -177,7 +177,7 @@ func TestLegacyWebhookMigration(t *testing.T) {
 		t.Fatalf("reopen legacy: %v", err)
 	}
 	defer db2.Close()
-	// Versioned regime (finding #9): the reopen is the first boot of the
+	// Versioned regime: the reopen is the first boot of the
 	// new binary on a pre-versioning DB (user_version 0 → full replay).
 	if _, err := db2.Exec(`PRAGMA user_version = 0`); err != nil {
 		t.Fatalf("reset user_version: %v", err)
@@ -380,8 +380,8 @@ func TestWebhookClientRefusesLoopbackEndToEnd(t *testing.T) {
 // the regression risk is in the verdicts and the reported reason, not in
 // parsing. The two security-relevant pins: a BLOCKED literal (loopback,
 // link-local, IPv4-mapped) must be refused with an accurate "blocked
-// address" reason for EVERY scheme (pre-fix, http://[::1] was misreported as
-// "not RFC1918"), and a public IPv6 literal over http must still require
+// address" reason for EVERY scheme (a string match would misreport
+// http://[::1] as "not RFC1918"), and a public IPv6 literal over http must still require
 // https.
 func TestValidateWebhookURLIPv6(t *testing.T) {
 	cases := []struct {

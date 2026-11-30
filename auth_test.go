@@ -618,7 +618,7 @@ func TestAuthGateEndToEnd(t *testing.T) {
 		// Max-Age is relative to the client's receipt time (RFC 6265
 		// §5.3 gives it precedence over Expires), so a client clock
 		// skewed ahead of the server can't treat the expiry as already
-		// past and drop the cookie (2026-10-20 external review).
+		// past and drop the cookie.
 		if found.MaxAge != int(authSessionTTL.Seconds()) {
 			t.Fatalf("session cookie MaxAge = %d, want %d", found.MaxAge, int(authSessionTTL.Seconds()))
 		}
@@ -651,8 +651,7 @@ func TestAuthGateEndToEnd(t *testing.T) {
 		if resp.StatusCode != 400 {
 			t.Fatalf("duplicate user: got %d, want 400", resp.StatusCode)
 		}
-		// Change my own password (current password required since the
-		// 2026-10-23 external-review fix).
+		// Change my own password (current password required).
 		resp = post("/api/auth/users/admin/password", `{"current_password":"secretpw","password":"newpass9"}`)
 		resp.Body.Close()
 		if resp.StatusCode != 200 {
@@ -726,8 +725,7 @@ func TestAuthGateEndToEnd(t *testing.T) {
 		resp := post("/api/auth/logout", "{}")
 		// The deletion cookie must carry Max-Age=0 ("delete now" per
 		// RFC 6265) — a negative MaxAge would OMIT the attribute and
-		// leave only the clock-absolute 1970 Expires (2026-10-20
-		// external review).
+		// leave only the clock-absolute 1970 Expires.
 		var del *http.Cookie
 		for _, c := range resp.Cookies() {
 			if c.Name == authSessionName {
@@ -882,7 +880,7 @@ func TestLoginThrottleLockout(t *testing.T) {
 		t.Fatal(err)
 	}
 	// A second user for the "unaffected IP" assertions: the per-username
-	// lockout (finding #11) trips for "admin" after loginFailMax failures,
+	// lockout trips for "admin" after loginFailMax failures,
 	// so the per-IP isolation check must use a different account.
 	if err := srv.auth.AddUser(context.Background(), "other", "secretpw"); err != nil {
 		t.Fatal(err)
@@ -919,7 +917,7 @@ func TestLoginThrottleLockout(t *testing.T) {
 
 	// A DIFFERENT client IP is unaffected by the attacker's per-IP lockout.
 	// (Uses "other" to isolate the per-IP behavior: "admin" is also
-	// per-username-locked after loginFailMax failures, finding #11.)
+	// per-username-locked after loginFailMax failures.)
 	resp = loginPost(t, httpSrv.URL, `{"username":"other","password":"secretpw"}`, "198.51.100.1")
 	resp.Body.Close()
 	if resp.StatusCode != 200 {
@@ -1002,10 +1000,10 @@ func TestRejectedLoginIsSlowed(t *testing.T) {
 //   - default: the direct TCP peer; X-Forwarded-For from an untrusted peer is
 //     IGNORED (so it cannot be rotated to dodge the lockout).
 //   - trusted peer (in PULSEMON_TRUSTED_PROXIES): the rightmost XFF entry
-//     that is not itself a trusted proxy wins (2026-10-19 review M3a —
-//     entries left of it are client-supplied and rotatable).
-//   - an unparseable XFF entry ends the walk (M7 — fail closed to the
-//     peer): entries left of it are client-supplied and rotatable.
+//     that is not itself a trusted proxy wins (entries left
+//     of it are client-supplied and rotatable).
+//   - an unparseable XFF entry ends the walk (fail closed to
+//     the peer): entries left of it are client-supplied and rotatable.
 func TestClientIP(t *testing.T) {
 	newReq := func(remote, xff string) *http.Request {
 		r := httptest.NewRequest("POST", "/api/auth/login", nil)
@@ -1082,7 +1080,7 @@ func TestClientIPRotationIgnored(t *testing.T) {
 // every attempt, hoping each request looks like a new IP. Because the XFF is
 // ignored, every attempt is keyed to the same loopback peer, so after
 // loginFailMax failures the peer is locked out — the 429 fires regardless of
-// how many fake IPs the attacker cycled. This test FAILS on the old code
+// how many fake IPs the attacker cycled. This test FAILS on a regressed implementation
 // (where each rotated XFF was a fresh key and no lockout ever tripped).
 func TestLoginThrottleIgnoresUntrustedXFF(t *testing.T) {
 	db := newTestDB(t)
@@ -1124,7 +1122,7 @@ func jsonDecode(t *testing.T, resp *http.Response, v any) {
 	}
 }
 
-// TestSweepThrottleDropsStaleEntries locks the m4 fix: the opportunistic GC
+// TestSweepThrottleDropsStaleEntries locks the sweep contract: the opportunistic GC
 // drops throttle entries that can no longer affect a decision (no recent
 // failures AND no active lockout), while keeping entries with a recent
 // failure or an unexpired lockout. This bounds memory under a multi-IP spray.
@@ -1159,7 +1157,7 @@ func TestSweepThrottleDropsStaleEntries(t *testing.T) {
 
 // TestLoginThrottlePerUsername drives the real server: failures spread
 // across multiple IPs for the same username accumulate in the per-username
-// counter (finding #11), so a multi-IP attacker (an IPv6 /48 is 65k distinct
+// counter, so a multi-IP attacker (an IPv6 /48 is 65k distinct
 // /64 buckets) hammering one account is locked out even though no single IP
 // exhausted its per-IP budget. A different username is unaffected.
 func TestLoginThrottlePerUsername(t *testing.T) {
@@ -1211,7 +1209,7 @@ func TestLoginThrottlePerUsername(t *testing.T) {
 }
 
 // TestLoginThrottleHardCapWipePreservesUserMaps pins the per-map hard-cap
-// wipe (finding #20b): when the PER-IP map exceeds throttleHardCap, only
+// wipe: when the PER-IP map exceeds throttleHardCap, only
 // the per-IP layer (fails + lockout) is reset. The per-username maps are
 // strictly bounded by the existing DB accounts (recordUserFail counts
 // existing users only) and can hold an ACTIVE account lockout — the old
@@ -1278,7 +1276,7 @@ func TestLoginThrottleHardCapWipePreservesUserMaps(t *testing.T) {
 }
 
 // TestLoginSuccessClearsUserFail verifies that a successful login clears the
-// per-username failure counter (finding #11): typos that eventually succeed
+// per-username failure counter: typos that eventually succeed
 // don't accumulate toward the account lockout.
 func TestLoginSuccessClearsUserFail(t *testing.T) {
 	db := newTestDB(t)
@@ -1321,7 +1319,7 @@ func TestLoginSuccessClearsUserFail(t *testing.T) {
 }
 
 // TestCheckUserLockClearsElapsed verifies that checkUserLock clears an
-// elapsed per-username lockout (finding #11): after the lockout duration
+// elapsed per-username lockout: after the lockout duration
 // passes, the next check returns "not locked" and removes the stale entries.
 func TestCheckUserLockClearsElapsed(t *testing.T) {
 	a := NewAuthState(newTestDB(t))
@@ -1346,7 +1344,7 @@ func TestCheckUserLockClearsElapsed(t *testing.T) {
 }
 
 // TestCheckUserLockActive verifies that checkUserLock returns "locked" with
-// the remaining duration when the per-username lockout is active (finding #11).
+// the remaining duration when the per-username lockout is active.
 func TestCheckUserLockActive(t *testing.T) {
 	a := NewAuthState(newTestDB(t))
 	a.ensureThrottleMaps()
@@ -1363,7 +1361,7 @@ func TestCheckUserLockActive(t *testing.T) {
 	}
 }
 
-// TestKnownGoodIPExemptFromUserLock (review 2026-11-10 #4) pins the
+// TestKnownGoodIPExemptFromUserLock pins the
 // known-good exemption: a (username, IP bucket) pair that has logged in
 // successfully within knownGoodTTL is EXEMPT from the per-username lockout,
 // so a single LAN host hammering the account can't lock the operator out.
@@ -1392,7 +1390,7 @@ func TestKnownGoodIPExemptFromUserLock(t *testing.T) {
 	}
 }
 
-// TestKnownGoodExemptionExpires (review 2026-11-10 #4): a known-good
+// TestKnownGoodExemptionExpires: a known-good
 // (username, IP bucket) pair stops being exempt once knownGoodTTL elapses
 // from its last successful login — a stale IP (a device that hasn't logged
 // in in a month) must not keep a permanent pass on the per-username
@@ -1409,7 +1407,7 @@ func TestKnownGoodExemptionExpires(t *testing.T) {
 	}
 }
 
-// TestKnownGoodExemptionScopedPerAccount (review 2026-11-17 #6) pins the
+// TestKnownGoodExemptionScopedPerAccount pins the
 // (username, ip) keying of the known-good exemption: a successful login by
 // ONE account from a shared IP (workstation, jump box, NAT exit) exempts
 // ONLY that account from the per-username lockout on that IP. A compromised
@@ -1449,13 +1447,13 @@ func TestKnownGoodExemptionScopedPerAccount(t *testing.T) {
 	}
 }
 
-// TestLoginKnownGoodIPExemptFromAccountLockout (review 2026-11-10 #4) is the
-// end-to-end proof of the finding's fix: the operator's IP logs in
+// TestLoginKnownGoodIPExemptFromAccountLockout is the
+// end-to-end proof of the fix: the operator's IP logs in
 // successfully (becoming known-good), a LAN host (a fresh IP) then hammers
 // the account to the per-username lockout, and the operator's own IP can
 // STILL log in with the correct password — while the LAN host (a new IP, not
 // known-good) gets 429. Without the exemption the operator's IP would also
-// 429 (the self-DoS the finding describes).
+// 429 (the self-DoS vector).
 func TestLoginKnownGoodIPExemptFromAccountLockout(t *testing.T) {
 	db := newTestDB(t)
 	srv := NewServer(db, NewProbeWorker(db))
@@ -1520,8 +1518,8 @@ func TestLoginKnownGoodIPExemptFromAccountLockout(t *testing.T) {
 	}
 }
 
-// TestLoginThrottleSweepTriggerWatchesUserFails (review 2026-11-10) pins
-// the sweep-trigger fix: the opportunistic GC used to fire only when the
+// TestLoginThrottleSweepTriggerWatchesUserFails pins
+// the sweep-trigger fix: the opportunistic GC would fire only when the
 // PER-IP map (fails) crossed throttleSweepThreshold, but userFails is keyed
 // by the raw request username — a small IP pool rotating random usernames
 // grows userFails while len(fails) stays tiny, so the sweep never ran and
@@ -1555,8 +1553,8 @@ func TestLoginThrottleSweepTriggerWatchesUserFails(t *testing.T) {
 	}
 }
 
-// TestLoginThrottleUserFailsHardCapWipe (review 2026-11-10, rewritten for
-// the per-map wipe, finding #20b) pins the hard-cap half: with a 1-entry
+// TestLoginThrottleUserFailsHardCapWipe pins the hard-cap half of the
+// per-map wipe: with a 1-entry
 // per-IP map and a userFails map past the cap (every entry fresh, so the
 // sweep prunes nothing), beginAttempt must wipe the per-username maps —
 // bounding userFails at the cap even under a pure random-username spray —
@@ -1609,15 +1607,13 @@ func TestLoginThrottleUserFailsHardCapWipe(t *testing.T) {
 	}
 }
 
-// TestLoginUnknownUserRecordsUserFail (review 2026-11-10, INVERTED by
-// MINOR-22 / userfails-unknown-names, 2026-11-25) drives the real handler:
-// a failed login for a name with NO account now DOES grow userFails —
-// the old "unknown names don't count" contract was the username-
-// enumeration oracle (an existing name's multi-IP spray tripped the
-// per-username lockout while a phantom name's never did). Unknown and
-// known names must lock identically; the attacker-chosen key space is
+// TestLoginUnknownUserRecordsUserFail drives the real handler: a failed
+// login for a name with NO account DOES grow userFails — an "unknown
+// names don't count" contract would be the username-enumeration oracle
+// (an existing name's multi-IP spray trips the per-username lockout
+// while a phantom name's never does). Unknown and known names must lock
+// identically; the attacker-chosen key space is
 // bounded by sweepThrottle + the hard cap, not by account count.
-// History: docs/DECISIONS.md → userfails-bound, userfails-unknown-names.
 func TestLoginUnknownUserRecordsUserFail(t *testing.T) {
 	db := newTestDB(t)
 	srv := NewServer(db, NewProbeWorker(db))
@@ -1649,7 +1645,7 @@ func TestLoginUnknownUserRecordsUserFail(t *testing.T) {
 	}
 
 	// An EXISTING account's failure IS recorded the same way: the
-	// per-username lockout (finding #11) works for every name.
+	// per-username lockout works for every name.
 	if code := login("admin", "10.6.6.1"); code != http.StatusUnauthorized {
 		t.Fatalf("known-user failure: got %d, want 401", code)
 	}
@@ -1661,8 +1657,8 @@ func TestLoginUnknownUserRecordsUserFail(t *testing.T) {
 	}
 }
 
-// TestBcryptSemCapacity pins the bcrypt semaphore capacity to runtime.NumCPU()
-// (finding #11): the concurrency cap must match the box's core count so a
+// TestBcryptSemCapacity pins the bcrypt semaphore capacity to
+// runtime.NumCPU(): the concurrency cap must match the box's core count so a
 // multi-IP burst can't drive more parallel KDFs than there are cores. A
 // blocking semaphore (not select/default) queues the excess rather than
 // rejecting it — under attack the operator's login waits, it doesn't fail.
@@ -1686,8 +1682,8 @@ func fillBcryptSem() func() {
 }
 
 // TestBcryptSemCoversGenerate pins that the GenerateFromPassword calls in
-// AddUserMode / SetUserPassword run under the SAME bcryptSem as VerifyUser
-// (review 2026-11-10 #4): with the semaphore FULL, a canceled ctx must make
+// AddUserMode / SetUserPassword run under the SAME bcryptSem as VerifyUser:
+// with the semaphore FULL, a canceled ctx must make
 // the call return ctx.Err() promptly (the KDF is skipped, no side effects).
 // Without the semaphore, GenerateFromPassword would run unblocked and
 // return nil.
@@ -1741,7 +1737,7 @@ func TestBcryptSemCoversGenerate(t *testing.T) {
 }
 
 // TestVerifyUserCtxCancelSkipsQueuedKDF pins the ctx-aware acquire in
-// VerifyUser (review 2026-11-10 #4): with the semaphore FULL, a canceled
+// VerifyUser: with the semaphore FULL, a canceled
 // ctx makes VerifyUser return WITHOUT taking a slot. The old blocking send
 // (bcryptSem <- struct{}{}) would have parked here until a slot freed.
 func TestVerifyUserCtxCancelSkipsQueuedKDF(t *testing.T) {
@@ -1819,7 +1815,7 @@ func TestSweepExpiredSessionsEvictsAbandoned(t *testing.T) {
 	a.mu.Unlock()
 
 	// The next CreateSession crosses the threshold and must sweep. The
-	// sweep is rate-limited now (review nit 2026-10-24: a full walk on
+	// sweep is rate-limited (a full walk on
 	// every past-threshold create was O(n^2)); the fill loop above already
 	// consumed this window's sweep, so open it again to observe eviction.
 	a.mu.Lock()
@@ -1926,7 +1922,7 @@ func TestCreateSessionCapsPerUser(t *testing.T) {
 	}
 }
 
-// TestFix_m6_SecureCookieBehindTrustedProxy pins the m6 fix: behind a
+// TestFix_m6_SecureCookieBehindTrustedProxy pins the secure-cookie contract: behind a
 // TLS-terminating reverse proxy (plain HTTP at the socket, trusted peer,
 // X-Forwarded-Proto: https) the session cookie must carry Secure — the old
 // code set Secure only when r.TLS != nil, so a proxied install handed the
@@ -1990,7 +1986,7 @@ func TestFix_m6_SecureCookieBehindTrustedProxy(t *testing.T) {
 	})
 }
 
-// TestClientIPRightmostUntrusted pins the 2026-10-19 review M3a fix: behind
+// TestClientIPRightmostUntrusted pins the rightmost-untrusted rule: behind
 // a trusted proxy, the client controls everything LEFT of the hop the proxy
 // appended, so rotating the leftmost XFF entry must not change the throttle
 // key. Nested trusted proxies are skipped right-to-left; if every entry is
@@ -2021,8 +2017,8 @@ func TestClientIPRightmostUntrusted(t *testing.T) {
 	}
 }
 
-// TestThrottleKey pins the 2026-10-19 review M3b bucketing as refined by
-// external review #7: private/loopback IPv4 per host (/32), other IPv4
+// TestThrottleKey pins the throttle-key bucketing: private/loopback
+// IPv4 per host (/32), other IPv4
 // shares a /24, IPv6 shares a /64, unparseable strings pass through.
 func TestThrottleKey(t *testing.T) {
 	cases := map[string]string{
@@ -2051,7 +2047,7 @@ func TestThrottleKey(t *testing.T) {
 
 // TestLoginThrottleIPv6Slash64 drives the real server: failures spread
 // across addresses in ONE /64 share a single budget, so the lockout trips
-// for the whole /64 (2026-10-19 review M3b).
+// for the whole /64.
 func TestLoginThrottleIPv6Slash64(t *testing.T) {
 	db := newTestDB(t)
 	srv := NewServer(db, NewProbeWorker(db))
@@ -2085,12 +2081,12 @@ func TestLoginThrottleIPv6Slash64(t *testing.T) {
 	}
 }
 
-// TestLoginThrottleLANPerHost is the 2026-10-19 external review #7
-// regression: private IPv4 is bucketed per host (/32), NOT per /24 — one
+// TestLoginThrottleLANPerHost pins the LAN per-host bucketing: private
+// IPv4 is bucketed per host (/32), NOT per /24 — one
 // misbehaving LAN client (stale saved password, an old polling script)
 // must not lock out every other device on the homelab subnet. The
-// "other LAN host still logs in" assertion is what the /24-era code
-// fails: it answered 429 there.
+// "other LAN host still logs in" assertion is what a /24 bucketing
+// fails: it would answer 429 there.
 func TestLoginThrottleLANPerHost(t *testing.T) {
 	db := newTestDB(t)
 	srv := NewServer(db, NewProbeWorker(db))
@@ -2125,7 +2121,7 @@ func TestLoginThrottleLANPerHost(t *testing.T) {
 	}
 }
 
-// TestRemoveUserConcurrentNeverZero is the 2026-10-19 review M4 regression:
+// TestRemoveUserConcurrentNeverZero is the never-zero regression:
 // two concurrent RemoveUser calls on the last two accounts must never both
 // succeed (the old COUNT-then-DELETE did, leaving zero users = auth off).
 func TestRemoveUserConcurrentNeverZero(t *testing.T) {
@@ -2136,10 +2132,10 @@ func TestRemoveUserConcurrentNeverZero(t *testing.T) {
 			t.Fatal(err)
 		}
 		// Bypass bcrypt (cost is irrelevant here) — insert rows directly
-		// (the DB-level AddUser helper was removed: the non-atomic
-		// COUNT-then-INSERT duplicated the first-admin invariant that
-		// AuthState.AddUserMode owns atomically, with no production
-		// callers — 2026-10-22 external review).
+		// (the DB-level AddUser helper is gone: a non-atomic
+		// COUNT-then-INSERT would duplicate the first-admin invariant
+		// that AuthState.AddUserMode owns atomically, with no
+		// production callers).
 		for _, u := range []string{"alice", "bob"} {
 			if _, err := db.Exec(`INSERT INTO users (username, password_hash, created_at, is_admin) VALUES (?, 'x', ?, 0)`, u, store.Now()); err != nil {
 				t.Fatal(err)
@@ -2167,7 +2163,7 @@ func TestRemoveUserConcurrentNeverZero(t *testing.T) {
 	}
 }
 
-// TestPasswordOver72Bytes pins the 2026-10-19 review m2 fix: a >72-byte
+// TestPasswordOver72Bytes pins the 72-byte cap: a >72-byte
 // password is a 400 with our message on create (was a 500) and a clean
 // errPasswordTooLong on change (was raw bcrypt text).
 func TestPasswordOver72Bytes(t *testing.T) {
@@ -2190,7 +2186,7 @@ func TestPasswordOver72Bytes(t *testing.T) {
 	}
 }
 
-// ---------- admin-flag tests (2026-10-19 external review fix) ----------
+// ---------- admin-flag tests ----------
 
 func adminFlagServer(t *testing.T) (*store.Store, *httptest.Server) {
 	t.Helper()
@@ -2249,8 +2245,8 @@ func TestSetupBootstrapUserIsAdmin(t *testing.T) {
 	}
 }
 
-// TestNonAdminCannotManageUsers is the horizontal-privilege-escalation repro
-// from the 2026-10-19 external review: a regular (non-admin) session must
+// TestNonAdminCannotManageUsers is the horizontal-privilege-escalation
+// pin: a regular (non-admin) session must
 // NOT be able to remove users (anyone's, including its own), add users, or
 // disable auth. Each attempt is a 403 AND the state must be unchanged.
 func TestNonAdminCannotManageUsers(t *testing.T) {
@@ -2487,7 +2483,7 @@ func deleteStatus(t *testing.T, client *http.Client, url string) int {
 }
 
 // deleteStatusJSON is deleteStatus with a JSON body — the L1
-// current_password reauth (2026-11-23) made the delete endpoint body-
+// current_password reauth made the delete endpoint body-
 // carrying, so admin-path deletes in tests send the caller's current
 // password. The non-admin 403 pins keep using deleteStatus (the
 // requireAdmin gate refuses before any body is read).
@@ -2506,7 +2502,7 @@ func deleteStatusJSON(t *testing.T, client *http.Client, url, body string) int {
 	return resp.StatusCode
 }
 
-// TestSetupBootstrapGate pins the 2026-10-20 external review fix:
+// TestSetupBootstrapGate pins the bootstrap gate:
 // setup mode (unauthenticated first-account creation) is keyed off a
 // VALID session, not raw cookie presence, and is a FRESH-INSTALL
 // surface only.
@@ -2626,8 +2622,7 @@ func TestSetupBootstrapGate(t *testing.T) {
 // a page on another PORT of the same IP) or a foreign Origin, and pass
 // for same-origin browsers and for Origin-less non-browser clients
 // (curl, server-to-server, the test suite), which cannot be a browser
-// CSRF. (2026-10-20 external review — SFS arm; the Origin arm dates to
-// 2026-10-13.)
+// CSRF (SFS arm + Origin arm).
 func TestCSRFCrossPortGate(t *testing.T) {
 	db := newTestDB(t)
 	// Operator-disabled state: zero users + bootstrapped flag → the
@@ -2680,7 +2675,7 @@ func TestCSRFCrossPortGate(t *testing.T) {
 	if code := postWith("csrf-cross-site", "cross-site", ""); code != http.StatusForbidden {
 		t.Fatalf("SFS cross-site: got %d, want 403", code)
 	}
-	// Block: foreign Origin (the pre-existing arm, 2026-10-13).
+	// Block: foreign Origin (the pre-existing arm).
 	if code := postWith("csrf-foreign-origin", "", "http://192.168.1.10:8080"); code != http.StatusForbidden {
 		t.Fatalf("foreign Origin: got %d, want 403", code)
 	}
@@ -2700,8 +2695,8 @@ func TestCSRFCrossPortGate(t *testing.T) {
 // TestLoginOversizedBodyIs413 drives the real server: a valid login body that
 // exceeds the 1 MiB gate limit must be refused with 413 "request body too
 // large" — like every other JSON handler — not a 400 that hides the size
-// limit. Pre-fix, handleAuthLogin mapped every decode error to 400, so this
-// test fails on the unfixed build.
+// limit. Mapping every decode error to 400 would hide the size
+// limit; this test fails on such a build.
 func TestLoginOversizedBodyIs413(t *testing.T) {
 	db := newTestDB(t)
 	srv := NewServer(db, NewProbeWorker(db))
@@ -2745,11 +2740,11 @@ func TestLoginOversizedBodyIs413(t *testing.T) {
 	}
 }
 
-// TestIsAdminCachedWithinTTL (2026-10-30 review #4): the admin-flag answer
+// TestIsAdminCachedWithinTTL: the admin-flag answer
 // is cached per username for userOKTTL — a flag flip in the DB is served
-// stale inside the window and honored once the TTL expires. Pre-fix
-// IsAdmin hit SQLite on every call; its sibling checks (Enabled,
-// the session user-existence check) were already TTL-cached.
+// stale inside the window and honored once the TTL expires. Hitting SQLite on
+// every call would break parity with its sibling checks (Enabled,
+// the session user-existence check), which are TTL-cached.
 func TestIsAdminCachedWithinTTL(t *testing.T) {
 	db := newTestDB(t)
 	a := NewAuthState(db)
@@ -2773,7 +2768,7 @@ func TestIsAdminCachedWithinTTL(t *testing.T) {
 	}
 }
 
-// TestIsAdminFailsClosedOnDBError (2026-10-30 review #4): with the users
+// TestIsAdminFailsClosedOnDBError: with the users
 // table gone and no cached answer, IsAdmin must return false — a read
 // error must never grant admin (the deliberate opposite of userExists,
 // which fails OPEN so a DB hiccup cannot log the operator out).
@@ -2788,7 +2783,7 @@ func TestIsAdminFailsClosedOnDBError(t *testing.T) {
 	}
 }
 
-// TestIsAdminInvalidatedOnPromotion (2026-10-30 review #4): RemoveUser's
+// TestIsAdminInvalidatedOnPromotion: RemoveUser's
 // last-admin promotion must clear the admin cache — the promoted user's
 // cached "non-admin" (primed below) must not 403 their next admin request
 // for up to userOKTTL. Pins the invalidation the cache fix introduced
@@ -2815,14 +2810,14 @@ func TestIsAdminInvalidatedOnPromotion(t *testing.T) {
 	}
 }
 
-// TestLoginThrottleAccountLockoutRefundsFreshIP pins the 429 refund
-// (review 2026-11-11): the per-username lockout rejection runs BEFORE the
+// TestLoginThrottleAccountLockoutRefundsFreshIP pins the 429 refund: the
+// per-username lockout rejection runs BEFORE the
 // KDF, so it must REFUND the per-IP admission beginAttempt appended.
-// Pre-fix, an attacker who locked the account (IP A, 7 real failures)
-// also locked out every fresh-IP client — new device, DHCP change, no
+// Without the refund, an attacker who locked the account (IP A, 7 real
+// failures) would also lock out every fresh-IP client — new device, DHCP change, no
 // known-good exemption — that retried loginFailMax times while staring
-// at the 429: requests that never ran a bcrypt KDF burned that IP's
-// budget and tripped its own 5-minute per-IP lockout, persisting past
+// at the 429: requests that never ran a bcrypt KDF would burn that IP's
+// budget and trip its own 5-minute per-IP lockout, persisting past
 // the account lockout's expiry.
 func TestLoginThrottleAccountLockoutRefundsFreshIP(t *testing.T) {
 	db := newTestDB(t)
@@ -2851,8 +2846,8 @@ func TestLoginThrottleAccountLockoutRefundsFreshIP(t *testing.T) {
 		}
 	}
 	// Lift the account lockout: the fresh IP must be fully usable — it
-	// paid zero KDF cost, so it owes zero per-IP budget. Pre-fix the
-	// 429-only requests had accumulated past loginFailMax and the IP
+	// paid zero KDF cost, so it owes zero per-IP budget. Without the
+	// refund, the 429-only requests would accumulate past loginFailMax and the IP
 	// lockout answers 429 here.
 	srv.auth.clearUserFail("admin")
 	resp := loginPost(t, httpSrv.URL, `{"username":"admin","password":"secretpw"}`, "10.1.1.40")
@@ -2863,7 +2858,7 @@ func TestLoginThrottleAccountLockoutRefundsFreshIP(t *testing.T) {
 	}
 }
 
-// TestLoginThrottleSweepTriggerWatchesKnownGood (review 2026-11-11) is the
+// TestLoginThrottleSweepTriggerWatchesKnownGood is the
 // knownGood mirror of TestLoginThrottleSweepTriggerWatchesUserFails:
 // loginSuccess DELETES the ip from fails and inserts it into knownGood, so
 // successful logins from rotating source buckets (IPv6 /64s, XFF rotation
@@ -2900,8 +2895,8 @@ func TestLoginThrottleSweepTriggerWatchesKnownGood(t *testing.T) {
 	}
 }
 
-// TestLoginThrottleKnownGoodHardCapWipe (review 2026-11-11, rewritten for
-// the per-map wipe, finding #20b) is the hard-cap half of the same class:
+// TestLoginThrottleKnownGoodHardCapWipe is the hard-cap half of the same
+// class (per-map wipe):
 // with a 1-entry per-IP map and a knownGood map past throttleHardCap —
 // every entry FRESH, so the sweep prunes nothing — beginAttempt must wipe
 // the knownGood map, bounding it at the cap under a pure
@@ -2949,9 +2944,9 @@ func TestLoginThrottleKnownGoodHardCapWipe(t *testing.T) {
 	}
 }
 
-// TestLoginOversizedCredentialsRejectedPreDB (review 2026-11-11 #6):
+// TestLoginOversizedCredentialsRejectedPreDB:
 // /api/auth/login is unauthenticated and authGate's body cap is 1 MiB
-// (sized for TLS cert uploads), so the login handler used to accept
+// (sized for TLS cert uploads), so the login handler would accept
 // 1 MiB usernames/passwords and pay for them: strings.ToLower, the
 // checkUserLock map hash, the userExists SQL bind — and a throttle
 // charge, since the path ends in the dummy-KDF 401. AddUserMode enforces
@@ -2967,8 +2962,8 @@ func TestLoginThrottleKnownGoodHardCapWipe(t *testing.T) {
 //  4. No DB touch on the oversized path: with the users table DROPPED,
 //     oversized → 400 (guard runs before the store) while a normal login
 //     → 401 (proves the normal path reaches the store; the asymmetry is
-//     the pin — pre-fix the oversized request hits the same missing
-//     table and answers the 401).
+//     the pin — a post-store guard would let the oversized request hit the same
+//     missing table and answer the 401).
 func TestLoginOversizedCredentialsRejectedPreDB(t *testing.T) {
 	db := newTestDB(t)
 	srv := NewServer(db, NewProbeWorker(db))
@@ -3020,8 +3015,8 @@ func TestLoginOversizedCredentialsRejectedPreDB(t *testing.T) {
 
 	// No DB touch: drop the users table; oversized stays 400 (guard runs
 	// before the store), the normal path answers 401 via the store-failure
-	// swallow — pre-fix the oversized request hit the same table and also
-	// answered 401, failing this pin.
+	// swallow — a post-store guard would let the oversized request hit the same
+	// table and also answer 401, failing this pin.
 	if _, err := db.Exec(`DROP TABLE users`); err != nil {
 		t.Fatal(err)
 	}

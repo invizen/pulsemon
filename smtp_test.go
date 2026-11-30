@@ -252,7 +252,7 @@ func TestApplyProviderUpdateSMTPRejectsBlockedHost(t *testing.T) {
 	}
 }
 
-// TestApplyProviderUpdateSMTPAddressValidation locks the finding-12 fix:
+// TestApplyProviderUpdateSMTPAddressValidation locks the address-validation contract:
 // smtp_from / smtp_to are validated as single RFC 5322 addresses on save and
 // stored in BARE form (net/smtp wraps MAIL/RCPT arguments in <...>, so a
 // display name or a recipient list would 501 at send time), and CR/LF is
@@ -411,8 +411,8 @@ func TestSendSMTPEndToEnd(t *testing.T) {
 	}
 }
 
-// TestResolveDestinationsIncludesSMTP (2026-10-28 review): resolveDestinations
-// used to look up p.Kind + "_url" — for SMTP that is "smtp_url", a key
+// TestResolveDestinationsIncludesSMTP: resolveDestinations
+// would look up p.Kind + "_url" — for SMTP that is "smtp_url", a key
 // NOTHING writes (the host lives in smtp_host, per providerList's URLField).
 // An enabled, fully-configured SMTP provider therefore resolved to NO
 // destinations: email was silently skipped in both sendWebhookDeliver and the
@@ -437,10 +437,10 @@ func TestResolveDestinationsIncludesSMTP(t *testing.T) {
 	}
 }
 
-// TestSendWebhookDeliverReachesSMTP (2026-10-28 review): with SMTP as the ONLY
+// TestSendWebhookDeliverReachesSMTP: with SMTP as the ONLY
 // configured provider, a status alert must actually reach the mail server.
-// Pre-fix this reported "delivered" (empty dest list) and sent nothing — the
-// silent-drop half of the resolveDestinations smtp_url bug. Drives the real
+// An empty-dest resolveDestinations would report "delivered" and send nothing — the
+// silent-drop half of the smtp_url bug. Drives the real
 // production path: sendAlert → sendWebhook → stormAdmit → alertGate FIFO →
 // sendWebhookDeliver → resolveDestinations → deliverOne → sendSMTP.
 func TestSendWebhookDeliverReachesSMTP(t *testing.T) {
@@ -585,8 +585,8 @@ func TestApplyProviderUpdateSMTPRejectsExtraHost(t *testing.T) {
 }
 
 // TestSendSMTPEmptyFromRefused locks the sender guard: a config with a host
-// and recipient but no sender must fail BEFORE dialing (the old code dialed
-// the relay and failed at MAIL FROM:<> with a server 501).
+// and recipient but no sender must fail BEFORE dialing (dialing
+// the relay would fail at MAIL FROM:<> with a server 501).
 func TestSendSMTPEmptyFromRefused(t *testing.T) {
 	db := newTestDB(t)
 	db.SetSetting("smtp_host", "127.0.0.1")
@@ -723,10 +723,10 @@ func tarpitListener(t *testing.T) (host, port string) {
 	return h, p
 }
 
-// TestSendSMTPDeadlineBoundsHungGreeting pins the conn-deadline fix: a relay
+// TestSendSMTPDeadlineBoundsHungGreeting pins the conn deadline: a relay
 // that accepts TCP and never sends the 220 greeting must not block sendSMTP
 // forever — the absolute conn deadline (smtpConnDeadline) turns the hang into
-// a bounded error. Pre-fix this test hangs until -test.timeout kills it.
+// a bounded error. A deadline-less send would hang this test until -test.timeout kills it.
 func TestSendSMTPDeadlineBoundsHungGreeting(t *testing.T) {
 	host, port := tarpitListener(t)
 	db := newTestDB(t)
@@ -761,8 +761,8 @@ func TestSendSMTPDeadlineBoundsHungGreeting(t *testing.T) {
 // must abort an in-flight SMTP conversation. net/smtp has no ctx-aware API —
 // the abort is a conn close. The conn deadline is set LONG here on purpose:
 // the test must return via CANCELLATION, not the deadline, proving the
-// AfterFunc path. Pre-fix, a cancelled ctx left the delivery blocked on the
-// socket read forever.
+// AfterFunc path. A ctx-unaware delivery would stay blocked on the
+// socket read forever after cancellation.
 func TestSendSMTPContextCancelAborts(t *testing.T) {
 	host, port := tarpitListener(t)
 	db := newTestDB(t)
@@ -796,8 +796,8 @@ func TestSendSMTPContextCancelAborts(t *testing.T) {
 	}
 }
 
-// TestSMTPTLSModeNoneEffectiveState pins the 2026-10-20 external review
-// fix: the tls_mode=none credential guard (F27) evaluates the EFFECTIVE
+// TestSMTPTLSModeNoneEffectiveState pins the effective-state evaluation:
+// the tls_mode=none credential guard evaluates the EFFECTIVE
 // state — incoming extra fields merged over stored settings — not just
 // the incoming map. A partial PUT that only flips tls_mode must not
 // bypass the guard when credentials are already stored (omitted keys keep
@@ -827,7 +827,8 @@ func TestSMTPTLSModeNoneEffectiveState(t *testing.T) {
 		t.Fatalf("single-request none+credentials => %d, want 400", code)
 	}
 	// 2. THE BYPASS: partial PUT flipping only tls_mode over stored
-	// credentials. Pre-fix this passed validation and left
+	// credentials. A partial-PUT validation that skips stored credentials
+	// would pass and leave
 	// smtp_tls_mode=none alongside the stored username/password.
 	if code := putSettings(`{"providers":[{"kind":"smtp","extra":{"tls_mode":"none"}}]}`); code != http.StatusBadRequest {
 		t.Fatalf("partial none over stored credentials => %d, want 400", code)

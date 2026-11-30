@@ -12,8 +12,8 @@ import (
 	"testing"
 )
 
-// These pins lock the restoreDatabaseFile contract (external review
-// finding #3, 2026-11-24): the watchdog's data-loss restore must STREAM
+// These pins lock the restoreDatabaseFile contract: the watchdog's
+// data-loss restore must STREAM
 // the backup to a same-directory temp file and rename it into place —
 // never read the whole database into RAM, never truncate the live file
 // in place. This path runs only after the watchdog has ALREADY proved
@@ -152,7 +152,7 @@ func TestRestoreDatabaseFileFailureLeavesLiveIntact(t *testing.T) {
 // os.ReadFile of a hundreds-of-MB database is the memory regression this
 // fix removes, and it is the shape that pairs with in-place truncation.
 func TestRestoreDatabaseFileNoBulkRead(t *testing.T) {
-	src, err := os.ReadFile("update_watchdog.go") // restoreDatabaseFile moved there in the NIT-33 split
+	src, err := os.ReadFile("update_watchdog.go") // restoreDatabaseFile moved there in the file split
 	if err != nil {
 		t.Fatalf("read update_watchdog.go: %v", err)
 	}

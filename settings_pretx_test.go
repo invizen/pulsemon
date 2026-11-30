@@ -1,6 +1,6 @@
 package main
 
-// Review 2026-11-13 finding #7: the settings PUT's pre-tx validation reads
+// The settings PUT's pre-tx validation reads
 // (effScope/alert_filter dead-filter guard, per-provider storedProviderExtra
 // snapshot, maintAlreadyOn) used the error-swallowing GetSetting. A
 // transient SQLite failure silently MISCOMPUTED the guard inputs:
@@ -76,9 +76,9 @@ func TestFix_SettingsPutPreTxReadsFailLoud(t *testing.T) {
 			t.Fatalf("stored alert_filter = %q after the 400, want untouched", got)
 		}
 		// Transient failure on the pre-flight read: the PUT must abort 500
-		// with the store untouched. Pre-fix the stored scope read as "",
-		// effScope defaulted to "all", the guard skipped, and the save
-		// PERSISTED scope=tags + filter=[] — the dead-alert state.
+		// with the store untouched. Without it, the stored scope read as
+		// "", effScope defaulted to "all", the guard skipped, and the save
+		// would PERSIST scope=tags + filter=[] — the dead-alert state.
 		failSettingsRead(t, func() {
 			if rr := putSettings(t, srv, `{"alert_filter": []}`); rr.Code != http.StatusInternalServerError {
 				t.Fatalf("PUT with failing pre-flight settings read: %d, want 500: %s", rr.Code, rr.Body.String())
@@ -116,10 +116,10 @@ func TestFix_SettingsPutPreTxReadsFailLoud(t *testing.T) {
 		if got := db.GetSetting("maintenance_active_ids"); got != snap0 {
 			t.Fatalf("entry snapshot replaced on healthy re-enable: %s, want %s", got, snap0)
 		}
-		// Transient failure on the pre-flight read: pre-fix, stored mode
-		// read as "off", the handler took the off→on branch and the fresh
+		// Transient failure on the pre-flight read: without it, stored mode
+		// reads as "off", the handler takes the off→on branch and the fresh
 		// snapshot (currently-active = only the resumed sensor) silently
-		// replaced the restore set — the sensor still paused at entry
+		// replaces the restore set — the sensor still paused at entry
 		// would be left paused forever at resume.
 		failSettingsRead(t, func() {
 			if rr := putSettings(t, srv, `{"maintenance_mode": true}`); rr.Code != http.StatusInternalServerError {
@@ -148,9 +148,10 @@ func TestFix_SettingsPutPreTxReadsFailLoud(t *testing.T) {
 			t.Fatalf("healthy tls_mode=none over stored creds: %d, want 400: %s", rr.Code, rr.Body.String())
 		}
 		// Transient failure: the PUT must fail loud at pre-flight (500),
-		// not answer the 400 of a degraded effective state. Pre-fix, the
-		// swallowed snapshot read "no stored credentials", pre-flight
-		// passed, and only the in-tx guard stopped the write (400).
+		// not answer the 400 of a degraded effective state. With a
+		// swallowed snapshot, the read saw "no stored credentials",
+		// pre-flight passed, and only the in-tx guard would stop the write
+		// (400).
 		failSettingsRead(t, func() {
 			if rr := putSettings(t, srv, `{"providers":[{"kind":"smtp","extra":{"tls_mode":"none"}}]}`); rr.Code != http.StatusInternalServerError {
 				t.Fatalf("preflight with failing settings read: %d, want 500: %s", rr.Code, rr.Body.String())

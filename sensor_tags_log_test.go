@@ -1,14 +1,14 @@
 package main
 
-// Review 2026-10-24 minor batch — SensorTagsFor swallowed its chunk QUERY
-// error (the mid-stream error was logged, the query error was not): on
-// failure the caller received a map with no entries, so every affected
-// sensor kept routing alerts as if it had NO tags, silently. Query failures
-// and corrupt rows now log like the rest of the scan sites.
+// SensorTagsFor must not swallow its chunk QUERY error (the mid-stream
+// error is logged, the query error must be too): on failure the caller
+// would receive a map with no entries, so every affected sensor kept
+// routing alerts as if it had NO tags, silently. Query failures and
+// corrupt rows log like the rest of the scan sites.
 //
-// Review 2026-11-11 #5 moved the failure policy to the callers: the store
-// now RETURNS the query error (no log inside), and each caller decides —
-// syncSensors (background) keeps the 2026-10-24 tradeoff: log with the same
+// The failure policy lives at the callers: the store RETURNS the query
+// error (no log inside), and each caller decides — syncSensors
+// (background) keeps the log-and-reconcile tradeoff: log with the same
 // message and reconcile the rest. This test drives that seam end-to-end:
 // drop sensor_tags, run a sync, assert the sync pass logs the untagged-
 // routing warning (the failure is visible, not swallowed).

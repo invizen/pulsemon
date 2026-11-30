@@ -11,7 +11,7 @@ import (
 // newAuthOffServer builds a server in the "operator disabled auth" state: zero
 // users + the auth_bootstrapped flag set. This is the state
 // migrateAuthBootstrapped leaves every older install that never created
-// accounts in — and the state the DNS-rebinding read finding targets.
+// accounts in — and the state the DNS-rebinding read guard targets.
 func newAuthOffServer(t *testing.T) *Server {
 	t.Helper()
 	db := newTestDB(t)
@@ -39,7 +39,7 @@ func authOffGet(t *testing.T, srv *Server, path, host string) int {
 // reads included, not just mutations. The browser treats the rebound origin as
 // same-origin, so a plain GET is the whole attack: it reads /api/sensors
 // (targets with user:pass@ creds) and /api/settings (SMTP user, Telegram chat
-// ID). Pre-fix, only the mutations were gated and these reads stayed open.
+// ID). Gating only the mutations would leave these reads open.
 func TestAuthOffRebindingReadBlocked(t *testing.T) {
 	t.Setenv("PULSEMON_ALLOWED_HOSTS", "pulsemon.lan, 10.99.99.5:9299")
 	srv := newAuthOffServer(t)

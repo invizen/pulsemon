@@ -6,12 +6,12 @@ import (
 	"time"
 )
 
-// TestFirstTickPhaseRespawnSpread pins the external-review 2026-11-19
-// F18 fix: a RESPAWNED sensor's first tick is hashed into the cap window
-// ([250ms, cap+250ms)) instead of clamped to the cap. Pre-fix, every
-// resumed sensor whose staggered phase exceeded the cap (~98% of 60s
-// sensors) landed on the EXACT same 1.000s instant, so a bulk
-// maintenance-resume of hundreds of sensors was one synchronized write
+// TestFirstTickPhaseRespawnSpread pins the respawn-spread contract: a
+// RESPAWNED sensor's first tick is hashed into the cap window
+// ([250ms, cap+250ms)) instead of clamped to the cap. Clamping would land
+// every resumed sensor whose staggered phase exceeded the cap (~98% of 60s
+// sensors) on the EXACT same 1.000s instant, making a bulk
+// maintenance-resume of hundreds of sensors one synchronized write
 // burst against probeDB (MaxOpenConns(1)).
 func TestFirstTickPhaseRespawnSpread(t *testing.T) {
 	const n = 200
@@ -38,8 +38,8 @@ func TestFirstTickPhaseRespawnSpread(t *testing.T) {
 	}
 }
 
-// TestFirstTickPhaseFirstSpawnUnchanged pins the positive controls for
-// F18: the fix touches ONLY the respawn branch. First spawns keep the
+// TestFirstTickPhaseFirstSpawnUnchanged pins the positive controls:
+// the respawn-spread touches ONLY the respawn branch. First spawns keep the
 // full staggered phase (the steady-state anti-herd), and a sub-cap
 // interval is never re-hashed — its already-small stagger stands.
 func TestFirstTickPhaseFirstSpawnUnchanged(t *testing.T) {

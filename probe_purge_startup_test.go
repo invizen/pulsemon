@@ -6,7 +6,7 @@ import (
 	"time"
 )
 
-// TestRunPurgesAtStartup pins finding #9: the 24h retention sweep runs ONCE at
+// TestRunPurgesAtStartup pins the startup purge: the 24h retention sweep runs ONCE at
 // startup, not only on the hourly retention ticker. A process that restarts
 // more often than an hour — crash loops, frequent updates — must still purge,
 // or the probes/events tables grow without bound. The sweep is synchronous
@@ -19,7 +19,7 @@ func TestRunPurgesAtStartup(t *testing.T) {
 	// sweep is the only thing that can remove the old rows.
 	fcSensor(t, db, "purge1", "purge1", "paused")
 	// Old rows at 25h..94h ago — 70 of them, deliberately BEYOND the
-	// per-sensor 60-row tail exemption (finding #6), so the sweep has rows
+	// per-sensor 60-row tail exemption, so the sweep has rows
 	// it MUST remove: survivors = the newest 60 (the 1 recent row + the 59
 	// newest old rows), the 11 oldest old rows are deleted. Hour spacing
 	// keeps EVERY seeded old row unambiguously past the 24h cutoff.
@@ -58,7 +58,7 @@ func TestRunPurgesAtStartup(t *testing.T) {
 	// 71 rows seeded; the startup sweep must have removed exactly the 11
 	// oldest (everything past the 60-row tail).
 	if total != seriesTailProbes || oldCount != seriesTailProbes-1 {
-		t.Errorf("after startup purge: total=%d old=%d, want total=%d old=%d (finding #9: retention must run at startup, not only after 1h; finding #6: the newest 60 are exempt)",
+		t.Errorf("after startup purge: total=%d old=%d, want total=%d old=%d (retention must run at startup, not only after 1h; the newest 60 are exempt)",
 			total, oldCount, seriesTailProbes, seriesTailProbes-1)
 	}
 	if recentCount != 1 {

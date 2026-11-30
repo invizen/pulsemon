@@ -163,7 +163,7 @@ func sqlStats(t *testing.T, db *store.Store, id string) *SensorStats {
 
 	// (2) Past-hour loss % + avg RTT (epoch cutoff = testNowUnix - 3600).
 	// manual = 0: the in-memory path excludes "Pulse Now" rows from every
-	// loss/uptime aggregate (2026-10-23 external review F5) — the
+	// loss/uptime aggregate — the
 	// 60-probe window above (q1) deliberately does not, because it reads
 	// the raw history.
 	var h1, l1 int
@@ -389,7 +389,6 @@ func TestComputeSensorStatsMatchesSQL(t *testing.T) {
 			// incremental counters instead; the round-trip test covers that
 			// path with the newest row at testNowUnix). Manual rows are
 			// excluded: the counters (and the SQL reference) skip them
-			// (2026-10-23 external review F5).
 			total24, lost24 := 0, 0
 			for _, e := range entries {
 				if !e.manual && e.ts >= testNowUnix-86400 {
@@ -436,8 +435,8 @@ func TestGetStatsRoundTrip(t *testing.T) {
 	compareStats(t, "roundtrip", got, want)
 }
 
-// TestManualPulseExcludedFromAggregates locks the F5 contract (2026-10-23
-// external review): a LOST "Pulse Now" row stays in the 60-probe inspector
+// TestManualPulseExcludedFromAggregates locks the manual-pulse
+// contract: a LOST "Pulse Now" row stays in the 60-probe inspector
 // window (it reads the raw history) but is excluded from every loss/uptime
 // aggregate — 1h loss/avg, status window, 24h counters, sparkline — so a
 // diagnostic click can never make a healthy sensor show packet loss.
@@ -490,8 +489,8 @@ func TestManualPulseExcludedFromAggregates(t *testing.T) {
 	}
 }
 
-// TestStatusWindowMirrorsDeriveStatusWithManualPulse locks the finding-5 fix
-// (2026-10-29): the status window is the last statusWindow SCHEDULED probes
+// TestStatusWindowMirrorsDeriveStatusWithManualPulse locks the
+// status-window contract: the status window is the last statusWindow SCHEDULED probes
 // (skipping manual), mirroring recentFromCache / deriveStatus EXACTLY — not
 // "the last statusWindow raw entries with manual skipped", which shrinks the
 // window below statusWindow after a Pulse Now and reads a different number
@@ -499,9 +498,9 @@ func TestManualPulseExcludedFromAggregates(t *testing.T) {
 // 7th-newest scheduled probe is a loss.
 //
 //   - fixed (8 scheduled):  S1..S8, one loss  -> 1/8  = 12.5%
-//   - pre-fix (8 raw-skip): manual+S1..S7, skip manual -> 1/7 = 14.3%
+//   - raw-skip (8 raw):    manual+S1..S7, skip manual -> 1/7 = 14.3%
 //
-// Fails on the pre-fix code (14.3% != 12.5%).
+// A regressed implementation fails this test (14.3% != 12.5%).
 func TestStatusWindowMirrorsDeriveStatusWithManualPulse(t *testing.T) {
 	pw := &ProbeWorker{
 		sensors:    make(map[string]*ProbeState),
@@ -525,13 +524,13 @@ func TestStatusWindowMirrorsDeriveStatusWithManualPulse(t *testing.T) {
 		t.Fatal("statsFor: nil, want stats")
 	}
 	// The status window is the 8 newest SCHEDULED probes (S1..S8); S7 is the
-	// loss -> 1/8 = 12.5%. The pre-fix code read the last 8 RAW entries
-	// (manual + S1..S7), skipped the manual, and got 1/7 = 14.3%.
+	// loss -> 1/8 = 12.5%. A raw-window read would take the last 8 RAW
+	// entries (manual + S1..S7), skip the manual, and land on 1/7 = 14.3%.
 	if got.StatusLostCount != 1 {
 		t.Errorf("StatusLostCount = %d, want 1", got.StatusLostCount)
 	}
 	if got.StatusLossPct != 100.0/8 {
-		t.Errorf("StatusLossPct = %v, want %v (1/8, the 8-scheduled window the badge uses; 14.3%% is the shrunken 1/7 pre-fix window)", got.StatusLossPct, 100.0/8)
+		t.Errorf("StatusLossPct = %v, want %v (1/8, the 8-scheduled window the badge uses; 14.3%% is the shrunken 1/7 raw window)", got.StatusLossPct, 100.0/8)
 	}
 }
 

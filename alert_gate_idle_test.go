@@ -7,7 +7,7 @@ import (
 )
 
 // setAlertGateIdle shrinks the consumer's idle-exit window for the
-// duration of a test (2026-10-23 external review F7).
+// duration of a test.
 func setAlertGateIdle(t *testing.T, d time.Duration) {
 	t.Helper()
 	old := alertGateIdle
@@ -39,11 +39,11 @@ func waitGateGone(t *testing.T, pw *ProbeWorker, id string, deadline time.Durati
 	t.Fatalf("gate for %q still registered after %s (consumer did not exit on idle)", id, deadline)
 }
 
-// TestAlertGateIdleExits is the F7 regression test: the old "for job :=
-// range ch" consumer lived forever — Remove drops the map entry, the
+// TestAlertGateIdleExits pins the idle-exit: a "for job :=
+// range ch" consumer lives forever — Remove drops the map entry, the
 // channel is never closed (a closed-channel send would panic an in-flight
-// sendWebhook), so one goroutine leaked per deleted sensor for the
-// process lifetime. Now the consumer reaps itself after alertGateIdle
+// sendWebhook), so one goroutine would leak per deleted sensor for the
+// process lifetime. The consumer therefore reaps itself after alertGateIdle
 // with an empty queue, and in this test (no Remove call) the ONLY thing
 // that can drop the entry is the exiting consumer.
 func TestAlertGateIdleExits(t *testing.T) {
@@ -117,7 +117,7 @@ func TestAlertGateBusyKeepsConsumer(t *testing.T) {
 
 // TestAlertGateSendAfterIdleExit: a send that lands AFTER the consumer
 // has exited must create a fresh gate and be delivered. The locked
-// enqueue (F7) makes "send into an orphaned buffer" impossible: the map
+// enqueue makes "send into an orphaned buffer" impossible: the map
 // read and the send are one critical section, and the consumer's
 // exit check runs under the same lock.
 func TestAlertGateSendAfterIdleExit(t *testing.T) {
@@ -139,7 +139,7 @@ func TestAlertGateSendAfterIdleExit(t *testing.T) {
 	}
 }
 
-// TestAlertGateFIFOOrder: the F4 invariant under the new consumer shape —
+// TestAlertGateFIFOOrder: the FIFO invariant under the current consumer shape —
 // a sensor's alerts are delivered strictly in launch order, even when the
 // enqueue fills the 8-slot buffer.
 func TestAlertGateFIFOOrder(t *testing.T) {

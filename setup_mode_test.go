@@ -172,8 +172,7 @@ func setupBootstrapPost(t *testing.T, srv *Server, host string) int {
 
 // TestSetupModeAllowedHostsRejectsRebind: with PULSEMON_ALLOWED_HOSTS set, a
 // bootstrap POST whose Host is not allowlisted (a rebinding page, where
-// Origin==Host==rebind.example) is 421 and no account is created
-// (2026-10-19 review M2).
+// Origin==Host==rebind.example) is 421 and no account is created.
 func TestSetupModeAllowedHostsRejectsRebind(t *testing.T) {
 	t.Setenv("PULSEMON_ALLOWED_HOSTS", "pulsemon.lan, 10.99.99.5:9299")
 	db := newTestDB(t)
@@ -248,7 +247,6 @@ func TestSetupModeRejectsBeforeBcrypt(t *testing.T) {
 // stamped — stamping it opens the dashboard (0 users = auth off) on top of
 // the install, and the latch is monotonic. The bail is what keeps a
 // deferred migration from turning "token pending" into "fully open".
-// History: docs/DECISIONS.md → legacy-token-startup-step
 func TestAuthBootstrappedBailsOnPendingToken(t *testing.T) {
 	db := newTestDB(t)
 	if err := db.SetSetting("auth_token", "$2a$10$dummybchashvalue"); err != nil {
@@ -272,7 +270,6 @@ func TestAuthBootstrappedBailsOnPendingToken(t *testing.T) {
 // user, clears the token, and stamps auth_bootstrapped — and does so on
 // EVERY boot (idempotent), which is what makes a deferral retryable
 // instead of a version stamp making it permanent.
-// History: docs/DECISIONS.md → legacy-token-startup-step
 func TestStartupAuthMigrationsCompletesPendingToken(t *testing.T) {
 	db := newTestDB(t)
 	const tok = "$2a$10$dummybchashvalue"

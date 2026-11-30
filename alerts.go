@@ -13,7 +13,7 @@ import (
 // delivery logs with a stack and sacrifices that ONE delivery, never the
 // monitor — and never the goroutine owning shared alert machinery (a dead
 // gate consumer fills that sensor's FIFO and blocks alertMu for every
-// sensor). History: docs/DECISIONS.md → alert-gate.
+// sensor).
 func alertPanicRecovered(label string) {
 	if r := recover(); r != nil {
 		log.Printf("ALERT PANIC recovered (%s): %v\n%s", label, r, debug.Stack())
@@ -33,7 +33,7 @@ var alertGateIdle = 10 * time.Minute
 // not stall every other sensor's enqueue). Invariant: map lookup, gate
 // creation and the send are one alertMu critical section, so the consumer's
 // idle-exit check (also under alertMu) can never see an empty queue while a
-// send is in flight. History: docs/DECISIONS.md → alert-gate.
+// send is in flight.
 func (pw *ProbeWorker) enqueueAlert(id string, job func()) bool {
 	pw.alertMu.Lock()
 	defer pw.alertMu.Unlock()
@@ -61,7 +61,7 @@ func (pw *ProbeWorker) enqueueAlert(id string, job func()) bool {
 // never closed (a send on a closed channel panics), so a plain `range ch`
 // consumer would leak one goroutine per deleted sensor.
 //
-// Invariants (docs/DECISIONS.md → alert-gate): the exit check runs under
+// Invariants: the exit check runs under
 // alertMu — the same lock enqueueAlert holds across its send — so
 // len(ch) == 0 under the lock means no job is queued AND no send is in
 // flight; exiting drops nothing. idleDur arrives as a parameter (the
@@ -74,7 +74,7 @@ func (pw *ProbeWorker) alertGateConsumer(id string, ch chan func(), idleDur time
 		select {
 		case job := <-ch:
 			// Per-job recover: a panicking delivery
-			// used to crash the monitor AND take this sensor's alerting
+			// would crash the monitor AND take this sensor's alerting
 			// down with it (consumer dies → FIFO fills → alertMu blocks
 			// for every sensor). Sacrifice the job, keep the loop alive.
 			func() {
@@ -120,7 +120,6 @@ func (pw *ProbeWorker) alertGateConsumer(id string, ch chan func(), idleDur time
 // fired alerts for every sensor. The snapshot keeps the last GOOD state in
 // memory: a hiccup between reloads never touches it, so maintenance stays
 // on, routing stays put, and the hot path is lock-free.
-// History: docs/DECISIONS.md → alert-settings-snapshot.
 type alertSettings struct {
 	maintenance bool            // maintenance_mode == "1"
 	scope       string          // alert_scope, normalized to "all" when empty
@@ -150,7 +149,7 @@ func defaultAlertSettings() *alertSettings {
 // installing a half-read one, and the whole snapshot observes a single
 // consistent commit of the settings table (the settings PUT commits all
 // its keys in one tx; N point reads could straddle it). A MISSING key
-// falls back to the same default the old per-read code used (scope
+// falls back to the same default a per-read path would use (scope
 // "all", realert 30, no filter).
 func loadAlertSettings(db *store.Store) (*alertSettings, error) {
 	m, err := getAllSettings(db)
@@ -366,7 +365,6 @@ func (pw *ProbeWorker) StopAlerts() {
 // relay answers in milliseconds) their round-trip; StopAlerts then
 // aborts what is genuinely hung at its next read; the short cleanup drain
 // reaps the aborting jobs.
-// History: docs/DECISIONS.md → shutdown-alert-drain-first.
 var (
 	// shutdownPreDrain bounds the pre-abort drain: long enough for a fast
 	// final-tick delivery (LAN relay + SMTP round-trip), short enough that

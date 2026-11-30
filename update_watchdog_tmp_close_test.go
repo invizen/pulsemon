@@ -1,4 +1,4 @@
-// M4 residual (2026-11-28): restoreDatabaseFile close discipline.
+// M4 residual: restoreDatabaseFile close discipline.
 // Two residuals the M4 fix (bf8cd7a) left behind:
 //   1. The final close tested the PREVIOUS step's error (always nil after a
 //      successful Sync), so a Close/flush failure was swallowed and the
@@ -23,8 +23,6 @@ import (
 // unreachable from the Linux gate box, so this is a source-shape pin; the
 // no-orphan contract that IS observable on Linux is pinned behaviorally in
 // TestRestoreDatabaseFileStagesBeforeWalDeletion.
-//
-// History: docs/DECISIONS.md → watchdog-restore-tmp-close-discipline
 func TestRestoreDatabaseFileTmpCloseDiscipline(t *testing.T) {
 	src, err := os.ReadFile("update_watchdog.go")
 	if err != nil {
@@ -36,7 +34,7 @@ func TestRestoreDatabaseFileTmpCloseDiscipline(t *testing.T) {
 	}
 	// Vector 1: the close is checked against its OWN error.
 	if !strings.Contains(body, "cerr := tmp.Close(); cerr != nil") {
-		t.Error("restoreDatabaseFile must check tmp.Close() against its own error (cerr != nil) — the old shape tested the previous step's always-nil result and swallowed flush/close failures")
+		t.Error("restoreDatabaseFile must check tmp.Close() against its own error (cerr != nil) — testing the previous step's always-nil result would swallow flush/close failures")
 	}
 	// Vector 2: the deferred cleanup closes an unclosed tmp before removing
 	// it, so no early return leaves the staged copy open.

@@ -1,12 +1,13 @@
-// CRITICAL-3 (2026-11-25): the rollback watchdog lost the service bus.
-// buildWatchdogCommand captured the authoritative bus ("user"/"system") at
-// spawn time, used it only for the systemd-run prefix, and discarded it; at
-// rollback time the service had either crashed (activating/failed — the
-// unhealthy path) or been stopped for the DB restore (the sensor-loss
-// path), so detectRestart() (systemctl is-active) reported "" and the
-// post-rollback restart was skipped entirely, or issued to the SYSTEM bus
-// without --user — failing on every user-bus install. The monitor came
-// back with the restored binary and stayed offline.
+// The rollback watchdog must keep the service bus across the rollback:
+// a buildWatchdogCommand that captures the authoritative bus
+// ("user"/"system") at spawn time only for the systemd-run prefix and
+// discards it would find, at rollback time, the service crashed
+// (activating/failed — the unhealthy path) or stopped for the DB restore
+// (the sensor-loss path), so detectRestart() (systemctl is-active)
+// reports "" and the post-rollback restart is skipped entirely, or
+// issued to the SYSTEM bus without --user — failing on every user-bus
+// install. The monitor comes back with the restored binary and stays
+// offline.
 //
 // These pins close the chain: the bus rides in the spawn argv, the CLI
 // accepts and validates it, and BOTH rollback paths restart on the
@@ -179,8 +180,8 @@ func unhealthyWatchdogFixture(t *testing.T) (prev, dst string) {
 // TestRunWatchdogUnhealthyRestartsWithSpawnBus is the core pin for the
 // unhealthy path: the service has CRASHED (detectRestart reports ""), the
 // rollback restored the previous binary, and the restart must now go out
-// on the SPAWN-TIME bus — pre-fix, the detect-only lookup returned "" and
-// the restart was skipped, leaving the monitor dead.
+// on the SPAWN-TIME bus — a detect-only lookup would return "" and
+// skip the restart, leaving the monitor dead.
 func TestRunWatchdogUnhealthyRestartsWithSpawnBus(t *testing.T) {
 	prev, dst := unhealthyWatchdogFixture(t)
 
@@ -235,9 +236,9 @@ func TestRunWatchdogUnhealthyNoBusNoRestart(t *testing.T) {
 
 // TestVerifySensorsRestartsWithSpawnBus is the core pin for the sensor-loss
 // path: after the stop-for-restore, the service is DOWN, so detectRestart
-// reports "" — pre-fix, performRestart(detectRestart()) issued
-// `systemctl restart pulsemon` on the SYSTEM bus (no --user), failing on
-// every user-bus install. The restart must go out on the spawn-time bus.
+// reports "" — issuing
+// `systemctl restart pulsemon` on the SYSTEM bus (no --user) would fail
+// on every user-bus install. The restart must go out on the spawn-time bus.
 func TestVerifySensorsRestartsWithSpawnBus(t *testing.T) {
 	// live=1 < backup=3 → data loss → the full restore path.
 	dir, prevBin, dstBin := setupVerifyFixture(t, 1, 3)

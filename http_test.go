@@ -359,9 +359,9 @@ func TestProbeHTTPSelfSignedExpiredRejected(t *testing.T) {
 }
 
 // TestProbeHTTPUntrustedCertSendsNoRequest: an untrusted cert must abort
-// the handshake BEFORE any request bytes are written. The pre-fix design
-// (InsecureSkipVerify + post-Do verifyHTTPCert) sent the full request —
-// including an Authorization: Basic header derived from a user:pass@
+// the handshake BEFORE any request bytes are written. An InsecureSkipVerify +
+// post-Do verifyHTTPCert design would send the full request —
+// including an Authorization: Basic *** derived from a user:pass@
 // target's userinfo (docs/DEFERRED.md documents such targets) — to the
 // unverified peer before rejecting it; an ARP/DNS spoofer on the LAN
 // collected the credentials while the probe "correctly" read lost. This
@@ -395,9 +395,9 @@ func TestProbeHTTPUntrustedCertSendsNoRequest(t *testing.T) {
 
 // TestProbeHTTPRedirectHopUntrustedCertSendsNoRequest: verification is
 // per-handshake, so a redirect HOP to an untrusted https target is refused
-// at the hop's handshake — its handler never runs. The pre-fix post-hoc
-// check judged only the FINAL hop's cert, so a bad intermediate hop was
-// never verified at all (the request to it was written regardless).
+// at the hop's handshake — its handler never runs. A post-hoc
+// check judging only the FINAL hop's cert would never verify a bad intermediate hop
+// at all (the request to it would be written regardless).
 func TestProbeHTTPRedirectHopUntrustedCertSendsNoRequest(t *testing.T) {
 	var hopRequests int32
 	cert, _ := testTLSChain(t, time.Now().Add(48*time.Hour))
@@ -628,9 +628,8 @@ func TestVerifyHTTPCert(t *testing.T) {
 // only security control (no CA chain). Self-signed certs are used so the
 // test is fully deterministic (no system trust store).
 //
-// The 2026-10-13 hardening restricted the (then-existing) www fallback to
-// the system-trusted path; the 2026-10-23 external review (F13) removed it
-// from there too, so exact matching now applies everywhere (see
+// A www fallback (once restricted to the system-trusted path) is gone
+// from there too, so exact matching applies everywhere (see
 // TestVerifyHTTPCertNoWWWVariant).
 func TestVerifyHTTPCertSelfSignedExactMatchOnly(t *testing.T) {
 	certFor := func(dns ...string) *x509.Certificate {
@@ -680,8 +679,8 @@ func TestVerifyHTTPCertSelfSignedExactMatchOnly(t *testing.T) {
 	}
 }
 
-// TestVerifyHTTPCertNoWWWVariant: the 2026-10-23 external review (F13)
-// removed the www/bare variant fallback from the SYSTEM-TRUSTED branch too,
+// TestVerifyHTTPCertNoWWWVariant: the www/bare variant fallback is gone
+// from the SYSTEM-TRUSTED branch too,
 // so a certificate covering only the www variant no longer passes for the
 // bare target (or vice versa) on ANY branch — matching what a browser does.
 // A monitoring tool must not be more permissive than the user's browser: a
@@ -1031,12 +1030,12 @@ func TestPingNowHTTPSensor(t *testing.T) {
 	}
 }
 
-// TestProbeHTTPIp6TargetRecordsResolvedIP locks the finding-8 fix: an IPv6
+// TestProbeHTTPIp6TargetRecordsResolvedIP locks the resolved-IP contract: an IPv6
 // target (validURL explicitly allows https://[::1]:9443/) must record its
 // resolved_ip. The old pre-flight resolver was IPv4-only
 // (resolveIPAddrWithTimeout filters To4() != nil), so an IPv6-only host
 // resolved the probe fine but recorded an EMPTY resolved_ip. This test
-// fails against the old code.
+// a regression fails this test.
 func TestProbeHTTPIp6TargetRecordsResolvedIP(t *testing.T) {
 	ln, err := net.Listen("tcp6", "[::1]:0")
 	if err != nil {
@@ -1059,7 +1058,7 @@ func TestProbeHTTPIp6TargetRecordsResolvedIP(t *testing.T) {
 }
 
 // TestProbeHTTPDNSErrorBoundedByProbeTimeout locks the other half of the
-// finding-8 fix: a DNS failure must be bounded by the PROBE timeout (the
+// resolved-IP contract: a DNS failure must be bounded by the PROBE timeout (the
 // lookup now runs inside the request context), not by a separate 5s
 // pre-flight stacked on top of it. A guaranteed-NXDOMAIN host with a 500ms
 // timeout must complete near 500ms, not 500ms+5s.

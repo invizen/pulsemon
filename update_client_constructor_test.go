@@ -2,12 +2,11 @@ package main
 
 // C1 pins: the updater must share ONE client constructor (newUpdaterClient)
 // that wires releaseCheckRedirect into every client — the handleUpdate and
-// handleUpdateCheck paths used to build bare &http.Client{Timeout: ...}
+// handleUpdateCheck paths would build bare &http.Client{Timeout: ...}
 // with no CheckRedirect at all, silently following arbitrary redirects.
 // The redirect guard must ALSO cap hops (len(via) >= 10) and selectAssets
 // must validate initial asset URLs against the same https+GitHub-host
 // allowlist (CheckRedirect does NOT run on the first request).
-// History: docs/DECISIONS.md → updater-client-constructor.
 
 import (
 	"net/http"

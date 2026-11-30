@@ -9,9 +9,9 @@ import (
 	"testing"
 )
 
-// TestSettingsPutDeadFilterInTxGuard pins m4 (v1.2.3 batch): the
+// TestSettingsPutDeadFilterInTxGuard pins the dead-filter guard: the
 // dead-alert invariant (a non-"all" alert_scope must keep a non-empty
-// alert_filter) used to be checked only against a PRE-BeginTx snapshot,
+// alert_filter) would be checked only against a PRE-BeginTx snapshot,
 // so two concurrent admin PUTs — one setting alert_scope="tags", one
 // clearing alert_filter=[] — each passed the other's pre-read and
 // jointly committed scope=tags + empty filter: shouldAlert matches no
@@ -74,7 +74,7 @@ func TestSettingsPutDeadFilterInTxGuard(t *testing.T) {
 	}
 }
 
-// TestSettingsPutValidRoutingSavesStillPass pins the m4 guard's other
+// TestSettingsPutValidRoutingSavesStillPass pins the guard's other
 // side: valid routing saves must keep passing the in-tx re-check —
 // scope=tags with a non-empty filter, and scope=all with an empty
 // filter (all matches every sensor, so the empty filter is harmless).

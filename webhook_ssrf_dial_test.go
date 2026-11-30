@@ -8,7 +8,7 @@ import (
 	"time"
 )
 
-// --- Finding #13: webhook/SMTP SSRF & dialer flaws ---
+// --- Webhook/SMTP SSRF & dialer pins ---
 //
 // Four defects: (1) dialChecked returned (nil, nil) on an empty-but-
 // successful resolver result — a nil-conn panic in smtp.go's
@@ -24,8 +24,8 @@ import (
 // range).
 
 // TestDialCheckedEmptyResolverResult: a resolver that SUCCEEDS with an
-// empty answer must yield a dial ERROR, not (nil, nil) — the old shape
-// panicked at the first dereference of the conn (smtp.go's
+// empty answer must yield a dial ERROR, not (nil, nil) — (nil, nil)
+// would panic at the first dereference of the conn (smtp.go's
 // conn.SetDeadline, net/http inside the transport).
 func TestDialCheckedEmptyResolverResult(t *testing.T) {
 	withFakeResolver(t, map[string][]net.IP{
@@ -76,7 +76,7 @@ func TestValidateWebhookURLTrailingDot(t *testing.T) {
 // TestValidateWebhookURLCleartextAllPrivate: the save-time http gate must
 // be at least as strict as the dial-time rule (dialCheckedCleartext
 // requires EVERY answer private). A host with mixed A records (one
-// private, one public) used to save clean and then fail EVERY delivery
+// private, one public) would save clean and then fail EVERY delivery
 // with "resolved to a public address" — a URL that can never deliver.
 func TestValidateWebhookURLCleartextAllPrivate(t *testing.T) {
 	withFakeResolver(t, map[string][]net.IP{
@@ -105,8 +105,8 @@ func TestValidateWebhookURLCleartextAllPrivate(t *testing.T) {
 // embedded form ONLY with a zero leading 8 bytes (what the :: in
 // ::ffff:0:a.b.c.d expands to). A genuine ULA/GUA with ffff:0000 in
 // bytes 8-11 must not have its trailing 32 bits judged as IPv4 —
-// pre-fix, fd12:3456::ffff:0:a9fe:1 (a perfectly legitimate ULA) was
-// false-blocked as 169.254.0.1.
+// judging them would false-block fd12:3456::ffff:0:a9fe:1 (a perfectly
+// legitimate ULA) as 169.254.0.1.
 func TestEmbeddedIPv4ZeroPrefixRequired(t *testing.T) {
 	// The recognized layout is still recognized (zero prefix + ff ff 00 00).
 	if v4 := embeddedIPv4(net.ParseIP("::ffff:0:127.0.0.1")); v4 == nil || v4.String() != "127.0.0.1" {
@@ -123,7 +123,8 @@ func TestEmbeddedIPv4ZeroPrefixRequired(t *testing.T) {
 		t.Errorf("embeddedIPv4(fd12:3456::ffff:0:a9fe:1) = %v, want nil (genuine IPv6)", v4)
 	}
 	// End-to-end: the ULA above carries a trailing quad in 169.254/16, so
-	// pre-fix checkWebhookIP false-blocked it. Now it passes.
+	// a trailing-quad-as-IPv4 view would false-block it. The embedded-aware
+	// check passes.
 	if err := checkWebhookIP(ula, "ula.example"); err != nil {
 		t.Errorf("checkWebhookIP(fd12:3456::ffff:0:a9fe:1) = %v, want nil (the embedded view was a false positive)", err)
 	}

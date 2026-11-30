@@ -1,6 +1,6 @@
 package main
 
-// 2026-10-24 review (m4): the input validators are pure functions that
+// The input validators are pure functions that
 // feed security decisions (string-escape gate, SSRF blocklist, PEM/key
 // parsing, SMTP address handling, version pins). Fuzz them for panics and
 // invariant violations: `go test -fuzz=Fuzz... -run=XXX` for a real
@@ -182,9 +182,8 @@ func FuzzAlertTarget(f *testing.F) {
 		f.Errorf("alertTarget: %q", got)
 	}
 	// net/url ends userinfo at the LAST '@' of the authority, so a raw '@'
-	// in the password must not survive the strip (2026-11-11 review: the
-	// old first-'@' cut left "ss@nas.lan" — a password fragment — in the
-	// card).
+	// in the password must not survive the strip (a first-'@' cut would
+	// leave "ss@nas.lan" — a password fragment — in the card).
 	if got := alertTarget("https://admin:p@ss@nas.lan/health"); got != "https://nas.lan/health" {
 		f.Errorf("alertTarget with '@' in the password: %q, want the WHOLE userinfo stripped", got)
 	}
@@ -282,9 +281,9 @@ func FuzzParseRetryAfter(f *testing.F) {
 	if d := parseRetryAfter("5", now); d != 5*time.Second {
 		f.Errorf("parseRetryAfter(5) = %v, want 5s (below the cap: pass-through)", d)
 	}
-	// 45 s sits ABOVE the in-band cap (review 2026-11-11: maxAlertRetryAfter
-	// 60s -> 10s so one 429-with-Retry-After job cannot hold a sensor's alert
-	// FIFO for 150s; see docs/DECISIONS.md -> alert-retry-budget), so it
+	// 45 s sits ABOVE the in-band cap (maxAlertRetryAfter is 10s so one
+	// 429-with-Retry-After job cannot hold a sensor's alert FIFO for
+	// 150s), so it
 	// clamps like any longer request.
 	if d := parseRetryAfter("45", now); d != maxAlertRetryAfter {
 		f.Errorf("parseRetryAfter(45) = %v, want cap %v", d, maxAlertRetryAfter)

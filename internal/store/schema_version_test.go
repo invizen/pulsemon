@@ -83,12 +83,12 @@ func TestTagMigrationReplayFromZero(t *testing.T) {
 	}
 }
 
-// TestMigrationAtomicRollback pins the framework guarantee the finding
-// asked for: a step that fails AFTER it has written must roll its
+// TestMigrationAtomicRollback pins the framework guarantee: a step that
+// fails AFTER it has written must roll its
 // writes back AND leave user_version unstamped — the exact half-applied
-// crash window the old non-transactional tag migration had (there, only
-// INSERT OR IGNORE's dedup made the replay survivable; a step without
-// that trick was a crash-loop).
+// crash window a non-transactional tag migration has (there, only
+// INSERT OR IGNORE's dedup makes the replay survivable; a step without
+// that trick is a crash-loop).
 func TestMigrationAtomicRollback(t *testing.T) {
 	db := openTestStore(t)
 	before := getUserVersion(t, db)

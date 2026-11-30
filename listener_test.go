@@ -7,8 +7,8 @@ import (
 
 // TestHTTPSAddrFor pins the PULSEMON_ADDR → TLS-address derivation,
 // including the IPv6 forms: the result must be a valid host:port with
-// exactly one pair of brackets. The old LastIndex split kept the brackets
-// in the host and JoinHostPort double-wrapped them — "[[::1]]:443" is an
+// exactly one pair of brackets. A LastIndex split would keep the brackets
+// in the host and JoinHostPort would double-wrap them — "[[::1]]:443" is an
 // invalid address, so a TLS install with an IPv6 PULSEMON_ADDR could not
 // bind.
 func TestHTTPSAddrFor(t *testing.T) {

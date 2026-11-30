@@ -119,8 +119,8 @@ func TestPatchDownAfterRespawns(t *testing.T) {
 	patchSensorRespawned(t, `{"down_after": 10}`, true)
 }
 
-// TestPatchNameRespawns pins that a name PATCH respawns the loop (2026-10-19
-// review M1). The old "no respawn for cosmetic edits" contract was the bug:
+// TestPatchNameRespawns pins that a name PATCH respawns the loop. A
+// "no respawn for cosmetic edits" contract would be the bug:
 // name and tags are not cosmetic — the alert path reads c.name (alert text)
 // and c.tags (alertGates routing) from the spawn-time config copy, so they
 // must respawn or alerts keep the stale values until process restart.
@@ -222,7 +222,7 @@ func TestPatchTargetStillRespawns(t *testing.T) {
 	patchSensorRespawned(t, `{"target": "192.0.2.2"}`, true)
 }
 
-// ---------- immediate-sync tests (2026-10-19 external review #2) ----------
+// ---------- immediate-sync tests ----------
 
 // TestRestartSignalsImmediateSync pins the 5s-blind-spot fix: a
 // config-changing PATCH must queue an immediate sync request on pw.syncReq,

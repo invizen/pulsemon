@@ -1,13 +1,14 @@
 package main
 
-// Review 2026-10-24 (Major): warmStats selected only (sensor_id, ts, rtt_ms)
-// and built probeEntry WITHOUT the manual flag, so every Pulse-Now row warmed
-// from the DB entered the cache as a SCHEDULED probe. Consequences after each
-// restart: a lost manual pulse as the newest entry could feed deriveStatus's
-// consecutive-loss tests (false error transition — the exact failure the
-// manual=0 exclusion was added to prevent), and manual rows re-contaminated
-// total24/lost24 for up to 24h. The fix selects manual in both UNION branches;
-// these tests pin the flag AND the counter exclusion on the warm path.
+// warmStats must select (sensor_id, ts, rtt_ms) AND manual: building
+// probeEntry WITHOUT the manual flag would let every Pulse-Now row
+// warmed from the DB enter the cache as a SCHEDULED probe. Consequences
+// after each restart: a lost manual pulse as the newest entry feeds
+// deriveStatus's consecutive-loss tests (false error transition — the
+// exact failure the manual=0 exclusion prevents), and manual rows
+// re-contaminate total24/lost24 for up to 24h. Both UNION branches
+// select manual; these tests pin the flag AND the counter exclusion on
+// the warm path.
 
 import (
 	"context"

@@ -7,7 +7,7 @@ import (
 	"testing"
 )
 
-// TestStaticMethodNotAllowed (2026-11-17 external review #11) pins the
+// TestStaticMethodNotAllowed pins the
 // method guard on the static catch-all: / is a bare ServeMux catch-all, so
 // a POST/PUT/DELETE against any static path falls through to handleStatic.
 // The assets are public and the bytes would be identical to a GET, so this

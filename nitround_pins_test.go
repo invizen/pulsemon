@@ -1,6 +1,6 @@
 package main
 
-// Batch pins for the 2026-11-16 nit round: alert-state in-memory cache in
+// Batch pins: alert-state in-memory cache in
 // front of the re-alert SELECT, and the hot-reload cert stat memo.
 
 import (

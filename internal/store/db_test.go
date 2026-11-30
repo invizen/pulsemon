@@ -76,8 +76,8 @@ func equalTags(got, want []string) bool {
 // RAISE(ABORT)s on one specific tag), the whole operation rolls back — the
 // sensor keeps its ORIGINAL tags, never an empty or partial set. A torn set
 // is the real-world harm: with alert_scope='tags' it silently changes which
-// sensors alert. This test fails against the old delete-then-insert code
-// (delete committed, partial/empty set left behind).
+// sensors alert. A delete-then-insert code path (delete committed,
+// partial/empty set left behind) would fail this test.
 func TestSetSensorTagsAtomic(t *testing.T) {
 	db, err := NewStore(filepath.Join(t.TempDir(), "atomic.db"))
 	if err != nil {
@@ -160,7 +160,7 @@ func TestStatusRenameMigration(t *testing.T) {
 		t.Fatalf("seed alert_state: %v", err)
 	}
 
-	// Versioned migrations (finding #9): InitSchema skips the migration
+	// Versioned migrations: InitSchema skips the migration
 	// list once user_version is at the head, so a boot against a
 	// legacy-shaped DB is simulated by resetting the stamp — the state
 	// every real pre-versioning DB is in on its first boot of the new
@@ -235,18 +235,18 @@ func TestStatusRenameMigration(t *testing.T) {
 	check("sensors", "status", "s2", "warning")
 }
 
-// TestStatusRenameMigrationIsNoOpWhenMigrated locks the WHERE-filter fix on
-// the v0.1.13 status-rename migration. The old code ran
-// `UPDATE ... SET col = CASE ... ELSE col END` with NO WHERE, so it matched
-// EVERY row and — in SQLite — re-assigned+re-wrote each one even where the
-// value was unchanged. On a fully-migrated Store that forced a full-table WAL
+// TestStatusRenameMigrationIsNoOpWhenMigrated locks the WHERE-filter on
+// the v0.1.13 status-rename migration. An unfiltered
+// `UPDATE ... SET col = CASE ... ELSE col END` would match
+// EVERY row and — in SQLite — re-assign+re-write each one even where the
+// value was unchanged. On a fully-migrated Store that would force a full-table WAL
 // write on every single boot, churning pages and blocking active probe writes
-// (WAL has one writer). This test proves the fix: after a migration has
+// (WAL has one writer). This test proves the contract: after a migration has
 // already run, a re-InitSchema (a fresh process boot) must write ZERO rows.
 //
 // It uses SQLite's total_changes() counter (rows modified since connection
-// open) as a delta around the re-InitSchema. Against the old unfiltered
-// UPDATEs the delta is > 0 (every row rewritten); with the WHERE filter it
+// open) as a delta around the re-InitSchema. Unfiltered UPDATEs would give
+// a delta > 0 (every row rewritten); with the WHERE filter it
 // is exactly 0.
 func TestStatusRenameMigrationIsNoOpWhenMigrated(t *testing.T) {
 	db, err := NewStore(filepath.Join(t.TempDir(), "noop.db"))
@@ -284,7 +284,7 @@ func TestStatusRenameMigrationIsNoOpWhenMigrated(t *testing.T) {
 
 	// FIRST re-run: the migration must actually do work (rename the legacy
 	// rows). This guards that adding the WHERE didn't accidentally skip the
-	// real migration. Versioned regime (finding #9): the replay is
+	// real migration. Versioned regime: the replay is
 	// requested by resetting the stamp, as a pre-versioning DB boots with.
 	if _, err := db.Exec(`PRAGMA user_version = 0`); err != nil {
 		t.Fatalf("reset user_version: %v", err)
@@ -446,15 +446,15 @@ func TestSeedSensorsSkipsNonEmptyDB(t *testing.T) {
 	}
 }
 
-// m13: a per-row scan error is a real Store failure, not "no tags". The
-// old `if rows.Scan(...) == nil` shape swallowed the error and rendered
+// A per-row scan error is a real Store failure, not "no tags". The
+// old `if rows.Scan(...) == nil` shape would swallow the error and render
 // a corrupt row as an empty list — a lie to the operator (a 200 with "no
 // tags" where a 500 belongs). With modernc.org/sqlite every value
 // storable in the TEXT tag column scans to a string without error (TEXT
 // affinity converts numerics to text, and the driver stringifies BLOBs —
 // probed live: a BLOB row scans to a string, err=nil), so the failure is
 // not data-reachable in a behavioral pin; the contract is pinned by
-// source shape (the n3 precedent): the Scan error must be RETURNED, and
+// source shape: the Scan error must be RETURNED, and
 // the swallow-to-empty pattern must be gone.
 func TestSensorTagsScanErrorSurfaces(t *testing.T) {
 	src, err := os.ReadFile("store.go")
@@ -470,7 +470,7 @@ func TestSensorTagsScanErrorSurfaces(t *testing.T) {
 	}
 }
 
-// m13: the same contract for the fleet-wide tag-count map — a failed
+// The same contract for the fleet-wide tag-count map — a failed
 // read must not render as "the fleet has no tags". Source-shape pin for
 // the same reason as TestSensorTagsScanErrorSurfaces (the failure is not
 // data-reachable with this driver).
@@ -489,8 +489,7 @@ func TestAllTagsScanErrorSurfaces(t *testing.T) {
 }
 
 // funcBody returns the source of the named top-level function — the
-// source-shape pins read the contract out of the code (the n3
-// precedent).
+// source-shape pins read the contract out of the code.
 func funcBody(src, sig string) string {
 	i := strings.Index(src, sig)
 	if i < 0 {
@@ -503,10 +502,10 @@ func funcBody(src, sig string) string {
 	return rest
 }
 
-// m13: the seed's multi-step writes (two sensors + tags) must run in ONE
-// transaction — a mid-seed failure used to leave a half-seeded install
-// (one demo sensor, no tags), and the count>0 guard then skipped the seed
-// on every later boot. A BEFORE-INSERT trigger aborts the SECOND seed row
+// the seed's multi-step writes (two sensors + tags) must run in ONE
+// transaction — a mid-seed failure would leave a half-seeded install
+// (one demo sensor, no tags), and the count>0 guard would then skip the
+// seed on every later boot. A BEFORE-INSERT trigger aborts the SECOND seed row
 // (after 'router' has landed), exactly the mid-seed failure shape.
 func TestSeedSensorsAtomic(t *testing.T) {
 	db, err := NewStore(filepath.Join(t.TempDir(), "seed-atomic.db"))

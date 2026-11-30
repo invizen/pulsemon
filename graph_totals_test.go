@@ -49,7 +49,7 @@ func TestFix_g6_GraphTotalsMatchBuckets(t *testing.T) {
 		}
 	}
 
-	// Warm the stats cache (finding #8): the graph is served from the
+	// Warm the stats cache: the graph is served from the
 	// in-memory series, so the probe history must be loaded before the request.
 	pw.warmStats(context.Background())
 

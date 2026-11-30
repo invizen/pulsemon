@@ -20,7 +20,7 @@ import (
 // cookie expiry = login+7d, so the cookie always died first). The gate
 // now re-issues the SAME token once the cookie ages past half the TTL
 // (CookieRenewalDue), and SessionUser (the gate-exempt /api/auth/status
-// path) slides like ValidSession. Fails pre-fix (no Set-Cookie on an
+// path) slides like ValidSession. A regression fails (no Set-Cookie on an
 // aged session; SessionUser leaves the backdated expiry alone).
 func TestFix_SessionCookieSlides(t *testing.T) {
 	db := newTestDB(t)
@@ -136,7 +136,7 @@ func TestFix_SessionCookieSlides(t *testing.T) {
 	}
 }
 
-// TestFix_RenewalCookieCappedByMaxAge (review 2026-11-11 #8): the re-issue
+// TestFix_RenewalCookieCappedByMaxAge: the re-issue
 // lifetime is min(authSessionTTL, created + authSessionMaxAge − now).
 // Uncapped, a renewal on day 29.x handed the browser a fresh Max-Age=7d
 // cookie for a session the server rejects within a day — the browser kept

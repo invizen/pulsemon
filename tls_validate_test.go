@@ -113,9 +113,9 @@ func TestParsePort(t *testing.T) {
 	}
 }
 
-// TestTLSValidatePairEd25519 is the 2026-10-19 review m3 regression: a valid
+// TestTLSValidatePairEd25519 is the Ed25519 regression: a valid
 // Ed25519 cert+key (PKCS8 "PRIVATE KEY") must be accepted. pubKeyFromAny
-// used to pass the ed25519.PrivateKey through unchanged, so pubKeyEquals
+// would pass the ed25519.PrivateKey through unchanged, so pubKeyEquals
 // never matched and the pair was rejected as mismatched. A different
 // Ed25519 key must still be refused.
 func TestTLSValidatePairEd25519(t *testing.T) {

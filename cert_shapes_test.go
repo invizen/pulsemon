@@ -142,12 +142,13 @@ func fixLanIP(t *testing.T) net.IP {
 	return nil
 }
 
-// TestFix_M6_CrossHostRedirectVerifiesFinalHost pins the M6(b) fix: after a
-// redirect, the presented cert belongs to the FINAL hop, but the old code
-// verified it against the ORIGINAL target host — a valid self-signed cert
-// for the final host was a FALSE DOWN (repro: http://127.0.0.1:A -> 302 ->
-// https://<lan-ip>:B, cert valid for <lan-ip>, Lost=true). The fix verifies
-// against the final request's host.
+// TestFix_M6_CrossHostRedirectVerifiesFinalHost pins the
+// cross-host redirect verification: after a
+// redirect, the presented cert belongs to the FINAL hop and must be
+// verified against it — verifying against the ORIGINAL target host
+// would make a valid self-signed cert
+// for the final host a FALSE DOWN (repro: http://127.0.0.1:A -> 302 ->
+// https://<lan-ip>:B, cert valid for <lan-ip>, Lost=true).
 func TestFix_M6_CrossHostRedirectVerifiesFinalHost(t *testing.T) {
 	lan := fixLanIP(t)
 

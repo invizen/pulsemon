@@ -1,7 +1,6 @@
 // auth_throttle.go — login throttling and lockout: per-IP + per-username
 // failure budgets, the known-good exemption, sweep/hard-cap bounding, and
 // the IP attribution (trusted proxies / XFF) those budgets are keyed on.
-// History: docs/DECISIONS.md -> login-throttle-per-username,
 // login-throttle-known-good-exemption, knowngood-bound
 package main
 
@@ -55,7 +54,6 @@ func parseTrustedProxies(raw string) []*net.IPNet {
 // after the account row is gone: without the purge a RE-CREATED username
 // inherits the old account's IP exemptions and failure history (a
 // recreated account starts already-locked by the old account's 30/hr debt).
-// History: docs/DECISIONS.md → throttle-edge-cases
 func (a *AuthState) purgeUserThrottle(username string) {
 	a.loginThrottle.Lock()
 	defer a.loginThrottle.Unlock()
@@ -75,7 +73,6 @@ func (a *AuthState) purgeUserThrottle(username string) {
 // userLock, userHour, knownGood). Disable removes every user, so every
 // per-user entry is stale: without the purge a re-created account inherits
 // a removed account's exemptions and failure debt.
-// History: docs/DECISIONS.md → throttle-edge-cases
 func (a *AuthState) purgeAllUserThrottle() {
 	a.loginThrottle.Lock()
 	defer a.loginThrottle.Unlock()
@@ -106,7 +103,6 @@ func peerIP(r *http.Request) string {
 // first entry that parses and is NOT itself a trusted proxy is used
 // (proxies APPEND, so everything left of our hop is client-supplied).
 // XFF is trusted ONLY for rate-limiting, never authentication.
-// History: docs/DECISIONS.md → login-throttle-per-username, xff-unparseable-hop.
 func (a *AuthState) ClientIP(r *http.Request) string {
 	peer := peerIP(r)
 	if a.trustedPeer(peer) {
@@ -190,7 +186,6 @@ func (a *AuthState) trustedIP(p net.IP) bool {
 // like RFC1918 space — so the login throttle buckets it PER-IP. A public-
 // internet attacker never presents a 100.64/x source address: carrier NAT
 // is invisible past the carrier's public egress.
-// History: docs/DECISIONS.md → login-throttle-bucketing.
 var cgnetRange = func() *net.IPNet {
 	_, n, err := net.ParseCIDR("100.64.0.0/10")
 	if err != nil {
@@ -212,7 +207,6 @@ var cgnetRange = func() *net.IPNet {
 //     budgets.
 //
 // An unparseable string is returned as-is.
-// History: docs/DECISIONS.md → login-throttle-bucketing.
 func throttleKey(ip string) string {
 	p := net.ParseIP(ip)
 	if p == nil {
@@ -297,7 +291,6 @@ func (a *AuthState) beginAttempt(ip string) (bool, time.Duration) {
 	// and INSERTS into knownGood, so successful logins from rotating source
 	// buckets grow knownGood while fails AND userFails hover near zero.
 	// Gating the sweep on the per-IP map alone left both unbounded.
-	// History: docs/DECISIONS.md → knowngood-bound.
 	if (len(a.loginThrottle.fails) > throttleSweepThreshold ||
 		len(a.loginThrottle.userFails) > throttleSweepThreshold ||
 		len(a.loginThrottle.userHour) > throttleSweepThreshold ||
@@ -320,8 +313,6 @@ func (a *AuthState) beginAttempt(ip string) (bool, time.Duration) {
 		// lockouts contract is meaningless once the lockout is gone.
 		// Chosen bound: 131072 entries ≈ tens of MB worst case per
 		// map.
-		// History: docs/DECISIONS.md → throttle-edge-cases,
-		// userfails-unknown-names
 		if len(a.loginThrottle.fails) > throttleHardCap {
 			a.loginThrottle.fails = map[string][]time.Time{}
 			a.loginThrottle.lockout = map[string]time.Time{}
@@ -335,7 +326,6 @@ func (a *AuthState) beginAttempt(ip string) (bool, time.Duration) {
 		// a full hour (the sweep's window rule), so a name-spray
 		// outlives the userFails layer — capping it through userFails
 		// alone left the map unbounded.
-		// History: docs/DECISIONS.md → throttle-hourly-sweep-window.
 		if len(a.loginThrottle.userHour) > throttleHardCap {
 			a.loginThrottle.userHour = map[string]*userHourBudget{}
 		}
@@ -407,7 +397,6 @@ func (a *AuthState) loginSuccess(username, ip string) {
 //
 // ipBucket is the request's throttle bucket (throttleKey of the client IP);
 // a known-good (username, bucket) pair is exempt (see knownGoodKey).
-// History: docs/DECISIONS.md → login-throttle-known-good-exemption.
 func (a *AuthState) checkUserLock(username, ipBucket string) (bool, time.Duration) {
 	a.loginThrottle.Lock()
 	defer a.loginThrottle.Unlock()
@@ -435,7 +424,6 @@ func (a *AuthState) checkUserLock(username, ipBucket string) (bool, time.Duratio
 // records the (username, ip) known-good exemption under the BARE bucket
 // key (what checkUserLock looks up), so its own fails/lockout clear lands
 // on the login bucket and the setup bucket needs its own explicit clear.
-// History: docs/DECISIONS.md → throttle-edge-cases
 func (a *AuthState) clearIPThrottle(ip string) {
 	a.loginThrottle.Lock()
 	defer a.loginThrottle.Unlock()
@@ -455,7 +443,6 @@ func (a *AuthState) clearIPThrottle(ip string) {
 // counting under the exemption, so without the revocation a bucket-sharer
 // paces the 30-day exemption past the hourly cap (the per-IP 7/60s layer
 // only forces a 5-minute pause per burst).
-// History: docs/DECISIONS.md → knowngood-revoke-on-bucket-fails.
 func (a *AuthState) recordUserFail(username, ipBucket string) {
 	a.loginThrottle.Lock()
 	defer a.loginThrottle.Unlock()
@@ -541,7 +528,6 @@ func (a *AuthState) clearUserFail(username string) {
 // (KDF-cost) failures to justify it. A genuine attacker who pays the KDF
 // for loginFailMax failures never gets those refunded, so their lockout is
 // preserved.
-// History: docs/DECISIONS.md → login-lockout-429-refund.
 func (a *AuthState) refundAttempt(ip string) {
 	a.loginThrottle.Lock()
 	defer a.loginThrottle.Unlock()
@@ -608,7 +594,6 @@ func (a *AuthState) sweepThrottle(now time.Time) {
 	// in the last 60s, counter reset, the 30/hr cap never fired. An
 	// active-lockout account keeps its budget (persist-across-rolling-
 	// lockouts contract).
-	// History: docs/DECISIONS.md → throttle-hourly-sweep-window.
 	for u, b := range a.loginThrottle.userHour {
 		if until, ok := a.loginThrottle.userLock[u]; ok && now.Before(until) {
 			continue // active lockout: keep

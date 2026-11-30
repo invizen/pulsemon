@@ -5,11 +5,11 @@ import (
 	"testing"
 )
 
-// --- m11: resolveDestsGet skips an unconfigured provider, keeps the rest ---
+// --- resolveDestsGet skips an unconfigured provider, keeps the rest ---
 
 // TestResolveDestsGetSkipsEmptyTelegramChatID: a missing telegram_chat_id
 // must skip ONLY the telegram provider — the other configured providers
-// (google_chat, discord) must still be resolved. (Pre-fix `return nil, err`
+// (google_chat, discord) must still be resolved. (`return nil, err`
 // on empty chat_id would abort the whole loop.)
 func TestResolveDestsGetSkipsEmptyTelegramChatID(t *testing.T) {
 	get := func(k string) (string, error) {

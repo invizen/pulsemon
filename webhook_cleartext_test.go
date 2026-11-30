@@ -1,6 +1,6 @@
 package main
 
-// Review 2026-10-24 minor batch — cleartext webhook dial hardening.
+// Cleartext webhook dial hardening.
 // validateWebhookURL allows http:// when the host resolves into private
 // RFC1918 space (homelab relays). The shared dialer (dialChecked) re-ran the
 // BLOCKLIST per dialed IP but not the privacy requirement — so a host with
@@ -102,8 +102,8 @@ func (d *recordedDial) DialContext(ctx context.Context, _, _ string) (net.Conn, 
 	return d.conn, nil
 }
 
-// TestDialCheckedCleartextDialsOnLiveContext pins the C1 fix (review
-// 2026-11-10): the 5s lookup bound must cover ONLY the lookup — the old
+// TestDialCheckedCleartextDialsOnLiveContext pins the live-context
+// contract: the 5s lookup bound must cover ONLY the lookup — the old
 // code cancelled the derived context and then handed that dead child to
 // DialContext, so every cleartext delivery died with "context canceled"
 // before a SYN left the box. The suite stayed green because every

@@ -8,14 +8,14 @@ import (
 	"testing"
 )
 
-// TestSensorHistorySingleExistenceQuery pins n3 (v1.2.3 batch):
-// handleSensorHistory used to run SELECT COUNT(*) and THEN SELECT sk — a
-// TOCTOU gap: a sensor deleted between the two reads (a concurrent DELETE
-// cascade finishing) made the second query return sql.ErrNoRows, which
-// fell into the 500 arm. The single lookup maps ErrNoRows to 404 like
+// TestSensorHistorySingleExistenceQuery pins the single-query contract:
+// a COUNT(*)-then-SELECT sk sequence would open a TOCTOU
+// gap: a sensor deleted between the two reads (a concurrent DELETE
+// cascade finishing) would make the second query return sql.ErrNoRows, which
+// falls into the 500 arm. The single lookup maps ErrNoRows to 404 like
 // every other existence check. A behavioral race pin would be flaky (the
 // gap is microseconds and needs no seam), so the query SHAPE is the pin
-// (the n5.2 source-shape precedent) plus the 404 contract behaviorally.
+// (the source-shape precedent) plus the 404 contract behaviorally.
 func TestSensorHistorySingleExistenceQuery(t *testing.T) {
 	b, err := os.ReadFile("api_sensors.go")
 	if err != nil {

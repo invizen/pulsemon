@@ -1,9 +1,9 @@
 package main
 
-// SMTP snapshot-resolution pins (m2): the mail config rides the alert
+// SMTP snapshot-resolution pins: the mail config rides the alert
 // settings snapshot like the Telegram chat_id, so the delivery hot path
-// performs ZERO settings reads. Pre-fix, sendSMTP ran 7 swallow-to-""
-// GetSetting calls per send: a transient DB lock degraded into
+// performs ZERO settings reads. Seven swallow-to-""
+// GetSetting calls per send would degrade a transient DB lock into
 // "not configured", which the in-band retry loop classifies as permanent
 // and skips.
 
@@ -132,9 +132,9 @@ func TestSMTPDestCarriesSnapshotConfig(t *testing.T) {
 
 // TestSMTPDeliveryZeroSettingsReads is the sabotage pin: with a good
 // snapshot in place, the delivery path must not touch the DB at all —
-// proven by CLOSING the store. Pre-fix, the closed DB mapped all 7
-// GetSetting reads to "" and the send died as non-retryable
-// "not configured"; now the dest carries everything.
+// proven by CLOSING the store. With the closed DB, 7
+// GetSetting reads would map to "" and the send would die as non-retryable
+// "not configured"; the dest carries everything instead.
 func TestSMTPDeliveryZeroSettingsReads(t *testing.T) {
 	host, port, got, done := smtpTestServer(t)
 	db := newTestDB(t)

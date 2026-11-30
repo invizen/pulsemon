@@ -12,7 +12,6 @@ import (
 // m8 pins: the sliding-cookie renewal check reports due WITHOUT stamping
 // cookieIssued — the stamp belongs to the emit, so a noRenew request
 // (logout/disable/self-delete) never advances the renewal timer.
-// History: docs/DECISIONS.md → no-renew-cookie-stamp.
 
 // TestRenewalCheckDoesNotStamp: an aged session reports due on the check
 // and STILL reports due on the immediately-following check — the check
@@ -62,7 +61,7 @@ func TestEmitStampsCookieIssued(t *testing.T) {
 	a.stampCookieIssued("bogus-token")
 }
 
-// TestNoRenewFailedDisableDoesNotStamp: the finding's exact scenario,
+// TestNoRenewFailedDisableDoesNotStamp: the exact scenario,
 // end-to-end through the gate — a session aged past half-TTL hits
 // /api/auth/disable and the request FAILS (wrong password). No
 // Set-Cookie rides the response, the session stays live, and the

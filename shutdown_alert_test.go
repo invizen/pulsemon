@@ -15,7 +15,7 @@ import (
 // TestDrainAlertsWaitsForInFlightDelivery pins the shutdown alert-drain: a
 // fire-and-forget alert delivery started via launchAlert must still be
 // running when DrainAlerts is called, and DrainAlerts must block until it
-// completes. Without the drain (the pre-fix behavior), main's deferred
+// completes. Without the drain, main's deferred
 // db.Close() would land mid-delivery — the webhook POST's first act is a
 // settings read, so the alert dies the instant the store closes.
 func TestDrainAlertsWaitsForInFlightDelivery(t *testing.T) {
@@ -98,8 +98,8 @@ func withPlainTransport(t *testing.T, fn func()) {
 	t.Helper()
 	old := webhookClient.Transport
 	webhookClient.Transport = &http.Transport{}
-	// http:// deliveries route to webhookClientCleartext (review
-	// 2026-10-24), so loopback test servers need the plain transport on
+	// http:// deliveries route to webhookClientCleartext, so loopback
+	// test servers need the plain transport on
 	// BOTH clients or cleartext sends hit the SSRF dial guard.
 	oldPlain := webhookClientCleartext.Transport
 	webhookClientCleartext.Transport = &http.Transport{}
@@ -140,8 +140,8 @@ func TestStopAlertsAbortsInFlightPOST(t *testing.T) {
 		pw.StopAlerts()
 
 		// The POST must return promptly (the context is cancelled), not run
-		// the handler's full 10s stall. Pre-fix (no context on the POST) this
-		// would block ~10s.
+		// the handler's full 10s stall. A context-less POST would
+		// block ~10s here.
 		select {
 		case <-done:
 			elapsed := time.Since(start)

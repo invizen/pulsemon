@@ -1,12 +1,12 @@
 package store
 
-// Review 2026-10-24 (Major): InitSchema cleared the legacy auth_token
-// setting UNCONDITIONALLY — including when UserCount() errored or the
-// migration INSERT failed. A failed migration destroyed the operator's
-// only credential AND left zero users with no auth_bootstrapped flag,
+// InitSchema must not clear the legacy auth_token setting
+// UNCONDITIONALLY — including when UserCount() errored or the migration
+// INSERT failed. An unconditional clear would destroy the operator's
+// only credential AND leave zero users with no auth_bootstrapped flag,
 // which the setup gate reads as a FRESH install: the dashboard silently
-// downgraded to unauthenticated setup mode. The token is now destroyed
-// only on a confirmed outcome; failures keep it and retry next boot.
+// downgrades to unauthenticated setup mode. The token is destroyed only
+// on a confirmed outcome; failures keep it and retry next boot.
 
 import (
 	"errors"
@@ -30,7 +30,7 @@ func legacyTokenFixture(t *testing.T) *Store {
 
 // TestLegacyTokenKeptOnMigrationFailure: with the users table gone
 // (simulating any UserCount/INSERT failure), the helper must NOT clear the
-// token — pre-fix it was destroyed with zero users migrated.
+// token — clearing it here would destroy it with zero users migrated.
 func TestLegacyTokenKeptOnMigrationFailure(t *testing.T) {
 	db := legacyTokenFixture(t)
 	const tok = "$2a$10$dummybchashvalue"
@@ -95,12 +95,11 @@ func TestLegacyTokenMigratesOnRetry(t *testing.T) {
 // TestDeferredLegacyTokenMigrationRetriesNextBoot pins the versioned-regime
 // defect end to end: a pre-versioning legacy install (token set, 0 users,
 // probe history) whose first boot DEFERS the token migration on a transient
-// DB failure must complete it on the next boot. The old shape stamped
-// user_version 11+12 inside the deferred pass, so every later boot skipped
-// the migration forever — 0 users + a dead token = a token-protected
-// install booted fully open. The token migration is now an unversioned
+// DB failure must complete it on the next boot. A shape that stamps
+// user_version 11+12 inside the deferred pass skips the migration on
+// every later boot forever — 0 users + a dead token = a token-protected
+// install booted fully open. The token migration is an unversioned
 // startup step, so a deferral can never be stamped permanent.
-// History: docs/DECISIONS.md → legacy-token-startup-step
 func TestDeferredLegacyTokenMigrationRetriesNextBoot(t *testing.T) {
 	db := legacyTokenFixture(t)
 	const tok = "$2a$10$dummybchashvalue"
@@ -134,7 +133,7 @@ func TestDeferredLegacyTokenMigrationRetriesNextBoot(t *testing.T) {
 	}
 
 	// Boot 2: the failure cleared; the startup step must complete the
-	// migration (the old versioned shape skipped it forever here).
+	// migration (a versioned-only shape would skip it forever here).
 	if err := MigrateLegacyAuthToken(db); err != nil {
 		t.Fatalf("boot 2 startup step: %v", err)
 	}
@@ -156,7 +155,6 @@ func TestDeferredLegacyTokenMigrationRetriesNextBoot(t *testing.T) {
 // the version stamp must not advance. The old shape ran both statements on
 // pool connections, so the ALTER committed independently of the stamp and
 // a failed step left a half-migrated schema.
-// History: docs/DECISIONS.md → legacy-token-startup-step
 func TestMigrateUserAdminColumnAtomicWithStamp(t *testing.T) {
 	db := legacyTokenFixture(t) // fresh: head stamped, is_admin column present
 	// Pre-slot-12 shape: column gone, version at 11.
@@ -229,10 +227,10 @@ func TestLegacyTokenClearedWhenUsersExist(t *testing.T) {
 	}
 }
 
-// m13: the write phase is ONE transaction. A FAILED admin-promotion
-// statement must roll back the whole phase — the old shape ran the
-// promotion on a pool connection and then cleared the token ANYWAY,
-// leaving a zero-admin install with no credential (the open-dashboard
+// the write phase is ONE transaction. A FAILED admin-promotion
+// statement must roll back the whole phase — running the promotion on a
+// pool connection and then clearing the token ANYWAY would
+// leave a zero-admin install with no credential (the open-dashboard
 // downgrade this migration exists to prevent).
 func TestLegacyTokenKeptWhenPromotionFails(t *testing.T) {
 	db := legacyTokenFixture(t)

@@ -10,7 +10,7 @@ import (
 	"time"
 )
 
-// certReadTimes regression pins (2026-11-19 finding #10):
+// certReadTimes regression pins:
 //
 //  1. A keep-alive reuse must NOT advance the freshness timestamp — the
 //     cert it reports is the pooled conn's ORIGINAL handshake, so
@@ -25,8 +25,8 @@ import (
 // no-reuse transport (no entry), probe 2 dials fresh on the pooled
 // transport and pools its conn, probe 3 REUSES that pooled conn. The
 // certReadTimes entry must be exactly probe 2's timestamp after probe 3
-// — pre-fix it was overwritten with time.Now() on every successful probe
-// (including reuses), which is what kept the stale gate from ever firing
+// — an overwrite with time.Now() on every successful probe (including
+// reuses) would keep the stale gate from ever firing
 // for fast pollers.
 func TestCertReadTimesNotRefreshedOnKeepAliveReuse(t *testing.T) {
 	cert := testSelfSigned(t, time.Now().Add(48*time.Hour))
@@ -97,9 +97,9 @@ func TestCertReadTimesNotRefreshedOnKeepAliveReuse(t *testing.T) {
 // the pooled conn's whole lifetime (which never goes idle while the
 // poller keeps it warm). The window is shrunk to 150ms via the certFreshness
 // seam so the cadence is seconds, not 10 minutes: 4 distinct connections
-// must appear within a 5s budget of ~40ms polling. Pre-fix, the reuse
-// refreshed the timestamp on every probe, so only 2 connections ever
-// appeared and the gate never fired.
+// must appear within a 5s budget of ~40ms polling. A reuse that
+// refreshed the timestamp on every probe would show only 2 connections
+// and the gate would never fire.
 func TestCertFreshnessForcesHandshakeUnderContinuousPolling(t *testing.T) {
 	cert := testSelfSigned(t, time.Now().Add(48*time.Hour))
 	var mu sync.Mutex
@@ -156,7 +156,8 @@ func TestCertFreshnessForcesHandshakeUnderContinuousPolling(t *testing.T) {
 // most once per certFreshness window. With the window elapsed, a write
 // scans (stale ghosts are pruned, certReadLastPrune advances). With the
 // window fresh, a write SKIPS the scan (stale ghosts survive until the
-// next window) — pre-fix the full map ran on every probe.
+// next window) — without the throttle the full map would run on every
+// probe.
 func TestCertReadTimesPruneThrottledToWindow(t *testing.T) {
 	const ghost = "https://ghost-stale.invalid:443"
 	cert := testSelfSigned(t, time.Now().Add(48*time.Hour))

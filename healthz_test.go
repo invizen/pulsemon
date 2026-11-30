@@ -12,11 +12,11 @@ import (
 	"pulsemon/internal/store"
 )
 
-// TestHealthzPragmaParity pins the fix for the -healthz flag bypassing the
-// DSN pragmas. The old code opened the store with a bare sql.Open (no
-// _pragma=busy_timeout / journal_mode / foreign_keys), so the healthcheck ran
+// TestHealthzPragmaParity pins the -healthz DSN
+// pragmas. A bare sql.Open (no
+// _pragma=busy_timeout / journal_mode / foreign_keys) would run the healthcheck
 // with a 0 ms busy timeout — any moment of write contention (probe worker
-// mid-write, WAL checkpoint) failed it with SQLITE_BUSY and could crash-loop
+// mid-write, WAL checkpoint) fails it with SQLITE_BUSY and can crash-loop
 // a container. -healthz must open the store exactly like the app does (store.NewStore).
 func TestHealthzPragmaParity(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "healthz.db")

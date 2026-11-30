@@ -3,11 +3,10 @@ package store
 // Migration 11 is a deliberate no-op (its number is preserved so fleet DBs
 // stay stamped by position; the legacy auth_token -> admin-user conversion is
 // a separate idempotent STARTUP step, not a versioned one — a version stamp
-// would commit on deferral and skip the retry forever). The finding's concern:
+// would commit on deferral and skip the retry forever). The concern:
 // a retry of the migration sequence at the 11 boundary must work WITHOUT
 // resetting user_version to 0. A full reset re-runs every migration and is
 // the pre-versioning escape hatch, not the normal recovery path.
-// History: docs/DECISIONS.md → testing-benchmark-gaps
 
 import "testing"
 

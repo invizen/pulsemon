@@ -11,12 +11,13 @@ import (
 	"testing"
 )
 
-// TestFix_m3_TLSPutAtomicInstall pins the m3 fix: a pair install that
+// TestFix_m3_TLSPutAtomicInstall pins the atomic-install contract: a
+// pair install that
 // fails partway must leave the OLD pair and the stored port untouched.
 // The key target is made a directory so the key rename cannot succeed
-// (the "failing second write" the pre-fix code did not survive: it had
-// already saved the port and written the cert, leaving a mismatched
-// pair that crash-looped the next boot).
+// — a non-atomic install would not survive the failing second write: it
+// would already have saved the port and written the cert, leaving a
+// mismatched pair that crash-loops the next boot.
 func TestFix_m3_TLSPutAtomicInstall(t *testing.T) {
 	dataDir := t.TempDir()
 	t.Setenv("PULSEMON_DB", filepath.Join(dataDir, "pulsemon.db"))

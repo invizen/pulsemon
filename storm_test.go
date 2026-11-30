@@ -58,7 +58,7 @@ func newStormTestWorker(t *testing.T) (*ProbeWorker, *store.Store, func() []stri
 	_ = db.SetSetting("google_chat_url", srv.URL)
 	// The provider is set AFTER NewProbeWorker (which loaded the snapshot
 	// with no providers), so reload the snapshot to pick it up — the same
-	// swap the production PUT /api/settings path does (finding #5).
+	// swap the production PUT /api/settings path does.
 	pw.reloadAlertSettings()
 	get := func() []string {
 		mu.Lock()
@@ -85,7 +85,7 @@ func insertStormSensor(t *testing.T, db *store.Store, id string) {
 
 // TestStormCoalescing: 5 simultaneous error alerts with a budget of 3 must
 // produce exactly 3 individual alerts + ONE coalesced summary carrying the
-// 2 suppressed sensors — 4 deliveries total, not 5 (2026-10-19 review M8).
+// 2 suppressed sensors — 4 deliveries total, not 5.
 func TestStormCoalescing(t *testing.T) {
 	withStormBudget(t, 3, 200*time.Millisecond, func() {
 		withPlainTransport(t, func() { // loopback httptest vs the SSRF blocklist
@@ -157,13 +157,12 @@ func TestStormCoalescing(t *testing.T) {
 	})
 }
 
-// TestRecoveryStormCoalescingOverBudget (2026-11-25 MAJOR-6): recoveries
+// TestRecoveryStormCoalescingOverBudget: recoveries
 // ride their OWN storm budget, symmetric with the down direction — at
 // recovery budget 0 the operator hears ONE coalesced "recovery storm"
 // summary, not N individual cards fanning out N×providers concurrent
-// deliveries. (Pre-fix this test pinned the opposite: recoveries were
-// ALWAYS admitted, and a 500-1,000-sensor mass recovery bypassed
-// coalescing entirely.)
+// deliveries. (Always admitting recoveries would let a 500-1,000-sensor mass
+// recovery bypass coalescing entirely.)
 func TestRecoveryStormCoalescingOverBudget(t *testing.T) {
 	withRecoveryStormBudget(t, 0, 500*time.Millisecond, func() {
 		withPlainTransport(t, func() { // loopback httptest vs the SSRF blocklist
@@ -286,7 +285,7 @@ func TestStormFlushDropsRecovered(t *testing.T) {
 	})
 }
 
-// TestPartialRecoveryStormCoalescing (2026-11-25 MAJOR-6): a partial
+// TestPartialRecoveryStormCoalescing: a partial
 // recovery (error -> warning) is a recovery — it rides the recovery storm
 // budget exactly like error -> up. At recovery budget 0 it is coalesced
 // into the "recovery storm" summary; the line shows "error → warning"
@@ -324,7 +323,7 @@ func TestPartialRecoveryStormCoalescing(t *testing.T) {
 	})
 }
 
-// TestStormFlushDedupesPerSensor (2026-10-28 review): a sensor that flapped
+// TestStormFlushDedupesPerSensor: a sensor that flapped
 // twice inside one storm window (up -> error, then warning -> error) leaves
 // TWO entries in the queue. The summary must carry only the LATEST
 // transition per sensor — the older line is stale by definition — with the
@@ -382,7 +381,7 @@ func TestStormFlushDedupesPerSensor(t *testing.T) {
 	})
 }
 
-// TestStormFlushUsesInMemoryStatus (2026-10-24 review): flushStorm filters
+// TestStormFlushUsesInMemoryStatus: flushStorm filters
 // recovered sensors by their CURRENT status. During a real storm the sensors
 // are actively probed, so the in-memory lastStatus is the freshest source —
 // reading it (currentStatus) avoids one SQLite round-trip per queued entry
@@ -445,7 +444,7 @@ func TestStormFlushUsesInMemoryStatus(t *testing.T) {
 	})
 }
 
-// TestStormSummaryDropsRecoveredBeforePost (finding #10): the flush-time
+// TestStormSummaryDropsRecoveredBeforePost: the flush-time
 // filter (TestStormFlushDropsRecovered) only catches recoveries that happen
 // BEFORE flushStorm runs. This covers the other half of the window: a sensor
 // that the flush filter KEEPT (it was "error" at flush time) but that
@@ -522,7 +521,7 @@ func writeTestCertPEM(t *testing.T, certPath, keyPath string) {
 	}
 }
 
-// TestHotReloadCert pins the m10 behavior: the served pair follows the files
+// TestHotReloadCert pins the hot-reload contract: the served pair follows the files
 // (a renewal takes effect at the next handshake, no restart), and a broken
 // reload keeps the last good pair instead of failing handshakes.
 func TestHotReloadCert(t *testing.T) {
@@ -607,12 +606,12 @@ func (w *logWriter) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
-// TestHotReloadCertNoRespinWhileBroken (2026-10-29 review): a failed reload
+// TestHotReloadCertNoRespinWhileBroken: a failed reload
 // must NOT re-parse + re-log on every handshake for as long as the files stay
-// broken. Pre-fix the failure branch left certMT/keyMT unset, so every
-// handshake saw the changed mtime, re-ran tls.LoadX509KeyPair, and logged — a
-// log-spam + CPU cost on a busy TLS server. The fix records the (broken)
-// mtimes on failure, so the reload is retried only when a file's mtime changes
+// broken. Leaving certMT/keyMT unset on failure would make
+// every handshake see the changed mtime, re-run tls.LoadX509KeyPair, and log — a
+// log-spam + CPU cost on a busy TLS server. Recording the (broken)
+// mtimes on failure retries the reload only when a file's mtime changes
 // again. Each failed reload logs exactly one line, so the log count is a
 // direct count of re-parse attempts.
 func TestHotReloadCertNoRespinWhileBroken(t *testing.T) {
@@ -677,7 +676,7 @@ func TestHotReloadCertNoRespinWhileBroken(t *testing.T) {
 	clearLines()
 
 	// Repeated handshakes, files STILL broken (same mtime): no re-parse, no
-	// re-log. Pre-fix each of these logged again.
+	// re-log. A missing mtime record would make each of these log again.
 	for i := 0; i < 5; i++ {
 		if _, err := get(nil); err != nil {
 			t.Fatalf("broken handshake %d must keep the last good pair: %v", i, err)
@@ -701,8 +700,8 @@ func TestHotReloadCertNoRespinWhileBroken(t *testing.T) {
 	}
 }
 
-// TestStormSummaryMarkdownEscapesAsterisks (2026-10-24 review n2, refined
-// 2026-10-28 review n4): stormSummaryMarkdown wraps each line in *…*. * is
+// TestStormSummaryMarkdownEscapesAsterisks: stormSummaryMarkdown wraps
+// each line in *…*. * is
 // legal in sensor names (validSensorName only blocks quotes/angles/backticks/
 // controls), so a raw * in a NAME renders as literal formatting in Google
 // Chat / Discord — the name must be backslash-escaped. The target, however,
@@ -725,7 +724,7 @@ func TestStormSummaryMarkdownEscapesAsterisks(t *testing.T) {
 	}
 }
 
-// TestStormSummaryMentionNeutralizationScopedToMarkdown (2026-10-24 review):
+// TestStormSummaryMentionNeutralizationScopedToMarkdown:
 // discordMentionSafe injects an invisible \u200b into @everyone/@here to
 // defuse Discord mass-mentions. That neutralization belongs ONLY to the
 // Discord/Google Chat Markdown path — the Telegram (HTML) and SMTP (plain)
@@ -753,13 +752,13 @@ func TestStormSummaryMentionNeutralizationScopedToMarkdown(t *testing.T) {
 	}
 }
 
-// TestStormSummaryMarkdownTargetMentionNeutralized (2026-11-10 review #5):
+// TestStormSummaryMarkdownTargetMentionNeutralized:
 // the storm summary goes to Discord (case "discord" in
 // deliverStormSummary). The payload's allowed_mentions.parse = [] covers
 // compliant clients, but the codebase neutralizes mention tokens in the
 // Markdown text for bridges/clients that ignore the field — the per-sensor
 // discordCard/discordCardRe do this for the name AND the target. The
-// summary's target used to slip past: a target path like
+// summary's target would slip past: a target path like
 // https://example.com/@everyone would mass-ping the channel. The target
 // stays verbatim w.r.t. mdEscape (n4) and the non-Markdown paths are
 // untouched — only the mention tokens are neutralized.
@@ -791,8 +790,8 @@ func TestStormSummaryMarkdownTargetMentionNeutralized(t *testing.T) {
 	}
 }
 
-// TestMarkdownEscapesEmphasisChars (2026-10-24 review, refined 2026-10-28
-// n4): sensor names may legally contain * _ ~ (underscores are common in
+// TestMarkdownEscapesEmphasisChars: sensor names may legally contain
+// * _ ~ (underscores are common in
 // service names), and a raw one in the Discord / Google Chat Markdown
 // renders as italic/strikethrough — db_primary_01 would show "primary" in
 // italics with the underscores stripped. So the NAME must be
@@ -834,7 +833,7 @@ func TestMarkdownEscapesEmphasisChars(t *testing.T) {
 	}
 }
 
-// TestMarkdownEscapesLinkBrackets (2026-10-30 review #7): validSensorName
+// TestMarkdownEscapesLinkBrackets: validSensorName
 // permits [ ] ( ), so a sensor named "[click here](https://evil.example)"
 // is legal input. In Discord/Google Chat Markdown, [text](url) renders as a
 // masked hyperlink — the brackets are what make it a link, so mdEscape must
@@ -867,9 +866,9 @@ func TestMarkdownEscapesLinkBrackets(t *testing.T) {
 // TestMDEscapeEscapesAllMetachars pins mdEscape's exact contract: all six
 // metacharacters validSensorName permits (* _ ~ ` [ ]) are backslash-escaped,
 // and nothing else is. This is the direct unit pin for the mdEscape
-// strings.NewReplacer refactor (2026-11-03 finding #6) — the older
-// card-builder tests (TestMarkdownEscapesEmphasisChars /
-// TestMarkdownEscapesLinkBrackets) only exercise a subset (_ [ ])
+// replacement table — the card-builder tests
+// (TestMarkdownEscapesEmphasisChars / TestMarkdownEscapesLinkBrackets)
+// only exercise a subset (_ [ ])
 // indirectly, so this nails the full replacement table.
 func TestMDEscapeEscapesAllMetachars(t *testing.T) {
 	cases := map[string]string{
@@ -884,7 +883,7 @@ func TestMDEscapeEscapesAllMetachars(t *testing.T) {
 		// A name with no metachars is untouched (no stray backslashes).
 		"plain-host": "plain-host",
 		// Parens stay unescaped: no link syntax can form without the
-		// brackets (the documented 2026-10-30 #7 decision).
+		// brackets (the documented escaping decision).
 		"a(b)": "a(b)",
 	}
 	for in, want := range cases {
@@ -894,7 +893,7 @@ func TestMDEscapeEscapesAllMetachars(t *testing.T) {
 	}
 }
 
-// TestDiscordMentionSafeKeepsAtSign (2026-10-28 review n4): the
+// TestDiscordMentionSafeKeepsAtSign: the
 // neutralization inserts a zero-width space AFTER the @ (breaking Discord's
 // mention token) while KEEPING the @ visible. The old code replaced the @
 // entirely, so a sensor named "@everyone" rendered as "‌everyone" (no @) in

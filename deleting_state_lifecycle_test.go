@@ -15,10 +15,10 @@ import (
 // TestDeleteCompletesWhenClientGoesAwayMidCascade pins the client-detach
 // half of the stuck-'deleting' fix: a client that leaves mid-cascade (tab
 // closed, navigation away) cancels r.Context(), and the cascade must still
-// run to completion on a client-detached context. The old code ran the
-// batched deletes on r.Context(), so the next batch failed with
-// context.Canceled, the restore failed on the same dead context, and the
-// row sat in 'deleting' forever — hidden from the dashboard, its name
+// run to completion on a client-detached context. Running the
+// batched deletes on r.Context() would make the next batch fail with
+// context.Canceled, the restore fail on the same dead context, and the
+// row sit in 'deleting' forever — hidden from the dashboard, its name
 // still UNIQUE-held (re-creation 409s), no probe loop, Pulse Now 409.
 func TestDeleteCompletesWhenClientGoesAwayMidCascade(t *testing.T) {
 	db, _, srv := seedSensorWithHistory(t, "gone1", "gone1")

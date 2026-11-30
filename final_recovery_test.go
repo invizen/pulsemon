@@ -11,14 +11,14 @@ import (
 	"pulsemon/internal/store"
 )
 
-// TestFinalRecoveryAfterPartialRecoveryAlerts is the MINOR-20 pin: an
+// TestFinalRecoveryAfterPartialRecoveryAlerts pins the final-recovery
+// alert: an
 // outage that heals THROUGH warning (error -> warning "partial recovery",
-// then warning -> up) must end with a final "recovered" alert. Pre-fix,
-// alertableTransition("warning","up") is false, so the notification
-// channel's last word stayed "partial recovery (warning)" on a sensor
-// that was fully up. The decision reads the durable events log, so the
+// then warning -> up) must end with a final "recovered" alert. Treating
+// alertableTransition("warning","up") as false would leave
+// the notification channel's last word as "partial recovery (warning)" on a sensor
+// that is fully up. The decision reads the durable events log, so the
 // distinction survives a process restart between the two transitions.
-// History: docs/DECISIONS.md → final-recovery-after-partial-recovery.
 func TestFinalRecoveryAfterPartialRecoveryAlerts(t *testing.T) {
 	withPlainTransport(t, func() {
 		db := newTestDB(t)
@@ -69,7 +69,7 @@ func TestFinalRecoveryAfterPartialRecoveryAlerts(t *testing.T) {
 	})
 }
 
-// TestWarningFlapRecoveryStaysSilent pins the other half of MINOR-20:
+// TestWarningFlapRecoveryStaysSilent pins the silent-flap half:
 // up -> warning -> up (loss flapping, no error ever) must NOT alert on
 // the recovery — the previous event was up -> warning, and warning-only
 // movement is dashboard-only in both directions. The pure gate matrix is

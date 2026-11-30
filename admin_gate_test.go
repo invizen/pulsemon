@@ -29,15 +29,14 @@ func requestStatus(t *testing.T, client *http.Client, method, url, body string) 
 	return resp.StatusCode
 }
 
-// TestNonAdminCannotReachAdminSurface is the repro for the 2026-10-23
-// external review: IsAdmin was checked only on the user-management
-// handlers (add/remove user, disable auth), so a regular (non-admin)
-// session could still do every other mutating admin operation —
-// self-update (binary swap + restart), swap the TLS cert/key, repoint
-// webhooks / set SMTP credentials, fire test alerts, and wipe all
-// history. Every route on the mutating admin surface must be a 403 for
-// a non-admin session, and the same routes must reach the handler for
-// an admin.
+// TestNonAdminCannotReachAdminSurface pins the admin gate: checking
+// IsAdmin only on the user-management handlers (add/remove user, disable
+// auth) would leave every other mutating admin operation open to a
+// regular (non-admin) session — self-update (binary swap + restart),
+// swap the TLS cert/key, repoint webhooks / set SMTP credentials, fire
+// test alerts, and wipe all history. Every route on the mutating admin
+// surface must be a 403 for a non-admin session, and the same routes
+// must reach the handler for an admin.
 func TestNonAdminCannotReachAdminSurface(t *testing.T) {
 	db, httpSrv := adminFlagServer(t)
 
@@ -62,8 +61,8 @@ func TestNonAdminCannotReachAdminSurface(t *testing.T) {
 	}
 
 	// The mutating admin surface — plus the settings READ, whose
-	// payload carries operator PII and infrastructure metadata
-	// (review 2026-10-30): every one of these is a 403 for the
+	// payload carries operator PII and infrastructure metadata: every one
+	// of these is a 403 for the
 	// non-admin session (and must NOT reach the handler — the update
 	// attempt in particular must not acquire the update lock).
 	cases := []struct {
@@ -86,8 +85,7 @@ func TestNonAdminCannotReachAdminSurface(t *testing.T) {
 	}
 
 	// Pin the intentional INVERSE of the table above: GET
-	// /api/update-check stays open to EVERY session (re-adjudicated
-	// 2026-10-30 — see DECISIONS.md → update-check-refresh-throttle).
+	// /api/update-check stays open to EVERY session.
 	// Read-only, non-secret (the versions are rendered in the header
 	// pill for every user), fixed upstream URL (no SSRF), and
 	// ?refresh=1 is throttled to one outbound fetch per 60s globally.
@@ -110,7 +108,7 @@ func TestNonAdminCannotReachAdminSurface(t *testing.T) {
 	updateCheckCached, updateCheckFailed = nil, false
 	updateCheckAt, updateCheckAttemptAt = time.Time{}, time.Time{}
 	if code := requestStatus(t, helper, http.MethodGet, httpSrv.URL+"/api/update-check", ""); code != http.StatusOK {
-		t.Errorf("GET /api/update-check (non-admin): got %d, want 200 (intentionally open — DECISIONS.md → update-check-refresh-throttle)", code)
+		t.Errorf("GET /api/update-check (non-admin): got %d, want 200 (intentionally open)", code)
 	}
 
 	// Admin positive controls: the same routes reach the handler.
@@ -164,15 +162,14 @@ func TestNonAdminCannotReachAdminSurface(t *testing.T) {
 	}
 }
 
-// TestNonAdminCannotMutateSensors is the repro for the 2026-10-28
-// external review: the per-sensor mutation routes (create, edit,
-// delete, clone, per-sensor history wipe) were gated by requireAuth
-// only, so a regular (lower-trust) account could create/edit/delete
-// sensors and wipe per-sensor events rows — the same audit log the
-// requireAdmin-gated DELETE /api/events exists to protect. Non-admins
-// are viewers + manual-pulse operators: reads and Pulse Now stay open
-// to every session, and every mutation is a 403 that never reaches
-// the handler.
+// TestNonAdminCannotMutateSensors pins the sensor-mutation gate:
+// gating the per-sensor mutation routes (create, edit, delete, clone,
+// per-sensor history wipe) by requireAuth only would let a regular
+// (lower-trust) account create/edit/delete sensors and wipe per-sensor
+// events rows — the same audit log the requireAdmin-gated
+// DELETE /api/events exists to protect. Non-admins are viewers +
+// manual-pulse operators: reads and Pulse Now stay open to every
+// session, and every mutation is a 403 that never reaches the handler.
 func TestNonAdminCannotMutateSensors(t *testing.T) {
 	db, httpSrv := adminFlagServer(t)
 
@@ -290,7 +287,7 @@ func TestNonAdminCannotMutateSensors(t *testing.T) {
 	}
 }
 
-// TestTagsEventsGetRequireSession pins the 2026-11-03 finding: the GET
+// TestTagsEventsGetRequireSession pins the session gate: the GET
 // branches of handleTags and handleEvents had NO session check of their own
 // — they rested entirely on authGate rejecting unauthenticated requests.
 // That violates the sessionFrom contract ("the handler's authorization
@@ -324,8 +321,8 @@ func TestTagsEventsGetRequireSession(t *testing.T) {
 	}
 
 	// 2. Auth ON, no session: the defense-in-depth — the handler's own
-	// requireAuth returns 401 even with the gate bypassed. Pre-fix the GET
-	// branch had no check and returned 200.
+	// requireAuth returns 401 even with the gate bypassed. An unchecked
+	// GET branch would return 200.
 	if err := srv.auth.AddUser(context.Background(), "admin", "secretpw"); err != nil {
 		t.Fatal(err)
 	}

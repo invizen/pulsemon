@@ -18,7 +18,7 @@ import (
 // driver-upgrade-proof.
 //
 // SQLite emits that SAME message for two distinct extended result codes, and
-// the old text match caught both, so this must too:
+// a text match would catch both, so this must too:
 //   - SQLITE_CONSTRAINT_UNIQUE     (2067) — a UNIQUE index (sensors.name)
 //   - SQLITE_CONSTRAINT_PRIMARYKEY (1555) — a PRIMARY KEY (users.username)
 //

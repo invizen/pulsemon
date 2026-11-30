@@ -7,12 +7,12 @@ import (
 	"testing"
 )
 
-// TestLossWarnIsARealGate pins the fix for the dead loss_warn setting:
-// pre-fix deriveStatus ended with an unconditional `return "warning"`
-// fallback, so ANY single loss in the 8-probe status window warned
-// (1/8 = 12.5% < the 25% default) and flapped back to up on the next
-// good probe — the per-sensor loss_warn threshold was dead code and
-// prod boxes warned on sensors with ~5% hourly loss. Post-fix,
+// TestLossWarnIsARealGate pins the loss_warn gate:
+// an unconditional `return "warning"`
+// fallback would let ANY single loss in the 8-probe status window warn
+// (1/8 = 12.5% < the 25% default) and flap back to up on the next
+// good probe — the per-sensor loss_warn threshold would be dead code and
+// prod boxes would warn on sensors with ~5% hourly loss. The gate,
 // loss_warn is the SOLE warning gate: below it the sensor reads up
 // (the LOSS metric and the red sparkline bar still show the blip);
 // at/above it, warning.
@@ -37,13 +37,14 @@ func TestLossWarnIsARealGate(t *testing.T) {
 	}
 
 	// Single loss as the NEWEST probe: 1/8 = 12.5% < 25 → up.
-	// (Pre-fix: warning — the exact prod false-positive this fixes.)
+	// (Without the loss-warn gate: warning — the exact prod
+	// false-positive the gate exists to prevent.)
 	if got := mk("lw-single-newest", []*float64{f64(10), f64(10), f64(10), f64(10), f64(10), f64(10), f64(10), nil}); got != "up" {
 		t.Errorf("single newest loss below threshold = %q, want up (loss_warn is a real gate)", got)
 	}
 
 	// Single loss in FLAP shape (newest success, 2nd-newest loss):
-	// 12.5% < 25 → up. (Pre-fix: warning.)
+	// 12.5% < 25 → up. (Without the gate: warning.)
 	if got := mk("lw-flap", []*float64{f64(10), nil, f64(10), f64(10), f64(10), f64(10), f64(10), f64(10)}); got != "up" {
 		t.Errorf("flap below threshold = %q, want up", got)
 	}
@@ -84,9 +85,9 @@ func TestLossWarnIsARealGate(t *testing.T) {
 	}
 
 	// warning->up transition (lastStatus="warning"): a sub-threshold flap
-	// (newest success, 2nd-newest loss, 1/8 = 12.5%) now reads UP — the
-	// pre-fix code held it in warning via the unconditional fallback, and
-	// every case above runs lastStatus="up", so this path was uncovered.
+	// (newest success, 2nd-newest loss, 1/8 = 12.5%) now reads UP — an
+	// unconditional fallback would hold it in warning, and
+	// every case above runs lastStatus="up", so this path needs its own entry.
 	{
 		pw := seedSensor(t, db, "lw-warn-flap-up", 25, 2, 3,
 			[]*float64{f64(10), nil, f64(10), f64(10), f64(10), f64(10), f64(10), f64(10)})
@@ -113,8 +114,7 @@ func TestLossWarnIsARealGate(t *testing.T) {
 	// must wash the window back under the threshold. (Pre-v0.3.15 this
 	// shape read up via the 2-straight-good short-circuit; the v0.3.15 gate
 	// is preserved here, and the from-up hysteresis variant below covers
-	// the 2026-11-30 M1 refinement of the same shape.)
-	// History: docs/DECISIONS.md → losswarn-real-gate, fastrecovery-no-warn-flap
+	// the fast-recovery refinement of the same shape.)
 	{
 		pw := seedSensor(t, db, "lw-steady-over", 25, 2, 3,
 			[]*float64{nil, f64(10), nil, f64(10), nil, f64(10), f64(10), f64(10)})
@@ -124,12 +124,11 @@ func TestLossWarnIsARealGate(t *testing.T) {
 		}
 	}
 
-	// The SAME shape from UP reads up: hysteresis (M1, 2026-11-30) — a
+	// The SAME shape from UP reads up: hysteresis — a
 	// sensor already up does not drop to warning on stale window loss; the
 	// up -> warning edge requires a probe that was actually lost. Without
 	// this, the tick after a fast recovery from ERROR flapped back to
 	// warning for ~5 intervals (the outage's loss was still in the window).
-	// History: docs/DECISIONS.md → fastrecovery-no-warn-flap
 	{
 		pw := seedSensor(t, db, "lw-steady-over-from-up", 25, 2, 3,
 			[]*float64{nil, f64(10), nil, f64(10), nil, f64(10), f64(10), f64(10)})
@@ -141,7 +140,7 @@ func TestLossWarnIsARealGate(t *testing.T) {
 
 	// down_after > statusWindow: loss% is over the newest 8 probes, not the
 	// 20-row read. 4 losses in the newest 8 (50%) warn even though 4/20 =
-	// 20% < 25 — the pre-fix denominator diluted the threshold.
+	// 20% < 25 — a 20-row denominator would dilute the threshold.
 	{
 		rtt := make([]*float64, 0, 20)
 		for i := 0; i < 12; i++ {

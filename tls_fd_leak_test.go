@@ -25,10 +25,10 @@ func countOpenFDs(t *testing.T) int {
 // TestTLSInstallWriteFailureClosesTempFDs pins that a pair install that
 // fails at the FIRST temp write releases both temp descriptors. The
 // injected creator hands out read-only files, so tmpCert.Write fails
-// with EBADF and install() returns before any explicit Close. The
-// pre-fix code closed the temps only on the paths that reached the
-// explicit closes, so every early-return failure leaked up to two fds
-// per failed PUT (the caller removed the names, not the descriptors).
+// with EBADF and install() returns before any explicit Close. Closing
+// the temps only on the paths that reach the
+// explicit closes would leak up to two fds per failed PUT on every early-return failure
+// (the caller removes the names, not the descriptors).
 func TestTLSInstallWriteFailureClosesTempFDs(t *testing.T) {
 	if runtime.GOOS != "linux" {
 		t.Skip("counts /proc/self/fd")

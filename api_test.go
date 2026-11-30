@@ -32,11 +32,11 @@ func TestValidSensorName(t *testing.T) {
 		{"nul\x00x", false},              // control char (NUL)
 		{strings.Repeat("x", 61), false}, // over 60
 		{strings.Repeat("x", 60), true},  // exactly 60 ok
-		// Rune-length cap (external review #8): 60 CJK chars = 180 bytes
+		// Rune-length cap: 60 CJK chars = 180 bytes
 		// must pass — the UI maxlength="60" allows exactly this.
 		{strings.Repeat("网", 60), true},
 		{strings.Repeat("网", 61), false},
-		// Invalid UTF-8 is refused at the write path (external review #8).
+		// Invalid UTF-8 is refused at the write path.
 		{"ok\xff\xfe", false},
 	}
 	for _, c := range cases {
@@ -50,7 +50,7 @@ func TestValidSensorName(t *testing.T) {
 // into JS string literals in the setTag / removeFormTag inline handlers, so
 // cleanTags applies the same string-escape gate as sensor names. Breakout
 // payloads are dropped at the API layer; ordinary operator labels (the ones
-// the 2026-10-13 review pinned as legitimate) still pass, and the existing
+// long-standing legitimate) still pass, and the existing
 // trim / dedupe / 30-char / 8-tag behavior is unchanged.
 func TestCleanTagsXSSGate(t *testing.T) {
 	got := cleanTags([]string{
@@ -80,7 +80,7 @@ func TestCleanTagsXSSGate(t *testing.T) {
 	if len(long) != 1 || long[0] != strings.Repeat("x", 30) {
 		t.Fatalf("30-char cap broken: %v", long)
 	}
-	// The cap counts RUNES (external review #8): 30 CJK chars = 90 bytes
+	// The cap counts RUNES: 30 CJK chars = 90 bytes
 	// must pass, 31 must be dropped.
 	longCJK := cleanTags([]string{strings.Repeat("网", 31), strings.Repeat("网", 30)})
 	if len(longCJK) != 1 || longCJK[0] != strings.Repeat("网", 30) {
@@ -462,9 +462,10 @@ func TestLossWarnBounded(t *testing.T) {
 // TestMaintenanceModeFlipsInMemoryPauseImmediately pins the maintenance-mode
 // fast path: enabling maintenance must flip the probe worker's in-memory
 // pause flag IMMEDIATELY (the same SetPaused fast path the single-sensor
-// PATCH uses), not on the next 5s syncSensors tick. Pre-fix, the sensor
-// loops kept probing during the window — up to one extra probe row and a
-// possible transition event per sensor landed after maintenance was already
+// PATCH uses), not on the next 5s syncSensors tick. A delayed flag flip
+// would let the sensor
+// loops keep probing during the window — up to one extra probe row and a
+// possible transition event per sensor landing after maintenance is already
 // reported ON. Disabling must flip the flag back just as immediately.
 func TestMaintenanceModeFlipsInMemoryPauseImmediately(t *testing.T) {
 	db := newTestDB(t)
@@ -537,11 +538,11 @@ func TestMaintenanceModeFlipsInMemoryPauseImmediately(t *testing.T) {
 	}
 }
 
-// TestPatchSingleReadValidation pins the 2026-10-19 external review #10
-// shape: PATCH /api/sensors/{id} reads the row ONCE, inside the
+// TestPatchSingleReadValidation pins the single-read shape: PATCH
+// /api/sensors/{id} reads the row ONCE, inside the
 // ImmediateTx, and validates the type/target pair plus the effective
 // timeout-vs-interval cross-check against those fresh values. Every case
-// below used to be answered by a pre-lock SELECT + validation pass; the
+// below would be answered by a pre-lock SELECT + validation pass; the
 // responses (status + message) must be byte-identical to that era, and no
 // partial write may survive a 400.
 func TestPatchSingleReadValidation(t *testing.T) {
@@ -602,7 +603,7 @@ func TestPatchSingleReadValidation(t *testing.T) {
 	// 5. Effective timeout-vs-interval cross-check against the STORED
 	//    interval (only timeout_ms sent): interval 5s allows at most
 	//    5000ms, so 6000 (inside the 100-30000 field range) must 400.
-	//    (The case the pre-tx storedTimeoutMS cross-check used to catch.)
+	//    (The case the pre-tx storedTimeoutMS cross-check would catch.)
 	idShort := mk("10.0.0.2", 5)
 	if rr := patch(idShort, `{"timeout_ms":6000}`); rr.Code != http.StatusBadRequest {
 		t.Fatalf("timeout above stored interval*1000: %d, want 400: %s", rr.Code, rr.Body.String())

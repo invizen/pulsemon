@@ -12,11 +12,11 @@ import (
 	"time"
 )
 
-// TestFix_ScanErrorsLoggedNotSilent pins the per-row scan-error contract
-// (external review finding: handleSensorHistory, handleSensorGraph and
-// handleEvents silently `continue`d on rows.Scan failure while fetchSensors
-// logs — a corrupt row would produce a 200 with a truncated list and zero
-// visibility in the service log).
+// TestFix_ScanErrorsLoggedNotSilent pins the per-row scan-error
+// contract: a silent `continue` on rows.Scan failure (the fetchSensors
+// twin logs) would turn a corrupt row into a 200 with a truncated list
+// and zero visibility in the service log. handleSensorHistory,
+// handleSensorGraph and handleEvents must not swallow scan errors.
 //
 // Trigger: a probe row with a TEXT ts_ms. The ts_ms column is INTEGER
 // (epoch-ms, migration 14) and the history handler scans it into int64, so a

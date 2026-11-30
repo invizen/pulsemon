@@ -18,21 +18,20 @@ import (
 //
 // The resolver stub blocks until the shared lookup ctx fires, so the
 // time resolveICMPTarget takes to return IS the budget the code gave the
-// re-resolution. With a 200ms parent: pre-fix the caller's select waits
-// out the full 200ms (the 500ms sub-budget outlives the parent);
-// post-fix the sub-budget is capped to remaining/2 (~100ms). The stale
+// re-resolution. With a 200ms parent: an uncapped 500ms sub-budget would
+// let the caller's select
+// wait out the full 200ms (the sub-budget outlives the parent); the capped
+// sub-budget (remaining/2, ~100ms) fires first. The stale
 // IP is served in both shapes — the discriminator is the time spent.
 //
 // The lower elapsed bound (>=50ms) guards against a vacuous pass from a
 // resolver that fails instantly (the pin would defend nothing).
 //
 // The ctx.Err() check is the direct invariant: when the fallback fires,
-// the parent budget must STILL be alive — a pre-fix fixed 500ms
-// sub-budget outlives the 200ms parent, so the lookup returns only after
+// the parent budget must STILL be alive — a fixed 500ms
+// sub-budget would outlive the 200ms parent, so the lookup would return only after
 // the parent deadline has fired (ctx.Err() = DeadlineExceeded) and the
 // sensor's probe window is already gone.
-//
-// History: docs/DECISIONS.md → dns-subbudget-remaining-cap
 func TestResolveICMPTargetDNSBudgetCappedByRemaining(t *testing.T) {
 	const target = "budget-cap-pulsemon-test.invalid"
 	good := net.ParseIP("10.7.7.7").To4()
@@ -64,9 +63,9 @@ func TestResolveICMPTargetDNSBudgetCappedByRemaining(t *testing.T) {
 		t.Fatalf("stale IP = %v, want the last good %v", got, good)
 	}
 	// The fallback fired — and the parent budget must still be alive, so
-	// the probe keeps its remaining window. Pre-fix (fixed 500ms
-	// sub-budget) the 200ms parent deadline fires first: the stale IP is
-	// still served, but with ctx.Err() = DeadlineExceeded, i.e. zero time
+	// the probe keeps its remaining window. With a fixed 500ms
+	// sub-budget the 200ms parent deadline would fire first: the stale IP would
+	// still be served, but with ctx.Err() = DeadlineExceeded, i.e. zero time
 	// left to probe.
 	if ctx.Err() != nil {
 		t.Fatalf("parent ctx exhausted by DNS re-resolution (ctx.Err() = %v) — cap the sub-budget to the parent's remaining time so the fallback fires with the probe window intact", ctx.Err())

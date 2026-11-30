@@ -8,8 +8,8 @@ import (
 // sensorSpec is the validated, default-applied form of a sensor's tunable
 // fields. Every sensor write path (POST, PATCH, clone) funnels through
 // applyDefaults + validate (or clamp), so the ranges, defaults, and
-// cross-field rules live in ONE place (the old code had the
-// same ranges, defaults, and type==""→icmp normalization in 5+ places).
+// cross-field rules live in ONE place — the ranges, defaults, and
+// type==""→icmp normalization are not duplicated across write paths.
 type sensorSpec struct {
 	Name      string
 	Target    string
@@ -24,9 +24,8 @@ type sensorSpec struct {
 
 // sensorBounds is the single source of truth for each numeric sensor field's
 // [min, max] range. validate, clamp, and validateSensorRange all derive from
-// it, so a bound change is one edit. (The old code carried the ranges in all
-// three, and the error text hardcoded "interval_s must be 5-3600" even though
-// the code used minIntervalS — the table makes the message track the bound.)
+// it, so a bound change is one edit. The error text tracks the bound — a
+// hardcoded "interval_s must be 5-3600" would drift from minIntervalS.
 var sensorBounds = map[string][2]int{
 	"interval_s": {minIntervalS, 3600},
 	"timeout_ms": {100, 30000},
@@ -102,10 +101,10 @@ func (s *sensorSpec) validate() error {
 // crossFieldError ties a client-facing validation message to the PATCH
 // sentinel that stands for the same rule. The PATCH
 // path maps validateCrossField failures onto the errPatch* sentinels for
-// its outer errors.Is switch; it used to re-derive that mapping from
-// substrings of the message ("URL" / "timeout" / "down_after"), so a
-// wording tweak — or a target validation message that happens to contain
-// one of those words — silently mis-routed the 400. The rule's code now
+// its outer errors.Is switch: re-deriving that mapping from substrings
+// of the message ("URL" / "timeout" / "down_after") would silently
+// mis-route the 400 on a wording tweak — or on a target validation
+// message that happens to contain one of those words. The rule's code
 // travels INSIDE the error; every caller matches it with errors.Is, and
 // Error() keeps the exact detailed text POST /api/sensors renders.
 type crossFieldError struct {
@@ -129,7 +128,7 @@ func (s *sensorSpec) validateCrossField() error {
 	case "tcp":
 		if !validTCPTarget(s.Target) {
 			// TCP and ICMP target failures share the TargetInvalid sentinel
-			// — same fall-through the old mapping's default branch produced.
+			// — the same fall-through as ICMP.
 			return &crossFieldError{"target must be host:port with an explicit port 1-65535 (e.g. 10.0.0.5:5432)", errPatchTargetInvalid}
 		}
 	case "icmp":

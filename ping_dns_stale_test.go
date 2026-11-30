@@ -1,10 +1,10 @@
 package main
 
-// Bounded-staleness DNS tests (finding 3, 2026-11-05): a homelab resolver
+// Bounded-staleness DNS tests: a homelab resolver
 // (Pi-hole/AdGuard) is itself a monitored sensor. When it dies, every
-// hostname sensor's re-resolution fails at once — pre-fix each probe
-// became a loss, so one root cause read as "N hosts down" and tripped the
-// storm path. The fix serves the last good IP while re-resolution fails
+// hostname sensor's re-resolution fails at once — without the stale-IP
+// fallback each probe would become a loss, so one root cause would read as "N hosts down" and trip the
+// storm path. The contract serves the last good IP while re-resolution fails
 // (bounded by dnsStaleMaxAge), collapses concurrent lookups through
 // singleflight, and surfaces a DNS loss on the probe row (probes.dns_error)
 // instead of recording it as packet loss.

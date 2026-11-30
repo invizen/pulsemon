@@ -284,8 +284,8 @@ func healthzTarget() string {
 // depends on its listener config: with a TLS cert in place it serves
 // HTTPS ONLY on the configured HTTPS port (listener_https_port, default
 // 443) and does NOT bind the PULSEMON_ADDR port at all — so a TLS
-// install's healthz is unreachable at the plain port (the old code polled
-// only the plain port and `pulsemon update --restart` always timed out on
+// install's healthz is unreachable at the plain port (a plain-port-only
+// poll would make `pulsemon update --restart` always time out on
 // TLS installs). Poll every (scheme, port) combination and accept the
 // first that answers pulsemon's healthz payload; that covers plain
 // installs, TLS on the default port, TLS on a custom listener_https_port,
@@ -399,7 +399,6 @@ func waitHealthyWithTimeout(db *store.Store, timeout time.Duration) (bool, strin
 	}
 	// Short-lived client (one healthz poll): a bare &http.Client{} leaks its
 	// transport's idle TLS connections until GC, so close them on the way out.
-	// History: docs/DECISIONS.md → n5-close-idle-connections.
 	defer client.CloseIdleConnections()
 	var lastErr error
 	for {
@@ -435,9 +434,6 @@ func waitHealthyWithTimeout(db *store.Store, timeout time.Duration) (bool, strin
 // has no in-process store and passes nil (one short-lived pool).
 // Best effort: a failed backup must NEVER block an update; it degrades to
 // "no verification", which is exactly today's behavior.
-// History: docs/DECISIONS.md -> windows-upgrade-safety,
-//
-//	preupdate-vacuum-into-replace
 func backupDatabasePreUpdate(live *store.Store) {
 	dbPath := healthzDBPath()
 	backup := filepath.Join(filepath.Dir(dbPath), "pulsemon.db.preupdate")
@@ -467,7 +463,6 @@ func backupDatabasePreUpdate(live *store.Store) {
 // pre-update count (data loss) - a higher count is fine (sensors added
 // during the window). With no usable backup there is nothing to compare
 // against: no restore (today's behavior).
-// History: docs/DECISIONS.md -> windows-upgrade-safety
 func sensorRestoreDecision(liveCount, backupCount int, haveBackup bool) (restore bool, reason string) {
 	if !haveBackup {
 		return false, "no pre-update backup; nothing to verify against"
@@ -500,8 +495,7 @@ func waitSensorCount(db *store.Store, timeout time.Duration) (count int, ok bool
 		},
 	}
 	// Same short-lived client as waitHealthyWithTimeout: close idle TLS
-	// connections on the way out. History: docs/DECISIONS.md →
-	// n5-close-idle-connections.
+	// connections on the way out.
 	defer client.CloseIdleConnections()
 	var lastErr error
 	for {
@@ -514,7 +508,6 @@ func waitSensorCount(db *store.Store, timeout time.Duration) (count int, ok bool
 					var hz struct {
 						Sensors *int `json:"sensors"`
 					}
-					// History: docs/DECISIONS.md -> wait-sensor-count-nil-check
 					if jerr := json.Unmarshal(body, &hz); jerr == nil && hz.Sensors != nil {
 						return *hz.Sensors, true, target
 					}

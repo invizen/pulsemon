@@ -6,7 +6,7 @@ import (
 	"time"
 )
 
-// TestDoProbeStatusAndEventCommitAtomically pins finding #7: the status
+// TestDoProbeStatusAndEventCommitAtomically pins the atomic-commit contract: the status
 // UPDATE and the event INSERT commit in ONE transaction. In the old
 // non-atomic code, if the event INSERT failed after the UPDATE succeeded,
 // rememberStatus had already advanced lastStatus, so the next tick saw

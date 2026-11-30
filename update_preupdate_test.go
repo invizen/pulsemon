@@ -1,5 +1,5 @@
-// Pre-update DB backup + restore decision (windows-upgrade-safety,
-// 2026-11-23, item 3) — the Linux-runnable pins. The Windows restart-helper
+// Pre-update DB backup + restore decision — the Linux-runnable pins. The
+// Windows restart-helper
 // wiring around them is compile-gated (GOOS=windows go build / vet); the
 // decision core and the backup itself are platform-neutral on purpose so
 // the gate box can EXECUTE them.
@@ -77,7 +77,7 @@ func TestBackupDatabasePreUpdateNoDBIsBestEffort(t *testing.T) {
 	}
 }
 
-// CRITICAL-2 (2026-11-25): the SECOND pre-update backup (dst already
+// The SECOND pre-update backup (dst already
 // exists) must succeed and carry the CURRENT sensor state — the old
 // `VACUUM INTO` failed with "output file already exists" and the
 // warn-only path left the first, months-old, snapshot in place, which a

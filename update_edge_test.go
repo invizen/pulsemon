@@ -1,7 +1,6 @@
 package main
 
-// Pins for the 2026-11-20 review finding #21 (updater buffering, redaction,
-// request-decode):
+// Pins for the updater contract (buffering, redaction, request-decode):
 //
 //   (a) verifyDownloadedAsset streams the digest ONCE via fileSHA256 — a
 //     multi-hundred-MiB asset must not be read into RAM (the old code did

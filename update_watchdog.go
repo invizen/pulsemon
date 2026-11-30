@@ -24,8 +24,6 @@ import (
 //
 // Exit codes: 0 = the new binary is healthy, or a rollback was performed
 // successfully; 1 = the rollback itself failed (the box needs a human).
-//
-// History: docs/DECISIONS.md -> watchdog-restore-ordering
 func runWatchdog(prev, dst, bus string, timeout time.Duration, oldPid int) int {
 	if prev == "" || dst == "" {
 		uErr("watchdog: --prev and --dst are required")
@@ -87,7 +85,7 @@ func runWatchdog(prev, dst, bus string, timeout time.Duration, oldPid int) int {
 	// detectRestart() (systemctl is-active) reports "" and a
 	// detect-only restart would be skipped, leaving the monitor dead.
 	// Detection is the fallback for a watchdog spawned without --bus
-	// (an older version, or a manual run) — the old safe default.
+	// (an older version, or a manual run) — detection as the safe default.
 	restartBus := bus
 	if restartBus == "" {
 		restartBus = detectRestart()
@@ -194,8 +192,6 @@ var restartSensorWait = func(db *store.Store, timeout time.Duration) (int, bool,
 // not replay over the restored file, so they are removed only after the
 // staged temp file is complete and synced. The .preupdate backup survives
 // either way.
-//
-// History: docs/DECISIONS.md -> watchdog-restore-ordering
 func restoreDatabaseFile(backup, live string) error {
 	// Stage the copy completely (stream + Chmod + Sync + Close) BEFORE
 	// touching the live -wal/-shm or the live file: a copy/disk-full error
@@ -215,7 +211,6 @@ func restoreDatabaseFile(backup, live string) error {
 	// Every early return must Close before the deferred Remove runs: on
 	// Windows an open handle makes the Remove a sharing violation and the
 	// staged copy (a full DB with secrets) leaks.
-	// History: docs/DECISIONS.md → watchdog-restore-tmp-close-discipline
 	closed := false
 	defer func() {
 		if !closed {
@@ -272,10 +267,6 @@ func restoreDatabaseFile(backup, live string) error {
 // The watchdog is detached (no console, no inherited pipes), so uInfo/uErr
 // would vanish: every finding also goes to pulsemon-watchdog.log next to
 // the DB — the operator's only post-mortem record.
-//
-// History: docs/DECISIONS.md -> windows-upgrade-safety,
-//
-//	windows-recovery-restart
 func verifySensorsIntactWatchdog(db *store.Store, prevBin, dstBin, bus string) {
 	// Close the live handle on every exit path (the healthy path's restore
 	// closes it even earlier, right after the live count is in hand, so the

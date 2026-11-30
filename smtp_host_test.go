@@ -5,10 +5,10 @@ import (
 	"testing"
 )
 
-// TestValidateSMTPHostTrims pins the m5 fix (review 2026-11-10): the
-// shape check trimmed its copy while the resolver was handed the RAW
-// value, so a row stored as " mail.example " (legacy/CLI write) passed
-// the shape check and then died as cannot resolve smtp host
+// TestValidateSMTPHostTrims pins the trim contract: the
+// shape check and the resolver must see the same (trimmed) value, or a
+// row stored as " mail.example " (legacy/CLI write) passes
+// the shape check and then dies as cannot resolve smtp host
 // " mail.example ". The fake resolver maps ONLY the trimmed name, so
 // the raw-value path fails this test.
 func TestValidateSMTPHostTrims(t *testing.T) {
@@ -20,7 +20,7 @@ func TestValidateSMTPHostTrims(t *testing.T) {
 	}
 }
 
-// TestValidateSMTPHostIP locks the M1 fix: an SMTP mail-server host that is an
+// TestValidateSMTPHostIP locks the IP-literal guard: an SMTP mail-server host that is an
 // IP literal must be judged against the same reserved-range blocklist the
 // webhook path uses. Loopback, link-local (incl. the 169.254.169.254
 // cloud-metadata address), unspecified, multicast, carrier-NAT, and

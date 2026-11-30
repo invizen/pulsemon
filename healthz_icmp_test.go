@@ -205,7 +205,7 @@ func TestHealthzVersionGated(t *testing.T) {
 // without consuming the one-shot init — SharedEngine(context.Background()) afterwards must
 // still open the engine (or report a transport failure), never the
 // (nil, nil) state that made getSharedConn(context.Background()) dereference a nil engine and
-// crash the server on boot. History: docs/DECISIONS.md → shared-engine-init
+// crash the server on boot.
 func TestEngineReadsBeforeInitDoNotConsumeInit(t *testing.T) {
 	resetSharedEngine(t, "", nil) // fresh, never-opened state
 

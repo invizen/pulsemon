@@ -13,7 +13,7 @@ import (
 	"time"
 )
 
-// Tests for the HTTPS->HTTP downgrade refusal (external review MINOR-15):
+// Tests for the HTTPS->HTTP downgrade refusal:
 // the cleartext hop is refused in CheckRedirect BEFORE it is dialed, so a
 // token in the URL's path/query never goes out in plaintext, and the probe
 // still reports the same lost shape (3xx status + presented cert).
@@ -21,8 +21,9 @@ import (
 // TestHTTPSDowngradeRefusedBeforeDial is the end-to-end proof: a trusted
 // HTTPS origin (self-signed cert matching the target host — accepted by
 // verifyHTTPCert's self-signed match) 301s to a cleartext http URL carrying
-// a token. The cleartext server must receive ZERO requests pre-fix it
-// received one, with the token — and the probe must report loss with the
+// a token. The cleartext server must receive ZERO requests — following
+// the redirect would deliver one, with the token — and the probe must
+// report loss with the
 // 301 status and the presented cert intact.
 func TestHTTPSDowngradeRefusedBeforeDial(t *testing.T) {
 	const originHost = "downgrade-origin.example.test"
@@ -107,7 +108,7 @@ func TestCheckRedirectDowngradeClassification(t *testing.T) {
 		{"same-host https->http downgrade", "https://h.example:443/x", "http://h.example:80/x", true},
 		{"cross-host https->http downgrade", "https://192.0.2.1:443/x", "http://192.0.2.2:80/x", true},
 		{"same-host https->https", "https://h.example:443/x", "https://h.example:443/y", false},
-		{"cross-host https->https (N4)", "https://192.0.2.1:443/x", "https://192.0.2.2:443/y", false},
+		{"cross-host https->https", "https://192.0.2.1:443/x", "https://192.0.2.2:443/y", false},
 		{"same-host http->https upgrade", "http://h.example:80/x", "https://h.example:443/x", false},
 		{"same-host http->http", "http://h.example:80/x", "http://h.example:80/y", false},
 	}

@@ -226,12 +226,11 @@ func TestDeriveStatus(t *testing.T) {
 			// (2 lost probes, down_after=2), then 2 good probes. The status
 			// window (newest 8) still holds the outage's 2 losses = 25% —
 			// exactly at loss_warn. The sensor fast-recovered to up on the
-			// first good probe (last="up"); pre-fix the steady-state rule
-			// saw the stale outage loss and read warning, contradicting the
+			// first good probe (last="up"); a steady-state rule without
+			// hysteresis would see the stale outage loss and read warning, contradicting the
 			// fast-recovery promise ("does not wait for the loss window to
 			// wash out"). Hysteresis: up -> warning only on a probe that
 			// was actually lost.
-			// History: docs/DECISIONS.md → fastrecovery-no-warn-flap
 			rtt:  append(f(10, 10, 10, 10, 10, 10), nil, nil, f64(10), f64(10)),
 			last: "up",
 			want: "up",
@@ -347,7 +346,7 @@ func TestValidTarget(t *testing.T) {
 		{"8.8.8.8", true},
 		{"127.0.0.1", true},
 		{"0.0.0.0", true},
-		// Out-of-range octets — the pre-fix gap: \d{1,3} accepted 999.
+		// Out-of-range octets — a \d{1,3} pattern would accept 999.
 		{"999.999.999.999", false},
 		{"256.1.1.1", false},
 		{"1.1.1.256", false},
@@ -364,7 +363,7 @@ func TestValidTarget(t *testing.T) {
 		{"a-b.example.co", true},
 		{"9router.local", true}, // digits in a label are fine
 		// Bare single-label hostnames: accepted (an RFC 1123 label with
-		// at least one letter) — 2026-10-23 external review F11. They
+		// at least one letter). They
 		// resolve on most home LANs via the resolver's search domain;
 		// an unresolvable one simply probes down (bounded resolver).
 		{"router", true},

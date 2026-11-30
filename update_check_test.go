@@ -83,8 +83,9 @@ func TestUpdateCheckStaleOnFailure(t *testing.T) {
 // younger than updateCheckRefreshMinInterval since the last fetch attempt is
 // ignored and served from the cache (no new upstream hit), so the endpoint
 // can't be used to hammer the GitHub API by repeated refreshes. A refresh
-// once the interval has elapsed DOES force a fresh fetch. Pre-fix, every
-// ?refresh=1 bypassed the cache and forced a fetchRelease.
+// once the interval has elapsed DOES force a fresh fetch. Without the
+// throttle, every ?refresh=1 would bypass the cache and force a
+// fetchRelease.
 func TestUpdateCheckRefreshThrottled(t *testing.T) {
 	var hits int
 	gh := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -137,8 +138,8 @@ func TestUpdateCheckRefreshThrottled(t *testing.T) {
 	}
 
 	// 2. Immediate ?refresh=1 (within the min interval): IGNORED — served from
-	//    the fresh cache, NO new upstream hit. Pre-fix this forced a fetch
-	//    (hits would become 2).
+	//    the fresh cache, NO new upstream hit. Without the throttle, this
+	//    would force a fetch (hits would become 2).
 	code, res = get(true)
 	if code != 200 || res.Cached {
 		t.Fatalf("throttled refresh: code=%d res=%+v, want 200 served from fresh cache", code, res)
@@ -165,8 +166,9 @@ func TestUpdateCheckRefreshThrottled(t *testing.T) {
 
 // TestUpdateCheckConcurrentPollsCoalesce pins the single-flight fetch: N
 // concurrent pollers on a cold/expired cache must produce exactly ONE
-// upstream fetch (pre-fix the mutex serialized them into N sequential
-// fetches and the throttle read of updateCheckAttemptAt raced its write).
+// upstream fetch (a mutex alone would serialize them into N sequential
+// fetches, and the throttle read of updateCheckAttemptAt would race its
+// write).
 // The stale-serve path must also answer concurrently under -race.
 func TestUpdateCheckConcurrentPollsCoalesce(t *testing.T) {
 	var hits int32
@@ -255,8 +257,8 @@ func TestUpdateCheckConcurrentPollsCoalesce(t *testing.T) {
 	}
 
 	// A slow fetch in flight (forced by refresh) must not stall a normal
-	// poll that the fresh cache can serve: pre-fix the mutex was held
-	// across the network call, so the poll blocked for the whole fetch.
+	// poll that the fresh cache can serve: holding the mutex across the
+	// network call would block the poll for the whole fetch.
 	updateCheckMu.Lock()
 	updateCheckFailed = false
 	updateCheckCached = &updateCheckResult{Latest: "v9.9.9"}

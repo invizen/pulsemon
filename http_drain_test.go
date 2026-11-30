@@ -16,19 +16,19 @@ import (
 	"time"
 )
 
-// TestProbeHTTPDrainsOnlyReusableConnections locks the finding-6 fix:
+// TestProbeHTTPDrainsOnlyReusableConnections locks the drain contract:
 // probeHTTP drains the response body ONLY to let the transport reuse a
 // keep-alive connection, and only up to drainBodyCap. An HTTPS probe with
 // a stale cert (> certFreshness) forces a fresh TLS handshake
 // (req.Close = true), so its connection is discarded anyway — draining it
 // is pure waste (a 5s HTTPS sensor on a heavy UI like Proxmox/Nextcloud
-// used to pull ~1 MB per probe). The fix drains only when the final
+// would pull ~1 MB per probe). The fix drains only when the final
 // connection is kept (!resp.Request.Close) and caps the drain at 64 KB.
 //
 // Each subtest serves a 1 MB body from a server whose SEND buffer is bounded
 // (SO_SNDBUF=64KB) so the "bytes the server wrote" counter tracks what the
 // CLIENT actually read, not what fit in an autotuned (multi-MB) socket
-// buffer. A pre-fix 1 MB drain writes ~1 MB; the fixed probe writes far less
+// buffer. An unbounded 1 MB drain writes ~1 MB; the bounded probe writes far less
 // (measured ~90-196 KB: the 64 KB cap plus the bounded send buffer).
 //
 // Linux-only: the SO_SNDBUF bounding is a Linux socket option; on other
@@ -36,7 +36,7 @@ import (
 // test is excluded from the build there (the fix itself is portable).
 func TestProbeHTTPDrainsOnlyReusableConnections(t *testing.T) {
 	const bodySize = 1 << 20    // 1 MB
-	const maxWanted = 512 << 10 // 512 KB: a pre-fix 1 MB drain writes ~bodySize
+	const maxWanted = 512 << 10 // 512 KB: an unbounded 1 MB drain writes ~bodySize
 
 	// boundedSendListener sets SO_SNDBUF small so a write blocks once the
 	// client stops reading — making the written-bytes counter track the

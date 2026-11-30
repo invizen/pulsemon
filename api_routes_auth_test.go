@@ -71,7 +71,7 @@ func TestAPIRoutesAllSessionWrapped(t *testing.T) {
 		}
 		checked++
 		if !wrapped {
-			t.Errorf("/api/ route %q registered without requireAuth/requireAdmin — every /api/ route must carry an explicit session wrapper (external review #8)", m[1])
+			t.Errorf("/api/ route %q registered without requireAuth/requireAdmin — every /api/ route must carry an explicit session wrapper", m[1])
 		}
 	}
 	if checked == 0 {

@@ -1,11 +1,10 @@
 package main
 
-// L1 pins (external review, 2026-11-23): destructive account operations
-// (add user, delete user, disable auth) require the SESSION'S OWN current
-// password — a stolen session cookie must not win account-level
-// decisions. Each pin here sabotages the fix in the way the review found:
-// drop the reauth call (or the client's current_password field) and the
-// matching pin fails.
+// Reauth pins: destructive account operations (add user, delete user,
+// disable auth) require the SESSION'S OWN current password — a stolen
+// session cookie must not win account-level decisions. Each pin here
+// sabotages the fix in the way it fails: drop the reauth call (or the
+// client's current_password field) and the matching pin fails.
 //
 // The happy paths (correct current → 200) are also pinned here, once per
 // endpoint, so the gate can never drift into "always reject".

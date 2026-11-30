@@ -5,13 +5,11 @@ import (
 	"time"
 )
 
-// TestGraphPointsGuardsNonPositiveBucket pins n5 sub-item 4: graphPoints
+// TestGraphPointsGuardsNonPositiveBucket pins the bucket-size guard: graphPoints
 // must not divide by zero on bucketSecs <= 0 (the bucket math does
 // ts/0) — degenerate args answer "no data" (no points), like an empty
 // series. The live handler only passes 60/3600 and 900/86400, so this
 // is a guard for future callers, not a live bug.
-//
-// History: docs/DECISIONS.md → n5-graphpoints-bucket-guard.
 func TestGraphPointsGuardsNonPositiveBucket(t *testing.T) {
 	pw := NewProbeWorker(nil)
 	now := time.Now().Unix()

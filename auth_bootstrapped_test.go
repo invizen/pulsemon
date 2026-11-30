@@ -4,7 +4,7 @@ import (
 	"testing"
 )
 
-// TestAuthBootstrappedLatchesTrue proves the finding-6 fix: Bootstrapped()
+// TestAuthBootstrappedLatchesTrue proves the latch: Bootstrapped()
 // stops issuing the per-request GetSetting once it has seen "1". The flag
 // (auth_bootstrapped) never goes back to false, so caching only the true
 // value is safe — the latch ratchets false→true and a not-yet-latched read

@@ -11,12 +11,13 @@ import (
 	"golang.org/x/crypto/bcrypt"
 )
 
-// TestAuthUserPasswordDeleteErrorStatuses pins the 2026-10-20 external-review
-// fix: the change-password and delete-user handlers must map ONLY their
+// TestAuthUserPasswordDeleteErrorStatuses pins the status-code
+// contract: the change-password and delete-user handlers must map ONLY
+// their
 // client-facing errors (validation sentinels, the last-user guard) to 400,
 // and return a generic 500 for every other failure — a raw driver string
 // (e.g. "no such table: users", "database is locked") is a server fault and
-// must not be echoed back as a 400. Both handlers used to do
+// must not be echoed back as a 400. Both handlers would do
 // `respondWithError(w, 400, err.Error())` on the whole error space.
 func TestAuthUserPasswordDeleteErrorStatuses(t *testing.T) {
 	db := newTestDB(t)
@@ -84,7 +85,7 @@ func TestAuthUserPasswordDeleteErrorStatuses(t *testing.T) {
 	}
 
 	// 4. DB failure: with the users table gone, the current-password
-	// verification (2026-10-23) hits the missing table FIRST and must
+	// verification hits the missing table FIRST and must
 	// answer a generic 403 — NOT a 400/500 echoing the raw driver text.
 	// The session's user-existence check is TTL-cached (2s) and was
 	// primed by the requests above, so the gate still passes and the
@@ -101,12 +102,12 @@ func TestAuthUserPasswordDeleteErrorStatuses(t *testing.T) {
 
 	// 5. Delete-user DB failure: the gate's IsAdmin("admin") passes on
 	// the TTL-cached answer primed by the back-to-back requests above
-	// (2026-10-30 review #4 — IsAdmin is now userOKTTL-cached), and the
+	// (IsAdmin is now userOKTTL-cached), and the
 	// table exists for the handler. A MINIMAL users table (no created_at
 	// column) makes the last-admin promotion UPDATE inside db.RemoveUser
 	// hit a raw driver error. Deleting 'admin' (the last admin, with a
 	// second user present) is the only path that reaches that UPDATE.
-	// The table DOES carry a valid bcrypt hash (L1, 2026-11-23): the
+	// The table DOES carry a valid bcrypt hash (reauth contract): the
 	// current-password reauth must PASS for the handler to reach the
 	// broken UPDATE — only created_at is missing.
 	reauthHash, err := bcrypt.GenerateFromPassword([]byte("secretpw123"), bcrypt.MinCost)

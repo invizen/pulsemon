@@ -13,9 +13,9 @@ import (
 
 // TestFix_CloneNamePickedInOneQuery pins the clone name-pick optimization:
 // the existing clone names are fetched in ONE GLOB query and the first free
-// suffix is picked in memory (the old loop ran up to 100 sequential SELECT
-// COUNT(*) round-trips before the first INSERT — 2026-10-22 external
-// review). The observable behavior must be unchanged — -copy, then
+// suffix is picked in memory (a per-suffix loop would run up to 100
+// sequential SELECT COUNT(*) round-trips before the first INSERT). The
+// observable behavior must be unchanged — -copy, then
 // -copy2..-copy100, 409 past the cap — and the test adds the edge the old
 // exact-match loop never had: a base name containing GLOB metacharacters
 // (validSensorName is a blacklist, so * ? [ are legal names). A "[" in the
@@ -55,7 +55,7 @@ func TestFix_CloneNamePickedInOneQuery(t *testing.T) {
 	}
 
 	// 99 existing clones (fresh-copy..fresh-copy99) -> fresh-copy100: the
-	// deep-scan case that used to be 100 sequential COUNT(*) queries.
+	// deep-scan case that would be 100 sequential COUNT(*) queries.
 	for i := 2; i <= 99; i++ { // fresh-copy (i==1) exists from the clone above
 		mk(fmt.Sprintf("fresh-copy%d", i))
 	}
@@ -147,8 +147,8 @@ func TestFix_g8_CloneGivesUpWith409(t *testing.T) {
 	}
 }
 
-// TestFix_g8_CloneNameTruncatesByRunes pins the 2026-10-20 external review
-// fix: the clone base is truncated to the RUNE cap (60 minus the longest
+// TestFix_g8_CloneNameTruncatesByRunes pins the rune-cap truncation: the
+// clone base is truncated to the RUNE cap (60 minus the longest
 // suffix), not the byte cap. A 60-rune CJK name (180 bytes) keeps 52 runes
 // before "-copy" — the old byte cut left only ~17. The same old byte cut
 // was also the invalid-UTF-8 hazard: its continuation-byte rollback strip
@@ -177,7 +177,7 @@ func TestFix_g8_CloneNameTruncatesByRunes(t *testing.T) {
 	}
 }
 
-// TestCloneClampsLegacyParams pins the 2026-10-28 review n5 fix: a clone is
+// TestCloneClampsLegacyParams pins the legacy-param clamp: a clone is
 // a NEW write, so it must honor the CURRENT new-write floors/caps
 // (minIntervalS, the timeout/loss/down/spike ranges, and the timeout <=
 // interval*1000 cross-field rule) rather than copy the source verbatim. A
@@ -238,7 +238,7 @@ func TestCloneClampsLegacyParams(t *testing.T) {
 	}
 }
 
-// TestFix_CloneGlobEscapeSurvivesDeepClones pins the 2026-11-13 review:
+// TestFix_CloneGlobEscapeSurvivesDeepClones pins the glob-escape contract:
 // a base name containing GLOB metacharacters must find the first free
 // suffix in one in-memory scan at any clone depth, like a plain base.
 // Unescaped, "a[b" produced the pattern "a[b-copy*" — an unterminated

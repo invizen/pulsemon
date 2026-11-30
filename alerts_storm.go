@@ -107,7 +107,6 @@ func (pw *ProbeWorker) armStormFlushLocked(recovery bool, now time.Time) {
 	// exits promptly on stopCtx, so shutdown is not delayed (a flush due
 	// within main's shutdown pre-drain fires before stopCtx cancels; one due
 	// after it drops — see shutdownAlerts).
-	// History: docs/DECISIONS.md → alert-gate.
 	pw.alertWG.Add(1)
 	go func() {
 		defer pw.alertWG.Done()
@@ -181,7 +180,6 @@ func (pw *ProbeWorker) flushStorm(recovery bool) {
 	// currentStatus (in-memory first): actively-probed sensors make
 	// lastStatus the freshest source, and it avoids one SQLite round-trip
 	// per queued entry.
-	// History: docs/DECISIONS.md → storm-summary-caps-maintenance-gate-and-moved-on-filter.
 	still := q[:0]
 	for _, id := range order {
 		if s, err := pw.currentStatus(id, pw.stopCtx); err == nil && s != latest[id].state {
@@ -215,7 +213,6 @@ func (pw *ProbeWorker) deliverStormSummary(entries []stormEntry, recovery bool, 
 	// ordered ahead of this summary (which bypasses that gate). The re-check
 	// narrows the race to the instant before the post. currentStatus is
 	// in-memory for an actively-probed sensor, so this is cheap.
-	// History: docs/DECISIONS.md → storm-summary-recheck-before-post.
 	still := make([]stormEntry, 0, len(entries))
 	for _, e := range entries {
 		if s, err := pw.currentStatus(e.id, pw.stopCtx); err == nil && s != e.state {

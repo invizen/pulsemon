@@ -5,7 +5,7 @@ import (
 	"testing"
 )
 
-// TestServiceBinPathDeadCodeRemoved pins n5 sub-item 3: the
+// TestServiceBinPathDeadCodeRemoved pins the dead-code removal: the
 // serviceBinPathFn var in update_windows.go had ZERO callers — dead code
 // carrying a real panic risk (a zero-length registry ImagePath makes
 // buf empty, and &buf[0] then indexes out of bounds; the 1 MiB array
@@ -14,8 +14,6 @@ import (
 //
 // Absence pin: the token must not appear ANYWHERE in the file, including
 // comments — the file itself carries no mention of the old symbol.
-//
-// History: docs/DECISIONS.md → n5-windows-dead-code.
 func TestServiceBinPathDeadCodeRemoved(t *testing.T) {
 	src := readSource(t, "update_windows.go")
 	if strings.Contains(src, "serviceBinPath") {

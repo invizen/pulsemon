@@ -223,7 +223,6 @@ func tlsKeyPairOK(cert, key string) error {
 // deferred db.Close() instead of running into a closed DB.
 //
 // Factored out of runServer so a test can pin the exact values.
-// History: docs/DECISIONS.md → slow-handler-write-deadlines.
 func newHTTPServer(handler http.Handler) (*http.Server, context.CancelFunc) {
 	baseCtx, baseCancel := context.WithCancel(context.Background())
 	return &http.Server{
@@ -236,7 +235,6 @@ func newHTTPServer(handler http.Handler) (*http.Server, context.CancelFunc) {
 		// Per-request contexts derive from baseCtx, so baseCancel aborts
 		// every in-flight handler (their r.Context() cancels) — the
 		// shutdown's last word on a handler that outlived the drain.
-		// (Go 1.27+ BaseContext takes the net.Listener, not the conn.)
 		BaseContext: func(net.Listener) context.Context { return baseCtx },
 	}, baseCancel
 }
@@ -289,12 +287,12 @@ func bindServeWithRetry(retry bool, stop <-chan struct{}, label string, bind fun
 
 // startListener starts the HTTP (and, when a TLS pair is in place,
 // HTTPS) listener in the background and wires its fatal errors to
-// log.Fatalf (same behavior as the old inline goroutine).
+// log.Fatalf.
 //
 // HTTPS is served on the configured TLS port; the plain-HTTP port is
 // NOT bound when TLS is active — the dashboard is reachable only over
 // TLS. This is deliberate: a box that uploaded a cert must not stay
-// reachable in plaintext on the old port.
+// reachable in plaintext at all.
 //
 // When PULSEMON_RESTARTING is set (we are the child of a re-exec), the
 // bind may fail for up to ~30s while the parent still holds the port;
@@ -303,7 +301,7 @@ func bindServeWithRetry(retry bool, stop <-chan struct{}, label string, bind fun
 //
 // srv.Addr and srv.TLSConfig are configured SYNCHRONOUSLY, before the
 // serve goroutine spawns: srv.Shutdown reads both, and a concurrent
-// write from the goroutine is a data race (MAJOR-11).
+// write from the goroutine is a data race.
 func startListener(srv *http.Server, db *store.Store, stop <-chan struct{}) {
 	cfg := loadListenerCfg(db)
 	retry := os.Getenv("PULSEMON_RESTARTING") == "1"
@@ -313,7 +311,7 @@ func startListener(srv *http.Server, db *store.Store, stop <-chan struct{}) {
 		// A CONFIGURED pair must be servable. Silently serving
 		// plaintext when the operator believes TLS is on is the
 		// worse failure, so an unreadable pair is fatal — unless the
-		// operator opts back into the old warn-and-fallback behavior
+		// operator opts back into the warn-and-fallback behavior
 		// (an install that stages certs after first boot) with
 		// PULSEMON_ALLOW_PLAINTEXT_FALLBACK=1.
 		var missing string
@@ -446,7 +444,7 @@ var certStatMemo = 1 * time.Second
 // certReloadRetry backoff — so a permanently broken pair costs one log line,
 // while a repair that lands inside the same mtime tick as the half-written
 // state (in-place write, coarse timestamp granularity) is still picked up
-// within the backoff instead of pinning the old pair forever.
+// within the backoff instead of pinning a dead pair forever.
 // The initial load failure surfaces as a handshake error (the
 // pair was already validated by tlsKeyPairOK before serve starts, so this
 // only bites on a genuinely broken file at runtime).
@@ -689,7 +687,6 @@ func runAuthUser(args []string) dispatchKind {
 // legacy-token migration (idempotent, EVERY boot — a deferral must stay
 // retryable, which a version stamp would make impossible) and then the
 // bootstrapped latch (which bails while a token is pending).
-// History: docs/DECISIONS.md → legacy-token-startup-step
 func startupAuthMigrations(db *store.Store) {
 	if err := store.MigrateLegacyAuthToken(db); err != nil {
 		log.Printf("WARNING: legacy auth_token migration failed: %v", err)
@@ -713,7 +710,6 @@ func startupAuthMigrations(db *store.Store) {
 // install whose migration deferred, and the latch is monotonic. The token
 // migration stamps the flag itself on success, so a successful boot still
 // latches. A token READ failure bails too: fail closed, not open.
-// History: docs/DECISIONS.md → legacy-token-startup-step
 //
 // Idempotent: once a user exists or the flag is set, it is a no-op.
 func migrateAuthBootstrapped(db *store.Store) {
@@ -771,8 +767,7 @@ func main() {
 // listening — after DB open and TLS setup, the moment the dashboard can
 // serve: the Windows service reports Running to the SCM only then, so a
 // DB/TLS init failure is a start failure (StartPending → exit), not a
-// runtime crash after the SCM has already marked the service Running
-// (2026-11-25 external review MINOR-26).
+// runtime crash after the SCM has already marked the service Running.
 func runServer(stop <-chan struct{}, onReady func()) {
 	// Ensure the platform data dir exists before the DB opens. On Linux this
 	// also refuses a RELATIVE PULSEMON_DB (F15) — a hard startup error,
@@ -833,7 +828,7 @@ func runServer(stop <-chan struct{}, onReady func()) {
 	// reachable host — including a DNS-rebinding page reading
 	// /api/sensors (targets + creds) and /api/settings (SMTP user,
 	// Telegram chat ID). Warn loudly so the operator knows the exposure
-	// and can set the allowlist (docs/DECISIONS.md → auth-off-rebinding).
+	// and can set the allowlist.
 	if server.auth.Bootstrapped() && !server.auth.Enabled() && len(server.allowedHosts) == 0 {
 		log.Println("WARNING: auth is off (all accounts deleted) and PULSEMON_ALLOWED_HOSTS is unset — the dashboard is fully open to any reachable host, including DNS-rebinding reads of sensor targets and settings. Set PULSEMON_ALLOWED_HOSTS to restrict it.")
 	}
@@ -852,11 +847,12 @@ func runServer(stop <-chan struct{}, onReady func()) {
 	// 1. Stop the HTTP server FIRST: the listener closes immediately, and
 	// every ACTIVE handler (dashboard polls, settings tests, sensor edits)
 	// drains up to 5s while the DB is still open and the probe worker is
-	// still alive. The server used to stop LAST: a handler slower than the 5s drain budget — an SMTP test
+	// still alive. Stopping it LAST would leave a handler slower than the
+	// 5s drain budget — an SMTP test
 	// against a hanging server runs up to ~25s (10s dial + 15s conn
 	// deadline), a webhook test up to its 10s client timeout, a plain DB
-	// read blocked on a write lock just as easily — kept running past the
-	// deferred db.Close() below and answered with "sql: Database is
+	// read blocked on a write lock just as easily — running past the
+	// deferred db.Close() below and answering with "sql: Database is
 	// closed". Stopping the worker/alerts first was never a dependency of
 	// any handler: they read the DB (open until the very end) and the
 	// in-memory stats cache (frozen once the worker stops, still

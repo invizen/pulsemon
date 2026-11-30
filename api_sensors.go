@@ -48,7 +48,7 @@ type Sensor struct {
 // full-sensor SELECT (fetchSensors, handleSensorByID, handleSensorClone) so
 // the column order stays in lockstep with scanSensorRow. Adding a column to
 // the sensors table means updating this list and scanSensorRow in ONE place
-// (the list used to be copy-pasted at all three SELECT sites).
+// (a single source for all three SELECT sites).
 const sensorCols = "id, name, target, type, interval_s, timeout_ms, loss_warn, down_after, spike_mult, state, status, created_at"
 
 // sensorScanner is the narrow interface both *sql.Row and *sql.Rows satisfy,
@@ -202,7 +202,6 @@ func (s *Server) fillHTTPView(v *SensorView) {
 //
 // View-only: the DB row is untouched, and the edit modal is admin-only, so
 // a masked value can never be saved back.
-// History: docs/DECISIONS.md → viewer-target-redaction.
 func (s *Server) viewerTarget(r *http.Request, target string) string {
 	if s.auth.Enabled() && !s.auth.IsAdmin(s.sessionFrom(r)) {
 		return alertTarget(target)
@@ -346,7 +345,6 @@ func (s *Server) handleSensors(w http.ResponseWriter, r *http.Request) {
 // characters, so a byte cap silently truncated CJK/emoji names to ~20 chars
 // and the server 400'd what the form allowed. Invalid UTF-8 is refused at
 // the write path so SQLite never stores a mojibake name.
-// History: docs/DECISIONS.md → sensor-name-gate.
 func validSensorName(name string) bool {
 	if name == "" || utf8.RuneCountInString(name) > 60 {
 		return false
@@ -454,7 +452,6 @@ func (s *Server) handleSensorByID(w http.ResponseWriter, r *http.Request) {
 		// user changed the target, the type, or both. The in-tx check is a superset
 		// of any pre-lock check and returns the identical 400s, so only pure
 		// request-shape checks (empty fields, ranges) run before the write lock.
-		// History: docs/DECISIONS.md → crossfield-sentinel-errors.
 		resultType := ""
 		if req.Type != nil {
 			resultType = normalizeProbeType(*req.Type)
@@ -563,7 +560,6 @@ func (s *Server) handleSensorByID(w http.ResponseWriter, r *http.Request) {
 		// PATCH slip through validated against the stale pair). The UPDATE and the
 		// tag replace commit together, so a constraint failure (rename) or a crash
 		// can't leave the tags changed while the row is not (or vice versa).
-		// History: docs/DECISIONS.md → crossfield-sentinel-errors.
 		var patchErr error
 		patchErr = s.db.ImmediateTx(r.Context(), func(c *sql.Conn) error {
 			ctx := r.Context()
@@ -576,7 +572,6 @@ func (s *Server) handleSensorByID(w http.ResponseWriter, r *http.Request) {
 			// re-activated. Missing and mid-delete are both 404; only the
 			// delete's own restore (or its completion) changes a deleting
 			// row's fate.
-			// History: docs/DECISIONS.md → deleting-state-stuck-recovery
 			scanErr := c.QueryRowContext(ctx,
 				"SELECT type, target, interval_s, timeout_ms, down_after FROM sensors WHERE id = ? AND state <> 'deleting'", id).
 				Scan(&txType, &txTarget, &txIntervalS, &txTimeoutMS, &txDownAfter)
@@ -590,8 +585,6 @@ func (s *Server) handleSensorByID(w http.ResponseWriter, r *http.Request) {
 				// logged 500 (respondInternal) — collapsing it into
 				// errPatchSensorGone told the client "sensor not found"
 				// and dropped the error from the service log.
-				// (2026-11-19 external review F17)
-				// History: docs/DECISIONS.md -> patch-scan-error-404-vs-500
 				if errors.Is(scanErr, sql.ErrNoRows) {
 					return errPatchSensorGone
 				}
@@ -706,7 +699,6 @@ func (s *Server) handleSensorByID(w http.ResponseWriter, r *http.Request) {
 		// milliseconds of write lock each), so it needs no deadline of its own. The
 		// pre-commit existence check below keeps r.Context(): a client that is
 		// already gone should not start a delete at all.
-		// History: docs/DECISIONS.md → sensor-delete-deleting-state
 		ctx := context.WithoutCancel(r.Context())
 		// Existence check up front drives the 404 (and skips the batched
 		// no-op deletes) — the sensor row's PK lookup is cheap. Scan yields
@@ -739,7 +731,6 @@ func (s *Server) handleSensorByID(w http.ResponseWriter, r *http.Request) {
 		// filter (syncSensors, stats rescan, maintenance enter, ActiveSensorIDs)
 		// and from the dashboard list, so the sensor is dead to the whole system
 		// for the entire cascade window.
-		// History: docs/DECISIONS.md → sensor-delete-deleting-state
 		claim, err := s.db.ExecContext(ctx, "UPDATE sensors SET state = 'deleting' WHERE id = ? AND state <> 'deleting'", id)
 		if err != nil {
 			respondInternal(w, "mark sensor deleting", err)
@@ -757,7 +748,6 @@ func (s *Server) handleSensorByID(w http.ResponseWriter, r *http.Request) {
 		// the request's cancelled context fails at once. The state = 'deleting'
 		// guard rolls back only what THIS delete marked: a state written while the
 		// cascade ran is left as-is, and a row that finished deleting is untouched.
-		// History: docs/DECISIONS.md → sensor-delete-deleting-state
 		restoreState := func() {
 			rctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
@@ -839,7 +829,6 @@ func (s *Server) handleSensorPing(w http.ResponseWriter, r *http.Request) {
 	// diagnostic toast. Extend this connection's write deadline past the
 	// cap (the handleUpdate pattern; the gzip wrapper's Unwrap carries the
 	// deadline to the real connection).
-	// History: docs/DECISIONS.md → slow-handler-write-deadlines.
 	if rc := http.NewResponseController(w); rc != nil {
 		_ = rc.SetWriteDeadline(time.Now().Add(40 * time.Second))
 	}
@@ -908,11 +897,12 @@ func (s *Server) handleSensorHistory(w http.ResponseWriter, r *http.Request) {
 		n = 500
 	}
 
-	// One query, not two: the old COUNT-then-SELECT-sk shape had a TOCTOU
+	// One query, not two: a COUNT-then-SELECT shape has a TOCTOU
 	// gap — a sensor deleted between the two reads (a concurrent DELETE
-	// cascade finishing) made the second query return sql.ErrNoRows, which
-	// fell into the 500 arm. The single lookup maps ErrNoRows to 404 like
-	// every other existence check (the handleSensorClearHistory contract);
+	// cascade finishing) makes the second query return sql.ErrNoRows, which
+	// would fall into the 500 arm. The single lookup maps ErrNoRows to 404
+	// like every other existence check (the handleSensorClearHistory
+	// contract);
 	// probes are keyed by the INTEGER sk (migration 14).
 	var sk int64
 	if err := s.db.QueryRowContext(r.Context(), "SELECT sk FROM sensors WHERE id = ?", id).Scan(&sk); err != nil {
@@ -997,9 +987,9 @@ func (s *Server) handleSensorClearHistory(w http.ResponseWriter, r *http.Request
 	// 15s busy_timeout. Batching caps each statement at a few ms. Partial
 	// completion is harmless — the target is a WIPE, so a retry just deletes
 	// the remainder — so atomicity of these two is NOT worth the lock hold.
-	// The small state-consistency steps below stay atomic: alert_state
-	// removal and the status reset commit all-or-none (the old autocommit
-	// code ignored their errors — the half-cleared bug the tx fixes).
+	// The small state-consistency steps below stay atomic: a half-cleared
+	// state must not survive — alert_state removal and the status reset
+	// commit all-or-none.
 	if probes, err = deleteRowsBatched(r.Context(), s.db, "probes", "sk = ?", []any{sk}); err != nil {
 		respondInternal(w, "clear probes "+id, err)
 		return
@@ -1058,7 +1048,6 @@ func (s *Server) handleSensorClearHistory(w http.ResponseWriter, r *http.Request
 // or full-table scan. Rewriting it as `rowid IN (SELECT rowid …)` is a
 // byte-identical no-op (id IS rowid here), so the `id` form is kept for
 // clarity.
-// History: docs/DECISIONS.md → delete-rows-batched-args-hoisted.
 var deleteRowsBatched = func(ctx context.Context, db *store.Store, table, where string, args []any) (int64, error) {
 	w := ""
 	if where != "" {
@@ -1067,9 +1056,9 @@ var deleteRowsBatched = func(ctx context.Context, db *store.Store, table, where 
 	q := "DELETE FROM " + table + " WHERE id IN (SELECT id FROM " + table + w + " LIMIT ?)"
 	// The argument slice is built ONCE per call, not per batch iteration
 	//: a full-table wipe loops 1.7M/purgeBatchSize
-	// times, and the old in-loop append(append([]any{}, args...),
-	// purgeBatchSize) allocated a fresh slice every iteration. ExecContext
-	// only reads the args, so the hoisted slice is safe to reuse.
+	// times, so a per-iteration allocation would mean 100k+ fresh slices.
+	// ExecContext only reads the args, so the hoisted slice is safe to
+	// reuse.
 	qArgs := append(append([]any{}, args...), purgeBatchSize)
 	var total int64
 	for {
@@ -1212,7 +1201,6 @@ func (s *Server) handleSensorClone(w http.ResponseWriter, r *http.Request) {
 	// indefinitely via clone, bypassing the API floor. Clamp each copied
 	// numeric into its valid range; the clone starts PAUSED, so the operator
 	// reviews the normalized values before resuming it.
-	// History: docs/DECISIONS.md → clone-normalization.
 	spec := sensorSpec{
 		Name:      src.Name,
 		Target:    src.Target,
@@ -1228,11 +1216,12 @@ func (s *Server) handleSensorClone(w http.ResponseWriter, r *http.Request) {
 
 	// Pick the first free name and insert it. The existing clone names are
 	// fetched in ONE query and the first free suffix is picked in memory
-	// (the old loop ran up to 100 sequential SELECT COUNT(*) round-trips
-	// before the first INSERT). Another request can take the name between the
-	// fetch and the INSERT (the sensors.name UNIQUE index is the real
-	// arbiter), so a UNIQUE failure marks the name taken and moves on to the
-	// next candidate: at most cloneMaxAttempts inserts, then 409.
+	// (a per-candidate SELECT COUNT(*) loop would run up to 100 sequential
+	// round-trips before the first INSERT). Another request can take the
+	// name between the fetch and the INSERT (the sensors.name UNIQUE index
+	// is the real arbiter), so a UNIQUE failure marks the name taken and
+	// moves on to the next candidate: at most cloneMaxAttempts inserts,
+	// then 409.
 	//
 	// GLOB, not LIKE: the UNIQUE index is case-sensitive (BINARY collation) and
 	// GLOB matches case-sensitively, while LIKE folds ASCII case — a LIKE match
@@ -1244,7 +1233,6 @@ func (s *Server) handleSensorClone(w http.ResponseWriter, r *http.Request) {
 	// like "nas[01]" died with 409 "too many clones" while -copy6..-copy100
 	// sat free. Over-matching is benign; the UNIQUE index stays the arbiter
 	// for the concurrent-race retries.
-	// History: docs/DECISIONS.md → clone-glob-escape.
 	cloneID := store.NewID()
 	now := store.Now()
 	created := false
@@ -1306,12 +1294,12 @@ func (s *Server) handleSensorClone(w http.ResponseWriter, r *http.Request) {
 	for attempt := 0; attempt < cloneMaxAttempts && !created; attempt++ {
 		// Clone starts PAUSED, matching new-sensor behavior. The row
 		// INSERT and the tag replace commit in ONE ImmediateTx (the same
-		// single-tx idiom as the POST/PATCH paths): a tag-write
-		// failure used to be logged and swallowed while the clone was
-		// still returned 201 with the source's tags — the UI then showed
-		// tags the DB never had, and with alert_scope='tags' the (paused)
-		// clone would route no alerts once resumed. Now the INSERT rolls
-		// back and the request fails instead of half-committing.
+		// single-tx idiom as the POST/PATCH paths): a swallowed tag-write
+		// failure would return 201 with the source's tags while the DB
+		// never had them — the UI would show tags that don't exist, and
+		// with alert_scope='tags' the (paused) clone would route no alerts
+		// once resumed. The INSERT rolls back and the request fails
+		// instead of half-committing.
 		err = s.db.ImmediateTx(r.Context(), func(c *sql.Conn) error {
 			if _, err := c.ExecContext(r.Context(), `INSERT INTO sensors (id, name, target, type, interval_s, timeout_ms, loss_warn, down_after, spike_mult, state, created_at, status)
 				VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'paused', ?, 'up')`,
@@ -1335,7 +1323,7 @@ func (s *Server) handleSensorClone(w http.ResponseWriter, r *http.Request) {
 		}
 		// Lost the race for this name: the racer owns it now, so mark it
 		// taken in the snapshot and advance (no re-query — the UNIQUE
-		// index is the arbiter, the same contract the old loop had).
+		// index is the arbiter).
 		taken[name] = true
 		name, ok = nextFreeName()
 		if !ok {
@@ -1389,7 +1377,6 @@ func (s *Server) handleTags(w http.ResponseWriter, r *http.Request) {
 		// hands back exactly the rows removed — no SELECT→DELETE window
 		// in which a sensor gaining/losing the tag could stale the list
 		// (a loop keeping alert routing for a tag it no longer has).
-		// History: docs/DECISIONS.md → db-ctx-torn-reads-resources
 		tagged, err := s.db.DeleteTagReturning(r.Context(), tag)
 		if err != nil {
 			respondInternal(w, "delete tag "+tag, err)
@@ -1404,7 +1391,6 @@ func (s *Server) handleTags(w http.ResponseWriter, r *http.Request) {
 		// RestartMany batch (one lock + one signal) would save at most that one
 		// rare extra pass for a rare operation (tag delete) — not worth the added
 		// surface.
-		// History: docs/DECISIONS.md → sync-reconcile-scale.
 		for _, id := range tagged {
 			s.probeWorker.Restart(id)
 		}
@@ -1465,7 +1451,6 @@ func (s *Server) handleSensorGraph(w http.ResponseWriter, r *http.Request) {
 	// (added after boot, before its first probe) has no series and serves an
 	// empty graph — the same as a zero-probe window. The cache lock lives inside
 	// ProbeWorker.Graph (handlers must not touch statsMu/statsCache directly).
-	// History: docs/DECISIONS.md → graph-buckets-from-stats.
 	points := s.probeWorker.Graph(id, bucketSecs, rangeSecs)
 	if points == nil {
 		points = []GraphPoint{}

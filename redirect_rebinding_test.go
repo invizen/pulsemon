@@ -36,8 +36,8 @@ func TestRedirectTargetAllowed(t *testing.T) {
 		{"10.0.0.7", "example.com", false, "RFC1918 redirect allowed"},
 		{"::ffff:169.254.169.254", "example.com", true, "IPv4-mapped metadata literal"},
 		{"::ffff:127.0.0.1", "example.com", true, "IPv4-mapped loopback literal"},
-		{"::7f00:1", "example.com", true, "IPv4-EMBEDDED loopback literal (2026-10-20 review: the hand-copied judge missed embeddedIPv4)"},
-		{"::a9fe:a9fe", "example.com", true, "IPv4-EMBEDDED metadata literal (2026-10-20 review)"},
+		{"::7f00:1", "example.com", true, "IPv4-EMBEDDED loopback literal (a hand-copied judge misses embeddedIPv4)"},
+		{"::a9fe:a9fe", "example.com", true, "IPv4-EMBEDDED metadata literal"},
 		{"::127.0.0.1", "example.com", true, "dotted-quad embedded loopback literal"},
 		{"fe80::1%eth0", "example.com", true, "zoned link-local literal"},
 		{"fe80::1%25eth0", "example.com", true, "zoned literal, percent-encoded zone (URL.Hostname form)"},
@@ -187,7 +187,7 @@ func TestProbeHTTPRedirectRebindingClosed(t *testing.T) {
 	// un-timeouted probeDialer would keep the transport's dialConn dialing
 	// ~2min past the 5s probe timeout — past this test's deferred
 	// restores and later tests' probeDialer/resolver writes (the -race
-	// hit of 2026-11-11). A short Timeout lands the dial failure inside
+	// hit). A short Timeout lands the dial failure inside
 	// the pending-request window, so the result delivery synchronizes the
 	// dialConn with this test goroutine (happens-before) before any
 	// global is restored.
@@ -252,9 +252,9 @@ func (loopbackDialer) DialContext(ctx context.Context, network, addr string) (ne
 // fix end to end: a redirect hop to a DIFFERENT hostname must (a) dial the
 // checked IP (closing the DNS-rebinding TOCTOU) and (b) keep the hostname
 // for SNI and cert verification — a cert issued for the DNS name (no IP SAN)
-// verifies correctly. Pre-fix, CheckRedirect rewrote the URL to the IP, so
-// probeDialTLS saw an IP literal: Go blanked the SNI and verifyHTTPCert
-// judged the cert against the IP, failing this DNS-name cert (a permanent
+// verifies correctly. Rewriting the URL to the IP in CheckRedirect
+// would let probeDialTLS see an IP literal: Go blanks the SNI and verifyHTTPCert
+// judges the cert against the IP, failing this DNS-name cert (a permanent
 // loss for https://host → https://other.host redirects). The httptest servers
 // bind loopback — which the guard refuses for cross-host hops — so the test
 // stubs the resolver (target → RFC1918 IP) and the dialer (pinned IP →
@@ -264,9 +264,9 @@ func (loopbackDialer) DialContext(ctx context.Context, network, addr string) (ne
 // fix end to end: a redirect hop to a DIFFERENT hostname must (a) dial the
 // checked IP (closing the DNS-rebinding TOCTOU) and (b) keep the hostname
 // for SNI and cert verification — a cert issued for the DNS name (no IP SAN)
-// verifies correctly. Pre-fix, CheckRedirect rewrote the URL to the IP, so
-// probeDialTLS saw an IP literal: Go blanked the SNI and verifyHTTPCert
-// judged the cert against the IP, failing this DNS-name cert (a permanent
+// verifies correctly. Rewriting the URL to the IP in CheckRedirect
+// would let probeDialTLS see an IP literal: Go blanks the SNI and verifyHTTPCert
+// judges the cert against the IP, failing this DNS-name cert (a permanent
 // loss for https://host → https://other.host redirects). The httptest servers
 // bind loopback — which the guard refuses for cross-host hops — so the test
 // stubs the resolver (target → RFC1918 IP) and the dialer (pinned IP →
@@ -276,8 +276,8 @@ func TestProbeHTTPCrossHostRedirectKeepsHostname(t *testing.T) {
 	cert := selfSignedTLSForHost(t, targetHost)
 
 	// TLS server on loopback serving the target-host cert; it REQUIRES the
-	// SNI to be the target hostname (proves the client sent it — pre-fix the
-	// SNI was blanked for the IP literal and the handshake would fail here).
+	// SNI to be the target hostname (proves the client sent it — an IP-literal
+	// dial would blank the SNI and the handshake would fail here).
 	var gotSNI atomic.Value
 	tlsSrv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
@@ -327,9 +327,9 @@ func TestProbeHTTPCrossHostRedirectKeepsHostname(t *testing.T) {
 // TestValidVersionToken locks the fetchRelease URL-path guard: normal tags
 // (incl. pre-release) pass, traversal and whitespace/control junk fail.
 
-// TestRedirectGuardRefusesEmptyAnswer (NIT-29): LookupIPAddr may return an
+// TestRedirectGuardRefusesEmptyAnswer: LookupIPAddr may return an
 // empty slice WITHOUT an error (an empty DNS answer); the guard must refuse
-// it before indexing addrs[0] — the pre-fix shape panicked on that input.
+// it before indexing addrs[0] — indexing addrs[0] directly would panic on that input.
 // Source-shape pin: the empty-answer check sits between the lookup and the
 // addrs[0] index (the path is untriggerable through the global resolver).
 func TestRedirectGuardRefusesEmptyAnswer(t *testing.T) {

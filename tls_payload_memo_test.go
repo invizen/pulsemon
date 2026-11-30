@@ -1,7 +1,7 @@
 package main
 
-// 2026-10-24 review (n3): tlsPayload re-read and re-parsed the cert file
-// on EVERY GET /api/settings. The parse result is now memoized keyed on
+// tlsPayload must not re-read and re-parse the cert file on EVERY GET
+// /api/settings. The parse result is memoized keyed on
 // (path, mtime, size): an upload rewrites the file with a new mtime, so
 // the cache self-invalidates, while repeated settings reads stay free.
 // This test pins the mtime contract: unchanged mtime ⇒ the cached cert
@@ -49,7 +49,7 @@ func testCertWithCN(t *testing.T, cn string) string {
 // trailing data, so padding is safe. It lets a test hold the (path, mtime,
 // size) memo key's size constant across two different certs — the two random
 // certs otherwise differ in ECDSA signature length by a byte or two, which
-// made TestTlsPayloadMemoizesOnMtime flaky in CI (2026-10-25).
+// made TestTlsPayloadMemoizesOnMtime flaky in CI.
 func padPEM(t *testing.T, pem string, targetLen int) []byte {
 	t.Helper()
 	if len(pem) > targetLen {
@@ -84,7 +84,7 @@ func TestTlsPayloadMemoizesOnMtime(t *testing.T) {
 	// Two different certs, padded to a common size so the (path, mtime, size)
 	// memo key's size is identical for both — this isolates the mtime
 	// dimension. (The raw certs differ in ECDSA signature length by a byte or
-	// two, which used to make this test flaky in CI.)
+	// two, which would make this test flaky in CI.)
 	alphaPEM := testCertWithCN(t, "alpha.lan")
 	bravoPEM := testCertWithCN(t, "bravo.lan")
 	targetLen := len(alphaPEM)

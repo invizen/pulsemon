@@ -33,9 +33,6 @@ import (
 //     process restart, which already implies host access.
 //   - auth-off installs are a trusted-LAN single-operator mode: requireAdmin
 //     stands down and the dashboard is fully open.
-//
-// Incident history: docs/DECISIONS.md → login-throttle-per-username,
-// login-hourly-budget, knowngood-bound, oversized-login-guard.
 const (
 	authSessionName = "pulsemon_session"
 	// authSessionTTL is the SLIDING inactivity window: a session lapses if it
@@ -50,7 +47,6 @@ const (
 	// periodically-replayed stolen) cookie never lapse. Sliding 7-day, absolute
 	// 30-day; CookieRenewalDue keeps an active cookie ≥ half the TTL from
 	// expiring on the browser side.
-	// History: docs/DECISIONS.md → session-absolute-max-age.
 	authSessionMaxAge = 30 * 24 * time.Hour
 	bcryptCost        = bcrypt.DefaultCost
 	minPasswordLen    = 8
@@ -61,7 +57,6 @@ const (
 	// the threat model is "don't let an attacker spray passwords", and the only
 	// way to reset a lockout is a process restart, which already means host
 	// access.
-	// History: docs/DECISIONS.md → login-throttle-per-username.
 	loginFailMax    = 7
 	loginFailWindow = 60 * time.Second
 	loginLockout    = 5 * time.Minute
@@ -75,7 +70,6 @@ const (
 	// account's total failed checks, then locks it for loginHourLockout.
 	// Persists across rolling lockouts; known-good (account, IP) pairs are
 	// exempt; success clears it.
-	// History: docs/DECISIONS.md → login-hourly-budget.
 	loginHourFailMax = 30
 	loginHourWindow  = time.Hour
 	loginHourLockout = time.Hour
@@ -106,7 +100,6 @@ const (
 // the account's hourly budget, which password_blocklist assumes is the
 // binding cap. A success re-mints the exemption and resets the count. A
 // var so tests can shrink it.
-// History: docs/DECISIONS.md → knowngood-revoke-on-bucket-fails.
 var knownGoodRevokeFails = 10
 
 // usernameRe: starts with a letter, then letters/digits/._- . Stored
@@ -120,7 +113,6 @@ var usernameRe = regexp.MustCompile(`^[a-zA-Z][a-zA-Z0-9._-]*$`)
 // oracle if the cost is ever raised), and the embedded body is the canonical
 // public bcrypt test vector — its shape and cost matter, nothing ever
 // authenticates against it. Never paste a real account's hash here.
-// History: docs/DECISIONS.md → login-throttle-per-username.
 var dummyBcryptHash = []byte(fmt.Sprintf("$2a$%02d$N9qo8uLOickgx2ZMRZoMyeIjZAgcfl7p92ldGxad68LJZdL17lhWy", bcryptCost))
 
 // bcryptSem bounds CONCURRENT bcrypt KDFs to runtime.NumCPU, so a multi-IP
@@ -130,7 +122,6 @@ var dummyBcryptHash = []byte(fmt.Sprintf("$2a$%02d$N9qo8uLOickgx2ZMRZoMyeIjZAgcf
 // variant would cause. Both KDF flavors go through it (verify + generate;
 // setup mode is an unauthenticated surface). Acquire is ctx-aware: a
 // disconnected client stops waiting for a core.
-// History: docs/DECISIONS.md → bcrypt-sem-full-coverage.
 var bcryptSem = make(chan struct{}, runtime.NumCPU())
 
 // acquireBcryptSem blocks until a KDF slot frees up or ctx is canceled.
@@ -172,7 +163,7 @@ type authSession struct {
 	// cookieSecure pins the Secure decision made when the session was
 	// minted: renewals re-issue the cookie on a
 	// LATER request, whose HTTPS-ness may differ (a TLS-terminating proxy
-	// that misses X-Forwarded-Proto on one hop used to re-issue the same
+	// that misses X-Forwarded-Proto on one hop would re-issue the same
 	// token WITHOUT Secure — downgrading the very protection the login
 	// applied). A Secure-minted session stays Secure through every
 	// renewal; the pin only ever ratchets UP (a non-secure mint plus an
@@ -234,7 +225,7 @@ type AuthState struct {
 	// enabledFast/enabledAtFast: lock-free mirrors of the two fields above
 	// (the gate calls Enabled() 3× per admin request). Written only under
 	// enabledMu via setEnabledLocked, read atomically in Enabled()'s fast
-	// path. History: docs/DECISIONS.md → auth-lock-io-split.
+	// path.
 	enabledFast   atomic.Bool
 	enabledAtFast atomic.Int64
 
@@ -286,14 +277,12 @@ type AuthState struct {
 		// space is attacker-chosen (unknown names are counted —
 		// userfails-unknown-names), so it is swept with userFails
 		// (sweepThrottle) and wiped with the per-username hard cap.
-		// History: docs/DECISIONS.md → login-hourly-budget,
 		// userfails-unknown-names.
 		userHour map[string]*userHourBudget
 		// knownGood: (username, IP bucket) → last successful login. A
 		// previously-successful (account, client) pair is EXEMPT from the
 		// per-username lockout, scoped to the account (a success by another account
 		// on the same IP does not exempt this one). Bounded by sweepThrottle.
-		// History: docs/DECISIONS.md → login-throttle-known-good-exemption.
 		knownGood map[string]time.Time
 		// knownGoodFails: (username, IP bucket) → failed credential checks
 		// since the knownGood exemption was (re-)minted. At
@@ -301,14 +290,12 @@ type AuthState struct {
 		// must not pace around the account's hourly budget for the full
 		// knownGoodTTL (see knownGoodRevokeFails). Bounded by knownGood's
 		// key space; reset on re-mint, swept/purged with knownGood.
-		// History: docs/DECISIONS.md → knowngood-revoke-on-bucket-fails.
 		knownGoodFails map[string]int
 		// nextSweep rate-limits the O(n) map GC to once per throttleSweepInterval:
 		// a spray keeps every entry in-window, so a per-call sweep prunes nothing at
 		// O(n) cost. The sweep/wipe trigger watches ALL THREE maps — userFails is
 		// keyed by arbitrary request usernames, so a small IP pool rotating names
 		// grows it while the per-IP map stays tiny.
-		// History: docs/DECISIONS.md → knowngood-bound.
 		nextSweep time.Time
 	}
 
@@ -358,8 +345,7 @@ func (a *AuthState) userExists(username string) bool {
 
 // userExistsQuery is the live users-table check session validation runs
 // OUTSIDE a.mu (IsAdmin pattern — no lock held across I/O); a var so tests
-// can stub it to prove the lock is free while the query runs. History:
-// docs/DECISIONS.md → auth-lock-io-split.
+// can stub it to prove the lock is free while the query runs.
 var userExistsQuery = func(a *AuthState, username string) bool { return a.userExists(username) }
 
 // Enabled reports whether at least one user exists, memoized for enabledTTL
@@ -376,8 +362,7 @@ func (a *AuthState) Enabled() bool {
 	a.enabledMu.Lock()
 	defer a.enabledMu.Unlock()
 	// Double-check: a queued waiter may have refreshed while we waited
-	// on the mutex (N concurrent misses used to run N COUNT(*)s).
-	// History: docs/DECISIONS.md → enabled-double-check.
+	// on the mutex (N concurrent misses would run N COUNT(*)s).
 	if time.Since(a.enabledAt) < enabledTTL {
 		return a.enabled
 	}
@@ -486,7 +471,6 @@ var (
 // failures DID pay the KDF (bcrypt runs to completion and ignores ctx) and
 // are NOT refunded: a disconnect mid-KDF must not buy a free retry (it would
 // hand a scripted attacker an unbounded per-IP guessing channel).
-// History: docs/DECISIONS.md → throttle-edge-cases.
 func setupNoKDF(err error) bool {
 	return errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) ||
 		errors.Is(err, errBootstrappedEarly) || errors.Is(err, errUsernameInvalid) ||
@@ -627,7 +611,6 @@ func (a *AuthState) AddUserMode(ctx context.Context, username, password string, 
 // intentionally disabled → fully open. The answer latches: once a read sees
 // '1', later calls return true without touching SQLite; a not-yet-latched
 // read re-queries, so an out-of-band CLI add is picked up on the next call.
-// History: docs/DECISIONS.md → auth-bootstrapped-latch.
 func (a *AuthState) Bootstrapped() bool {
 	if a.bootstrapped.Load() {
 		return true
@@ -756,13 +739,13 @@ func (a *AuthState) SetUserPassword(ctx context.Context, username, password, kee
 // paid); true on every path that acquired a slot — bcrypt runs
 // ctx-ignoring to completion, so a disconnect mid-KDF still paid. The
 // login and change-password disconnect arms key their per-IP throttle
-// refund on this explicit acquire-site signal. The old elapsed-time
-// heuristic (kdfCostFloor, 25ms) was replaced because it failed BOTH
-// ways: on fast CPUs where cost 10 finishes in 20–25ms, a PAID KDF read
-// as "fast" and got refunded — an unbounded per-IP guessing channel with
+// refund on this explicit acquire-site signal. An elapsed-time
+// heuristic (kdfCostFloor, 25ms) would fail BOTH
+// ways: on fast CPUs where cost 10 finishes in 20–25ms, a PAID KDF would
+// read as "fast" and get refunded — an unbounded per-IP guessing channel with
 // recordUserFail and loginSlowDown skipped; under a saturated semaphore,
-// a legitimate queue wait ≥25ms with zero KDF cost read as "paid" and was
-// NOT refunded — operator self-lockout.
+// a legitimate queue wait ≥25ms with zero KDF cost would read as "paid" and
+// not get refunded — operator self-lockout.
 func (a *AuthState) VerifyUser(ctx context.Context, username, password string) (string, bool, bool) {
 	username = strings.ToLower(username)
 	hash, err := a.db.UserHash(username)
@@ -773,7 +756,6 @@ func (a *AuthState) VerifyUser(ctx context.Context, username, password string) (
 		// bcryptSem: the dummy path is the one an unknown-username spray drives, so
 		// it needs the concurrency cap too. The acquire is ctx-aware: a disconnected
 		// client skips the KDF; the live-client timing equalizer is untouched.
-		// History: docs/DECISIONS.md → login-throttle-per-username.
 		if !acquireBcryptSem(ctx) {
 			return "", false, false // queued cancel: the KDF never ran
 		}

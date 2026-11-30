@@ -8,12 +8,13 @@ import (
 	"testing"
 )
 
-// TestPatchSensorScanErrorIs500Not404 pins the external-review 2026-11-19
-// F17 fix: the in-tx sensor read in PATCH /api/sensors/{id} must classify
-// ONLY sql.ErrNoRows as a 404. A transient SQLITE_BUSY, a canceled
-// context, or an I/O failure must surface as a logged 500 — before the fix
-// every scan error returned errPatchSensorGone, so the client was told
-// "sensor not found" and the real error vanished from the service log.
+// TestPatchSensorScanErrorIs500Not404 pins the scan-error
+// classification: the in-tx sensor read in PATCH /api/sensors/{id} must
+// classify ONLY sql.ErrNoRows as a 404. A transient SQLITE_BUSY, a
+// canceled context, or an I/O failure must surface as a logged 500 — a
+// mapping of every scan error to errPatchSensorGone would tell the
+// client "sensor not found" and vanish the real error from the service
+// log.
 //
 // The failure is injected through the patchScanHook test seam (api.go):
 // the real query still runs inside the real IMMEDIATE tx, the hook only

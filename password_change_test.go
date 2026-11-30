@@ -36,13 +36,13 @@ func authedStatus(t *testing.T, client *http.Client, baseURL string) bool {
 	return st.Authed
 }
 
-// TestChangePasswordRequiresCurrentPassword is the repro for the
-// 2026-10-23 external review: handleAuthUserPassword accepted a new
-// password from ANY valid session without verifying the current one —
-// and SetUserPassword drops the user's other sessions, so a stolen
-// cookie (or an unlocked browser left on the 30-day session) was a
-// permanent account takeover: one request set a new password and the
-// real owner's sessions were all logged out, forever.
+// TestChangePasswordRequiresCurrentPassword pins the current-password
+// gate: accepting a new password from ANY valid session without
+// verifying the current one — with SetUserPassword dropping the user's
+// other sessions — would make a stolen cookie (or an unlocked browser
+// left on the 30-day session) a permanent account takeover: one request
+// sets a new password and the real owner's sessions are all logged out,
+// forever.
 //
 // The scenario below models exactly that: the "attacker" client holds a
 // legitimate second session for admin (how a stolen cookie looks to the
@@ -67,8 +67,8 @@ func TestChangePasswordRequiresCurrentPassword(t *testing.T) {
 	}
 	const pwPath = "/api/auth/users/admin/password"
 
-	// 1. No current password at all → 400 (malformed; the pre-fix code
-	//    answered 200 here — the takeover in one request).
+	// 1. No current password at all → 400 (malformed; answering 200 here
+	//    would be the takeover in one request).
 	if code := postJSONStatus(t, attacker, httpSrv.URL+pwPath,
 		`{"password":"attackerpw1"}`); code != 400 {
 		t.Fatalf("missing current_password: got %d, want 400", code)
@@ -162,12 +162,12 @@ func TestChangePasswordThrottled(t *testing.T) {
 	}
 }
 
-// TestChangePasswordPerUsernameLockout (review 2026-11-10) pins the
+// TestChangePasswordPerUsernameLockout pins the
 // per-username layer on the password endpoint: the per-IP throttle
 // (beginAttempt) can't see a session holder spraying current_password
 // across many IPs — the session is a BEARER token, usable from any
 // number of sources — so the account's shared failure budget (the same
-// userFails/userLock maps /api/auth/login locks, finding #11) must apply
+// userFails/userLock maps /api/auth/login locks) must apply
 // here too. Phase A: loginFailMax wrong currents spread across 3 IPs (no
 // single IP reaches its per-IP budget) lock the account — the next
 // attempt from a FRESH IP is a fast 429 + Retry-After (KDF skipped), and
@@ -295,8 +295,8 @@ func TestChangePasswordPerUsernameLockout(t *testing.T) {
 }
 
 // TestChangePasswordLockout429RefundsFreshIP is the password endpoint's
-// mirror of TestLoginThrottleAccountLockoutRefundsFreshIP (review
-// 2026-11-11): the per-username lockout 429 runs BEFORE the KDF, so it
+// mirror of TestLoginThrottleAccountLockoutRefundsFreshIP: the
+// per-username lockout 429 runs BEFORE the KDF, so it
 // must refund the per-IP admission. A session holder on a fresh IP that
 // fires loginFailMax+ password changes while the account is locked must
 // not trip its own per-IP lockout — those requests ran zero KDFs.
@@ -348,17 +348,17 @@ func TestChangePasswordLockout429RefundsFreshIP(t *testing.T) {
 		}
 	}
 	// Lift the account lockout: the valid change from the fresh IP must
-	// go through. Pre-fix the 429-only requests had accumulated past
-	// loginFailMax and beginAttempt's IP lockout answers 429 here.
+	// go through. Without the refund, the 429-only requests would
+	// accumulate past loginFailMax and beginAttempt's IP lockout answers 429 here.
 	srv.auth.clearUserFail("admin")
 	if code := pw("10.2.2.40", "secretpw", "newpass99"); code != http.StatusOK {
 		t.Fatalf("valid change from fresh IP after lockout lifted = %d, want 200: 429-only requests burned the IP's budget", code)
 	}
 }
 
-// TestFix_ChangePasswordOversizedRejectedPreKDF (review 2026-11-13,
-// parity with TestLoginOversizedCredentialsRejectedPreDB): the change-
-// password route used to validate the NEW password only inside
+// TestFix_ChangePasswordOversizedRejectedPreKDF (parity with
+// TestLoginOversizedCredentialsRejectedPreDB): the change-
+// password route would validate the NEW password only inside
 // SetUserPassword — AFTER VerifyUser had already paid a full bcrypt KDF
 // on req.Current — and a >72-byte req.Current (bcrypt can never verify
 // it: inputs over 72 bytes are rejected, so it is structurally
@@ -370,11 +370,11 @@ func TestChangePasswordLockout429RefundsFreshIP(t *testing.T) {
 //  1. Pre-KDF: with bcryptSem FULL, every structurally-doomed shape
 //     answers 400 immediately — any request that reaches VerifyUser
 //     parks on the full semaphore for its whole life (live ctx), so a
-//     pre-fix shape hangs here (the 3s deadline is the assertion).
+//     non-400 shape hangs here (the 3s deadline is the assertion).
 //  2. Uncharged: loginFailMax+2 structural rejects with a WRONG
-//     current_password must not tip the IP into 429 — pre-fix each ran
-//     the KDF, charged the per-IP bucket and the per-username budget
-//     (recordUserFail), and the legitimate change after the loop died
+//     current_password must not tip the IP into 429 — a KDF-charged
+//     structural reject would charge the per-IP bucket and the per-username budget
+//     (recordUserFail), and the legitimate change after the loop dies
 //     429.
 //  3. Boundaries stay the real path: exactly 72 bytes for both fields
 //     reaches the KDF and succeeds.
@@ -449,10 +449,10 @@ func TestFix_ChangePasswordOversizedRejectedPreKDF(t *testing.T) {
 }
 
 // TestChangePasswordRejectsCommon pins the change-time blocklist over the
-// HTTP API (review 2026-11-19): a session holder cannot change their
+// HTTP API: a session holder cannot change their
 // password to a listed common one. The rejection is the 400 validation
-// category (not a 500 — the pre-fix mapping sent errPasswordCommon to
-// respondInternal), it happens BEFORE the current-password KDF and the
+// category (not a 500 — a mapping to respondInternal would send errPasswordCommon
+// there), it happens BEFORE the current-password KDF and the
 // throttle (structural rejects are uncharged), and the password is
 // unchanged. A non-listed password of the same shape still succeeds —
 // the blocklist is a deterrent, not a wall.

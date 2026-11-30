@@ -1,6 +1,6 @@
 package main
 
-// Finding #20 (auth throttle & bootstrap edge cases): regression pins for
+// Auth throttle & bootstrap edge cases: regression pins for
 // the four edge-case fixes —
 //   (a) bootstrap records the known-good exemption under the BARE IP bucket
 //     (what checkUserLock looks up), not the "setup|" admission bucket
@@ -10,7 +10,6 @@ package main
 //   (c) the setup refund applies only to no-KDF-cost rejections (setupNoKDF)
 //   (d) RemoveUser / Disable purge the per-username throttle entries
 //
-// History: docs/DECISIONS.md → throttle-edge-cases
 
 import (
 	"context"
@@ -26,9 +25,9 @@ import (
 // (a) A successful bootstrap must exempt the operator's BARE IP bucket for
 // LATER logins: the account may be spray-locked in the gap between the
 // bootstrap commit and the first login, and the known-good entry recorded
-// at bootstrap is the operator's only exemption. Pre-fix the entry was
-// stored under "setup|ip" (the admission bucket), which checkUserLock
-// never looks up.
+// at bootstrap is the operator's only exemption. Storing the entry under
+// "setup|ip" (the admission bucket) would make it invisible to
+// checkUserLock.
 func TestBootstrapSuccessExemptsBareIP(t *testing.T) {
 	db := newTestDB(t)
 	srv := NewServer(db, NewProbeWorker(db))
@@ -73,7 +72,7 @@ func TestBootstrapSuccessExemptsBareIP(t *testing.T) {
 	}
 
 	// End-to-end: with the account still spray-locked, a login from the
-	// bootstrap IP must go through the exemption (pre-fix: 429).
+	// bootstrap IP must go through the exemption (without it: 429).
 	resp, err = http.Post(httpSrv.URL+"/api/auth/login", "application/json",
 		strings.NewReader(`{"username":"admin","password":"`+"sec"+"ret"+"pw"+`"}`))
 	if err != nil {

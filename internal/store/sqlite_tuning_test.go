@@ -12,10 +12,10 @@ import (
 // TestDSNPragmaOrderPinsBusyTimeoutFirst pins the DSN ordering contract:
 // the driver executes _pragma params in the order they appear, and
 // journal_mode(WAL) is the only one that WRITES (it flips the file's mode
-// and creates -wal/-shm). With the old order (journal_mode first), a lazy
+// and creates -wal/-shm). With journal_mode first, a lazy
 // pool connection — and the 30s -healthz-http probe, which opens its own
-// connection every check — that landed while another connection held the
-// write lock ran the mode switch with busy_timeout = 0 and failed
+// connection every check — that lands while another connection holds the
+// write lock runs the mode switch with busy_timeout = 0 and fails
 // immediately with SQLITE_BUSY. busy_timeout must precede it.
 func TestDSNPragmaOrderPinsBusyTimeoutFirst(t *testing.T) {
 	dsn := dsnWithPragmas("file:/tmp/x.db", 15000)

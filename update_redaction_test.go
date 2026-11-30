@@ -1,13 +1,13 @@
 package main
 
-// Review 2026-10-24 minor batch — 5xx response bodies on the update path
-// echoed raw upstream errors ("fetch release: Get
+// 5xx response bodies on the update path must not echo raw upstream
+// errors ("fetch release: Get
 // "http://127.0.0.1:PORT/...": dial tcp ...", DNS/resolver text, proxy
-// config). The g3 contract already covers 500s via respondInternal; 502/503
-// were the blind spot. Detail now goes to the log; the body gets a generic
-// verdict. The one intentional exception (SHA-mismatch refusal — actionable,
-// no upstream detail) carries a redaction-ok: marker enforced by the g3
-// static test, which now scans 500+502+503.
+// config). The g3 contract covers 500s via respondInternal; 502/503 were
+// the blind spot. Detail goes to the log; the body gets a generic
+// verdict. The one intentional exception (SHA-mismatch refusal —
+// actionable, no upstream detail) carries a redaction-ok: marker
+// enforced by the g3 static test, which scans 500+502+503.
 
 import (
 	"net/http"
@@ -59,7 +59,7 @@ func TestUpdateAPIBadGatewayBodiesRedacted(t *testing.T) {
 	t.Cleanup(dead.Close)
 	withReleaseBase(t, dead.URL)
 
-	// Auth ENABLED: since the 2026-10-24 review (M1) the update endpoint
+	// Auth ENABLED: with auth on, the update endpoint
 	// 403s while auth is off, so an auth-off server would never reach the
 	// 502 body this test is asserting on. handleUpdate is called directly
 	// (like the rest of the update tests) so the mux's session check is

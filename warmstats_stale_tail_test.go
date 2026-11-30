@@ -1,6 +1,6 @@
 package main
 
-// 2026-10-24 review (m4): TestWarmStatsKeepsLiveTail pins the CARRY branch
+// TestWarmStatsKeepsLiveTail pins the CARRY branch
 // of the warm-stats publish merge (live entries newer than the warmed
 // snapshot are appended). This is the complementary branch: live entries
 // OLDER than the warmed snapshot's newest entry are NOT carried — the DB

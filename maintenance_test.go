@@ -237,7 +237,7 @@ func TestConcurrentEnterMaintenancePreservesSnapshot(t *testing.T) {
 		t.Fatalf("snapshot is not valid JSON after the double-click enter: %v (%q)", err, raw)
 	}
 	if len(snap) != 2 {
-		t.Fatalf("snapshot after the double-click enter = %v, want the 2 active sensors (pre-fix the second enter overwrote it with null)", snap)
+		t.Fatalf("snapshot after the double-click enter = %v, want the 2 active sensors (a second enter would overwrite it with null)", snap)
 	}
 	// Leave resumes the full set — the fleet is not stranded.
 	putMaint(t, srv, false)
@@ -256,11 +256,11 @@ func TestConcurrentEnterMaintenancePreservesSnapshot(t *testing.T) {
 //	enter: DB → reloadAlertSettings() → SetPaused(true)
 //	leave: DB → ResetAlertStates() → reloadAlertSettings() → SetPaused(false)
 //
-// Pre-fix the reload ran only in the handler-exit defer: on enter,
-// in-flight probes finishing after the commit fired alerts under a stale
-// maintenance:false (an alert during a maintenance the operator just
+// A handler-exit-defer-only reload would fire alerts under a stale
+// maintenance:false on enter (in-flight probes
+// finishing after the commit — an alert during a maintenance the operator just
 // asked for); on leave, a fast sensor recovering between the resume and
-// the handler exit read a stale maintenance:true and dropped its recovery
+// the handler exit would read a stale maintenance:true and drop its recovery
 // alert permanently.
 func TestMaintenanceTransitionOrdering(t *testing.T) {
 	db := newMaintTestDB(t, []string{maintSeedActive})

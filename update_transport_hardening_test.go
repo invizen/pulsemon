@@ -1,9 +1,8 @@
 package main
 
-// NIT-28 pins: updater transport hardening (redirect guard), staged-file
+// Updater transport hardening pins (redirect guard), staged-file
 // Chown before the swap, destination-volume staging, and private modes for
 // the /tmp lock fallback and the watchdog log.
-// History: docs/DECISIONS.md → updater-transport-and-lock-hardening.
 
 import (
 	"io"
@@ -26,7 +25,7 @@ func TestReleaseCheckRedirectPolicy(t *testing.T) {
 		"https://github.com/invizen/pulsemon/releases/download/v1/pulsemon",
 		"https://objects.githubusercontent.com/assets/123",
 		"https://codeload.github.com/invizen/pulsemon/legacy.zip",
-		// The 2026-11-29 CDN rotation: asset downloads now 302 here.
+		// CDN rotation: asset downloads now 302 here.
 		// Pre-zone-rule this host was refused and every self-update
 		// failed ("binary download failed; try again later").
 		"https://release-assets.githubusercontent.com/github-production-release-asset/123",
@@ -104,7 +103,7 @@ func TestDownloadAssetStagesInTargetDir(t *testing.T) {
 // TestInstallBinaryChownsStagedBeforeSwap: ownership must be restored on
 // the STAGED file before the rename (a failed post-swap chown leaves a live
 // binary with the wrong owner), and the post-swap os.Chown(dst) must be gone.
-// (installBinary lives in update_install.go since the NIT-33 split.)
+// (installBinary lives in update_install.go — the file split.)
 func TestInstallBinaryChownsStagedBeforeSwap(t *testing.T) {
 	fn, ok := funcBody(stripGoComments(readSource(t, "update_install.go")), "installBinary")
 	if !ok {
@@ -123,7 +122,7 @@ func TestInstallBinaryChownsStagedBeforeSwap(t *testing.T) {
 // TestUpdateLockAndWatchdogLogModes: the /tmp lock fallback and the
 // watchdog log must be created 0600 (a 0644 lock in world-writable /tmp is
 // probeable/tamperable by local users; the log carries update findings).
-// (The watchdog log lives in update_watchdog.go since the NIT-33 split.)
+// (The watchdog log lives in update_watchdog.go — the file split.)
 func TestUpdateLockAndWatchdogLogModes(t *testing.T) {
 	lockSrc := readSource(t, "update_lock.go")
 	if !regexp.MustCompile(`os\.OpenFile\(lockPath, os\.O_CREATE\|os\.O_RDWR, 0o600\)`).MatchString(lockSrc) {

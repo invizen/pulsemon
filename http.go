@@ -63,8 +63,7 @@ const maxHTTPRedirects = 5
 // destination is judged where it ends up. TLS is verified DURING the
 // handshake, before any request byte is written — see probeDialTLS; a
 // cert is accepted when system-trusted OR genuinely self-signed with
-// hostname and validity matching the target. History: docs/DECISIONS.md →
-// probe-tls-verify, cert-freshness-conn-reuse, req-close-fresh-dial.
+// hostname and validity matching the target.
 //
 // redirectTargetAllowed judges a redirect hop for the probe client. A
 // monitored public host can 302 the probe anywhere — cloud metadata
@@ -91,7 +90,6 @@ const maxHTTPRedirects = 5
 // path grants no reach the operator's own target does not already have;
 // blocking private ranges would regress split-horizon DNS and
 // external→internal 302s while shrinking the real attack surface by zero.
-// History: docs/DECISIONS.md → probe-redirect-guard,
 // redirect-ssrf-dns-rebinding.
 func redirectTargetAllowed(ctx context.Context, host, origHost string) (net.IP, error) {
 	if host == "" {
@@ -101,14 +99,11 @@ func redirectTargetAllowed(ctx context.Context, host, origHost string) (net.IP, 
 		return nil, nil // same-host hop: the operator's own target, no rewrite
 	}
 	// Address judging delegates to checkWebhookIP — the single canonical
-	// implementation. This path used to carry
-	// a HAND-COPIED judge that had drifted: when P1 added the
-	// IPv4-embedded IPv6 view (embeddedIPv4) to checkWebhookIP, the copy
-	// here never got it, so IPv4-embedded literals like ::7f00:1
-	// (=127.0.0.1) and ::a9fe:a9fe (=169.254.169.254) — which pass To4()
-	// and every IPv6 range check — slipped past this guard while the
-	// webhook path blocked them. One shared implementation means the two
-	// paths can't drift again.
+	// implementation: a hand-copied judge would drift from it, and the
+	// IPv4-embedded IPv6 literals it must catch (like ::7f00:1 =127.0.0.1
+	// and ::a9fe:a9fe =169.254.169.254, which pass To4() and every IPv6
+	// range check) are exactly the kind of case a copy misses. One shared
+	// implementation means the two paths can't drift.
 	// netip — not net.ParseIP — for the literal path: ParseIP returns nil for ZONED IPv6 literals (fe80::1%eth0,
 	// incl. the %25-encoded form URL.Hostname() yields), which pushed them
 	// onto the resolution path below. That path is fail-closed (the
@@ -159,9 +154,9 @@ func redirectTargetAllowed(ctx context.Context, host, origHost string) (net.IP, 
 // URL. Keeping the URL hostname intact is the whole point over the old
 // URL-rewrite design: SNI and cert verification then use the hostname (a
 // cert issued for the DNS name — the normal case for a cross-host redirect
-// — verifies correctly, where the old rewrite fed an IP literal to both and
-// failed every DNS-name cert), and a later relative hop's Host header stays
-// the hostname, not the IP. The map is bounded by the redirect chain length
+// — verifies correctly; an IP literal fed to both would fail every
+// DNS-name cert), and a later relative hop's Host header stays the
+// hostname, not the IP. The map is bounded by the redirect chain length
 // (≤ maxHTTPRedirects). Each probe gets its OWN map (created in probeHTTP),
 // so it is never shared across probes; the mutex guards the single
 // in-probe race where CheckRedirect (request goroutine) writes a pin and
@@ -194,8 +189,7 @@ type tlsUserinfoKey struct{}
 // probeTLSHandshakeTimeout caps the TLS handshake inside probeDialTLS. The
 // transport's TLSHandshakeTimeout does not apply to a custom
 // DialTLSContext (it only governs the transport's own addTLS path), so the
-// handshake gets its own cap — the same 10s the old transport config used —
-// on top of the probe's context deadline.
+// handshake gets its own 10s cap on top of the probe's context deadline.
 const probeTLSHandshakeTimeout = 10 * time.Second
 
 // tcpDialer dials a TCP connection. *net.Dialer satisfies it; tests inject
@@ -250,9 +244,9 @@ func probeDial(ctx context.Context, network, addr string) (net.Conn, error) {
 // connection is handed to the transport — so a cert that is neither
 // system-trusted nor a valid self-signed match for the target aborts the
 // handshake with ZERO request bytes written. That is the whole point of
-// moving verification out of probeHTTP's post-Do path: the old order sent
-// the full request (incl. an Authorization: Basic header derived from a
-// user:pass@ target's userinfo) before the cert was judged.
+// verifying in the dial path, not post-Do: the full request (incl. an
+// Authorization: Basic *** derived from a
+// user:pass@ target's userinfo) must not go out before the cert is judged.
 //
 // Invariant: never return a conn that has not passed verifyHTTPCert.
 //
@@ -263,8 +257,8 @@ func probeDial(ctx context.Context, network, addr string) (net.Conn, error) {
 // verifyHTTPCert(presented, cs.ServerName) would reject all of them
 // (pinned by TestVerifyConnectionServerNameBlanksIPLiterals). The dial
 // address carries the host the URL asked for, IP literals included, so
-// verifying here judges each hop against exactly the host the old post-Do
-// check used (resp.Request.URL.Hostname()).
+// verifying here judges each hop against exactly the host the URL asked
+// for.
 //
 // InsecureSkipVerify stays on so the stdlib chain check never rejects
 // first; verifyHTTPCert is the sole cert policy, unchanged. The returned
@@ -423,10 +417,10 @@ var httpClient = &http.Client{
 			// closing the DNS-rebinding TOCTOU (the transport no longer
 			// re-resolves the hostname). The URL keeps the hostname, so
 			// SNI and cert verification use it — a cert issued for the DNS
-			// name (the normal cross-host redirect case) verifies correctly,
-			// where the old URL rewrite fed an IP literal to both and failed
-			// every DNS-name cert — and a later relative hop's Host header
-			// stays the hostname, not the IP. The Host header is already the
+			// name (the normal cross-host redirect case) verifies correctly
+			// (an IP literal fed to both would fail every DNS-name cert)
+			// — and a later relative hop's Host header stays the hostname,
+			// not the IP. The Host header is already the
 			// hostname (net/http derives it from the un-rewritten URL), so no
 			// req.Host override is needed.
 			if p, _ := req.Context().Value(pinsKey{}).(*redirectPins); p != nil {
@@ -447,14 +441,14 @@ var httpClient = &http.Client{
 		//     the cert from its ORIGINAL handshake — a renewed cert stays
 		//     invisible in the displayed expiry (and verifyHTTPCert judges
 		//     the STALE cert, so a renewed-and-valid install can read as
-		//     "expired") until the conn recycles. N4 covered only hops that
-		//     CHANGE host or scheme; a SAME-host redirect (https://h/a →
-		//     https://h/b) reused the pooled conn a previous probe's
-		//     redirect hop left behind, because M5's first-hop Close never
-		//     touches the redirect hops.
+		//     "expired") until the conn recycles. Closing only hops that
+		//     CHANGE host or scheme would leave a SAME-host redirect
+		//     (https://h/a → https://h/b) reusing the pooled conn a
+		//     previous probe's redirect hop left behind, because the
+		//     first-hop Close never touches the redirect hops.
 		// Closing such hops costs one handshake (HTTPS) / one TCP connect
-		// (HTTP) per hop — redirects are rare, and M5 already accepts one
-		// handshake per probe on the first hop. Unpinned plain-HTTP hops
+		// (HTTP) per hop — redirects are rare, and the first-hop Close
+		// already accepts one handshake per probe. Unpinned plain-HTTP hops
 		// (same-host) keep reusing pooled conns.
 		if req.URL.Scheme == "https" || checkedIP != nil {
 			req.Close = true
@@ -583,11 +577,11 @@ func initProbeCA() error {
 // same standard a browser applies. There is NO www/bare variant fallback:
 // a cert issued only for www.example.com does NOT pass for example.com (and
 // vice versa), because that would hide a real misconfiguration the user's
-// browser rejects. The fallback was added
-// 2026-10-07 for a then-observed google.com quirk (a www-only cert served to
-// a bare request); that pattern is stale — current certs for google.com,
-// github.com, cloudflare.com, and the like carry the exact requested name
-// (or a covering wildcard), so exact matching loses nothing. Wildcard SANs
+// browser rejects. A www/bare fallback pattern (once observed against a
+// www-only cert served to a bare request) is stale — current certs for
+// google.com, github.com, cloudflare.com, and the like carry the exact
+// requested name (or a covering wildcard), so exact matching loses
+// nothing. Wildcard SANs
 // (*.example.com) still match as x509 defines them; only the cross-variant
 // (www↔bare) acceptance is gone.
 //
@@ -636,10 +630,10 @@ func verifyHTTPCert(presented []*x509.Certificate, host string, hasUserinfo bool
 	// validity hold EXACTLY for this target. Self-signed here means issuer ==
 	// subject AND the signature verifies with the leaf's OWN key — the check
 	// that matters (a cert with the same names signed by a different key is a
-	// forgery, not self-signed). The old gate (CheckSignatureFrom(leaf))
-	// additionally demanded CA:TRUE plus a certSign key usage, which real
+	// forgery, not self-signed). A CheckSignatureFrom(leaf) gate would
+	// additionally demand CA:TRUE plus a certSign key usage, which real
 	// self-signed SERVER certs usually don't have (CA:FALSE, digSig+keyEnc) —
-	// they got a false down. Once self-signed is established, verifying the
+	// they would get a false down. Once self-signed is established, verifying the
 	// leaf against itself as a root re-checks hostname + validity without
 	// demanding a trusted issuing CA (Go accepts a self-signed leaf in the
 	// roots pool without CA/key-usage demands on it).
@@ -797,7 +791,7 @@ func probeHTTP(ctx context.Context, target string, timeout time.Duration) httpPr
 	// (httptrace.GotConn), not a separate DNS lookup: it is the IP the
 	// request really went to (round-robin DNS included), it is populated
 	// on keep-alive reuse (where no DNS happens at all), and it works for
-	// IPv6 targets (the old pre-flight resolver was IPv4-only). GotConn
+	// IPv6 targets (a pre-flight resolver would be IPv4-only). GotConn
 	// fires synchronously on this goroutine for every connection in the
 	// redirect chain; the last one wins, which is the final hop — the
 	// same connection that determines the terminal status and cert.
@@ -994,9 +988,9 @@ func probeHTTP(ctx context.Context, target string, timeout time.Duration) httpPr
 	// was HTTPS is a loss: the TLS endpoint is what
 	// we configured to watch, and a 301 to the http URL is exactly what
 	// many servers emit when their cert is broken ("use the http version").
-	// Following it and reading the http hop's 2xx used to report UP while
-	// the configured HTTPS endpoint was dead — the cert problem was
-	// masked. The 2xx belongs to the redirect target, not to the endpoint
+	// Following it and reading the http hop's 2xx would report UP while the
+	// configured HTTPS endpoint is dead — the cert problem masked. The 2xx
+	// belongs to the redirect target, not to the endpoint
 	// under watch. The PRIMARY gate is CheckRedirect (pre-dial — the
 	// cleartext hop is never sent); this check is the backstop for any
 	// path that lets an http hop complete.

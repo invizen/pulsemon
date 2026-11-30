@@ -20,7 +20,6 @@ import (
 // log (the current warning -> up row is already committed by the caller,
 // so the row before it is the previous transition), which keeps the
 // distinction across a process restart between the two transitions.
-// History: docs/DECISIONS.md → final-recovery-after-partial-recovery.
 func (pw *ProbeWorker) finalRecoveryFromWarning(id, oldStatus, newStatus string) bool {
 	if oldStatus != "warning" || newStatus != "up" {
 		return false
@@ -148,7 +147,6 @@ func (pw *ProbeWorker) maybeRealert(ctx context.Context, c sensorConfig, status 
 // leave a ghost alertMem entry. For a live sensor the SELECT yields
 // exactly one row (identical to a plain upsert), and the statement is
 // atomic, so there is no delete/upsert TOCTOU.
-// History: docs/DECISIONS.md → sensor-delete-alert-state.
 func (pw *ProbeWorker) setAlertState(ctx context.Context, id, status string, ts time.Time) {
 	res, err := pw.db.ProbeExecContext(ctx, `INSERT INTO alert_state (sensor_id, status, last_ts)
 		SELECT id, ?, ? FROM sensors WHERE id = ?
@@ -253,8 +251,6 @@ func retryJitter(base time.Duration) time.Duration {
 //   - Exactly one retry. A second failure is logged: the sensor's state
 //     rows are correct, only the notification is lost, and an endless
 //     retry loop against a dead provider is worse.
-//
-// History: docs/DECISIONS.md → alert-retry-budget.
 func (pw *ProbeWorker) scheduleRecoveryRetry(id, name, target, oldStatus, newStatus string, rttMs float64) {
 	// Capture the delay BEFORE spawning: the repo's -race rule forbids
 	// reading a package var (tests swap it) inside the goroutine — the
@@ -300,7 +296,6 @@ func (pw *ProbeWorker) realertMin() int {
 // immediate re-alert after maintenance ends) is the point of this function;
 // a durable-row miss after a restart only re-exposes the pre-reset timing,
 // never a wrong state.
-// History: docs/DECISIONS.md → reset-alert-states-mem-write-through.
 func (pw *ProbeWorker) ResetAlertStates() {
 	now := time.Now().UTC()
 	if _, err := pw.db.Exec(`UPDATE alert_state SET last_ts = ?`, store.FormatTS(now)); err != nil {

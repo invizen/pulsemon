@@ -2,7 +2,7 @@ package main
 
 import "testing"
 
-// TestValidateDownAfterRetention pins finding #3: a down_after × interval_s
+// TestValidateDownAfterRetention pins the retention floor: a down_after × interval_s
 // product beyond the 24h probe-retention window can never accumulate
 // down_after consecutive losses (purgeOld keeps 24h plus each sensor's newest 60-row tail, so the
 // longest observable loss run is 24h/interval_s). A 100%-dead sensor with
@@ -21,7 +21,7 @@ func TestValidateDownAfterRetention(t *testing.T) {
 		downAfter int
 		wantErr   bool
 	}{
-		{3600, 30, true},  // 108000 > 86400 — the finding's example
+		{3600, 30, true},  // 108000 > 86400 — the boundary example
 		{3600, 24, false}, // 86400 == 86400 — boundary is inclusive (rule is >)
 		{3600, 23, false}, // 82800 < 86400
 		{1800, 49, true},  // 88200 > 86400

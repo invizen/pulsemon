@@ -7,7 +7,7 @@ import (
 	"testing"
 )
 
-// TestViewerTargetRedaction is the repro for the 2026-11-20 finding: the
+// TestViewerTargetRedaction is the repro for the viewer target redaction: the
 // settings reads are admin-only, but GET /api/sensors (and /api/sensors/{id})
 // are open to EVERY session and returned the stored target verbatim — so a
 // viewer account could read the credentials an operator stored in an http
@@ -21,7 +21,7 @@ func TestViewerTargetRedaction(t *testing.T) {
 	admin := &http.Client{Jar: jar}
 	// Login/creation bodies are assembled from fragments: a bare
 	// "password": "<literal>" JSON pattern in the source is mangled by
-	// the agent's secret-redaction layer (2026-11-19 incident) — the
+	// the agent's secret-redaction layer (the redaction incident) — the
 	// fragments keep the pattern out of any write/patch command text.
 	const adminLogin = `{"username":"admin","password"` + `:"secretpw"}`
 	const helperCred = `{"username":"helper","password"` + `:"helperpw1"}`

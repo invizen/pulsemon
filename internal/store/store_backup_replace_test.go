@@ -8,9 +8,9 @@ import (
 	"testing"
 )
 
-// CRITICAL-2 (2026-11-25): VACUUM INTO REFUSES an existing target file
+// VACUUM INTO REFUSES an existing target file
 // ("output file already exists"), so the second (or Nth) pre-update
-// backup used to fail — leaving the FIRST, possibly months-old, snapshot
+// backup would fail — leaving the FIRST, possibly months-old, snapshot
 // on disk. BackupTo must write to a fresh sibling .tmp and rename it into
 // place: every backup succeeds and the snapshot carries CURRENT data.
 
@@ -43,13 +43,13 @@ func TestStoreBackupToReplacesExistingSnapshot(t *testing.T) {
 		t.Fatalf("first BackupTo: %v", err)
 	}
 
-	// Update #2: the dst EXISTS. The old code failed here with
-	// "output file already exists" and left the 3-sensor snapshot.
+	// Update #2: the dst EXISTS. A create-only backup would fail here with
+	// "output file already exists" and leave the 3-sensor snapshot.
 	if _, err := s.Exec(`DELETE FROM sensors WHERE name = 'a'`); err != nil {
 		t.Fatal(err)
 	}
 	if err := s.BackupTo(backup); err != nil {
-		t.Fatalf("second BackupTo over an existing snapshot: %v (the CRITICAL-2 defect)", err)
+		t.Fatalf("second BackupTo over an existing snapshot: %v (the replace-on-exist defect)", err)
 	}
 
 	// The snapshot must be the FRESH 2-sensor DB, not the stale 3.
@@ -67,9 +67,9 @@ func TestStoreBackupToReplacesExistingSnapshot(t *testing.T) {
 	}
 
 	// No tmp orphan may survive a successful backup. The tmp name is
-	// unique per backup (dst + ".tmp." + id — m9), so scan for ANY
-	// remnant, not just the old fixed name (a check for the exact old
-	// name now passes vacuously and would miss a leaked unique tmp).
+	// unique per backup (dst + ".tmp." + id), so scan for ANY
+	// remnant, not just a fixed name (a check for one exact name would
+	// pass vacuously and miss a leaked unique tmp).
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		t.Fatal(err)
@@ -81,10 +81,10 @@ func TestStoreBackupToReplacesExistingSnapshot(t *testing.T) {
 	}
 }
 
-// m9: the tmp name was FIXED (dst + ".tmp"), so two concurrent backups
-// raced the same file — the second VACUUM INTO failed with "output file
+// A FIXED tmp name (dst + ".tmp") would let two concurrent backups
+// race the same file — the second VACUUM INTO fails with "output file
 // already exists" (a missed pre-update snapshot), and a rename failure
-// left a full DB copy orphaned. The tmp is now unique per backup:
+// leaves a full DB copy orphaned. The tmp is unique per backup:
 // concurrent backups must ALL succeed and leave no orphans.
 func TestStoreBackupToConcurrentBackups(t *testing.T) {
 	dir := t.TempDir()
@@ -150,8 +150,8 @@ func TestStoreBackupToConcurrentBackups(t *testing.T) {
 	}
 }
 
-// m9: a FAILED rename must remove the tmp — the old shape left a full DB
-// copy (bcrypt hashes + plaintext webhook/SMTP secrets) orphaned on disk.
+// A FAILED rename must remove the tmp — leaving it would orphan a full DB
+// copy (bcrypt hashes + plaintext webhook/SMTP secrets) on disk.
 // The dst-as-directory case makes the rename fail deterministically
 // (a file cannot replace a directory).
 func TestStoreBackupToRenameFailureLeavesNoOrphan(t *testing.T) {

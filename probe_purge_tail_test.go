@@ -8,7 +8,8 @@ import (
 	"pulsemon/internal/store"
 )
 
-// TestPurgeOldKeepsLast60Tail pins finding #6: 24h retention must EXEMPT each
+// TestPurgeOldKeepsLast60Tail pins the retention exemption: 24h retention
+// must EXEMPT each
 // sensor's newest seriesTailProbes probe rows. The live raw tier keeps
 // max(1h, last 60), so an unconditional 24h purge deletes history the running
 // process still serves — and after a restart warmStats can never rebuild it
@@ -84,11 +85,13 @@ func TestPurgeOldKeepsLast60Tail(t *testing.T) {
 	}
 }
 
-// TestWarmStatsRebuildsTailAfterPurge pins the restart half of finding #6:
+// TestWarmStatsRebuildsTailAfterPurge pins the restart half of the
+// retention exemption:
 // after the startup purgeOld, warmStats phase 2 must rebuild the exempted
 // tail so a 1h-interval sensor shows the SAME 60-probe inspector window after
-// a restart as before it. Old behavior: purge deleted the tail, warmStats
-// loaded only the 24h rows (~24), and the inspector shrank across every
+// a restart as before it. Without the rebuild, the purge deletes the tail,
+// warmStats
+// loads only the 24h rows (~24), and the inspector shrinks across every
 // deploy.
 func TestWarmStatsRebuildsTailAfterPurge(t *testing.T) {
 	db := fcDB(t)

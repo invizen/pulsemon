@@ -311,7 +311,7 @@ func TestUpdateMethodNotAllowed(t *testing.T) {
 	}
 }
 
-// TestUpdateRefusedWhenAuthDisabled pins the 2026-10-24 review (M1) fix: on
+// TestUpdateRefusedWhenAuthDisabled pins the auth-off refusal: on
 // an install where the operator disabled authentication (bootstrapped, zero
 // users), POST /api/update must be 403. The self-update path downloads a
 // binary, overwrites the running one, and restarts the service, so it is not

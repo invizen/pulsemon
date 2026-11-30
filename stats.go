@@ -23,7 +23,8 @@ type probeEntry struct {
 	// rtt is the reply time in ms; NaN = lost probe (matches SQL
 	// rtt_ms IS NULL). A value — not *float64 — so the series is
 	// pointer-free: 16-byte entries, no per-reply heap float for the GC to
-	// scan (at 100 sensors x 24h x 5s that is ~1.7M entries, so the old layout was tens of MB of heap pointers).
+	// scan (at 100 sensors x 24h x 5s that is ~1.7M entries — a pointer
+	// layout would be tens of MB of heap pointers).
 	rtt float32
 	// manual marks a "Pulse Now" row: it stays in the series (the 60-probe
 	// inspector window reads it) but is excluded from status derivation
@@ -131,7 +132,6 @@ type probeSeries struct {
 // update --restart → resume sequence) must not start from an empty series —
 // and the raw tier is capped per sensor (max(1h, last 60)), so the extra
 // sensors are memory-safe. Runs once, before probing starts.
-// History: docs/DECISIONS.md → warmstats-paused-sensors.
 func (pw *ProbeWorker) warmStats(ctx context.Context) {
 	// ctx: the warm UNION query on a large DB is
 	// the first thing Run does; a shutdown landing during it must be able
@@ -184,9 +184,10 @@ func (pw *ProbeWorker) warmStats(ctx context.Context) {
 	//   series. A fast sensor's last 60 are all inside 24h — phase 1
 	//   covers it.
 	//
-	// (The pre-split query ran ROW_NUMBER() over every sensor's full
-	// history plus a dedupe UNION: a temp B-tree over the whole 24h set,
-	// ~1.7M rows at 100 sensors / 5s. The split drops both.)
+	// (A single pre-split query running ROW_NUMBER() over every sensor's
+	// full history plus a dedupe UNION would build a temp B-tree over the
+	// whole 24h set, ~1.7M rows at 100 sensors / 5s; the split drops
+	// both.)
 	//
 	// manual MUST be selected: warmed Pulse-Now rows that defaulted to
 	// manual=false re-entered the aggregates + status derivation as
@@ -197,8 +198,7 @@ func (pw *ProbeWorker) warmStats(ctx context.Context) {
 	// partitioned by sensor id so each sensor's rows land in exactly one
 	// chunk and per-sensor order is preserved. The closure defers the
 	// cursor close per chunk (top-level defer, not a bare close below the
-	// loop) so no pooled connection is held across chunks. History:
-	// docs/DECISIONS.md → probe-series-memory-tiers, purge-tail-exemption.
+	// loop) so no pooled connection is held across chunks.
 	cutoffMS := time.Now().UTC().Add(-24 * time.Hour).UnixMilli()
 	type acc struct {
 		series *probeSeries
@@ -497,7 +497,7 @@ func (pw *ProbeWorker) ResetStatsAll() {
 // computeSensorStats turns a sensor's probe history (oldest-first) into the
 // dashboard's SensorStats. This is the single source of truth for the stats
 // math — the in-memory read path (GetStats) and the differential test both go
-// through it, and it mirrors the field semantics of the pre-v0.1.18 SQL
+// through it, and it mirrors the field semantics of the original SQL
 // queries exactly:
 //
 //   - the 60-probe window (total/loss/rtt min/avg/max/recent) is the LAST 60

@@ -1,4 +1,4 @@
-// m10 (minor, 2026-11-28): downloadAsset/fetchRelease must not (a) remove the
+// downloadAsset/fetchRelease must not (a) remove the
 // temp file while f is still open (Windows sharing violation strands the temp),
 // (b) leave an unchecked f.Close() error, or (c) decode an unbounded body.
 

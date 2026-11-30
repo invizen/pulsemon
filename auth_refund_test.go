@@ -9,10 +9,10 @@ import (
 	"time"
 )
 
-// TestFix_QueuedCancelRefundsPerIPAttempt pins the 2026-11-13 review
-// finding: the login and change-password disconnect arms
-// (CreateSession/VerifyUser returning false on a canceled ctx) returned
-// WITHOUT refunding the per-IP throttle admission beginAttempt appended.
+// TestFix_QueuedCancelRefundsPerIPAttempt pins the refund contract:
+// the login and change-password disconnect arms (CreateSession/
+// VerifyUser returning false on a canceled ctx) must refund the per-IP
+// throttle admission beginAttempt appended.
 // A client that disconnects while QUEUED on bcryptSem pays zero KDF cost,
 // so under the refund contract ("throttling is for KDF cost") its admission
 // must come back — without the refund, an attacker who saturates the
@@ -21,9 +21,10 @@ import (
 // 5-minute lockout without typing a single wrong password.
 //
 // Construction: saturate bcryptSem, then drive loginFailMax canceled-ctx
-// requests through BOTH handlers. Pre-fix the bucket reaches 2*loginFailMax
-// entries and the follow-up LIVE login 429s; post-fix every queued cancel
-// refunded (bucket empty) and the live login succeeds.
+// requests through BOTH handlers. Without the refund the bucket reaches
+// 2*loginFailMax
+// entries and the follow-up LIVE login 429s; with it every queued cancel
+// is refunded (bucket empty) and the live login succeeds.
 func TestFix_QueuedCancelRefundsPerIPAttempt(t *testing.T) {
 	db := newTestDB(t)
 	srv := NewServer(db, NewProbeWorker(db))
@@ -80,7 +81,7 @@ func TestFix_QueuedCancelRefundsPerIPAttempt(t *testing.T) {
 	}
 
 	// The operator-lockout repro end-to-end: release the slots and log in
-	// for real. Pre-fix the accumulated zero-cost burns set the 5-minute
+	// for real. Unrefunded zero-cost burns would set the 5-minute
 	// lockout, so this answers 429.
 	for i := 0; i < cap(bcryptSem); i++ {
 		<-bcryptSem

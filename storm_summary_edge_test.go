@@ -14,7 +14,7 @@ import (
 	"unicode/utf8"
 )
 
-// Tests for the 2026-11-25 external review MAJOR-7 storm-summary edge
+// Tests for the storm-summary edge
 // cases: (1) truncateSummaryLines must reserve footer space so the capped
 // body never exceeds the provider's content limit (Discord 400s the whole
 // message otherwise — a non-retryable drop of the only outage alert),
@@ -26,12 +26,14 @@ import (
 // realert_min == 0 install the coalesced sensors #11..#N never alert
 // otherwise).
 
-// TestTruncateSummaryLinesReservesFooter (MAJOR-7.1): the cap check must
+// TestTruncateSummaryLinesReservesFooter pins the footer reservation:
+// the cap check must
 // leave room for the "\n… and N more" footer it is about to append. The
-// input below was measured against the pre-fix algorithm (kept inline as
-// oldTruncateSummaryLines): it lands the pre-fix body at 2,002 runes for
+// input below was measured against the reference algorithm without the
+// reservation (kept inline as
+// oldTruncateSummaryLines): it lands its body at 2,002 runes for
 // discordContentMax = 2,000 — a non-retryable HTTP 400 that drops the
-// whole storm summary — and the fixed output at 1,961.
+// whole storm summary — and the reserved output at 1,961.
 func TestTruncateSummaryLinesReservesFooter(t *testing.T) {
 	const maxRunes = 2000 // discordContentMax
 	header := strings.Repeat("H", 100)
@@ -40,10 +42,11 @@ func TestTruncateSummaryLinesReservesFooter(t *testing.T) {
 		lines[i] = strings.Repeat("L", 41)
 	}
 
-	// The pre-fix algorithm on this input MUST overflow the cap —
+	// The reference algorithm (without the reservation) on this input MUST
+	// overflow the cap —
 	// otherwise the pin no longer reproduces the defect shape.
 	if old := oldTruncateSummaryLines(header, lines, maxRunes); utf8.RuneCountInString(old) <= maxRunes {
-		t.Fatalf("test input no longer overflows the pre-fix cap (got %d runes): the pin has no teeth", utf8.RuneCountInString(old))
+		t.Fatalf("test input no longer overflows the unreserved cap (got %d runes): the pin has no teeth", utf8.RuneCountInString(old))
 	}
 
 	out := truncateSummaryLines(header, lines, maxRunes)
@@ -72,7 +75,7 @@ func TestTruncateSummaryLinesReservesFooter(t *testing.T) {
 	}
 }
 
-// oldTruncateSummaryLines is the pre-MAJOR-7 algorithm, kept so the pin
+// oldTruncateSummaryLines is the pre-cap algorithm, kept so the pin
 // above proves the overflow shape is reachable (sabotage: reverting
 // truncateSummaryLines to this shape makes the test red).
 func oldTruncateSummaryLines(header string, lines []string, maxRunes int) string {
@@ -94,12 +97,13 @@ func oldTruncateSummaryLines(header string, lines []string, maxRunes int) string
 	return b.String()
 }
 
-// TestRealertBypassesStormBudget (MAJOR-7.2): a sustained-error re-alert
+// TestRealertBypassesStormBudget pins the re-alert exemption: a
+// sustained-error re-alert
 // (oldState == state) must deliver individually even when the
 // new-transition storm budget is exhausted (0) — and must NOT consume the
-// budget or land in the storm queue. Pre-fix it rode stormAdmit like a
-// transition: it burned budget meant for new transitions and, when
-// coalesced, rendered a bogus "s1: error → error" line in a "sensors
+// budget or land in the storm queue. Riding it through stormAdmit like
+// a transition would burn budget meant for new transitions and, when
+// coalesced, render a bogus "s1: error → error" line in a "sensors
 // changed state" summary.
 func TestRealertBypassesStormBudget(t *testing.T) {
 	withStormBudget(t, 0, 500*time.Millisecond, func() {
@@ -205,12 +209,12 @@ func newFailingStormWorker(t *testing.T) (*ProbeWorker, *store.Store, func() []s
 	return pw, db, get, failMode, reqCount, cleanup
 }
 
-// TestStormSummaryAllProvidersFailReOffers (MAJOR-7.3): when the storm
+// TestStormSummaryAllProvidersFailReOffers: when the storm
 // summary's post fails on EVERY provider (a brief WAN outage takes out
 // the targets and the egress together), the batch must be re-offered
 // through the normal alert path — not logged and discarded. On a
 // realert_min == 0 install there is no re-alert tick to resurrect it, so
-// pre-fix the coalesced sensors (#11..#N) never alerted.
+// without the re-offer the coalesced sensors (#11..#N) would never alert.
 func TestStormSummaryAllProvidersFailReOffers(t *testing.T) {
 	withStormBudget(t, 0, 500*time.Millisecond, func() {
 		withPlainTransport(t, func() {
@@ -270,7 +274,7 @@ func TestStormSummaryAllProvidersFailReOffers(t *testing.T) {
 	})
 }
 
-// TestStormSummaryNoReOfferOnSuccess (MAJOR-7.3 positive control): a
+// TestStormSummaryNoReOfferOnSuccess (positive control): a
 // healthy provider gets exactly ONE summary — the re-offer path must not
 // fire when the first delivery succeeded.
 func TestStormSummaryNoReOfferOnSuccess(t *testing.T) {

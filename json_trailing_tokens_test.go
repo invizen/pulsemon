@@ -9,11 +9,11 @@ import (
 	"testing"
 )
 
-// TestJSONHandlersRejectTrailingTokens pins n5 sub-item 5: every JSON
+// TestJSONHandlersRejectTrailingTokens pins the trailing-token guard: every JSON
 // request handler must reject bodies that carry tokens AFTER the first
 // JSON object. json.Decoder.Decode stops at the first value, so
-// `{"a":1} {…}` used to decode cleanly and the trailing bytes rode along
-// unchecked. The finding listed 10 handlers; the live tree has 11
+// `{"a":1} {…}` would decode cleanly and the trailing bytes rode along
+// unchecked. The audit listed 10 handlers; the live tree has 11
 // request-body decode sites (all pinned below) — the count drifted, the
 // defect was real at every site.
 //
@@ -23,8 +23,6 @@ import (
 // post-decode validation gate (empty password, unknown version, empty
 // settings), so the positive control proves decode-acceptance with no
 // side effect and no KDF.
-//
-// History: docs/DECISIONS.md → n5-json-trailing-tokens.
 func TestJSONHandlersRejectTrailingTokens(t *testing.T) {
 	_, httpSrv := adminFlagServer(t)
 	jar, _ := cookiejar.New(nil)

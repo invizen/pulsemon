@@ -13,8 +13,8 @@ import (
 	"testing"
 )
 
-// TestDocCommentsAttachedToDeclarations pins the 2026-11-24 external review
-// finding #5: a blank line between a comment and its declaration makes the
+// TestDocCommentsAttachedToDeclarations pins the doc-attachment
+// contract: a blank line between a comment and its declaration makes the
 // Go parser drop the association (Decl.Doc == nil), so go doc and gopls
 // hover silently ignore the comment. Leftovers from the api.go four-way file
 // split left ~50 detached docs (some on the WRONG symbol, e.g. the
@@ -29,8 +29,6 @@ import (
 //
 // A positive control asserts the scanner still SEES attached docs, so a
 // broken scanner cannot pass vacuously.
-//
-// History: docs/DECISIONS.md → detached-doc-comments
 func TestDocCommentsAttachedToDeclarations(t *testing.T) {
 	var violations []string
 	attachedDocs := 0

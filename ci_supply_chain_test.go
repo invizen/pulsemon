@@ -7,7 +7,7 @@ import (
 	"testing"
 )
 
-// CI & supply-chain source pins (2026-11-25 external review MINOR-24):
+// CI & supply-chain source pins:
 // the workflow files and release.sh are the pipeline's trust chain, and a
 // regression here (an un-run test suite, an unpinned tool, an unverified
 // executable) has no Go behavioral surface — so they are pinned at source
@@ -16,7 +16,8 @@ import (
 
 // TestCIRunsAllFrontendPins: the CI `node --test` line must reference
 // EVERY .test.mjs file in web/test/ — a new suite that is not added there
-// ships invisible to PRs (MINOR-24: 3 of 4 suites were never run in CI).
+// ships invisible to PRs (3 of 4 suites were never run in CI — the
+// regression this pin prevents).
 func TestCIRunsAllFrontendPins(t *testing.T) {
 	ci := readSource(t, ".github/workflows/ci.yml")
 	line := ""
@@ -63,15 +64,15 @@ func TestCIPinsGovulncheck(t *testing.T) {
 }
 
 // TestReleaseScriptRunsFullRaceSuite: release.sh must run the FULL race
-// suite across ALL packages — the old `go test -count=1 .` shipped
-// untested internal/store code and never ran the race detector on the
+// suite across ALL packages — a single-package `go test -count=1 .` would
+// ship untested internal/store code and never run the race detector on the
 // release path.
 func TestReleaseScriptRunsFullRaceSuite(t *testing.T) {
 	sh := readSource(t, "release.sh")
 	// Line-anchored: the progress echo mentions the same string, so a
 	// bare Contains would pass on the echo while the command regresses.
 	if m := regexp.MustCompile(`(?m)^go test -race -count=1 \./\.\.\.`).FindString(sh); m == "" {
-		t.Error("release.sh must RUN `go test -race -count=1 ./...` (the old single-package, race-free form skipped internal/store and -race)")
+		t.Error("release.sh must RUN `go test -race -count=1 ./...` (the single-package, race-free form skips internal/store and -race)")
 	}
 }
 

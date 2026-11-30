@@ -11,7 +11,7 @@ import (
 	"time"
 )
 
-// TestProbeWriteSoakFleetCadence (external review #10): the fleet-scale write
+// TestProbeWriteSoakFleetCadence: the fleet-scale write
 // soak, bounded to fit the gate. 100 goroutines — the reviewer's 100-sensor
 // fleet — hammer the dedicated probe-write handle (exactly doProbe's hot
 // INSERT path: ProbeExecContext on the MaxOpenConns(1) handle with
@@ -92,7 +92,7 @@ func TestProbeWriteSoakFleetCadence(t *testing.T) {
 // imposes. ns/op is one full wave; divide by 100 for per-write cost. Opt-in
 // like the other benchmarks (run explicitly:
 // `go test -run=^$ -bench=BenchmarkProbeWrites -benchtime=100x .`); it
-// answers the finding's scaling question with a repeatable number instead of
+// answers the scaling question with a repeatable number instead of
 // a one-off scratch run.
 func BenchmarkProbeWrites(b *testing.B) {
 	db, err := store.NewStore(filepath.Join(b.TempDir(), "wbench.db"))

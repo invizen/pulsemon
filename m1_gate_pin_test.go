@@ -11,10 +11,11 @@ import (
 	"pulsemon/internal/store"
 )
 
-// TestFinalRecoveryRespectsMaintenanceGate pins M1: the final recovery
+// TestFinalRecoveryRespectsMaintenanceGate pins the maintenance gate:
+// the final recovery
 // (warning -> up after an alerted error -> warning) must NOT fire while
-// maintenance mode is on. Pre-fix, finalRecoveryFromWarning ran outside
-// alertGates and sent a recovery notification during maintenance.
+// maintenance mode is on. Running finalRecoveryFromWarning outside
+// alertGates would send a recovery notification during maintenance.
 func TestFinalRecoveryRespectsMaintenanceGate(t *testing.T) {
 	withPlainTransport(t, func() {
 		db := newTestDB(t)

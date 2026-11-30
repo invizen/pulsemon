@@ -24,7 +24,7 @@ func TestFix_g1_SecurityHeaders(t *testing.T) {
 
 	d.SetSetting("auth_bootstrapped", "1")
 	// Enable auth by adding a user (non-common password: AddUserMode rejects
-	// the most-frequent passwords — docs/DECISIONS.md → password-common-blocklist).
+	// the most-frequent passwords).
 	if err := srv.auth.AddUser(context.Background(), "admin", "correct-horse-battery-staple9"); err != nil {
 		t.Fatalf("failed to add admin user: %v", err)
 	}
@@ -143,7 +143,7 @@ func TestFix_csp_NoInlineScriptsOrStyles(t *testing.T) {
 // contract: script-src 'self' (no 'unsafe-inline') also blocks inline
 // event-handler attributes (onclick/onchange/oninput/onsubmit/...). A
 // regression that re-adds one dies silently in the browser — the v0.4.1
-// data-act delegation fixed the clicks, and 2026-11-05 moved the remaining
+// data-act delegation fixed the clicks, and a later change moved the remaining
 // form/select handlers to listeners in app.js (unbound, switching the
 // alert scope to "tags" never rendered its options, so a save stored
 // alert_filter=[] and silently disabled every alert).

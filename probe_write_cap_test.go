@@ -9,7 +9,7 @@ import (
 	"pulsemon/internal/store"
 )
 
-// TestDoProbeWritesCappedUnderWriteStall pins finding #4: a stalled writer
+// TestDoProbeWritesCappedUnderWriteStall pins the write cap: a stalled writer
 // must park a sensor loop for at most store.ProbeWriteTimeout, not the main
 // pool's 15s busy_timeout. The cap is a DRIVER-level pragma on the dedicated
 // probe-write handle, not a context deadline: modernc.org/sqlite v1.29.1

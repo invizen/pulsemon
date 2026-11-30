@@ -8,8 +8,8 @@ import (
 	"testing"
 )
 
-// These pins lock the poll-response float contract (external review
-// finding #4, 2026-11-24): RTTs are float32 in the series and widened to
+// These pins lock the poll-response float contract: RTTs are float32 in
+// the series and widened to
 // float64 for JSON. A bare widening carries float32 quantization noise
 // (12.34 becomes 12.34000015258789) — digits the measurement cannot
 // support, ~90 of them per sensor per 5s poll, compressing poorly under
@@ -17,8 +17,8 @@ import (
 // wire carries clean values. Decisioning math (loss counts, status
 // derivation) reads the RAW series, never these fields.
 
-// TestRTTToPtrRoundsWideningNoise pins the helper at the exact values the
-// finding names: the widened noise is gone, the 1µs resolution survives,
+// TestRTTToPtrRoundsWideningNoise pins the helper at the exact values:
+// the widened noise is gone, the 1µs resolution survives,
 // and lost (NaN) still maps to nil.
 func TestRTTToPtrRoundsWideningNoise(t *testing.T) {
 	if got := rttToPtr(float32(12.34)); got == nil || *got != 12.34 {

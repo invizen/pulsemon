@@ -12,9 +12,9 @@ import (
 	"time"
 )
 
-// TestRedirectPolicyClosesEveryHTTPSHop pins the 2026-10-20 external-review
-// fix: the probe client's redirect policy must set req.Close on EVERY HTTPS
-// hop, not only hops that change host or scheme (the 2026-10-19 N4 form).
+// TestRedirectPolicyClosesEveryHTTPSHop pins the hop-close contract: the
+// probe client's redirect policy must set req.Close on EVERY HTTPS hop,
+// not only hops that change host or scheme.
 // A SAME-host HTTPS redirect (https://h/a -> https://h/b) reuses the pooled
 // conn a previous probe's redirect hop left behind (the shared transport
 // keeps idle conns for IdleConnTimeout = 10 min), so the hop reports the
@@ -41,9 +41,9 @@ func TestRedirectPolicyClosesEveryHTTPSHop(t *testing.T) {
 		wantClose  bool
 		wantErr    bool
 	}{
-		{"same-host https hop (the 2026-10-20 gap)", "https", "h.example:443", "https", "h.example:443", true, false},
-		{"cross-host https hop (N4 regression)", "https", "192.0.2.2:443", "https", "192.0.2.1:443", true, false},
-		{"http->https scheme flip (N4 regression)", "https", "h.example:443", "http", "h.example:80", true, false},
+		{"same-host https hop (the original gap)", "https", "h.example:443", "https", "h.example:443", true, false},
+		{"cross-host https hop", "https", "192.0.2.2:443", "https", "192.0.2.1:443", true, false},
+		{"http->https scheme flip", "https", "h.example:443", "http", "h.example:80", true, false},
 		{"same-host http hop keeps pooling", "http", "h.example:80", "http", "h.example:80", false, false},
 		{"https->http flip is refused (downgrade, never dialed)", "http", "h.example:80", "https", "h.example:443", false, true},
 	}
@@ -90,10 +90,10 @@ func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { retu
 
 // TestReqCloseRoutesFlaggedRequests pins the uaRoundTripper routing: every
 // req.Close-flagged request goes to the no-reuse (fresh) transport, every
-// unflagged request to the pooled (base) transport. The 2026-11-11 review
-// found that req.Close alone does NOT force a dial on a pooled transport —
-// Transport.getConn serves an idle conn regardless of the flag (verified on
-// Go 1.26) — so the flag is only a signal that this router must act on.
+// unflagged request to the pooled (base) transport. req.Close alone does
+// NOT force a dial on a pooled transport — Transport.getConn serves an
+// idle conn regardless of the flag (verified on Go 1.26) — so the flag is
+// only a signal that this router must act on.
 func TestReqCloseRoutesFlaggedRequests(t *testing.T) {
 	var baseN, freshN int
 	rt := uaRoundTripper{

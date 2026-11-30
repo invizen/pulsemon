@@ -175,7 +175,7 @@ func TestFix_M10b_TimeoutVsInterval(t *testing.T) {
 	}
 }
 
-// TestPatchCrossFieldSentinelsNotSubstrings (review 2026-11-11 #7) pins
+// TestPatchCrossFieldSentinelsNotSubstrings pins
 // that PATCH routes every validateCrossField rejection onto its sentinel
 // through the error VALUE (crossFieldError.Unwrap → errors.Is), not
 // through substrings of the message ("URL" / "timeout" / "down_after").
@@ -195,7 +195,7 @@ func TestPatchCrossFieldSentinelsNotSubstrings(t *testing.T) {
 	id, _ := out["id"].(string)
 	cases := []struct{ label, body, want string }{
 		{"http target not a URL", `{"type":"http","target":"notaurl"}`, "target must be an http://"},
-		// #29 (2026-11-20): the errPatchTargetInvalid 400 now renders the
+		// #29: the errPatchTargetInvalid 400 now renders the
 		// probe-type-specific message (patchErr.Error()), so a TCP target
 		// without a port gets the TCP text, not the ICMP "IPv4 address or
 		// hostname". The sentinel routing this test pins is unchanged.
@@ -288,7 +288,7 @@ func TestPatchTCPInvalidTargetGetsTCPMessage(t *testing.T) {
 	}
 }
 
-// TestValidateRangeBeforeCrossField (review 2026-11-24 nits) pins the
+// TestValidateRangeBeforeCrossField pins the
 // CHECK ORDER in sensorSpec.validate(): per-field range checks must run
 // BEFORE validateCrossField. When both a range violation and a cross-field
 // violation are present, the RANGE error wins — a cross-field message about
@@ -297,7 +297,6 @@ func TestPatchTCPInvalidTargetGetsTCPMessage(t *testing.T) {
 // interval_s*1000"), and an out-of-range interval_s makes the
 // IntervalS*1000 / DownAfter*IntervalS products in validateCrossField
 // meaningless (they can overflow int).
-// History: docs/DECISIONS.md → validation-range-before-cross-field.
 func TestValidateRangeBeforeCrossField(t *testing.T) {
 	_, do := newM10bServer(t)
 

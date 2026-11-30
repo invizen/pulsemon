@@ -17,10 +17,10 @@ import (
 	"time"
 )
 
-// TestBindServeWithRetryFailsFastWhenNotRetrying pins the inverted-branch
-// fix: on normal startup (!retry) the FIRST bind failure (port conflict,
-// EACCES on :443) must be fatal immediately. The pre-fix code gated the
-// fatal on time.Now().After(deadline), so an immediate failure was retried
+// TestBindServeWithRetryFailsFastWhenNotRetrying pins the fail-fast
+// contract: on normal startup (!retry) the FIRST bind failure (port conflict,
+// EACCES on :443) must be fatal immediately. Gating the
+// fatal on time.Now().After(deadline) would retry an immediate failure
 // for a full 30s before dying — despite the comment saying "fail fast".
 //
 // bindFatal is stubbed to PANIC (not just record): the real log.Fatal exits
@@ -50,9 +50,9 @@ func TestBindServeWithRetryFailsFastWhenNotRetrying(t *testing.T) {
 	}
 }
 
-// TestBindServeWithRetryDiesAtDeadline pins the zombie fix: in re-exec mode
-// (retry), a bind that never succeeds must be fatal at the deadline. The
-// pre-fix code logged "listener stopped" and returned normally, leaving the
+// TestBindServeWithRetryDiesAtDeadline pins the zombie contract: in re-exec mode
+// (retry), a bind that never succeeds must be fatal at the deadline.
+// Logging "listener stopped" and returning normally would leave the
 // process alive as a headless zombie — probe worker running, DB open, no
 // listener, no self-recovery. (bindFatal stubbed to panic, same reason as
 // above.)
@@ -120,7 +120,7 @@ func TestBindServeWithRetryNormalExits(t *testing.T) {
 	bindServeWithRetry(true, make(chan struct{}), ":9299", func() error { return http.ErrServerClosed })
 }
 
-// TestFix_m2_UnreadableTLSPairIsFatal pins the m2 fix: a TLS pair that is
+// TestFix_m2_UnreadableTLSPairIsFatal pins the unreadable-pair contract: a TLS pair that is
 // CONFIGURED (env) but unreadable must go fatal (via certFatal) — the old
 // behavior (WARNING + serve plain HTTP) silently ran plaintext when the
 // operator believed TLS was on.
@@ -145,8 +145,8 @@ func TestFix_m2_UnreadableTLSPairIsFatal(t *testing.T) {
 	}
 	defer db.Close()
 
-	// The cert check (and its fatal) is now SYNCHRONOUS in startListener
-	// (MAJOR-11), so the blocking certFatal stub parks startListener's own
+	// The cert check (and its fatal) is SYNCHRONOUS in startListener, so
+	// the blocking certFatal stub parks startListener's own
 	// goroutine — run it detached and watch the channel from here.
 	detachedSrv, _ := newHTTPServer(http.NewServeMux())
 	go startListener(detachedSrv, db, make(chan struct{}))
@@ -205,10 +205,10 @@ func TestFix_m2_PlaintextFallbackEnv(t *testing.T) {
 	}
 }
 
-// TestBindServeWithRetryHonorsShutdown is the MAJOR-11 stop pin: a
+// TestBindServeWithRetryHonorsShutdown is the stop pin: a
 // re-exec child stuck in the bind-retry loop (parent still holding the
-// port) that receives a shutdown must RETURN CLEANLY — pre-fix the loop
-// ignored stop and kept going to the 45s deadline, where bindFatal's
+// port) that receives a shutdown must RETURN CLEANLY — ignoring stop
+// would keep the loop going to the 45s deadline, where bindFatal's
 // os.Exit(1) skipped runServer's deferred db.Close() mid-shutdown.
 func TestBindServeWithRetryHonorsShutdown(t *testing.T) {
 	origFatal := bindFatal
@@ -233,7 +233,7 @@ func TestBindServeWithRetryHonorsShutdown(t *testing.T) {
 	}
 }
 
-// TestStartListenerConfiguresServerBeforeServeGoroutine is the MAJOR-11
+// TestStartListenerConfiguresServerBeforeServeGoroutine is the
 // mutation-race pin (source-shape): srv.Shutdown reads srv.Addr and
 // srv.TLSConfig, so every `srv.* =` assignment in startListener must sit
 // OUTSIDE the serve goroutine's function literal — inside it, the write
@@ -295,11 +295,11 @@ func TestStartListenerConfiguresServerBeforeServeGoroutine(t *testing.T) {
 	}
 }
 
-// TestTLSServeAdvertisesHTTP2 is the MAJOR-11 ALPN pin, end to end: the
+// TestTLSServeAdvertisesHTTP2 is the ALPN pin, end to end: the
 // real startListener path (env pair + stored port) must negotiate "h2"
-// with an h2-capable client. Pre-fix, listenTLS wrapped the listener in
-// tls.NewListener + srv.Serve with NextProtos left empty, so ALPN never
-// advertised h2 and every dashboard tab rode multiple HTTP/1.1
+// with an h2-capable client. Leaving NextProtos empty (tls.NewListener +
+// srv.Serve) would leave ALPN never advertising h2, and every dashboard tab would ride
+// multiple HTTP/1.1
 // connections for its 5s polls.
 func TestTLSServeAdvertisesHTTP2(t *testing.T) {
 	certPEM, keyPEM, _ := makeTestCert(t, "rsa")
@@ -362,11 +362,12 @@ func TestTLSServeAdvertisesHTTP2(t *testing.T) {
 	}
 }
 
-// TestStartListenerWaitsForFirstBind is the m6 pin: startListener must
+// TestStartListenerWaitsForFirstBind pins the first-bind contract:
+// startListener must
 // not return until the socket is ACTUALLY bound — runServer fires
 // onReady right after it returns, and the Windows service handler
-// reports svc.Running from there. The pre-fix shape returned
-// immediately (the bind ran in a background goroutine), so the SCM saw
+// reports svc.Running from there. Returning before the bind completes
+// (the bind in a background goroutine) would let the SCM see
 // a Running service whose port was not yet listening. The port is held
 // by a blocker (the re-exec-parent scenario), so the first bind cannot
 // succeed: startListener must stay blocked while the port is held and

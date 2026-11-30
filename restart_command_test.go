@@ -16,7 +16,7 @@ import (
 	"testing"
 )
 
-// TestAutoRestartsLinux locks the finding-23 platform contract: on Linux,
+// TestAutoRestartsLinux locks the platform contract: on Linux,
 // requestRestart actually performs a restart (systemd helper / container
 // SIGTERM / bare re-exec), so the TLS settings response may report
 // "restarting": true. (On Windows this returns false — the service can't
@@ -27,11 +27,11 @@ func TestAutoRestartsLinux(t *testing.T) {
 	}
 }
 
-// TestRunRestartCommandSystemdManagedTakesHelperBranch locks the finding-23
-// reorder: when WE are the systemd service process, runRestartCommand must
+// TestRunRestartCommandSystemdManagedTakesHelperBranch locks the
+// helper-branch-first order: when WE are the systemd service process, runRestartCommand must
 // take the detached-helper branch FIRST and never reach the blocking
-// self-restart. Pre-fix the blocking restartSystemdService() ran before the
-// isSystemdManaged() check, so a systemd-managed process called systemctl on
+// self-restart. Running the blocking restartSystemdService() before the
+// isSystemdManaged() check would let a systemd-managed process call systemctl on
 // itself.
 func TestRunRestartCommandSystemdManagedTakesHelperBranch(t *testing.T) {
 	t.Setenv("SYSTEMD_EXEC_PID", "12345")
@@ -110,7 +110,7 @@ func TestRunRestartCommandHelperFailureReports(t *testing.T) {
 	}
 }
 
-// TestRequestRestartReapsHelper (NIT-30): the systemd path of
+// TestRequestRestartReapsHelper: the systemd path of
 // requestRestart spawns a detached `pulsemon restart` helper with
 // cmd.Start() — without a (detached) cmd.Wait(), a helper that exits
 // (systemctl restart fails) lingers as a <defunct> zombie child until the

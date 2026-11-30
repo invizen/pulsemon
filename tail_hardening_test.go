@@ -1,8 +1,7 @@
 package main
 
-// Regression tests for the FULL-LIST minor/hardening batch (review
-// 2026-10-24, second wave): the items from the complete review list that
-// the selected-minor and nit batches did not cover — authz (users roster,
+// Regression tests for the full hardening batch: the items that the
+// selected-minor and nit batches did not cover — authz (users roster,
 // setup-path throttle), validation (target/URL length, SMTP send-time
 // control chars), SSRF list correction (Teredo), update-path hardening
 // (mode preservation, hardlink .prev), probe-worker edge cases (zero

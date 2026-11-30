@@ -191,9 +191,9 @@ func TestDgramBootRetryHardened(t *testing.T) {
 	}
 }
 
-// TestWindowsUpdateStaged pins the staged in-dashboard self-update design
-// (2026-11-24, supersedes the in-service restart half of the old
-// windows-recovery-restart design): the VSA CANNOT stop/start its own
+// TestWindowsUpdateStaged pins the staged in-dashboard self-update
+// design (supersedes the in-service restart half of the old design):
+// the VSA CANNOT stop/start its own
 // service — its START/STOP are integrity-denied despite the DACL grant
 // (probed live from the service's own token on zendev) — and the dashboard
 // update runs INSIDE the service process, so it STAGES the verified binary
@@ -243,15 +243,15 @@ func TestWindowsUpdateStaged(t *testing.T) {
 	// The watchdog's healthy path must run the data-integrity check,
 	// passing the spawn-time bus (the post-restore restart must hit the
 	// bus the service ran on — after the stop, re-detection reports "").
-	// (runWatchdog lives in update_watchdog.go since the NIT-33 split.)
+	// (runWatchdog lives in update_watchdog.go — the file split.)
 	upd := stripGoComments(readSource(t, "update_watchdog.go"))
 	if !strings.Contains(upd, "verifySensorsIntactWatchdog(db, prev, dst, bus)") {
 		t.Error("runWatchdog's healthy path must call verifySensorsIntactWatchdog with the spawn-time bus (the 'sensors wiped' guard must restart on the bus the service ran on, not a post-stop re-detection)")
 	}
 }
 
-// TestWindowsStopToleratesAlreadyStopped pins the 1062 fix (CRITICAL-3,
-// 2026-11-25): ControlService(Stop) on an already-stopped service
+// TestWindowsStopToleratesAlreadyStopped pins the stop-tolerance
+// contract: ControlService(Stop) on an already-stopped service
 // returns ERROR_SERVICE_NOT_ACTIVE; stopWindowsServiceFn must treat that
 // as success (the goal state) — otherwise a restart of a stopped service
 // (the watchdog's post-rollback restart, an operator `pulsemon restart`
@@ -292,8 +292,8 @@ func funcBody(src, name string) (string, bool) {
 	return src[i : i+j+2], true
 }
 
-// TestServiceDetectionUsesSvcHelper pins MINOR-26 (2026-11-25 external
-// review): service detection must use svc.IsWindowsService() — which
+// TestServiceDetectionUsesSvcHelper pins the service-detection
+// contract: service detection must use svc.IsWindowsService() — which
 // checks session 0 AND the services.exe parent — not a bare
 // ProcessIdToSessionId == 0 check. The session-0-only shape misclassifies
 // Task Scheduler / WinRM / NSSM / CI-runner launches into the service
@@ -317,12 +317,12 @@ func TestServiceDetectionUsesSvcHelper(t *testing.T) {
 	}
 }
 
-// TestServiceReportsRunningOnlyWhenListening pins MINOR-26 (2026-11-25
-// external review): Execute must report svc.Running to the SCM only after
+// TestServiceReportsRunningOnlyWhenListening pins the SCM report
+// ordering: Execute must report svc.Running to the SCM only after
 // the server is actually listening (the onReady closure fires post-
-// startListener). The old shape posted Running before runServer began —
-// a DB/TLS init fatal then read as a RUNTIME crash, tripping the sc
-// failure loop, while the startup config error was masked.
+// startListener). Posting Running before runServer began would make a
+// DB/TLS init fatal read as a RUNTIME crash, tripping the SCM
+// failure loop, while the startup config error is masked.
 func TestServiceReportsRunningOnlyWhenListening(t *testing.T) {
 	src := stripGoComments(readSource(t, "main_windows.go"))
 	// Execute is a METHOD: func (h *pulsemonHandler) Execute(...) — anchor
@@ -411,11 +411,11 @@ func TestEnsureDataDirHardensNewDirs(t *testing.T) {
 	}
 }
 
-// TestNoDeadServiceChannelGlobals pins MINOR-26 (2026-11-25 external
-// review): the package-level serviceStopCh/serviceDoneCh globals are dead
+// TestNoDeadServiceChannelGlobals pins the no-dead-globals contract:
+// the package-level serviceStopCh/serviceDoneCh globals are dead
 // (the handler's local channels do the work) and must not come back —
-// package globals shared by a single service instance are a footgun the
-// review flagged.
+// package globals shared by a single service instance are a
+// footgun.
 func TestNoDeadServiceChannelGlobals(t *testing.T) {
 	src := stripGoComments(readSource(t, "main_windows.go"))
 	for _, g := range []string{"serviceStopCh", "serviceDoneCh"} {

@@ -1,11 +1,11 @@
 package main
 
-// MAJOR-13 pins: the knownGood (30-day) exemption must not let a
+// KnownGood-revocation pins: the knownGood (30-day) exemption must not let a
 // bucket-sharer (NAT / Docker bridge / VPN gateway collapses clients into
 // one throttleKey bucket) pace the per-IP 7/60s cap — 6 guesses / 61s ≈
 // 8,500 guesses/day — past the account's 30/hr budget. knownGood is
 // revoked after knownGoodRevokeFails failed checks from the bucket
-// itself. History: docs/DECISIONS.md → knowngood-revoke-on-bucket-fails.
+// itself.
 
 import "testing"
 import "time"
@@ -30,7 +30,8 @@ func lockAccountFromBurns(t *testing.T, a *AuthState, user, bucket string) {
 // the account locked (burned from another bucket), an exempt bucket passes
 // — and after knownGoodRevokeFails failed checks from THAT bucket, the
 // exemption is gone and the bucket sees the account lockout like any other
-// attacker. Pre-fix the exemption ran the full knownGoodTTL (30 days) no
+// attacker. An unrevoked exemption would run the full knownGoodTTL (30 days)
+// no
 // matter how many failures the bucket itself produced.
 func TestKnownGoodRevokedAfterBucketFails(t *testing.T) {
 	a := NewAuthState(newTestDB(t))

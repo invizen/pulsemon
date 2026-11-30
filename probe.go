@@ -154,8 +154,8 @@ func (ps *probeSeries) append(e probeEntry) {
 	}
 	// Evict minute buckets older than the 24h window, decrementing counters.
 	// A bucket is fully out of the window once its minute start is before the
-	// cutoff (at most a one-minute over-eviction, negligible for a 24h window
-	// and consistent with the entry-level cutoff the old code used).
+	// cutoff (at most a one-minute over-eviction, negligible for a 24h
+	// window and consistent with the entry-level cutoff).
 	cutoff24 := e.ts - retentionSeconds
 	for ps.bucketStart < len(ps.buckets) && ps.buckets[ps.bucketStart].minute < cutoff24 {
 		ps.total24 -= int(ps.buckets[ps.bucketStart].total)
@@ -245,7 +245,6 @@ func (ps *probeSeries) graphPoints(bucketSecs, rangeSecs int, nowUnix int64) []G
 	// bucket math below (and a negative bucket inverts the window), so
 	// answer "no data" like an empty series. rangeSecs <= 0 degrades
 	// gracefully to an empty window, so it needs no guard.
-	// History: docs/DECISIONS.md → n5-graphpoints-bucket-guard.
 	if bucketSecs <= 0 {
 		return nil
 	}
@@ -336,8 +335,7 @@ type sensorConfig struct {
 	// sk is the sensor's INTEGER surrogate (sensors.sk): the probes
 	// table's FK key since the INTEGER row-layout migration. Carried on
 	// the spawn-time config so doProbe and PingNow write probe rows
-	// without a per-probe re-read. History: docs/DECISIONS.md ->
-	// probe-rows-int-schema
+	// without a per-probe re-read.
 	sk     int64
 	name   string
 	target string
@@ -468,13 +466,12 @@ type ProbeWorker struct {
 	// drains a small FIFO; jobs run strictly in queue order. Guarded by
 	// alertMu. The channel is NEVER closed: an in-flight sendWebhook may
 	// still hold it and send, and a send on a closed channel panics.
-	// Instead the consumer exits after alertGateIdle with an empty queue
-	// the old "range ch" consumer lived
-	// forever, leaking one goroutine per deleted sensor, and Remove's map
-	// delete was the only cleanup. Idle exit recycles both a deleted
-	// sensor's consumer (Remove drops the entry; the next idle fire finds
-	// an empty queue and goes away) and a quiet live sensor's consumer
-	// (the next alert re-creates the gate).
+	// Instead the consumer exits after alertGateIdle with an empty queue:
+	// a "range ch" consumer would live forever, leaking one goroutine per
+	// deleted sensor. Idle exit recycles both a deleted sensor's consumer
+	// (Remove drops the entry; the next idle fire finds an empty queue and
+	// goes away) and a quiet live sensor's consumer (the next alert
+	// re-creates the gate).
 	alertMu         sync.Mutex
 	alertOrderGates map[string]chan func()
 
@@ -491,10 +488,9 @@ type ProbeWorker struct {
 	// routing, re-alert interval) and the resolved delivery destinations.
 	// It is stored with a safe default at construction and swapped
 	// atomically by reloadAlertSettings — at worker start and after every
-	// PUT /api/settings commit. Replaces the old per-read GetSetting calls
-	// (and the activeProviders db.Ping fallback): a DB hiccup between
-	// reloads no longer reads maintenance as off / scope as all, and the
-	// hot path makes zero settings queries.
+	// PUT /api/settings commit. Per-read GetSetting calls would let a DB
+	// hiccup between reloads read maintenance as off / scope as all; the
+	// snapshot keeps the hot path at zero settings queries.
 	alertCfg atomic.Pointer[alertSettings]
 
 	// reloadObs / pausedObs are test-observation hooks (nil in
@@ -601,7 +597,6 @@ func (pw *ProbeWorker) Run(ctx context.Context) {
 	// and the sweep frees the name for re-creation. A delete that is
 	// cancelled mid-cascade at RUN time is a different case — the handler
 	// runs on a client-detached context and its own restore compensates.
-	// History: docs/DECISIONS.md → deleting-state-stuck-recovery
 	if res, err := pw.db.ExecContext(ctx, "DELETE FROM sensors WHERE state = 'deleting'"); err != nil {
 		log.Printf("ProbeWorker: interrupted-delete cleanup: %v", err)
 	} else if n, _ := res.RowsAffected(); n > 0 {
@@ -645,10 +640,9 @@ func (pw *ProbeWorker) syncSensors(ctx context.Context) {
 	// Capture the per-sensor generation fingerprint BEFORE any DB read.
 	// Restart/SetPaused bump pw.gens under pw.mu; a fingerprint taken now lets
 	// the under-lock reconcile below detect a config change that landed in the
-	// read→apply gap (the stale-read TOCTOU the old under-lock freshStates /
-	// freshConfig re-reads closed). This pw.mu section does NO DB I/O — copying
-	// a small map is O(seen sensors), negligible — so it can never stall the
-	// fleet the way an under-lock SQLite read could.
+	// read→apply gap (a stale-read TOCTOU). This pw.mu section does NO DB I/O
+	// — copying a small map is O(seen sensors), negligible — so it can never
+	// stall the fleet the way an under-lock SQLite read could.
 	pw.mu.Lock()
 	genAtRead := make(map[string]int64, len(pw.gens))
 	for id, g := range pw.gens {
@@ -691,7 +685,7 @@ func (pw *ProbeWorker) syncSensors(ctx context.Context) {
 		log.Printf("ProbeWorker: sensor query ended early: %v", err)
 		partial = true
 	}
-	// Close the cursor NOW (nit 2026-10-24): an exhausted-but-open Rows
+	// Close the cursor NOW: an exhausted-but-open Rows
 	// still holds its pooled connection until the top-level defer runs at
 	// FUNCTION return. Closing on the happy path releases the connection
 	// before the lock window (the defer above remains the error-path safety
@@ -719,10 +713,10 @@ func (pw *ProbeWorker) syncSensors(ctx context.Context) {
 	}
 
 	// Reconcile under the lock with NO DB reads: the generation
-	// fingerprint above replaces the old under-lock freshStates/freshConfig
-	// re-reads. pw.mu is the hot lock every sensorLoop touches twice per tick
+	// fingerprint above means no under-lock state re-reads. pw.mu is the
+	// hot lock every sensorLoop touches twice per tick
 	// (plus healthz ActiveCount / LastHTTPStatus), so holding it across a
-	// SQLite read stalled the whole fleet up to the 15s busy_timeout. A sensor
+	// SQLite read would stall the whole fleet up to the 15s busy_timeout. A sensor
 	// whose generation changed since genAtRead is skipped — a Restart/SetPaused
 	// landed in the gap and owns the re-sync (Restart signals syncReq, which
 	// fires a fresh pass with the new config; SetPaused already set isPaused in
@@ -788,11 +782,10 @@ func (pw *ProbeWorker) syncSensors(ctx context.Context) {
 
 	// Stop loops for sensors that vanished or were deleted (only when we saw
 	// the complete set - see partial above). Full cleanup through the same
-	// helper Remove uses: the old partial drop (loops+sensors only) leaked
+	// helper Remove uses: a partial drop (loops+sensors only) would leak
 	// statsCache (~57 KB), spawnedIDs, wasPaused, gens, lastPulse,
 	// alertOrderGates, and alertMem for the process lifetime whenever a
-	// deletion's final row-DELETE landed between two sync passes.
-	// History: docs/DECISIONS.md → sensor-delete-deleting-state.
+	// deletion's final row-DELETE lands between two sync passes.
 	for id := range pw.loops {
 		if !partial && !seen[id] {
 			pw.removeSensorState(id)
@@ -855,7 +848,7 @@ func (pw *ProbeWorker) SetPaused(id string, paused bool) {
 // under pw.mu. The DB is the source of truth; deriveStatus re-derives
 // state from probe history on the next probe.
 //
-// Invariants (docs/DECISIONS.md → restart-respawn): the respawn must
+// Invariants: the respawn must
 // stay a child of Run's ctx (a Background-parented loop makes Run's
 // wg.Wait() hang forever at shutdown), and the cancel/delete/signal
 // discipline is what makes duplicate loops impossible — do not
@@ -884,15 +877,13 @@ func (pw *ProbeWorker) Restart(id string) {
 // that would otherwise pin per-sensor state for the process lifetime —
 // including the ~57 KB stats series, the alert gate channel, and the
 // alert-memory row. Callers must hold pw.mu. Lock order: pw.mu (held) →
-// pw.statsMu → pw.alertMu → pw.alertMemMu, the same order Remove used
-// before the extraction.
+// pw.statsMu → pw.alertMu → pw.alertMemMu, the same order Remove uses.
 //
 // Both Remove (the DELETE handler) and syncSensors's vanished pass MUST go
-// through this: the vanished pass used to drop only loops+sensors, which
-// leaked spawnedIDs, wasPaused, gens, lastPulse, statsCache,
-// alertOrderGates, and alertMem for every sensor whose deletion raced a
-// sync pass (the DELETE-races-syncSensors window — History:
-// docs/DECISIONS.md → sensor-delete-deleting-state).
+// through this: a vanished pass that drops only loops+sensors leaks
+// spawnedIDs, wasPaused, gens, lastPulse, statsCache,
+// alertOrderGates, and alertMem for every sensor whose deletion races a
+// sync pass (the DELETE-races-syncSensors window).
 func (pw *ProbeWorker) removeSensorState(id string) {
 	if cancel, ok := pw.loops[id]; ok {
 		cancel()
@@ -943,8 +934,7 @@ func (pw *ProbeWorker) sensorLoop(ctx context.Context, c sensorConfig, resumed b
 
 	// Stagger the first tick by a deterministic per-sensor phase so
 	// sensors added together don't fire on the same wall-clock second
-	// (a write thundering-herd against SQLite) — see staggerPhase and
-	// docs/DECISIONS.md → stagger.
+	// (a write thundering-herd against SQLite) — see staggerPhase.
 	//
 	// RESPAWN exception (resumed, set by syncSensors via spawnedIDs):
 	// cap the first tick at respawnFirstTickCap (see that constant).
@@ -1082,9 +1072,7 @@ func firstTickPhase(id string, interval time.Duration, resumed bool) time.Durati
 		// maintenance-resume of hundreds of sensors was one
 		// synchronized write burst against probeDB. staggerPhase(id,
 		// cap) spreads them across [250ms, cap+250ms), deterministic
-		// per id, while keeping the same upper bound. (2026-11-19
-		// external review F18)
-		// History: docs/DECISIONS.md -> respawn-stagger-hash-not-clamp
+		// per id, while keeping the same upper bound.
 		return staggerPhase(id, respawnFirstTickCap)
 	}
 	return staggerPhase(id, interval)
@@ -1097,7 +1085,7 @@ func firstTickPhase(id string, interval time.Duration, resumed bool) time.Durati
 // interval (an hour on an hourly sensor). The respawn phase is HASHED
 // into [250ms, cap+250ms) (firstTickPhase), so N sensors respawning
 // together land across that ~1s window, not on the same instant, while
-// the resume/edit delay stays bounded (docs/DECISIONS.md → stagger).
+// the resume/edit delay stays bounded.
 const respawnFirstTickCap = time.Second
 
 // safeProbe runs one probe and contains a panic: one bad probe must not take
@@ -1115,10 +1103,8 @@ func (pw *ProbeWorker) safeProbe(ctx context.Context, c sensorConfig) {
 // row whose timeout_ms is zeroed (the API validates 100-30000, so only
 // pre-validation rows reach it). Real sensors run the pulse with their OWN
 // configured timeout: the pulse is the same probe the sensor runs on
-// schedule, and the old fixed-1s design made slow-but-healthy targets (a
-// cold Nextcloud, a Proxmox login) read as losses on a pulse while
-// answering fine on schedule (the old
-// code documented that tradeoff in its own doc string).
+// schedule, so slow-but-healthy targets (a cold Nextcloud, a Proxmox login)
+// answer it instead of reading as losses.
 const pingNowTimeout = time.Second
 
 // dbWriteTimeout bounds PingNow's manual-probe write context. It pairs with
@@ -1138,8 +1124,7 @@ var errPulseCoolingDown = errors.New("pulse too soon")
 // transient 'deleting' state the DELETE handler sets before cascading the
 // probe/event rows (the window is seconds for a 5s sensor — a pulse fired
 // in it would write a row for a soon-to-be-orphaned sensor). Mapped to 409
-// by handleSensorPing. History: docs/DECISIONS.md →
-// sensor-delete-deleting-state.
+// by handleSensorPing.
 var errSensorDeleting = errors.New("sensor is being deleted")
 
 // errPulseBusy is returned by PingNow when the fleet-wide in-flight pulse cap
@@ -1184,8 +1169,7 @@ func (pw *ProbeWorker) PingNow(ctx context.Context, id string) (probeOutcome, er
 		// probe/event rows — a window of seconds for a 5s sensor. A pulse
 		// fired mid-window would write a manual probe row for a sensor
 		// about to be FK-orphaned (and repopulate statsCache for a
-		// vanished sensor). Reject it. History:
-		// docs/DECISIONS.md → sensor-delete-deleting-state.
+		// vanished sensor). Reject it.
 		return probeOutcome{}, errSensorDeleting
 	}
 	// Fleet-wide in-flight cap: the per-sensor cooldown below only bounds one
@@ -1240,8 +1224,8 @@ func (pw *ProbeWorker) PingNow(ctx context.Context, id string) (probeOutcome, er
 	// dbWriteTimeout ctx bound caps the queue-wait for the probe-write
 	// conn, and the handle's busy_timeout (store.ProbeWriteTimeout) caps a
 	// write parked on the lock — ctx deadlines cannot (v1.29.1, empirically
-	// verified), which is why the old "15s busy_timeout outruns the drain
-	// budget" concern is bounded at the driver here.
+	// verified), so the 15s busy_timeout cannot outrun the drain budget;
+	// the bound is at the driver.
 	writeCtx, cancelWrite := context.WithTimeout(context.Background(), dbWriteTimeout)
 	defer cancelWrite()
 	var dnsErrVal any
@@ -1301,8 +1285,8 @@ type probeOutcome struct {
 	// IP could be determined (empty for packet losses and HTTP probes).
 	// Recorded on the row (probes.dns_error) so a dead local resolver
 	// reads as "DNS failure", not "N hosts down" — the homelab resolver is
-	// itself monitored, and its death used to flip every hostname sensor
-	// to error at once (one root cause, an N-sensor storm).
+	// itself monitored, and its death must not flip every hostname sensor
+	// to error at once (one root cause reading as an N-sensor storm).
 	dnsErr string
 }
 
@@ -1392,7 +1376,7 @@ func (pw *ProbeWorker) doProbe(ctx context.Context, c sensorConfig) {
 	// probes' INTEGER layout (migration 14): sk is the FK key, ts_ms is
 	// epoch milliseconds — exact ordering, no string compare. The
 	// in-memory entry below keeps epoch SECONDS (the series layer's
-	// unchanged unit). History: docs/DECISIONS.md -> probe-rows-int-schema
+	// unchanged unit).
 	if _, err := pw.db.ProbeExecContext(ctx, "INSERT INTO probes (sk, ts_ms, rtt_ms, resolved_ip, http_status, dns_error) VALUES (?, ?, ?, ?, ?, ?)", c.sk, now.UnixMilli(), rttVal, o.ip, o.httpCode, dnsErrVal); err != nil {
 		log.Printf("ProbeWorker: failed to insert probe for %s: %v", c.id, err)
 		return
@@ -1439,8 +1423,8 @@ func (pw *ProbeWorker) doProbe(ctx context.Context, c sensorConfig) {
 		return
 	}
 
-	// The status write and the event row commit in ONE transaction (finding
-	// #7): if the events INSERT failed after the UPDATE succeeded, the
+	// The status write and the event row commit in ONE transaction: if the
+	// events INSERT failed after the UPDATE succeeded, the
 	// transition was lost forever — rememberStatus had already advanced
 	// lastStatus, so the next tick saw oldStatus == newStatus and never wrote
 	// the event. A single tx makes the two atomic: a failed INSERT rolls back
@@ -1559,23 +1543,22 @@ const purgeBatchSize = 5000
 // boundary row once and ages out within a day - harmless for a 24h
 // window).
 //
-// PLAN: the old body was one
-// `DELETE FROM <table> WHERE ts < ?` per table. ts is the SECOND column of
-// idx_probes_sensor_ts_cov(sensor_id, ts, rtt_ms, manual), so the planner
-// cannot range-seek it
-// (SQLite will not skip-scan a non-leading column without ANALYZE stats) and
-// the statement full-scanned the whole table — at 100 sensors @ 5s that is
-// ~1.7M rows — and deleted ~72k of them in ONE write transaction, with every
-// probe INSERT blocked behind it up to the 15s busy_timeout: stalled probes
-// and timing jitter right at the top of the hour. The fix deletes per sensor
-// (the inner select is an index range scan on the (sensor_id, ts) prefix) in
-// bounded batches of purgeBatchSize rows, so the write lock is held only for
-// one batch (a few ms) and released between batches. A sensor whose rows are
-// all inside the window costs one cheap empty round trip.
+// The delete runs per sensor (the inner select is an index range scan on
+// the (sensor_id, ts) prefix) in bounded batches of purgeBatchSize rows:
+// ts is the SECOND column of
+// idx_probes_sensor_ts_cov(sensor_id, ts, rtt_ms, manual), so a single
+// `DELETE FROM <table> WHERE ts < ?` per table cannot range-seek it
+// (SQLite will not skip-scan a non-leading column without ANALYZE stats)
+// and would full-scan the whole table — ~1.7M rows at 100 sensors @ 5s —
+// deleting ~72k of them in ONE write transaction, with every probe INSERT
+// blocked behind it up to the 15s busy_timeout (stalled probes and timing
+// jitter right at the top of the hour). Batching holds the write lock for
+// one batch (a few ms) and releases it between batches; a sensor whose
+// rows are all inside the window costs one cheap empty round trip.
 // purgeOld deletes rows older than the retention window. ctx
-// lets shutdown stop the sweep between batches: the old
-// context-free loop could run minutes of DELETEs uninterruptibly on a
-// large retention backlog, past the shutdown drain budget.
+// lets shutdown stop the sweep between batches: a context-free loop would
+// run minutes of DELETEs uninterruptibly on a large retention backlog,
+// past the shutdown drain budget.
 func (pw *ProbeWorker) purgeOld(ctx context.Context) {
 	// One instant, two cutoffs: probes compare epoch-ms integers,
 	// events compare fixed-width TEXT (store.FormatTS).

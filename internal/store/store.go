@@ -21,15 +21,13 @@ var (
 	// ErrLastUser: RemoveUser refuses to delete the final account (use
 	// auth-off for that). A sentinel, not an inline fmt.Errorf, so the
 	// HTTP handler can errors.Is it to a 400 while every other db
-	// failure 500s (the handler used to
-	// echo every RemoveUser error, raw driver text included, as a 400).
+	// failure 500s (raw driver text must not reach the client).
 	ErrLastUser = fmt.Errorf("cannot remove the last user — disable authentication instead")
-	// ErrUserNotFound: RemoveUser of a name that doesn't exist. The db
-	// layer used to treat this as a silent no-op, so the API answered
-	// 200 and the CLI printed "User removed: <name>" for a mistyped
-	// username — a false success on an admin operation. The handler maps it to 404, the same policy as
-	// the password endpoint (unknown username → 404, not 403, so the
-	// endpoint doesn't confirm which names exist).
+	// ErrUserNotFound: RemoveUser of a name that doesn't exist. The
+	// handler maps it to 404, the same policy as the password endpoint
+	// (unknown username → 404, not 403, so the endpoint doesn't confirm
+	// which names exist) — a mistyped username must not read as a
+	// successful removal.
 	ErrUserNotFound = fmt.Errorf("no such user")
 )
 
@@ -76,7 +74,7 @@ func NewStore(dsn string) (*Store, error) {
 	// the FIRST '?', so a path like "…/we?ird.db" (pragmas appended with
 	// '&') truncates the filename at the '?' and silently opens/creates the
 	// phantom "…/we" (probe-verified 2026-11-28). Refuse loudly before any
-	// open. History: docs/DECISIONS.md → readonly-dsn-adjudication-2026-11-28
+	// open.
 	if i := strings.IndexByte(dsn, '?'); i >= 0 {
 		return nil, fmt.Errorf("database path %q must not contain '?' (the sqlite DSN query starts at the first '?')", dsn)
 	}
@@ -172,12 +170,11 @@ func NewStore(dsn string) (*Store, error) {
 // ORDER IS LOAD-BEARING: the driver executes _pragma params in the order
 // they appear, and journal_mode(WAL) is the ONLY one that writes (it flips
 // the file's mode and creates -wal/-shm) — so busy_timeout must be in
-// effect BEFORE it. With the old order (journal_mode first), a lazy pool
-// connection — and the 30s -healthz-http probe, which opens its own
-// connection on every check — that landed while another connection held
-// the write lock ran the mode switch with busy_timeout = 0 and failed
-// immediately with SQLITE_BUSY. The remaining pragmas are read-only
-// connection settings; their order is immaterial.
+// effect BEFORE it: a lazy pool connection — and the 30s -healthz-http
+// probe, which opens its own connection on every check — that lands while
+// another connection holds the write lock would run the mode switch with
+// busy_timeout = 0 and fail immediately with SQLITE_BUSY. The remaining
+// pragmas are read-only connection settings; their order is immaterial.
 //
 //	temp_store(MEMORY) — the FROM-scratch image runs unprivileged with no
 //	                      /tmp and a non-writable / (Dockerfile); a query
@@ -191,8 +188,6 @@ func NewStore(dsn string) (*Store, error) {
 //	cache_size(-8000)  — 8 MiB page cache per connection (negative = KiB,
 //	                      1 KiB pages); the default 2 MiB churns on the
 //	                      warmStats 24h-window read (~1.7M rows).
-//
-// History: docs/DECISIONS.md → sqlite-scalability-container-hazards.
 func dsnWithPragmas(dsn string, busyMs int64) string {
 	// NewStore rejects '?' in the path (its guard), so the first '?' in the
 	// returned DSN is always the query separator — the driver's query split
@@ -242,8 +237,8 @@ func (db *Store) InitSchema() error {
 	-- The probes covering index is deliberately NOT created here: this
 	-- base DDL runs on EVERY boot (all statements are IF NOT EXISTS),
 	-- and after migration 14 the probes table has no sensor_id/ts
-	-- columns — a legacy index line would fail every boot of a migrated
-	-- DB. Migration 13 owns the TEXT-era index (transient: it exists
+	-- columns — a TEXT-era index line would fail every boot of a
+	-- migrated DB. Migration 13 owns the TEXT-era index (transient: it
 	-- only on fresh installs until migration 14 drops the table that
 	-- carries it); migration 14 creates the new layout's index
 	-- (idx_probes_cov).
@@ -290,9 +285,7 @@ func (db *Store) InitSchema() error {
 	// Numbered, transactional schema migrations:
 	// each step runs in its OWN transaction and advances PRAGMA
 	// user_version inside that same transaction, so a crash can never
-	// leave a half-applied step (the tag migration used to straddle
-	// INSERT … SELECT and DROP COLUMN across two implicit transactions,
-	// safe on replay only because INSERT OR IGNORE deduped the copy).
+	// leave a half-applied step.
 	//
 	// Replay model: every pre-versioned DB (fleet and test fixtures)
 	// reads user_version = 0, so its first boot after upgrade runs the
@@ -309,7 +302,7 @@ func (db *Store) InitSchema() error {
 		// has no entry for the extra step(s), so the loop below would
 		// be a pure skip that accepts a schema this binary cannot fully
 		// read. Refuse to start — restore a backup or run the newer
-		// binary. History: docs/DECISIONS.md → db-ctx-torn-reads-resources
+		// binary.
 		return fmt.Errorf("database schema version %d is newer than this binary's %d: refusing to start with a schema it cannot fully read", ver, schemaVersionHead)
 	}
 	for v := ver; v < len(schemaMigrations); v++ {
@@ -336,10 +329,10 @@ type schemaMigration struct {
 // applied step — fleet DBs are stamped by position; add the next one.
 var schemaMigrations = []schemaMigration{
 	{
-		// 1: legacy single-tag column → sensor_tags table. Atomic now:
-		// copy + DROP land in ONE transaction. INSERT OR IGNORE stays as
-		// the replay guard for DBs that half-applied this step under
-		// the old non-transactional regime.
+		// 1: legacy single-tag column → sensor_tags table. Copy + DROP
+		// land in ONE transaction; INSERT OR IGNORE is the replay guard
+		// for DBs that half-applied this step before it was
+		// transactional.
 		name: "sensors.tag -> sensor_tags",
 		run: func(db *Store, tx *sql.Tx) error {
 			var tagCol int
@@ -399,10 +392,9 @@ var schemaMigrations = []schemaMigration{
 		// 6: name-resolution failure for ICMP probes lost BEFORE a target
 		// IP could be determined (NULL for packet losses and HTTP probes).
 		// The homelab resolver (Pi-hole/AdGuard) is itself a monitored
-		// sensor: its death used to flip every hostname sensor to "error"
-		// at once — one root cause, an N-sensor storm that read as "N
-		// hosts down" — because a DNS loss was indistinguishable from a
-		// packet loss.
+		// sensor: its death must not flip every hostname sensor to
+		// "error" at once — one root cause reading as "N hosts down" —
+		// so a DNS loss is recorded distinctly from a packet loss.
 		name: "probes.dns_error",
 		run:  addColumnIfMissing("probes", "dns_error", `ALTER TABLE probes ADD COLUMN dns_error TEXT`),
 	},
@@ -416,9 +408,9 @@ var schemaMigrations = []schemaMigration{
 	{
 		// 8: normalize legacy empty probe type to 'icmp'. The type column
 		// was added with DEFAULT 'icmp', but rows created before the
-		// column existed have type=''. The read paths used to normalize
-		// ''→'icmp' in 6 places; this migration makes the DB the single
-		// source of truth, so those normalizations are removed.
+		// column existed have type=''. This migration makes the DB the
+		// single source of truth, so read paths never normalize
+		// ''→'icmp'.
 		name: "sensors.type '' -> icmp",
 		run: func(db *Store, tx *sql.Tx) error {
 			_, err := tx.Exec(`UPDATE sensors SET type = 'icmp' WHERE type = ''`)
@@ -508,7 +500,6 @@ var schemaMigrations = []schemaMigration{
 		// commit on deferral and skip the retry forever — stamping a
 		// deferred pass opened token-protected installs (0 users + dead
 		// token = fully open dashboard).
-		// History: docs/DECISIONS.md → legacy-token-startup-step
 		name: "legacy auth_token -> admin user (no-op; startup step)",
 		run:  func(db *Store, tx *sql.Tx) error { return nil },
 	},
@@ -520,7 +511,6 @@ var schemaMigrations = []schemaMigration{
 		// by its own guards; runs ON the step tx so the column, the
 		// promotion, and the version stamp commit atomically (a crash
 		// mid-step replays the whole step).
-		// History: docs/DECISIONS.md → legacy-token-startup-step
 		name: "users.is_admin + oldest-admin promotion",
 		run:  func(db *Store, tx *sql.Tx) error { return db.migrateUserAdminColumn(tx) },
 	},
@@ -534,7 +524,6 @@ var schemaMigrations = []schemaMigration{
 		// straight from the leaf pages. Runs in the step tx with the
 		// version stamp (a few seconds of write lock at boot, once);
 		// the CREATE/DROP guards keep replay a no-op.
-		// History: docs/DECISIONS.md → sqlite-scalability-container-hazards
 		name: "idx_probes_sensor_ts -> covering",
 		run: func(db *Store, tx *sql.Tx) error {
 			// Shape guard (migration 14 era): on a DB that already went
@@ -599,8 +588,7 @@ var schemaMigrations = []schemaMigration{
 		// is not TEXT, or TEXT SQLite cannot parse, fails the step
 		// LOUDLY — strftime on a numeric ts interprets integers as Julian
 		// day numbers (12345 -> year 33 AD) and would backfill
-		// plausible-looking garbage. History: docs/DECISIONS.md ->
-		// probe-rows-int-schema
+		// plausible-looking garbage.
 		name: "probes -> (sk, ts_ms) INTEGER layout",
 		run: func(db *Store, tx *sql.Tx) error {
 			var hasNewLayout int
@@ -662,8 +650,8 @@ var schemaMigrations = []schemaMigration{
 			if _, err := tx.Exec(`ALTER TABLE probes_v2 RENAME TO probes`); err != nil {
 				return err
 			}
-			// Same covering shape as the pre-swap index, on the new
-			// columns (the old one died with DROP TABLE).
+			// Covering index on the new columns (the TEXT-era one died
+			// with DROP TABLE).
 			if _, err := tx.Exec(`CREATE INDEX idx_probes_cov ON probes(sk, ts_ms, rtt_ms, manual)`); err != nil {
 				return err
 			}
@@ -760,10 +748,10 @@ var userAdminPromoteSQL = `UPDATE users SET is_admin = 1
 	AND (SELECT COUNT(*) FROM users WHERE is_admin = 1) = 0`
 
 // SensorTags returns the sorted tag list for a sensor. ctx + error follow
-// the request-context contract: the old swallow-to-
-// empty shape made a dead client ctx or a transient DB failure look like
-// "sensor has no tags" — for handleSensorByID / handleSensorClone that is a
-// lie rendered to the operator, so they surface the error (500) now.
+// the request-context contract: a dead client ctx or a transient DB
+// failure must surface as an error, not an empty list — for
+// handleSensorByID / handleSensorClone an empty list reads as "sensor has
+// no tags", a lie rendered to the operator, so they 500 on it.
 func (db *Store) SensorTags(ctx context.Context, id string) ([]string, error) {
 	rows, err := db.QueryContext(ctx, "SELECT tag FROM sensor_tags WHERE sensor_id = ? ORDER BY tag", id)
 	if err != nil {
@@ -775,8 +763,8 @@ func (db *Store) SensorTags(ctx context.Context, id string) ([]string, error) {
 		var t string
 		if err := rows.Scan(&t); err != nil {
 			// A per-row scan error is a real Store failure, not "no
-			// tags": the old swallow-to-empty shape rendered a corrupt
-			// row as an empty list — a lie rendered to the operator.
+			// tags": swallowing it would render a corrupt row as an
+			// empty list.
 			return nil, err
 		}
 		out = append(out, t)
@@ -807,12 +795,12 @@ const InQueryChunk = 500
 // iteration holds a pooled connection, and per-row queries starve the pool
 // under concurrent load. Empty ids → empty map; ids are internal UUIDs (no
 // user string injection). ctx + error: the chunk-query
-// error is now RETURNED, not logged-and-skipped — a silently-skipped chunk
-// made the affected sensors route alerts as if they had NO tags. Each caller
-// owns the failure policy: request callers (fetchSensors) fail the request;
-// the background reconcile (syncSensors) logs with the old message and
-// keeps reconciling (the documented untagged-routing tradeoff survives,
-// visibly). Corrupt rows are still skipped with a log.
+// error is RETURNED, not logged-and-skipped — a silently-skipped chunk
+// makes the affected sensors route alerts as if they had NO tags. Each
+// caller owns the failure policy: request callers (fetchSensors) fail the
+// request; the background reconcile (syncSensors) logs and keeps
+// reconciling (the documented untagged-routing tradeoff, visibly).
+// Corrupt rows are still skipped with a log.
 func (db *Store) SensorTagsFor(ctx context.Context, ids []string) (map[string][]string, error) {
 	out := make(map[string][]string, len(ids))
 	if len(ids) == 0 {
@@ -893,15 +881,14 @@ func (db *Store) SetSensorTags(id string, tags []string) error {
 const settingsTxLockKey = "\x00pulsemon-txlock"
 
 // EnterMaintenanceWithFreshSnapshot enters maintenance mode with the
-// active-sensor snapshot computed INSIDE the pause transaction itself.
-// The handler used to read ActiveSensorIDs before
-// the settings tx and apply that pre-tx list afterwards: a sensor activated
-// (or created) between the read and the pause escaped the snapshot and kept
-// probing under a mode that reads as ON until the next maintenance cycle.
-// One transaction now: SELECT active ids → pause them → write snapshot +
-// mode flag. Returns the ids actually paused (the handler feeds them to the
-// SetPaused in-memory fast path). The handler's earlier read survives only
-// as a UX pre-check (400 "no active sensors"); this read is authoritative.
+// active-sensor snapshot computed INSIDE the pause transaction itself: a
+// sensor activated (or created) between a pre-tx read and the pause would
+// escape the snapshot and keep probing under a mode that reads as ON
+// until the next maintenance cycle. One transaction: SELECT active ids →
+// pause them → write snapshot + mode flag. Returns the ids actually paused
+// (the handler feeds them to the SetPaused in-memory fast path). The
+// handler's earlier read survives only as a UX pre-check (400 "no active
+// sensors"); this read is authoritative.
 //
 // The mode flag is re-checked UNDER the write lock: the handler's pre-tx
 // read (maintAlreadyOn) can be stale — two concurrent enters (a
@@ -971,9 +958,8 @@ func (db *Store) EnterMaintenanceWithFreshSnapshot(ctx context.Context) ([]strin
 // SetPaused in-memory fast path). A snapshot that fails to decode is a
 // HARD error with the tx rolled back — mode stays ON and the value stays
 // on disk for inspection; the restore set must never be silently guessed
-// from a failed read. A MISSING snapshot row is not an error (a pre-rework
-// DB has no restore set to lose). History: docs/DECISIONS.md →
-// maintenance-leave-fails-loud.
+// from a failed read. A MISSING snapshot row is not an error (a DB
+// predating the restore set has nothing to lose).
 func (db *Store) LeaveMaintenanceFromSnapshot(ctx context.Context) ([]string, error) {
 	tx, err := db.BeginTx(ctx, nil)
 	if err != nil {
@@ -1003,8 +989,7 @@ func (db *Store) LeaveMaintenanceFromSnapshot(ctx context.Context) ([]string, er
 // applyMaintenanceTx is the body of both maintenance transitions, running
 // on the caller's tx and committing it on success. ctx is threaded into
 // every Exec so a dead request context aborts the transition mid-statement
-// instead of parking on the write lock (History: docs/DECISIONS.md →
-// db-ctx-torn-reads-resources).
+// instead of parking on the write lock.
 func applyMaintenanceTx(ctx context.Context, tx *sql.Tx, on bool, ids []string, snapJSON string) error {
 
 	state := "paused"
@@ -1056,8 +1041,7 @@ func applyMaintenanceTx(ctx context.Context, tx *sql.Tx, on bool, ids []string, 
 // AllTags returns each distinct tag with the number of sensors using it.
 // ctx + error: GET /api/tags renders this query's
 // result as the whole payload, so a dead ctx or transient failure must
-// surface as a 500 — the old swallow-to-empty map rendered a failure as
-// "the fleet has no tags".
+// surface as a 500, not an empty map ("the fleet has no tags").
 func (db *Store) AllTags(ctx context.Context) (map[string]int, error) {
 	// (sensor_id, tag) is the PK, so each sensor_id appears exactly once per
 	// tag group — COUNT(*) equals COUNT(DISTINCT sensor_id) without the
@@ -1073,8 +1057,8 @@ func (db *Store) AllTags(ctx context.Context) (map[string]int, error) {
 		var n int
 		if err := rows.Scan(&t, &n); err != nil {
 			// A per-row scan error is a real Store failure, not "no
-			// tags": the old swallow-to-empty shape rendered a corrupt
-			// row as "the fleet has no tags".
+			// tags": swallowing it would render a corrupt row as "the fleet
+			// has no tags".
 			return nil, err
 		}
 		out[t] = n
@@ -1194,7 +1178,7 @@ var legacyTokenUserCount = func(db *Store) (int, error) { return db.UserCount() 
 //
 // The migrated 'admin' is inserted with is_admin = 1 directly: this step
 // runs AFTER InitSchema's migration list, so slot 12's oldest-user
-// promotion (which the token user used to ride) has already passed.
+// promotion has already passed.
 func MigrateLegacyAuthToken(db *Store) error {
 	tok, err := db.GetSettingErr("auth_token")
 	if err != nil {
@@ -1274,13 +1258,12 @@ func (db *Store) DeleteTag(ctx context.Context, tag string) (int64, error) {
 }
 
 // DeleteTagReturning removes one tag from every sensor and returns the
-// sensor ids it came off of, atomically: the old pre-SELECT + DeleteTag
-// pair left a TOCTOU window in which a sensor gaining/losing the tag
-// between the two statements made the respawn list stale (a probe loop
-// keeping alert routing for a tag it no longer has, until process
-// restart). DELETE ... RETURNING hands back exactly the rows removed,
-// so the list is correct by construction and no window exists.
-// History: docs/DECISIONS.md → db-ctx-torn-reads-resources
+// sensor ids it came off of, atomically. A pre-SELECT + delete pair would
+// leave a TOCTOU window in which a sensor gaining/losing the tag between
+// the two statements made the respawn list stale (a probe loop keeping
+// alert routing for a tag it no longer has, until process restart);
+// DELETE ... RETURNING hands back exactly the rows removed, so the list
+// is correct by construction and no window exists.
 func (db *Store) DeleteTagReturning(ctx context.Context, tag string) ([]string, error) {
 	rows, err := db.QueryContext(ctx, "DELETE FROM sensor_tags WHERE tag = ? RETURNING sensor_id", tag)
 	if err != nil {
@@ -1419,15 +1402,15 @@ func (db *Store) SetUserPassword(username, passwordHash string) error {
 
 // RemoveUser deletes one account, refusing to delete the last one. The
 // count guard lives INSIDE the DELETE so check-and-delete is one atomic
-// statement: the old COUNT-then-DELETE let two concurrent removals both
-// pass the count and delete the last two users, silently turning auth off
+// statement: a COUNT-then-DELETE would let two concurrent removals both
+// pass the count and delete the last two users, silently turning auth off.
 // If the removed account was the LAST ADMIN, the
 // oldest remaining user is promoted in the SAME transaction — the install
 // must never be left without an admin (that would lock every
 // account-management endpoint). 0 rows affected = the last user (
-// ErrLastUser) or no such user (ErrUserNotFound): the sentinel replaced the
-// silent no-op, which made the API answer 200 and the
-// CLI print "User removed" for a mistyped name).
+// ErrLastUser) or no such user (ErrUserNotFound): the sentinels keep the
+// handler's error mapping exact — a mistyped name must not read as a
+// successful removal.
 //
 // ctx bounds the transaction: the caller's request context reaches the
 // DELETE + last-admin promotion, so a client disconnect fails fast instead of
@@ -1504,7 +1487,7 @@ func (db *Store) ListUsers() ([]AuthUser, error) {
 }
 
 // ActiveSensorIDs lists the ids of every sensor currently in state 'active',
-// in name order. Used to snapshot which sensors are running before maintenance
+// in name order. It snapshots which sensors are running before maintenance
 // mode pauses them, so resume can restore exactly that set.
 func (db *Store) ActiveSensorIDs(ctx context.Context) ([]string, error) {
 	rows, err := db.QueryContext(ctx, "SELECT id FROM sensors WHERE state = 'active' ORDER BY name")
@@ -1613,16 +1596,14 @@ func (db *Store) SeedSensors() error {
 // VACUUM INTO REFUSES an existing target file ("output file already
 // exists"), so the snapshot is written to a fresh sibling .tmp and
 // atomically renamed into place: the Nth backup of the same dst succeeds
-// and REPLACES the stale snapshot with current data (a failed second
-// backup used to leave the first — possibly months-old — snapshot in
-// place, which a later integrity check would restore over a
-// legitimately smaller live DB). A VACUUM that dies mid-flight leaves
+// and REPLACES the stale snapshot with current data — a stale snapshot
+// left in place would be restored over a legitimately smaller live DB by
+// a later integrity check. A VACUUM that dies mid-flight leaves
 // only a .tmp orphan (cleaned below), never a truncated dst.
 // The temp name carries a fresh id per backup: two concurrent backups of
 // the same dst must not share one .tmp (a second VACUUM INTO would fail
 // on the in-progress file, and a stray Remove from the first would delete
 // the second's snapshot mid-write).
-// History: docs/DECISIONS.md → preupdate-vacuum-into-replace
 func (s *Store) BackupTo(dst string) error {
 	tmp := dst + ".tmp." + NewID()
 	if _, err := s.Exec("VACUUM INTO ?", tmp); err != nil {

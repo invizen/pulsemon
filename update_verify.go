@@ -70,14 +70,13 @@ func releaseCheckRedirect(req *http.Request, via []*http.Request) error {
 	if permittedReleaseHosts[host] {
 		return nil
 	}
-	// GitHub rotates asset-CDN hosts without notice — 2026-11-29 asset
-	// delivery moved to release-assets.githubusercontent.com and the
+	// GitHub rotates asset-CDN hosts without notice — asset delivery
+	// moved to release-assets.githubusercontent.com and the
 	// exact-host map silently broke every self-update. The
 	// githubusercontent.com zone is entirely GitHub-owned, so any host
 	// INSIDE it (dotted suffix) stays within GitHub infrastructure.
 	// Dotted-suffix match: a bare HasSuffix would admit the lookalike
 	// evilgithubusercontent.com.
-	// History: docs/DECISIONS.md → release-redirect-cdn-zone
 	if host == "githubusercontent.com" || strings.HasSuffix(host, ".githubusercontent.com") {
 		return nil
 	}
@@ -88,7 +87,7 @@ func releaseCheckRedirect(req *http.Request, via []*http.Request) error {
 // path (CLI runUpdate, handleUpdate, handleUpdateCheck): a bare
 // &http.Client{Timeout: ...} omits CheckRedirect and silently follows
 // arbitrary redirects — an SSRF/cleartext-downgrade vector the CLI path
-// guards against. History: docs/DECISIONS.md → updater-client-constructor.
+// guards against.
 func newUpdaterClient(timeout time.Duration) *http.Client {
 	return &http.Client{Timeout: timeout, CheckRedirect: releaseCheckRedirect}
 }
@@ -118,7 +117,6 @@ func fetchRelease(client *http.Client, version string) (*ghRelease, error) {
 	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("GitHub API returned HTTP %d for %s", resp.StatusCode, url)
 	}
-	// History: docs/DECISIONS.md -> m10-body-limit — cap the decoded release
 	// JSON so a hostile/hogged GitHub response cannot fill RAM. 2 MiB is far
 	// past any plausible release payload.
 	var rel ghRelease
@@ -223,7 +221,6 @@ func fetchChecksumSidecar(client *http.Client, url string) (string, error) {
 }
 
 func downloadAsset(client *http.Client, url, dir string) (string, error) {
-	// History: docs/DECISIONS.md -> m10-download-budget — the binary download
 	// gets its own 90s budget (with ResponseHeaderTimeout) separate from the
 	// short fetchRelease client: handleUpdate's write deadline is 90s, and a
 	// 30s client timeout would cut off a slow WAN transfer despite that.
@@ -273,7 +270,6 @@ func downloadAsset(client *http.Client, url, dir string) (string, error) {
 	const maxAssetBytes = 512 << 20
 	var got int64
 	if got, err = io.Copy(f, io.LimitReader(resp.Body, maxAssetBytes+1)); err != nil {
-		// History: docs/DECISIONS.md -> m10-download-budget — close before
 		// os.Remove: on Windows the remove fails while the handle is open.
 		_ = f.Close()
 		os.Remove(f.Name())
@@ -475,18 +471,16 @@ func verifyReleaseSignature(client *http.Client, sel releaseSelection, sha256Hex
 	}
 	// The signature must verify against the MANIFEST (tag + asset + sha256).
 	// The legacy raw-bytes form (pre-manifest releases, v0.4.4 and earlier)
-	// is NO LONGER accepted: it bound the signature to the bytes only, so a
+	// is rejected: it bound the signature to the bytes only, so a
 	// compromised release account (no signing key) could re-upload an old
 	// signed binary under a newer-looking tag and the signature would still
 	// verify — a replay the anti-downgrade floor cannot catch, because the
-	// tag is attacker-chosen (it sits above the floor). The fallback existed
-	// for ONE transition release (the first carrying this manifest verifier,
-	// cut v0.4.4→v0.4.5 era) so v0.4.4-era clients could install it; that is
-	// long past (VERSION is well beyond it), and no client running this
-	// verifier can self-update to a pre-manifest release anyway (downgrades
-	// are refused by the floor), so the fallback was dead weight that
-	// re-opened the replay hole. Fail closed if the binding fields are
-	// missing — a signature with no tag/asset to bind to is unverifiable.
+	// tag is attacker-chosen (it sits above the floor). The one transition
+	// release that needed the fallback is long past, and no client running
+	// this verifier can self-update to a pre-manifest release anyway
+	// (downgrades are refused by the floor). Fail closed if the binding
+	// fields are missing — a signature with no tag/asset to bind to is
+	// unverifiable.
 	if sel.tag == "" || sel.asset == "" {
 		return errors.New("release signature: missing tag or asset — the manifest-bound signature cannot be verified")
 	}

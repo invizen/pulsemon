@@ -12,7 +12,7 @@ import (
 )
 
 // TestFix_C2_ConcurrentLoginBurst pins the C2 fix: the per-IP login throttle
-// used to CHECK (loginAllowed), then run bcrypt, and only AFTER that record
+// would CHECK (loginAllowed), then run bcrypt, and only AFTER that record
 // the attempt (loginFailed) — so N concurrent wrong-password requests from
 // one IP all passed the check first and all ran the KDF (repro: 60
 // concurrent -> 59x 401, 1x 429). The fix counts the attempt atomically
@@ -25,8 +25,8 @@ func TestFix_C2_ConcurrentLoginBurst(t *testing.T) {
 		t.Fatal(err)
 	}
 	// A second user for the post-burst assertions: the per-username lockout
-	// (finding #11) trips for "alice" after the burst, so the per-IP
-	// isolation checks must use a different account.
+	// trips for "alice" after the burst, so the per-IP isolation checks
+	// must use a different account.
 	if err := srv.auth.AddUser(context.Background(), "bob", "correct-horse-battery"); err != nil {
 		t.Fatal(err)
 	}
@@ -80,7 +80,7 @@ func TestFix_C2_ConcurrentLoginBurst(t *testing.T) {
 
 	// A correct password from a DIFFERENT ip for a DIFFERENT user still
 	// logs in. (Uses "bob" to isolate the per-IP behavior: "alice" is
-	// per-username-locked after the burst, finding #11.)
+	// per-username-locked after the burst.)
 	req = httptest.NewRequest("POST", "/api/auth/login", strings.NewReader(`{"username":"bob","password":"correct-horse-battery"}`))
 	req.RemoteAddr = "10.8.8.8:5555"
 	rr = httptest.NewRecorder()
@@ -124,7 +124,7 @@ func TestFix_C2_ConcurrentLoginBurst(t *testing.T) {
 	}
 }
 
-// TestRefundAttemptClearsStaleLockout (2026-10-28 review n6): beginAttempt
+// TestRefundAttemptClearsStaleLockout: beginAttempt
 // sets a 5-minute lockout the instant the in-window failure count reaches
 // loginFailMax. If a burst of >loginFailMax no-KDF-cost requests are all
 // admitted (beginAttempt) and then all refunded before the KDF runs (browser

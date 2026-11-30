@@ -8,7 +8,7 @@ import (
 	"testing"
 )
 
-// TestHealthzVersionPreBootstrap pins n2 (v1.2.3 batch): /api/healthz
+// TestHealthzVersionPreBootstrap pins the pre-bootstrap version: /api/healthz
 // revealed the exact version to any LAN host whenever auth was off —
 // including a FRESH install in setup mode, where the dashboard is NOT
 // open (the allowlist 403s everything except the bootstrap surface) and

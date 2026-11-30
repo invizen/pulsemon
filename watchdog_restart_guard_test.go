@@ -1,13 +1,14 @@
 package main
 
-// Review 2026-10-24 (Major): the I2 restart watchdog could never guard the
-// dashboard update path. handleUpdate holds the cross-process update flock
-// until it returns (defer lockFile.Close) — which is AFTER performRestart —
-// while runWatchdog's first act was a SINGLE non-blocking flock acquisition.
-// Empirically (live probe on zentest): with the lock held, `pulsemon update
-// watchdog` exits 1 in 3ms. And any variant that polled health first would
-// have read the OLD server's valid healthz payload as a healthy restart.
-// Fix: wait for the spawning process (--old-pid) to exit, THEN retry the
+// The I2 restart watchdog must guard the dashboard update path.
+// handleUpdate holds the cross-process update flock until it returns
+// (defer lockFile.Close) — which is AFTER performRestart — so a SINGLE
+// non-blocking flock acquisition as runWatchdog's first act would never
+// see it. Empirically (live probe on zentest): with the lock held,
+// `pulsemon update watchdog` exits 1 in 3ms. And a variant that polled
+// health first would read the OLD server's valid healthz payload as a
+// healthy restart. The contract: wait for the spawning process
+// (--old-pid) to exit, THEN retry the
 // lock (lockRetryBudget), THEN poll healthz. These tests pin the guard order.
 
 import (
@@ -51,8 +52,8 @@ func startHealthy(t *testing.T) {
 
 // TestWatchdogWaitsForOldPID: with a healthy healthz ALREADY answering (the
 // old server, still up), the watchdog must not declare success before the
-// spawning process exits — pre-fix it polled immediately and returned 0
-// (false healthy). The elapsed-time floor pins the wait.
+// spawning process exits — polling immediately would
+// return 0 (false healthy). The elapsed-time floor pins the wait.
 func TestWatchdogWaitsForOldPID(t *testing.T) {
 	prev, dst := watchdogFixture(t)
 	startHealthy(t)
@@ -133,7 +134,7 @@ func TestWatchdogRetriesUpdateLock(t *testing.T) {
 		t.Fatalf("exit = %d, want 1 (lock never released)", code)
 	}
 	if elapsed < 250*time.Millisecond {
-		t.Fatalf("watchdog gave up after %v — lock acquisition must RETRY within lockRetryBudget, not exit on the first EWOULDBLOCK (the pre-fix behavior)", elapsed)
+		t.Fatalf("watchdog gave up after %v — lock acquisition must RETRY within lockRetryBudget, not exit on the first EWOULDBLOCK", elapsed)
 	}
 	if b, _ := os.ReadFile(dst); string(b) != "NEW" {
 		t.Errorf("dst = %q, want NEW untouched", b)

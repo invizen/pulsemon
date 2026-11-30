@@ -3,14 +3,13 @@ package main
 // Realistic update-check outage backoff: in production updateCheckTTL (30m,
 // the success freshness) > updateCheckFailTTL (1m, the failure suppression).
 // The existing TestUpdateCheckStaleOnFailure uses the INVERSE (TTL=1ms,
-// FailTTL=1h) to stay fast, which hides the real interaction the finding asks
+// FailTTL=1h) to stay fast, which hides the real interaction at stake
 // for: after a success that is OLDER than the success TTL, the first failure
 // probe must NOT be suppressed by the success's own age (the dead-code
 // `time.Since(updateCheckAt) < updateCheckFailTTL` bug), and the failure is
 // backoff'd by the SHORTER FailTTL measured from the ATTEMPT (not the success).
 // This test pins the realistic ordering by manipulating the timestamps
 // directly (no 30m sleep).
-// History: docs/DECISIONS.md → testing-benchmark-gaps
 
 import (
 	"encoding/json"

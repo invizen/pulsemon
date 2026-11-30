@@ -9,12 +9,12 @@ import (
 // M6 pins: CreateSession's live user-existence check runs OUTSIDE a.mu
 // (no lock held across SQLite I/O on the mint path), and a concurrent
 // RemoveUser landing in the query gap is caught by the removeGen
-// re-check. History: docs/DECISIONS.md → createsession-userexists-out-of-lock.
+// re-check.
 
 // TestCreateSessionUserExistsRunsOutsideMu: while CreateSession's
-// user-existence query is in flight, a.mu MUST be acquirable. Pre-fix the
-// query ran under the lock, so a DB stall (busy_timeout 15s: VACUUM INTO,
-// history wipes, slow SD card) blocked a.mu and stalled every concurrent
+// user-existence query is in flight, a.mu MUST be acquirable. Running the
+// query under the lock would let a DB stall (busy_timeout 15s: VACUUM INTO,
+// history wipes, slow SD card) block a.mu and stall every concurrent
 // authenticated request for the duration of one login.
 func TestCreateSessionUserExistsRunsOutsideMu(t *testing.T) {
 	a, _ := newAuthSessionFixture(t)
@@ -58,7 +58,7 @@ func TestCreateSessionUserGoneRejected(t *testing.T) {
 
 // TestCreateSessionRemoveDuringQueryRejected: a RemoveUser (via
 // dropUserSessions) landing in the query gap bumps removeGen; the
-// re-check must catch it. Pre-fix the single under-lock check had no gap
+// re-check must catch it. A single under-lock check has no gap
 // to land in — and no re-check at all.
 func TestCreateSessionRemoveDuringQueryRejected(t *testing.T) {
 	a, _ := newAuthSessionFixture(t)

@@ -5,14 +5,15 @@ import (
 	"testing"
 )
 
-// TestClientIPXFFUnparseableHop pins the M7 fix: the right-to-left XFF walk
+// TestClientIPXFFUnparseableHop pins the unparseable-hop contract: the
+// right-to-left XFF walk
 // strips a per-hop port before parsing and BREAKS at a hop that still won't
-// parse. Pre-fix, net.ParseIP(nil) on a hop like "203.0.113.5:54321"
-// (Azure App Gateway / IIS ARR), "[2001:db8::1]:1234", or "unknown" made
-// the loop continue LEFTWARD into the client-supplied prefix — an attacker
+// parse. Continuing past a nil parse (net.ParseIP(nil) on a hop like
+// "203.0.113.5:54321"
+// (Azure App Gateway / IIS ARR), "[2001:db8::1]:1234", or "unknown") would
+// walk LEFTWARD into the client-supplied prefix — an attacker
 // behind a port-emitting proxy could rotate a spoofed IP there to dodge
 // the per-IP login throttle.
-// History: docs/DECISIONS.md → xff-unparseable-hop.
 func TestClientIPXFFUnparseableHop(t *testing.T) {
 	t.Setenv("PULSEMON_TRUSTED_PROXIES", "127.0.0.1, 10.9.8.0/24")
 	a := NewAuthState(nil)
@@ -22,9 +23,9 @@ func TestClientIPXFFUnparseableHop(t *testing.T) {
 		xff  string
 		want string
 	}{
-		// The port-carrying hops the finding names: pre-fix ParseIP
-		// returned nil and the walk continued leftward (falling through
-		// to the peer), so the real client was never attributed.
+		// The port-carrying hops: a nil ParseIP with a continued
+		// leftward walk (falling through
+		// to the peer) would never attribute the real client.
 		{"ipv4WithPort", "203.0.113.5:54321", "203.0.113.5"},
 		{"ipv6WithPort", "[2001:db8::1]:1234", "2001:db8::1"},
 		// Unparseable hop: the walk stops and fails closed to the peer —

@@ -9,14 +9,14 @@ import (
 	"testing"
 )
 
-// TestInstallPubkeysProtoPin pins the 2026-11-20 finding (the
-// release_pubkeys fetch was the only curl in install.sh without
-// --proto '=https' --tlsv1.2) and the 2026-11-25 CRITICAL-1 fix: the pin's
+// TestInstallPubkeysProtoPin pins the proto pin (the release_pubkeys
+// fetch was the only curl in install.sh without
+// --proto '=https' --tlsv1.2): the pin's
 // value must not contain shell quotes. Quotes inside a double-quoted
 // scalar are literal characters, and the unquoted $PUBKEYS_PROTO
 // expansion passes them to curl verbatim (quote removal applies only to
-// quotes in the source text, never to expansion results) — the old shape
-// made curl receive the arg '=https' and exit 2, aborting every
+// quotes in the source text, never to expansion results) — a quoted
+// pin would make curl receive the arg '=https' and exit 2, aborting every
 // production (https) install. The pin is applied via a case arm on the
 // URL scheme (the PULSEMON_PUBKEYS_URL test hook serves file:// fixtures,
 // which a hardcoded =https restriction would break), and the curl must
@@ -126,7 +126,7 @@ func protoArgv(t *testing.T, block, url string) ([]string, string) {
 	return args, dir
 }
 
-// TestInstallUnitQuotesPaths (NIT-31): the systemd unit template is an
+// TestInstallUnitQuotesPaths: the systemd unit template is an
 // unquoted heredoc — ExecStart=/Environment= values containing a space
 // (e.g. $HOME with a space) must land in the unit QUOTED, or systemd's
 // ExecStart word-splitting breaks the service on any such install.
@@ -144,7 +144,7 @@ func TestInstallUnitQuotesPaths(t *testing.T) {
 	}
 }
 
-// TestInstallHealthcheckGloboff (NIT-31): the post-install curl healthcheck
+// TestInstallHealthcheckGloboff: the post-install curl healthcheck
 // must pass -g (--globoff) — a bracketed IPv6 host ([::1]:9299) is a curl
 // glob pattern, and without -g the healthcheck fails for every IPv6 bind.
 func TestInstallHealthcheckGloboff(t *testing.T) {

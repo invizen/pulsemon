@@ -1,6 +1,6 @@
 package main
 
-// Maintainability regression pins (external review finding #6, 2026-11-24):
+// Maintainability regression pins:
 // the comment diet + auth.go split + nits-test regrouping are one-time
 // moves that are easy to undo by accretion. This test fails if:
 //
@@ -14,7 +14,6 @@ package main
 //  3. a nits_<date>_test.go file reappears (tests are grouped by feature,
 //     not by incident batch).
 //
-// History: docs/DECISIONS.md → comment-history-relocation.
 
 import (
 	"go/ast"
@@ -78,8 +77,8 @@ func TestDietedFilesStayBelowCommentRatioOne(t *testing.T) {
 			cml := commentLinesIn(fset, f.Comments, start, end)
 			if cml > total-cml && cml >= 30 && total-cml >= 20 {
 				t.Errorf("%s: func %s has %d comment lines vs %d code lines (ratio > 1.0) — "+
-					"the dieted style is invariant + one-clause why + History pointer; "+
-					"move incident history to docs/DECISIONS.md", name, fd.Name.Name, cml, total-cml)
+					"the dieted style is invariant + one-clause why (history lives in "+
+					"docs/DECISIONS.md and commit messages)", name, fd.Name.Name, cml, total-cml)
 			}
 		}
 	}
@@ -95,11 +94,11 @@ func TestAuthSplitFilesStaySplit(t *testing.T) {
 	for name, syms := range anchors {
 		data, err := os.ReadFile(name)
 		if err != nil {
-			t.Fatalf("%s: %v — the auth.go file split (finding #6) must not be re-merged", name, err)
+			t.Fatalf("%s: %v — the auth.go file split must not be re-merged", name, err)
 		}
 		for _, sym := range syms {
 			if !strings.Contains(string(data), sym) {
-				t.Errorf("%s: missing anchor %q — the auth.go file split (finding #6) must not be re-merged", name, sym)
+				t.Errorf("%s: missing anchor %q — the auth.go file split must not be re-merged", name, sym)
 			}
 		}
 	}
@@ -123,7 +122,7 @@ func TestNoDateNamedNitTestFiles(t *testing.T) {
 	for _, e := range entries {
 		if nitsFileRe.MatchString(e.Name()) {
 			abs, _ := filepath.Abs(e.Name())
-			t.Errorf("%s: tests are grouped by feature, not by incident batch (finding #6) — move these tests into the feature test files; %s", e.Name(), abs)
+			t.Errorf("%s: tests are grouped by feature, not by incident batch — move these tests into the feature test files; %s", e.Name(), abs)
 		}
 	}
 }

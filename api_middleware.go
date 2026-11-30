@@ -85,7 +85,6 @@ func requestBodyErr(err error) (int, string) {
 // requestBodyErr at every call site, like a decode error. io.EOF (an
 // empty body) is returned unchanged so callers that legitimately accept
 // no fields keep that path.
-// History: docs/DECISIONS.md → n5-json-trailing-tokens.
 func decodeJSONBody(dec *json.Decoder, v any) error {
 	if err := dec.Decode(v); err != nil {
 		return err
@@ -247,15 +246,14 @@ func (s *Server) authGate() http.Handler {
 		if r.Body != nil {
 			r.Body = http.MaxBytesReader(w, r.Body, maxRequestBytes)
 		}
-		// gzip /api/ responses when the client accepts them (finding #8):
+		// gzip /api/ responses when the client accepts them:
 		// every open dashboard tab re-pulls the whole uncompressed fleet
 		// every 5s, and the payload grows with sensor count. Compressing the
 		// JSON cuts that per-tab, per-poll traffic (it compresses ~5-10x).
 		// Only /api/ is wrapped — static assets set their own caching and are
-		// served raw. This is the one cheap piece of finding #8's scale
-		// ceiling; the two heavier fixes (per-sensor history locks, batched
-		// probe writes) are documented in docs/DECISIONS.md → scale-ceiling
-		// and deferred — they only pay off at 1000s of sensors.
+		// served raw. The two heavier scale fixes (per-sensor history locks,
+		// batched probe writes) are deferred — they only pay off at 1000s of
+		// sensors.
 		//
 		// HEAD is EXCLUDED: net/http answers HEAD with a bodyless writer
 		// (Write returns ErrBodyNotAllowed), so wrapping it just declares
@@ -439,7 +437,6 @@ func (s *Server) authGate() http.Handler {
 			// sliding expiry, and the sliding-cookie renewal decision.
 			// A shadowing first cookie (sessionCookieValues) fails the
 			// lookup and the loop moves on to the valid one.
-			// History: docs/DECISIONS.md → auth-lock-io-split,
 			// session-cookie-shadowing.
 			if user, ok, due, pinSecure, renewAge := s.auth.SessionUserAndRenewal(tok, true); ok {
 				r = r.WithContext(context.WithValue(r.Context(), authUserCtxKeyVal, user))
@@ -466,7 +463,7 @@ func (s *Server) authGate() http.Handler {
 				// requests — a FAILED disable/self-delete leaves the
 				// session live, and a stamped check would delay the next
 				// real renewal by half a TTL. The stamp happens on the
-				// emit below. History: docs/DECISIONS.md → no-renew-cookie-stamp.
+				// emit below.
 				noRenew := r.URL.Path == "/api/auth/logout" || r.URL.Path == "/api/auth/disable"
 				if !noRenew && r.Method == http.MethodDelete {
 					if name, ok := strings.CutPrefix(r.URL.Path, "/api/auth/users/"); ok && strings.ToLower(name) == user {

@@ -14,13 +14,13 @@ import (
 // fresh-install surface is open to the whole LAN) must yield exactly ONE
 // account — the winner's AddUserMode runs COUNT + INSERT +
 // auth_bootstrapped in one BEGIN IMMEDIATE transaction, the losers see
-// user_count > 0 inside the transaction and get 409. The DB-level
-// (*store.Store).AddUser helper used to duplicate this invariant as a non-atomic
-// autocommit COUNT-then-INSERT: a concurrent pair on an empty table could
-// both read n==0 and mint two "first" admins, and it never set
-// auth_bootstrapped. It had no production callers (API and CLI both go
-// through AuthState.AddUserMode), so it was removed (2026-10-22 external
-// review) — this test pins the atomic path that now owns the invariant.
+// user_count > 0 inside the transaction and get 409. A DB-level
+// (*store.Store).AddUser helper duplicating this invariant as a
+// non-atomic autocommit COUNT-then-INSERT would let a concurrent pair on
+// an empty table both read n==0 and mint two "first" admins, and would
+// never set auth_bootstrapped — the API and CLI therefore both go
+// through AuthState.AddUserMode, and this test pins the atomic path that
+// owns the invariant.
 func TestFix_FirstUserConcurrentSingleAdmin(t *testing.T) {
 	db := newTestDB(t)
 	srv := NewServer(db, NewProbeWorker(db))
@@ -54,7 +54,7 @@ func TestFix_FirstUserConcurrentSingleAdmin(t *testing.T) {
 		case http.StatusConflict:
 			conflict++
 		case http.StatusTooManyRequests:
-			// The setup path is per-IP throttled (review 2026-10-24):
+			// The setup path is per-IP throttled:
 			// N simultaneous KDF-paying attempts from one address can
 			// exceed the window, so a latecomer may be refused BEFORE
 			// bcrypt. Same single-admin invariant — still a rejection,

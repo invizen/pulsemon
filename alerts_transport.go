@@ -30,7 +30,6 @@ import (
 // (GetSetting) let a transient lock silently DROP a provider from an
 // installed snapshot — alerts for it stopped until the next settings
 // save: the exact half-read state the snapshot design forbids.
-// History: docs/DECISIONS.md → provider-reads-bulk-fail-loud.
 func resolveDestinationsFromDB(db *store.Store) ([]dest, error) {
 	m, err := getAllSettings(db)
 	if err != nil {
@@ -87,8 +86,8 @@ func resolveDestsGet(get settingGet) ([]dest, error) {
 		if p.Kind == "smtp" {
 			// The full mail config resolves here with the URL/chat_id
 			// (one bulk read, fail-loud): delivery then performs ZERO
-			// settings reads. The old live smtpConfig() did 7 swallow-to-""
-			// GetSetting calls per send — a transient lock degraded into
+			// settings reads. A live smtpConfig() doing 7 swallow-to-""
+			// GetSetting calls per send would let a transient lock degrade into
 			// "not configured", which the retry loop skips as permanent.
 			cfg, err := smtpConfigFromGet(get)
 			if err != nil {
@@ -111,7 +110,7 @@ type providerMeta struct {
 	// enabled/has-URL logic lives in EXACTLY ONE place and can be
 	// evaluated fail-loud against any read source: the bulk-map adapter
 	// (snapshot load + settings GET) or db.GetSettingErr (TestWebhook).
-	// The old bool, GetSetting-swallowing predicates survive only as free
+	// The bool, GetSetting-swallowing predicate twins survive only as free
 	// functions for the test suite; production reads all go through these.
 	enabledGet func(get settingGet) (bool, error)
 	hasURLGet  func(get settingGet) (bool, error)
@@ -174,9 +173,8 @@ func providerByKey(kind string) (providerMeta, bool) {
 // install: no URL, no flag → off. (The swallow-to-"" twins the test suite
 // uses live in provider_predicates_test.go — every
 // production read uses these *Get predicates so a settings read failure
-// aborts the caller instead of reading as "provider unset"; 2026-11-13
-// review, closing the Enabled/HasURL half of the class the 2026-10-30
-// chat_id fix opened.)
+// aborts the caller instead of reading as "provider unset", closing the
+// Enabled/HasURL half of the chat_id read-error class.)
 func chatEnabledGet(get settingGet) (bool, error) {
 	v, err := get("google_chat_enabled")
 	if err != nil {
@@ -294,11 +292,11 @@ func providerExtraGet(p providerMeta, get settingGet) (map[string]string, error)
 }
 
 // providerStatuses builds the per-provider view for the settings API.
-// Every key comes from ONE bulk settings read and every read is fail-loud
-// settingsPayload() aborts on a transient DB failure
-// for its own fields via GetSettingErr — a swallowed provider read here
-// used to answer 200 with providers claiming enabled:false/has_url:false,
-// a payload the settings PUT can echo back and write.
+// Every key comes from ONE bulk settings read and every read is fail-loud —
+// settingsPayload() aborts on a transient DB failure for its own fields via
+// GetSettingErr — a swallowed provider read here would answer 200 with
+// providers claiming enabled:false/has_url:false, a payload the settings PUT
+// can echo back and write.
 func (pw *ProbeWorker) providerStatuses() ([]providerStatus, error) {
 	m, err := getAllSettings(pw.db)
 	if err != nil {
@@ -353,7 +351,6 @@ func (pw *ProbeWorker) sendWebhook(id, name, target, oldState, state string, rtt
 	// retry). Re-alerts (oldState == state) never ride the budget: they are
 	// the operator's re-alert cadence, and coalescing them would burn
 	// transition budget and render bogus "svc: error -> error" lines.
-	// History: docs/DECISIONS.md → storm-summary-edges.
 	if !reAlert && !pw.stormAdmit(id, name, target, oldState, state, rttMs) {
 		return true
 	}
@@ -388,10 +385,10 @@ func (pw *ProbeWorker) sendWebhook(id, name, target, oldState, state string, rtt
 // dest is one configured provider with its resolved URL (a webhook POST
 // target, or the SMTP host for the smtp kind). chatID carries the
 // Telegram chat_id, resolved in resolveDestinations with the same
-// error-awareness as the URL: the old code re-read it live in the
-// delivery goroutine via the swallow-to-"" GetSetting, so a transient
-// DB lock at delivery time posted an empty chat_id (Telegram 400) —
-// fatal on the storm-summary path, which has no retry.
+// error-awareness as the URL: a live re-read in the delivery goroutine
+// via the swallow-to-"" GetSetting would post an empty chat_id (Telegram
+// 400) on a transient DB lock at delivery time — fatal on the
+// storm-summary path, which has no retry.
 type dest struct {
 	p      providerMeta
 	url    string
@@ -419,7 +416,7 @@ func (pw *ProbeWorker) resolveDestinations() ([]dest, bool) {
 
 // deliverDestinations is the seam the delivery job uses to resolve
 // destinations; a var so the panic-recovery test (sendwebhook_panic_test.go)
-// can force a JOB-LEVEL panic in sendWebhookDeliver — the m1 done-channel
+// can force a JOB-LEVEL panic in sendWebhookDeliver — the done-channel
 // guarantee — independent of the per-provider recovers. Production is a
 // plain snapshot read.
 var deliverDestinations = func(pw *ProbeWorker) ([]dest, bool) { return pw.resolveDestinations() }
@@ -526,7 +523,7 @@ func (pw *ProbeWorker) deliverOne(d dest, name, target, oldState, state string, 
 // fail2ban/lockout factory. SMTP has no Retry-After: 0 keeps the fixed
 // alertRetryDelays. Used by BOTH the single-sensor delivery path and the
 // coalesced storm summary (deliverStormSummary must not call sendSMTPWith
-// directly — it used to, silently dropping the retry path and misreporting
+// directly — it would, silently dropping the retry path and misreporting
 // storm-retry behavior).
 func (pw *ProbeWorker) sendSMTPWithRetry(cfg smtpConfig, url, subject, body string) bool {
 	err := pw.retryAlert(func() (bool, time.Duration, error) {
@@ -659,7 +656,7 @@ func (pw *ProbeWorker) TestWebhook(ctx context.Context, kind string) (bool, stri
 // alertRetryDelays are the pauses between delivery attempts: 3 attempts
 // total (now, +2s, +10s). A var so tests can shrink or clear it.
 //
-// Alert-retry-budget invariant (docs/DECISIONS.md → alert-retry-budget):
+// Alert-retry-budget invariant:
 // these sleeps and the maxAlertRetryAfter cap run INSIDE the sensor's
 // 8-slot alert-FIFO consumer, so the worst-case single job (3 webhook
 // attempts × 10s client timeout + the two in-band sleeps) must stay under
@@ -692,7 +689,6 @@ func redactErr(err error) error {
 // OUTER retry (scheduleAlertRetry / scheduleRecoveryRetry, ~1 min) re-
 // offers it on a delay that respects the provider's window better than a
 // second in-FIFO sleep that also congests eight queued alerts.
-// History: docs/DECISIONS.md → alert-retry-budget.
 const maxAlertRetryAfter = 10 * time.Second
 
 // retryAlert runs try until it succeeds, reports a non-retryable failure, or

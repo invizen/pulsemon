@@ -8,7 +8,7 @@ import (
 	"pulsemon/internal/store"
 )
 
-// TestDeriveStatusHonoursCancelledContext pins m12: status derivation's
+// TestDeriveStatusHonoursCancelledContext pins the ctx contract: status derivation's
 // durable-history read uses QueryContext with the caller's ctx — a
 // cancelled ctx surfaces the DB error (and retains the last status)
 // instead of running a context-less query that can block on a slow

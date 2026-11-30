@@ -9,13 +9,12 @@ import (
 	"time"
 )
 
-// TestNewHTTPServerBaseContextCancellable pins the MINOR-18 shutdown
+// TestNewHTTPServerBaseContextCancellable pins the shutdown
 // contract: the server's BaseContext returns a cancellable context, and
 // the cancel func newHTTPServer returns stops it — runServer calls it
 // after the 5s HTTP drain, so a handler that outlived the drain (a 30s
 // sensor ping mid-probe) aborts its request context before the deferred
 // db.Close() instead of running into a closed DB.
-// History: docs/DECISIONS.md → slow-handler-write-deadlines.
 func TestNewHTTPServerBaseContextCancellable(t *testing.T) {
 	srv, cancel := newHTTPServer(http.NewServeMux())
 	ctx := srv.BaseContext(nil)
@@ -35,13 +34,12 @@ func TestNewHTTPServerBaseContextCancellable(t *testing.T) {
 	}
 }
 
-// TestSensorPingExtendsWriteDeadline pins the MINOR-18 fix: a pulse runs
+// TestSensorPingExtendsWriteDeadline pins the write-deadline contract: a pulse runs
 // the sensor's own timeout (up to the 30000ms API cap) plus the history
 // write, so a loss on a max-timeout sensor takes just over the 30s server
 // WriteTimeout before the {"lost":true} response — the handler must
 // extend THIS connection's write deadline (40s), and the client gets the
 // diagnostic toast instead of a broken pipe.
-// History: docs/DECISIONS.md → slow-handler-write-deadlines.
 func TestSensorPingExtendsWriteDeadline(t *testing.T) {
 	db := newTestDB(t)
 	if _, err := db.Exec(`INSERT INTO sensors (id, name, target, interval_s, timeout_ms, loss_warn, down_after, spike_mult, state, status, created_at)
@@ -75,7 +73,6 @@ func TestSensorPingExtendsWriteDeadline(t *testing.T) {
 // the SMTP transport budget (~15s), which plus the pre-flight reads can
 // graze the 30s server WriteTimeout — the handler extends the connection
 // deadline to 45s.
-// History: docs/DECISIONS.md → slow-handler-write-deadlines.
 func TestSettingsTestExtendsWriteDeadline(t *testing.T) {
 	db := newTestDB(t)
 	srv := NewServer(db, NewProbeWorker(db))

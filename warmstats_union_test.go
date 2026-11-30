@@ -25,9 +25,10 @@ import (
 //	LIMIT 60 backfill of the last 60 probes. The last-60 is a superset of the
 //	24h rows, so it REPLACES the phase-1 series (no dedupe).
 //
-// The PRE-FIX query ran ROW_NUMBER() over every sensor's full history plus a
-// deduping UNION (a temp B-tree over the whole 24h set). Part (2) below keeps
-// a record of WHY that dedupe was load-bearing (a UNION ALL emitted the
+// A ROW_NUMBER() query over every sensor's full history plus a
+// deduping UNION (a temp B-tree over the whole 24h set) is the shape this
+// test keeps out of the hot path. Part (2) below keeps
+// a record of WHY the dedupe is load-bearing (a UNION ALL emits the
 // overlapping recent rows twice) so the invariant isn't re-broken if the two
 // windows are ever recombined.
 //
@@ -112,10 +113,10 @@ func TestWarmStatsUNIONDedupAndOrder(t *testing.T) {
 		}
 	}
 
-	// (2) The PRE-FIX production query (ROW_NUMBER + UNION), run as
+	// (2) The full-history query (ROW_NUMBER + UNION), run as
 	//     UNION (deduping) vs UNION ALL: the overlap between the two branches
 	//     dedups to 0 under UNION and to 60 dups under UNION ALL. This records
-	//     why the old dedupe was load-bearing — the evidence that naively
+	//     why the dedupe is load-bearing — the evidence that naively
 	//     recombining the two windows would inject duplicates.
 	ids := []string{id}
 	ph := make([]string, len(ids))
@@ -182,7 +183,7 @@ func TestWarmStatsUNIONDedupAndOrder(t *testing.T) {
 		// UNION ALL is still ascending (ORDER BY applies to the whole result);
 		// the regression is the DUPLICATES, not the order. Assert it so a future
 		// change that also breaks ordering is caught here.
-		t.Fatalf("UNION ALL unexpectedly not ascending — the finding claimed ordering was the problem; it is not, duplicates are")
+		t.Fatalf("UNION ALL unexpectedly not ascending — ordering was claimed to be the problem; it is not, duplicates are")
 	}
 	t.Logf("current UNION: rows=%d dups=0 ascending=true | proposed UNION ALL: rows=%d dups=%d ascending=true (dedup is load-bearing)",
 		uRows, aRows, aDups)

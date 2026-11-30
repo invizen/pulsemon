@@ -44,7 +44,7 @@ const (
 )
 
 // rawEchoID is the ICMP echo ID used ONLY by the raw transport: a per-process random value so two raw instances in the same
-// netns can't cross-accept each other's replies (the old fixed 0x5a11 was
+// netns can't cross-accept each other's replies (a fixed 0x5a11 would be
 // a shared, guessable filter key). The DATAGRAM transports keep the fixed
 // probeID on purpose: the kernel (Linux) and the IP driver (Windows) demux
 // datagram replies to the socket by that ID, so it is a socket-binding key
@@ -94,7 +94,7 @@ type PingResult struct {
 // isBrokenSendErr reports whether a send error means the shared ICMP socket
 // itself is unusable (as opposed to a problem reaching one particular target).
 // Only engine-level failures may degrade OTHER sensors' status; treating a
-// per-target error (a withdrawn VPN route, say) as engine-wide used to flag
+// per-target error (a withdrawn VPN route, say) as engine-wide would flag
 // every concurrently-probed sensor as "warning".
 func isBrokenSendErr(err error) bool {
 	return errors.Is(err, syscall.EBADF) || errors.Is(err, syscall.ENOTSOCK) ||
@@ -371,8 +371,8 @@ func (e *Engine) Close() {
 // reply's src is part of its lookup key, so a stale reply that recycled a
 // seq can only match a slot for the destination it actually came from —
 // cross-destination stale replies miss the map and are dropped without
-// evicting the live probe's entry (the eviction bug the seq-only key had,
-// docs/DECISIONS.md → icmp-demux). A redundant p.dst.Equal(src) check
+// evicting the live probe's entry (the eviction bug a seq-only key has).
+// A redundant p.dst.Equal(src) check
 // after the lookup was unconditionally true (net.IP.Equal normalizes the
 // same v4-in-v6 forms the key normalizes) and was removed as dead.
 func (e *Engine) deliver(seq uint16, src net.IP) {
@@ -473,7 +473,7 @@ func (e *Engine) readRaw() {
 		if !isEcho || em.ID != int(rawEchoID) {
 			continue // not ours
 		}
-		// Payload magic (nit 2026-10-24): a raw socket sees EVERY echo
+		// Payload magic: a raw socket sees EVERY echo
 		// reply on the host; the 16-bit ID match alone leaves a 1/65536
 		// crosstalk window with any other process that happens to use the
 		// same echo ID. The fixed probePayload marker closes it: a reply
@@ -596,7 +596,6 @@ var (
 // process lifetime. Readers (EngineMode/EngineDead) take only the read lock —
 // they must never participate in the one-shot init, because a read that wins
 // the race would leave (nil engine, nil error) behind.
-// History: docs/DECISIONS.md → shared-engine-init
 func SharedEngine(ctx context.Context) (*Engine, error) {
 	sharedEngineMu.RLock()
 	inst, err := sharedEngineInst, sharedEngineErr
@@ -645,7 +644,7 @@ func getSharedConn(ctx context.Context) (*icmp.PacketConn, error) {
 // EngineMode reports which ICMP transport the shared engine is using
 // ("unprivileged-datagram", "raw", or "" if the engine has not started).
 // Shown in /api/healthz. Read-lock only: it must observe the state without
-// participating in the one-shot init. History: docs/DECISIONS.md → shared-engine-init
+// participating in the one-shot init.
 func EngineMode() string {
 	sharedEngineMu.RLock()
 	defer sharedEngineMu.RUnlock()
@@ -658,12 +657,12 @@ func EngineMode() string {
 // EngineDead reports whether the shared ICMP engine was attempted and BOTH
 // transports failed (datagram: gid outside net.ipv4.ping_group_range; raw:
 // no CAP_NET_RAW / root). Once dead it stays dead for the process lifetime
-// (the open is memoized once), so healthz can surface it as a stable condition
-// instead of the old silent behavior: server running, healthz "ok", no
-// pings. The probe worker warms the engine at startup precisely so this is
-// visible immediately, not after the first failed probe tick. Read-lock only:
+// (the open is memoized once), so healthz can surface it as a stable
+// condition instead of the silent failure mode of a server running,
+// healthz "ok", no pings. The probe worker warms the engine at startup
+// precisely so this is visible immediately, not after the first failed
+// probe tick. Read-lock only:
 // it must observe the state without participating in the one-shot init.
-// History: docs/DECISIONS.md → shared-engine-init
 func EngineDead() bool {
 	sharedEngineMu.RLock()
 	defer sharedEngineMu.RUnlock()
@@ -791,7 +790,6 @@ func resolveICMPTarget(ctx context.Context, target string) (net.IP, error) {
 		// not burn the whole probe timeout" property at any timeout
 		// (floor 1ms: an already-expired parent fails the lookup
 		// promptly and the stale fallback below decides).
-		// History: docs/DECISIONS.md → dns-subbudget-remaining-cap
 		budget := 500 * time.Millisecond
 		if dl, ok := ctx.Deadline(); ok {
 			if half := time.Until(dl) / 2; half < budget {
@@ -879,7 +877,7 @@ func pingHost(ctx context.Context, target string, timeout time.Duration) PingRes
 // resolveIPAddrWithTimeout resolves an IP with a hard deadline so a hung
 // DNS lookup can't wedge a sensor's probe (it becomes a loss row instead of
 // a permanent block). Uses a context so the lookup is CANCELLED on timeout —
-// the old pattern (goroutine + net.ResolveIPAddr) returned on time but left
+// a goroutine + net.ResolveIPAddr pattern would return on time but leave
 // the un-cancellable resolver goroutine behind, leaking one per probe.
 // It is a var (not a func) so tests can stub it and count/force resolutions
 // deterministically — the same pattern as probeTarget.

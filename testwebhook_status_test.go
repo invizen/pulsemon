@@ -18,7 +18,7 @@ import (
 // TestTestWebhookStatusHandling pins TestWebhook's response handling: a 2xx
 // is a success, a redirect (3xx < 400) is refused, and any other 3xx/4xx/5xx
 // is a failure with the status in the detail. Each case sends a non-trivial
-// body so the capped drain (io.LimitReader — the 2026-10-24 change that makes
+// body so the capped drain (io.LimitReader — the change that makes
 // TestWebhook consistent with postJSON) has real bytes to read.
 //
 // This is a behavior-preserving pin: it passes WITH and WITHOUT the drain
@@ -74,14 +74,13 @@ func TestTestWebhookStatusHandling(t *testing.T) {
 	})
 }
 
-// TestTestWebhookSurfacesURLReadError (review 2026-11-03): a transient
+// TestTestWebhookSurfacesURLReadError: a transient
 // settings-read failure on the provider URL must surface as a database error
 // to the operator testing their config — not masquerade as "no <provider>
-// webhook URL configured". Pre-fix TestWebhook read the URL via the
-// swallow-to-"" GetSetting, so a locked DB reported the not-configured path
+// webhook URL configured". Reading the URL via the
+// swallow-to-"" GetSetting would make a locked DB report the not-configured path
 // for a perfectly-configured provider. resolveDestinations (the delivery
-// path) was already hardened to getSettingErr; the test button was the
-// straggler.
+// path) uses getSettingErr; the test button must match.
 func TestTestWebhookSurfacesURLReadError(t *testing.T) {
 	db := newTestDB(t)
 	_ = db.SetSetting("discord_enabled", "1")
@@ -102,15 +101,15 @@ func TestTestWebhookSurfacesURLReadError(t *testing.T) {
 		t.Fatalf("TestWebhook ok=true with a failing URL read (msg %q)", msg)
 	}
 	if msg != "database error reading provider settings" {
-		t.Fatalf("TestWebhook msg = %q, want the database error (pre-fix this was the swallow-to-empty 'no URL configured' path)", msg)
+		t.Fatalf("TestWebhook msg = %q, want the database error (the swallow-to-empty 'no URL configured' path would report this)", msg)
 	}
 }
 
-// TestTestWebhookSurfacesChatIDReadError (review 2026-11-03): a transient
+// TestTestWebhookSurfacesChatIDReadError: a transient
 // settings-read failure on telegram_chat_id must surface as a database error
-// — not post an empty chat_id to Telegram (HTTP 400). Pre-fix the chat_id was
-// read via the swallow-to-"" GetSetting, so a DB lock at test time posted
-// {"chat_id": ""}. The test must fail BEFORE any POST.
+// — not post an empty chat_id to Telegram (HTTP 400). Reading the chat_id
+// via the swallow-to-"" GetSetting would post {"chat_id": ""} on a DB lock at test
+// time. The test must fail BEFORE any POST.
 func TestTestWebhookSurfacesChatIDReadError(t *testing.T) {
 	withPlainTransport(t, func() {
 		db := newTestDB(t)
@@ -147,11 +146,11 @@ func TestTestWebhookSurfacesChatIDReadError(t *testing.T) {
 	})
 }
 
-// TestTestWebhookDiscordPayloadMatchesDelivery (review 2026-11-10 #8): the
+// TestTestWebhookDiscordPayloadMatchesDelivery: the
 // discord test-alert payload must be structurally identical to the
 // production delivery payloads — deliverOne and deliverStormSummary both
-// send {"content", "allowed_mentions": {"parse": []}}. Pre-fix the test
-// button sent map[string]string{"content": ...} with no allowed_mentions:
+// send {"content", "allowed_mentions": {"parse": []}}. A test button
+// sending map[string]string{"content": ...} with no allowed_mentions has
 // no mention-injection risk (hardcoded text), but the test button is where
 // an operator verifies their webhook config, and a payload shape the
 // production path never sends is a weaker verification — a bridge that

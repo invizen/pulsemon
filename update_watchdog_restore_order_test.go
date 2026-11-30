@@ -1,4 +1,4 @@
-// M4 (major, 2026-11-28): update_watchdog.go — DB-close ordering + WAL survival.
+// update_watchdog.go — DB-close ordering + WAL survival.
 // Two failure modes the old code had:
 //   1. runWatchdog deferred db.Close() until return, leaving the live handle
 //      OPEN during verifySensorsIntactWatchdog's restoreDatabaseFile — on

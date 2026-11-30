@@ -1,9 +1,8 @@
 package main
 
-// MAJOR-12 pins: no lock held across synchronous SQLite I/O in the
+// Pins: no lock held across synchronous SQLite I/O in the
 // per-request auth path, one lock pass for the gate's session work, and a
-// lock-free fast path for Enabled(). History: docs/DECISIONS.md →
-// auth-lock-io-split.
+// lock-free fast path for Enabled().
 
 import (
 	"context"
@@ -35,11 +34,11 @@ func expireUserOKCache(a *AuthState, user string) {
 }
 
 // TestSessionUserQueryRunsOutsideMu: while the live user-existence query is
-// in flight, a.mu MUST be acquirable. Pre-fix the query ran under the lock,
-// so a DB stall (busy_timeout 15s: VACUUM INTO, history wipes, slow SD card)
-// blocked a.mu and stalled every concurrent authenticated request. The
+// in flight, a.mu MUST be acquirable. Running the query under the lock
+// would let a DB stall (busy_timeout 15s: VACUUM INTO, history wipes, slow SD card)
+// block a.mu and stall every concurrent authenticated request. The
 // stub probes the lock from a side goroutine with a watchdog so the
-// pre-fix shape fails fast instead of hanging the suite.
+// under-lock shape fails fast instead of hanging the suite.
 func TestSessionUserQueryRunsOutsideMu(t *testing.T) {
 	a, tok := newAuthSessionFixture(t)
 	expireUserOKCache(a, "admin")
@@ -68,8 +67,8 @@ func TestSessionUserQueryRunsOutsideMu(t *testing.T) {
 
 // TestSessionUserDroppedMidQueryRejected: a logout landing in the I/O
 // window must win over the query's "user exists" answer — the
-// post-query re-validation is what enforces it (the pre-fix under-lock
-// shape had no window, the out-of-lock shape needs the re-check).
+// post-query re-validation is what enforces it (the under-lock
+// shape had no window; the out-of-lock shape needs the re-check).
 func TestSessionUserDroppedMidQueryRejected(t *testing.T) {
 	a, tok := newAuthSessionFixture(t)
 	expireUserOKCache(a, "admin")
@@ -109,9 +108,9 @@ func TestSessionUserDeletedUserRejected(t *testing.T) {
 }
 
 // TestSessionUserAndRenewalOnePass: the gate's combined check decides the
-// sliding-cookie renewal in the SAME pass that validates (pre-fix two
-// separate a.mu acquisitions), reports due WITHOUT stamping cookieIssued
-// (m8 — the stamp belongs to the emit, so a noRenew request never
+// sliding-cookie renewal in the SAME pass that validates (two separate
+// a.mu acquisitions would double the contention), reports due WITHOUT stamping cookieIssued
+// (the stamp belongs to the emit, so a noRenew request never
 // advances the renewal timer), and the renew=false form
 // (/api/auth/status) never reports due.
 func TestSessionUserAndRenewalOnePass(t *testing.T) {
@@ -129,8 +128,8 @@ func TestSessionUserAndRenewalOnePass(t *testing.T) {
 		t.Fatalf("combined = %q, %v, due=%v, pin=%v, maxAge=%v; want admin, true, true, false, %v",
 			u, ok, due, pin, maxAge, authSessionTTL)
 	}
-	// m8: the check must NOT stamp: an immediately-following renewal is
-	// STILL due (pre-fix it reported not-due, because the check had
+	// The check must NOT stamp: an immediately-following renewal is
+	// STILL due (a stamping check would report not-due, because it had
 	// already advanced cookieIssued).
 	if _, ok, due, _, _ := a.SessionUserAndRenewal(tok, true); !ok || !due {
 		t.Fatalf("second renewal due=%v; want true (the check does not stamp; the emit does)", due)
@@ -158,7 +157,8 @@ func TestSessionUserAndRenewalOnePass(t *testing.T) {
 
 // TestEnabledFastPathSkipsMutex: with a fresh cache, Enabled() must not
 // take enabledMu — the gate calls it 3× per admin request (authGate,
-// requireAuth, requireAdmin). Pre-fix every call serialized on the mutex.
+// requireAuth, requireAdmin). Serializing every call on the mutex would
+// cost 3 lock passes per admin request.
 func TestEnabledFastPathSkipsMutex(t *testing.T) {
 	a, _ := newAuthSessionFixture(t)
 	if !a.Enabled() { // populate the cache + the atomic mirror

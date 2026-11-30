@@ -42,7 +42,7 @@ func TestRecordUserFailHourlyBudgetLocks(t *testing.T) {
 }
 
 // TestHourlyBudgetPersistsAcrossRollingLockout is the discriminating pin for
-// the burst-attack vector the finding describes: 7-fail bursts every 6 min
+// the burst-attack vector: 7-fail bursts every 6 min
 // (~70/hr). The hourly budget must SURVIVE the rolling lockout expiry
 // (checkUserLock wipes userFails, not userHour), so a burst + 23 paced fails
 // reaches the 30/hr cap and locks for an hour.
@@ -153,7 +153,7 @@ func TestClearUserFailClearsHourlyBudget(t *testing.T) {
 	}
 }
 
-// TestKnownGoodExemptFromHourlyLock pins the finding's operator-safety claim:
+// TestKnownGoodExemptFromHourlyLock pins the operator-safety property:
 // the known-good (account, IP) pair is exempt from the WHOLE per-username
 // layer, including the new hourly lockout, while a new IP stays hard-locked.
 func TestKnownGoodExemptFromHourlyLock(t *testing.T) {

@@ -70,10 +70,9 @@ func uWarn(msg string) { fmt.Printf("%s%s[!]%s %s\n", uBold, uYellow, uReset, ms
 
 func uErr(msg string) { fmt.Fprintf(os.Stderr, "%s%s[x]%s %s\n", uBold, uRed, uReset, msg) }
 
-// semVer is a parsed semver-ish version with its pre-release label KEPT
-// the old parseVer dropped the label, so a final
-// release compared EQUAL to its own pre-release and v0.4.0 never "upgraded"
-// a v0.4.0-rc1 install.
+// semVer is a parsed semver-ish version with its pre-release label KEPT:
+// dropping it would compare a final release EQUAL to its own pre-release,
+// so v0.4.0 would never "upgrade" a v0.4.0-rc1 install.
 type semVer struct {
 	maj, min, pat int
 	pre           string // "" = final release
@@ -182,8 +181,8 @@ func (a semVer) lessThan(b semVer) bool {
 // newerRelease reports whether the release tag is strictly newer than the
 // running version. An unstamped ("dev") binary is always treated as older.
 // Pre-releases order per semver, so a FINAL release is newer than its own
-// pre-release (v0.4.0 > v0.4.0-rc1) — the old label-stripping compare made
-// them equal and pinned rc installs forever.
+// pre-release (v0.4.0 > v0.4.0-rc1); a label-stripping compare would make
+// them equal and pin rc installs forever.
 func newerRelease(releaseTag, running string) bool {
 	r := parseVer(releaseTag)
 	if !r.ok {
@@ -384,7 +383,7 @@ func runUpdate(args []string) int {
 	uInfo("version: " + Version)
 
 	if rollback {
-		// Cross-process lock (F19): the rollback rename touches the same
+		// Cross-process lock: the rollback rename touches the same
 		// .prev the install path moves — serialize against a concurrent
 		// update in another process.
 		lockFile, lerr := acquireUpdateLock()
@@ -640,12 +639,11 @@ func runSignRelease(args []string) int {
 		}
 		verified, form := false, "legacy raw-bytes"
 		if len(args) == 4 {
-			// Manifest mode verifies ONLY the manifest-bound message. The
-			// old code fell through to the raw-bytes check when this
-			// failed — letting a legacy raw-bytes .sig (uninstallable by
-			// the manifest client, and unbound to this tag/asset, so a
-			// signature replayed from another release passes) sail through
-			// release CI.
+			// Manifest mode verifies ONLY the manifest-bound message:
+			// falling through to the raw-bytes check would let a legacy
+			// raw-bytes .sig (uninstallable by the manifest client, and
+			// unbound to this tag/asset, so a signature replayed from
+			// another release passes) sail through release CI.
 			sum := sha256.Sum256(binBytes)
 			msg := releaseManifestMessage(args[2], args[3], hex.EncodeToString(sum[:]))
 			for _, pub := range keys {

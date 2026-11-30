@@ -1,6 +1,6 @@
 package main
 
-// --- Finding #14: self-updater bugs ---
+// --- Self-updater pins ---
 //
 // Three defects: (1) installBinary hardlinked the running binary to .prev
 // on EVERY platform — on Windows NTFS that link succeeds on a running
@@ -102,8 +102,8 @@ func updateCheckPollTest(t *testing.T, gh http.Handler) (get func(refresh bool) 
 
 // TestUpdateCheckColdCacheFailureBackoff: with NO cached result, a failed
 // upstream must 503 — and the NEXT poll within the failure window must
-// 503 WITHOUT re-fetching. Pre-fix, cold-cache failures never set
-// updateCheckFailed, so every 5s dashboard poll re-hit api.github.com
+// 503 WITHOUT re-fetching. Cold-cache failures that never set
+// updateCheckFailed would make every 5s dashboard poll re-hit api.github.com
 // during an outage from first boot.
 func TestUpdateCheckColdCacheFailureBackoff(t *testing.T) {
 	get, hits := updateCheckPollTest(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -128,9 +128,9 @@ func TestUpdateCheckColdCacheFailureBackoff(t *testing.T) {
 // TestUpdateCheckFailureBackoffAfterStaleCache: the dead-code killer. The
 // failed attempt happens AFTER the cached success has aged past
 // updateCheckFailTTL — the exact production shape (30m-old cache, 1m
-// failure window). Pre-fix the suppression tested the SUCCESS age, which
-// is always ≥ failTTL in this shape, so the branch never fired and the
-// next poll re-fetched. The fix measures from the ATTEMPT.
+// failure window). Testing the SUCCESS age for suppression
+// would never fire the branch in this shape (the success age is always ≥
+// failTTL) and the next poll would re-fetch. The contract measures from the ATTEMPT.
 func TestUpdateCheckFailureBackoffAfterStaleCache(t *testing.T) {
 	var firstOnly int
 	gh := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -159,8 +159,8 @@ func TestUpdateCheckFailureBackoffAfterStaleCache(t *testing.T) {
 	if hits() != 2 {
 		t.Fatalf("upstream hit %d times, want 2 (success + one failed probe)", hits())
 	}
-	// The killer poll: the success is now ≥ failTTL old (pre-fix: NOT
-	// suppressed → refetch), but the attempt is fresh (fix: suppressed).
+	// The killer poll: the success is now ≥ failTTL old (an age-tested
+	// suppression would refetch), but the attempt is fresh (suppressed).
 	if code := get(false); code != http.StatusOK {
 		t.Fatalf("suppressed check: code=%d, want 200 stale", code)
 	}
@@ -187,7 +187,7 @@ func signVerifyFiles(t *testing.T, binBytes, sig []byte) string {
 // TestSignVerifyManifestModeRejectsLegacySig: a 4-arg (manifest) verify
 // must NOT fall through to the raw-bytes check. A legacy raw-bytes .sig
 // is uninstallable by the manifest client and unbound to the tag/asset —
-// pre-fix it passed release CI.
+// a fallback to the raw-bytes check would let it pass release CI.
 func TestSignVerifyManifestModeRejectsLegacySig(t *testing.T) {
 	_, priv, binBytes := sigTestSetup(t)
 	file := signVerifyFiles(t, binBytes, ed25519.Sign(priv, binBytes)) // raw-bytes sig

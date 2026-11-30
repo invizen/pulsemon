@@ -11,12 +11,12 @@ import (
 	"time"
 )
 
-// F12 (2026-10-23 external review): probeHTTP reported Elapsed = full
-// request time. For HTTPS that includes M5's per-probe fresh TLS
-// handshake, while HTTP rides the pooled keep-alive conn — so an HTTPS
-// sensor's latency read 2-3x an HTTP sensor's for the same server, and
-// the two were not comparable. The reported RTT is now measured from the
-// final connection's establishment (httptrace.GotConn) to the response
+// pins the RTT contract: Elapsed must not include the TLS handshake. For
+// HTTPS a full-request measurement includes the per-probe fresh TLS
+// handshake, while HTTP rides the pooled keep-alive conn — an HTTPS
+// sensor's latency would read 2-3x an HTTP sensor's for the same server,
+// and the two would not be comparable. The reported RTT is measured from
+// the final connection's establishment (httptrace.GotConn) to the response
 // headers.
 
 // slowHandshakeConn delays the server's FIRST read of a connection. The
@@ -48,7 +48,8 @@ func (l *slowHandshakeListener) Accept() (net.Conn, error) {
 	return &slowHandshakeConn{Conn: c, delay: l.delay}, nil
 }
 
-// TestProbeHTTPRTTExcludesHandshake pins the core of F12: a TLS
+// TestProbeHTTPRTTExcludesHandshake pins the handshake-exclusion
+// contract: a TLS
 // handshake slowed to 500ms (via the server's first-read delay) must NOT
 // show up in the reported Elapsed — the number is the server's response
 // time after the connection is established, so an HTTPS sensor stays

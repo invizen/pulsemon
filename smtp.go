@@ -243,7 +243,7 @@ func wantsStartTLS(cfg smtpConfig) bool {
 // smtpConcurrency: a mass recovery fans out one conversation per sensor per
 // SMTP provider, and an unbounded fan-out would open hundreds of parallel
 // sessions against one relay. A var (re-created whole) so tests can shrink
-// it. History: docs/DECISIONS.md → recovery-storm-budget.
+// it.
 var (
 	smtpConcurrency = 8
 	smtpSem         = make(chan struct{}, smtpConcurrency)
@@ -347,9 +347,9 @@ func (pw *ProbeWorker) sendSMTPWith(ctx context.Context, cfg smtpConfig, subject
 	// Q1: what TLS state did we ACTUALLY end up in?
 	// A relay without STARTTLS is legitimate in "auto" mode (a 25-port LAN
 	// relay) — but only credential-free: with NO username configured the
-	// plaintext send is allowed and gets a one-line warning per send (pre-fix
-	// it was completely silent, so an operator who believed auth was in
-	// effect had no idea the mail — and the session it rode in — was
+	// plaintext send is allowed and gets a one-line warning per send (a
+	// silent plaintext send would leave an operator who believed auth was in
+	// effect with no idea the mail — and the session it rode in — was
 	// cleartext). WITH credentials configured, a plaintext wire is a
 	// credential leak, not a relay preference: fail clearly (the operator
 	// must set tls_mode=starttls or remove the credentials). "none" is the

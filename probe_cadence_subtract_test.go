@@ -9,21 +9,20 @@ import (
 	"time"
 )
 
-// TestSensorLoopCadenceSubtractsProbeTime pins the m3 residual: the
+// TestSensorLoopCadenceSubtractsProbeTime pins the cadence-subtract
+// contract: the
 // sensorLoop re-arm must SUBTRACT the probe's elapsed time from the next
 // delay, so the inter-probe-START cadence stays at the configured
-// interval. Pre-fix the timer was re-armed with the full interval AFTER
-// the probe, adding the probe's duration to every gap — a downed sensor
-// with interval 5s + timeout 5s probed every ~10s, not ~5s, and the
+// interval. Re-arming the timer with the full interval AFTER
+// the probe would add the probe's duration to every gap — a downed sensor
+// with interval 5s + timeout 5s would probe every ~10s, not ~5s, and the
 // retention/status windows assume the configured pace.
 //
 // The probeTarget stub sleeps 300ms (the slow-probe case: a downed
 // sensor burning its timeout budget). intervalS=1 is the API minimum,
-// keeping the test fast: pre-fix gaps are ~1.3s, post-fix ~1.0s + timer
-// overhead. Every gap between consecutive ticks must stay in
-// [0.9s, 1.15s] — pre-fix ~1.3s reds on the upper bound.
-//
-// History: docs/DECISIONS.md → sensorloop-cadence-subtracts-probe-time
+// keeping the test fast: a non-subtracting re-arm gaps at ~1.3s vs
+// ~1.0s + timer overhead for the subtracting one. Every gap between consecutive ticks must stay in
+// [0.9s, 1.15s] — ~1.3s reds on the upper bound.
 func TestSensorLoopCadenceSubtractsProbeTime(t *testing.T) {
 	db, err := store.NewStore(filepath.Join(t.TempDir(), "cadence-subtract.db"))
 	if err != nil {
@@ -41,8 +40,8 @@ func TestSensorLoopCadenceSubtractsProbeTime(t *testing.T) {
 		t.Fatalf("insert sensor: %v", err)
 	}
 
-	// Stub the probe transport: a SLOW probe (300ms) so the pre-fix shape
-	// (re-arm with the full interval) adds a visible 300ms to every gap.
+	// Stub the probe transport: a SLOW probe (300ms) so a non-subtracting
+	// re-arm (full interval) adds a visible 300ms to every gap.
 	// A clean "up" outcome keeps fastRetry off, so every re-arm uses the
 	// configured interval — the cadence under test.
 	var mu sync.Mutex
@@ -104,7 +103,7 @@ func TestSensorLoopCadenceSubtractsProbeTime(t *testing.T) {
 			t.Fatalf("tick %d came %v after tick %d — spurious rapid tick (a stale timer token fired immediately after Reset)", i, gap, i-1)
 		}
 		if gap > maxGap*time.Millisecond {
-			t.Fatalf("tick %d came %v after tick %d — the probe's elapsed time was added to the cadence (pre-fix re-arm used the full interval; want ~%ds start-to-start)", i, gap, i-1, intervalS)
+			t.Fatalf("tick %d came %v after tick %d — the probe's elapsed time was added to the cadence (a full-interval re-arm; want ~%ds start-to-start)", i, gap, i-1, intervalS)
 		}
 	}
 	t.Logf("sensorLoop cadence OK: %d ticks, gaps all within [%dms, %dms] (interval=%ds, 300ms probe)",

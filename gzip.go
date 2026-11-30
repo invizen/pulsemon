@@ -43,7 +43,7 @@ func acceptsGzip(r *http.Request) bool {
 
 // gzipPool reuses deflate compressors across requests: a fresh
 // gzip.NewWriter allocates ~800 KB of window + hash state, and every /api/
-// response on the 5s dashboard poll used to pay that allocation. A pointer
+// response on the 5s dashboard poll would pay that allocation. A pointer
 // (not a value) so tests can swap in an instrumented pool without copying
 // the noCopy Pool.
 var gzipPool = &sync.Pool{New: func() any { return gzip.NewWriter(io.Discard) }}
@@ -55,8 +55,7 @@ var gzipPool = &sync.Pool{New: func() any { return gzip.NewWriter(io.Discard) }}
 // Content-Encoding — a 20-byte footer after a 204 is a protocol
 // violation, a 0-byte "gzip" body is an invalid stream
 // (ERR_CONTENT_DECODING_FAILED), and that trailer is exactly what a
-// SIGTERM'd update handler (performRestart) used to leave truncated
-// mid-stream.
+// SIGTERM'd update handler (performRestart) leaves truncated mid-stream.
 //
 // The final status is forwarded to the server DEFERRED — at the first
 // body byte (beginBody) or at Close if the response is bodyless —

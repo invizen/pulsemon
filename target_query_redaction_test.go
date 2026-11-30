@@ -2,7 +2,7 @@ package main
 
 import "testing"
 
-// TestAlertTargetQueryRedaction is the repro for the 2026-11-20 finding:
+// TestAlertTargetQueryRedaction is the repro for the target-query redaction:
 // query-string tokens (?token=…) in sensor targets were never redacted —
 // only user:pass@ was — so a ?token=… in an http target went VERBATIM
 // into every alert card (Discord/Telegram/Chat/SMTP) and to viewer
@@ -10,7 +10,7 @@ import "testing"
 // cut on the same raw-string path as the userinfo.
 func TestAlertTargetQueryRedaction(t *testing.T) {
 	for _, tc := range []struct{ in, want string }{
-		// The finding's shape: a token in the query.
+		// The redaction shape: a token in the query.
 		{"https://host/health?token=abc123", "https://host/health"},
 		// Token-only target (no path).
 		{"https://host?token=abc", "https://host"},

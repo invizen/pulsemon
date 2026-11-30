@@ -1,9 +1,9 @@
 package store
 
-// Review 2026-10-24 (Major): ImmediateTx had two connection-poisoning gaps
-// that both hand a pooled *sql.Conn back with an OPEN SQLite transaction —
-// the next BEGIN IMMEDIATE on that conn fails "cannot start a transaction
-// within a transaction" and every writer wedges until restart:
+// ImmediateTx must not hand a pooled *sql.Conn back with an OPEN
+// SQLite transaction — the next BEGIN IMMEDIATE on that conn fails
+// "cannot start a transaction within a transaction" and every writer
+// wedges until restart. The two poisoning shapes:
 //  1. COMMIT used the caller's ctx: a client cancel (or SQLITE_BUSY past
 //     busy_timeout) skipped/failed the statement while SQLite semantics
 //     leave the transaction ACTIVE. The existing comment defended the
@@ -52,8 +52,9 @@ func TestImmediateTxPanicRollsBack(t *testing.T) {
 		})
 	}()
 
-	// The pool must still accept a transaction (pre-fix: "cannot start a
-	// transaction within a transaction" on the reused conn, forever).
+	// The pool must still accept a transaction (without recovery: "cannot
+	// start a transaction within a transaction" on the reused conn,
+	// forever).
 	if err := db.ImmediateTx(context.Background(), func(c *sql.Conn) error {
 		_, err := c.ExecContext(context.Background(),
 			"INSERT INTO settings (setting_key, value) VALUES ('after-panic', 'ok')")
@@ -72,7 +73,7 @@ func TestImmediateTxPanicRollsBack(t *testing.T) {
 
 // TestImmediateTxCommitFailureRescuesPool drives a DETERMINISTIC COMMIT
 // failure — a deferred FK violation that only surfaces at COMMIT time — and
-// pins the post-fix contract: the error propagates, nothing half-committed
+// pins the contract: the error propagates, nothing half-committed
 // is visible, and the pooled conn comes back CLEAN (next writer succeeds).
 // (The obvious cancel-the-ctx approach was tried first and rejected: this
 // driver stack empirically LANDS a single-step COMMIT on an already-canceled

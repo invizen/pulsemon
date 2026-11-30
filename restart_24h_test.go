@@ -8,8 +8,8 @@ import (
 	"time"
 )
 
-// TestRestartRebuilds24hGraphAndUptime is the end-to-end pin for the one
-// genuine test gap in finding #9: after a RESTART (a fresh ProbeWorker whose
+// TestRestartRebuilds24hGraphAndUptime is the end-to-end pin for the
+// restart gap: after a RESTART (a fresh ProbeWorker whose
 // in-memory cache is empty), the 24h graph and uptime must be reconstructed
 // from the DB via warmStats — not come back blank. warmstats_paused_test.go
 // proves the series is LOADED; this proves the user-facing outputs the

@@ -10,7 +10,7 @@ import (
 	"time"
 )
 
-// TestRespawnLoopFirstTickCapped pins the 2026-10-20 external-review fix:
+// TestRespawnLoopFirstTickCapped pins the first-tick cap:
 // a probe loop that is DROPPED (the sync pass removes paused sensors within
 // ~5s; Restart deletes on config edit; maintenance-mode end drops every
 // snapshot sensor) and then RESPAWNED must probe soon — within

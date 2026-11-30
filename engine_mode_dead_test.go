@@ -5,7 +5,6 @@ package main
 // poll can land before the probe worker's startup warm-up) and must flip to
 // "dead" once the one-shot open has failed. Both take only the read lock, so
 // they never participate in the init.
-// History: docs/DECISIONS.md → testing-benchmark-gaps
 
 import "testing"
 

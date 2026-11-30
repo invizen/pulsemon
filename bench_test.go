@@ -10,8 +10,8 @@ import (
 	"time"
 )
 
-// This file holds the opt-in performance benchmarks (2026-10-23 external
-// review F15). They are NOT part of the normal test gate: `go test` and the
+// This file holds the opt-in performance benchmarks. They are NOT part
+// of the normal test gate: `go test` and the
 // CI `go test -race ./...` do not run them. Run them explicitly:
 //
 //	go test -run=^$ -bench='BenchmarkPurgeOld|BenchmarkComputeSensorStats|BenchmarkProbeWrites' -benchtime=1x .
@@ -26,7 +26,7 @@ import (
 // -benchtime.
 //
 // The file also hosts TestProbeWriteSoakFleetCadence — the bounded fleet-scale
-// write soak (external review #10) — because it shares this file's fleet
+// write soak — because it shares this file's fleet
 // harness. It IS part of the gate (it is a test, not a bench).
 
 // benchPurgeSensors x benchPurgeRowsPerSensor = 1M old rows — the reviewer's
@@ -66,7 +66,7 @@ func BenchmarkPurgeOld(b *testing.B) {
 	if err := db.QueryRow("SELECT COUNT(*) FROM probes").Scan(&young); err != nil {
 		b.Fatalf("count survivors: %v", err)
 	}
-	want := benchPurgeSensors * seriesTailProbes // per sensor: the 10 in-window rows + 50 exempted newest-old tail rows (finding #6)
+	want := benchPurgeSensors * seriesTailProbes // per sensor: the 10 in-window rows + 50 exempted newest-old tail rows
 	b.Logf("purged %d old rows across %d sensors; %d young rows survived (want %d)",
 		benchPurgeSensors*benchPurgeRowsPerSensor, benchPurgeSensors, young, want)
 	if young != want {
@@ -190,7 +190,6 @@ const benchWarmRowsPerSensor = 5_000
 // two-phase load (the 24h covering-index scan + the slow-sensor last-60
 // backfill). Like BenchmarkPurgeOld it is a fixed-shape read workload, so b.N
 // is guarded to 1 and the harness reports the real single-run duration.
-// History: docs/DECISIONS.md → testing-benchmark-gaps
 func BenchmarkWarmStats(b *testing.B) {
 	b.ReportAllocs()
 	b.N = 1 // guard: fixed-shape 24h load, not a per-iteration loop

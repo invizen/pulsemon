@@ -1,13 +1,13 @@
 package main
 
-// Review 2026-10-24 (Major): both clear-history handlers deleted the probes
-// and events tables with single unbounded statements. At fleet scale
-// (100 sensors @ 5s ≈ 1.7M rows) that held the SQLite WAL write lock for
-// seconds, stalling probe INSERTs — and, via syncSensors' deliberate
-// under-lock fresh reads (bounded by the 15s busy_timeout), every probe
-// loop and healthz. The fix runs the two LARGE deletes batched in
-// purgeBatchSize chunks (the purgeOld idiom) while keeping the small
-// state-consistency steps (alert_state, status reset) atomic.
+// Both clear-history handlers must delete the probes and events tables
+// in batches. Single unbounded statements at fleet scale (100 sensors
+// @ 5s ≈ 1.7M rows) would hold the SQLite WAL write lock for seconds,
+// stalling probe INSERTs — and, via syncSensors' deliberate under-lock
+// fresh reads (bounded by the 15s busy_timeout), every probe loop and
+// healthz. The two LARGE deletes run batched in purgeBatchSize chunks
+// (the purgeOld idiom) while the small state-consistency steps
+// (alert_state, status reset) stay atomic.
 
 import (
 	"context"
@@ -115,14 +115,14 @@ func TestDeleteRowsBatchedAllAndEmpty(t *testing.T) {
 	}
 }
 
-// TestDeleteRowsBatchedArgSliceBuiltOnce (review 2026-11-10 #7): the
+// TestDeleteRowsBatchedArgSliceBuiltOnce: the
 // argument slice (args + purgeBatchSize) is built ONCE per call, not per
 // batch iteration — a full-table wipe loops 1.7M/purgeBatchSize times, and
-// the old in-loop append(append([]any{}, args...), purgeBatchSize)
-// allocated a fresh []any on every iteration. The allocation delta per
+// an in-loop append(append([]any{}, args...), purgeBatchSize)
+// would allocate a fresh []any on every iteration. The allocation delta per
 // EXTRA batch must therefore stay at the driver's per-statement baseline
-// (database/sql builds its own arg slice per ExecContext): measured 5.9
-// post-fix vs 6.9 pre-fix on the gate box, both with and without -race.
+// (database/sql builds its own arg slice per ExecContext): an in-loop append
+// measures ~1 allocation more per batch on the gate box, with and without -race.
 // The Mallocs counter is exact and the GC runs before each measurement, so
 // the numbers are deterministic on a given driver — if a driver change
 // moves the baseline, re-measure both sides and re-center the threshold
@@ -185,6 +185,6 @@ func TestDeleteRowsBatchedArgSliceBuiltOnce(t *testing.T) {
 	big := measure(purgeBatchSize*6+1, 3) // 7 batches
 	perBatch := (big - small) / 5
 	if perBatch > 6.50 {
-		t.Errorf("per-extra-batch allocations = %.2f, want <= 6.50 (driver baseline ~5.9; the old in-loop slice append measured ~6.9)", perBatch)
+		t.Errorf("per-extra-batch allocations = %.2f, want <= 6.50 (driver baseline ~5.9; an in-loop slice append measures ~6.9)", perBatch)
 	}
 }

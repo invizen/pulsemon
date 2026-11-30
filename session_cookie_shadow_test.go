@@ -1,6 +1,6 @@
 package main
 
-// Cookie-shadowing regression tests (2026-11-25 external review MINOR-17).
+// Cookie-shadowing regression tests.
 //
 // RFC 6265 does not isolate cookies by port: every app on the same
 // homelab IP shares one cookie jar per domain, and browsers sort
@@ -17,7 +17,6 @@ package main
 // The fix: every read site iterates ALL same-name cookies and accepts
 // through the session store (sessionCookieValues / sessionCookieFrom) —
 // store acceptance is the only discriminator cookie order cannot spoof.
-// History: docs/DECISIONS.md → session-cookie-shadowing.
 
 import (
 	"context"
@@ -81,9 +80,8 @@ func TestSessionCookieValues(t *testing.T) {
 
 // TestShadowedSessionCookieGate is the DoS pin: the browser's send order
 // (shadowing cookie FIRST, valid token second) must authenticate.
-// Pre-fix the gate, /api/auth/status, and healthz all read only the
-// first cookie, so a valid session read as absent on every /api/*
-// request — the login→401 loop.
+// Reading only the first cookie would make a valid session read as absent
+// on every /api/* request — the login→401 loop.
 func TestShadowedSessionCookieGate(t *testing.T) {
 	srv, tok := newShadowServer(t)
 
@@ -129,9 +127,9 @@ func TestShadowedSessionCookieGate(t *testing.T) {
 }
 
 // TestShadowedLogoutDropsValidSession pins the logout arm: a shadowed
-// logout must drop the operator's REAL session. Pre-fix only the first
-// cookie's value (the stranger's) was dropped, so the operator's
-// session survived a logout.
+// logout must drop the operator's REAL session. Dropping only the first
+// cookie's value (the stranger's) would let the operator's
+// session survive a logout.
 func TestShadowedLogoutDropsValidSession(t *testing.T) {
 	srv, tok := newShadowServer(t)
 

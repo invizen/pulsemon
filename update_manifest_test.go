@@ -10,7 +10,7 @@ import (
 )
 
 // signManifest signs the release MANIFEST (tag + asset + sha256 of binBytes)
-// with priv — the 2026-11-05 signature form that binds a .sig to one specific
+// with priv — the signature form that binds a .sig to one specific
 // release, so an old signed binary replayed under a new tag no longer
 // verifies (the raw-bytes form bound nothing but the bytes).
 func signManifest(t *testing.T, priv ed25519.PrivateKey, tag, asset string, binBytes []byte) []byte {

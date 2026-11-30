@@ -98,7 +98,7 @@ func setTestStdin(t *testing.T, s string) {
 	t.Cleanup(func() { os.Stdin = old })
 }
 
-// TestAuthUserAdd pins the m4 forms of `auth-user add`: the 2-arg form and
+// TestAuthUserAdd pins the CLI forms of `auth-user add`: the 2-arg form and
 // --password-stdin read the password from stdin; the legacy 3-arg form
 // still works; empty stdin and bad arg counts are refused. The store is a
 // real temp DB (PULSEMON_DB), and each added user is verified by

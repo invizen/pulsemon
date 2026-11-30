@@ -8,7 +8,7 @@ import (
 	"time"
 )
 
-// These pins lock migration 14 (docs/DECISIONS.md -> probe-rows-int-schema):
+// These pins lock migration 14:
 // the probes table's swap from TEXT (sensor_id UUID + RFC3339Nano ts) to
 // INTEGER (sk surrogate + epoch-ms ts_ms), and the sensors.sk surrogate the
 // swap hangs on. The API ts string contract is untouched — the boundary

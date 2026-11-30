@@ -1,11 +1,11 @@
 package main
 
-// Review 2026-10-24 minor batch — warmStats could clobber a LIVE write:
-// recordProbe (probe loop or API PingNow) can append to the cache while the
-// warm chunk query is still in flight, and the publish loop then replaced
-// the whole series with the snapshot built from the DB read, silently
-// dropping the newer entry. The publish now carries any tail newer than the
-// warmed snapshot forward (append keeps the 24h counters coherent).
+// warmStats must not clobber a LIVE write: recordProbe (probe loop or
+// API PingNow) can append to the cache while the warm chunk query is
+// still in flight, and a publish that replaced the whole series with
+// the snapshot built from the DB read would silently drop the newer
+// entry. The publish carries any tail newer than the warmed snapshot
+// forward (append keeps the 24h counters coherent).
 
 import (
 	"context"

@@ -11,9 +11,9 @@ import (
 	_ "modernc.org/sqlite"
 )
 
-// TestConcurrentProbeWritesDoNotBusy is the guard for the "SQLite is a single
+// TestConcurrentProbeWritesDoNotBusy refutes the "SQLite is a single
 // writer, so SetMaxOpenConns(10) will throw busy/locked errors under load"
-// finding. It drives the doProbe write pattern — concurrent INSERT INTO probes
+// concern. It drives the doProbe write pattern — concurrent INSERT INTO probes
 // + UPDATE sensors, plus the one Begin()/Commit transaction (SetSensorTags) —
 // from many goroutines, and adds a WRITE-LOCK HOLDER (a goroutine with an
 // uncommitted transaction) that holds the exclusive SQLite write lock for 400ms

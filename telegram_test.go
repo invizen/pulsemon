@@ -66,11 +66,11 @@ func TestTelegramCardIcons(t *testing.T) {
 	}
 }
 
-// TestTelegramCardEscapesAmpersandInTarget locks the finding-9 fix and its
-// 2026-11-20 successor: a raw & in the URL used to reach the card, where
-// an unescaped one makes Telegram's HTML parse mode reject the message
+// TestTelegramCardEscapesAmpersandInTarget pins the &-escaping contract:
+// a raw & in the URL reaching the card would make Telegram's HTML parse
+// mode reject the message
 // with 400 "can't parse entities", silently dropping the alert. Since the
-// query/fragment redaction (docs/DECISIONS.md → target-query-redaction),
+// query/fragment redaction,
 // the query never reaches the card at all — the stronger guarantee: the
 // target comes back query-free, so no & from it (escaped or not) can
 // appear. The escape layer itself stays pinned by the markup test below
@@ -119,7 +119,7 @@ func TestTelegramCardEscapesMarkupInTarget(t *testing.T) {
 	}
 }
 
-// TestResolveDestinationsResolvesTelegramChatID (2026-10-30 review #3):
+// TestResolveDestinationsResolvesTelegramChatID:
 // the chat_id is resolved up front, alongside the URL, and carried on the
 // dest — the delivery goroutines must never re-read it live.
 func TestResolveDestinationsResolvesTelegramChatID(t *testing.T) {
@@ -141,8 +141,8 @@ func TestResolveDestinationsResolvesTelegramChatID(t *testing.T) {
 	}
 }
 
-// TestTelegramDeliveryFailsClosedOnChatIDReadError (2026-10-30 review #3,
-// reworked 2026-11-05 for the settings snapshot): a transient settings-read
+// TestTelegramDeliveryFailsClosedOnChatIDReadError: a transient
+// settings-read
 // failure on telegram_chat_id must never post an empty chat_id — which
 // Telegram answers 400 and the storm-summary path (no retry) would drop.
 // Pre-snapshot the chat_id was re-read LIVE in the delivery goroutine via
@@ -183,7 +183,7 @@ func TestTelegramDeliveryFailsClosedOnChatIDReadError(t *testing.T) {
 	// Now a transient DB lock on the settings reload: the reload must KEEP
 	// the last good snapshot (with the valid chat_id), never install a
 	// half-read state with an empty chat_id. Injected on the bulk seam
-	// (getAllSettings) — since the 2026-11-13 review every snapshot key
+	// (getAllSettings) — every snapshot key
 	// (Enabled/HasURL included, not just URL/chat_id) is evaluated from
 	// that ONE read, so a failure anywhere in the load aborts it.
 	orig := getAllSettings
@@ -209,7 +209,7 @@ func TestTelegramDeliveryFailsClosedOnChatIDReadError(t *testing.T) {
 	}
 }
 
-// TestTelegramDeliveryPostsResolvedChatID (2026-10-30 review #3): the POST
+// TestTelegramDeliveryPostsResolvedChatID: the POST
 // carries the chat_id resolved in resolveDestinations — the healthy-path
 // half of the fail-closed contract above. The cleartext client's dial-time
 // SSRF check (dialCheckedCleartext) refuses loopback by design, so the test

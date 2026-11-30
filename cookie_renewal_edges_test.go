@@ -1,8 +1,8 @@
 package main
 
-// NIT-27 pins: the gate's sliding-cookie renewal must not ride responses
+// Sliding-cookie renewal pins: the gate's renewal must not ride responses
 // that end the session (logout, disable), and a self-delete must clear the
-// renewed dead cookie. History: docs/DECISIONS.md → cookie-renewal-session-end.
+// renewed dead cookie.
 
 import (
 	"context"
@@ -60,8 +60,8 @@ func setCookies(t *testing.T, rr *httptest.ResponseRecorder) []string {
 }
 
 // TestLogoutSkipsSlidingRenewal: an aged session logging out must get
-// exactly ONE Set-Cookie — the clear. Pre-fix the gate re-issued the token
-// (renewal) ahead of the handler's clear: two Set-Cookies for one name, and
+// exactly ONE Set-Cookie — the clear. Renewing the token
+// ahead of the handler's clear would emit two Set-Cookies for one name, and
 // a re-issued token for a session about to die.
 func TestLogoutSkipsSlidingRenewal(t *testing.T) {
 	db := newTestDB(t)
@@ -113,9 +113,9 @@ func TestDisableSkipsSlidingRenewal(t *testing.T) {
 }
 
 // TestSelfDeleteClearsRenewedCookie: an admin deleting their own account
-// with an aged session must get the clearing cookie — pre-fix the gate
-// renewed the token moments before the delete and the response carried no
-// Set-Cookie at all, so the browser kept presenting the dead renewed token.
+// with an aged session must get the clearing cookie — renewing
+// the token moments before the delete would leave the response with no
+// Set-Cookie at all, so the browser keeps presenting the dead renewed token.
 func TestSelfDeleteClearsRenewedCookie(t *testing.T) {
 	db := newTestDB(t)
 	srv := NewServer(db, NewProbeWorker(db))

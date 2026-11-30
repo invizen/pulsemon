@@ -7,7 +7,7 @@ import (
 	"testing"
 )
 
-// --- M4: self-update rollback (the auth-off 403 is enforced in update_api.go, 2026-10-24 review M1) ---------------------------
+// --- self-update rollback (the auth-off 403 is enforced in update_api.go) ---------------------------
 
 func fixWriteFile(t *testing.T, path string, data []byte, mode os.FileMode) {
 	t.Helper()

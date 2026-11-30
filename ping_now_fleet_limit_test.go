@@ -6,7 +6,7 @@ import (
 	"testing"
 )
 
-// TestPingNowFleetLimit pins finding #7: PingNow enforces a FLEET-WIDE
+// TestPingNowFleetLimit pins the fleet-wide limit: PingNow enforces a FLEET-WIDE
 // in-flight cap (pulseSem), not just the per-sensor cooldown. A viewer with
 // many sensors could otherwise fan out ~N/2 concurrent outbound probes (each
 // holding a request handler for up to the sensor's timeout and writing a row).

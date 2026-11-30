@@ -62,12 +62,13 @@ func probeStateOf(t *testing.T, pw *ProbeWorker, id string) ProbeState {
 	return *ps
 }
 
-// TestClearHistoryResetsProbeState locks the finding-11 fix: clearing one
-// sensor's history must wipe its in-memory ProbeState (lastStatus,
-// fastRetry, lastHTTPStatus, lastCertExpiry) as well as its cached series.
-// The old code wiped only the series, so a cleared failing HTTP sensor kept
-// serving a stale "HTTP 503" badge on an "up" sensor and its fastRetry
-// cadence until the next probe tick. Fails on the old code.
+// TestClearHistoryResetsProbeState locks the clear-history contract:
+// clearing one sensor's history must wipe its in-memory ProbeState
+// (lastStatus, fastRetry, lastHTTPStatus, lastCertExpiry) as well as its
+// cached series. Wiping only the series would leave a cleared failing
+// HTTP sensor serving a stale "HTTP 503" badge on an "up" sensor and its
+// fastRetry cadence until the next probe tick. A series-only wipe fails
+// this test.
 func TestClearHistoryResetsProbeState(t *testing.T) {
 	_, pw, srv := seedFailingHTTPSensor(t, "clr1", "clr1")
 
@@ -128,7 +129,7 @@ func TestClearAllHistoryResetsProbeState(t *testing.T) {
 }
 
 // TestClearHistoryAtomicOnFailure pins the clear-history failure contract
-// as of the review-2026-10-24 batching fix. The DB is deliberately missing
+// with the batching fix. The DB is deliberately missing
 // the events and alert_state tables, so the clear fails mid-way — the
 // handler must return 500 and the SMALL state-consistency steps (status
 // reset, alert_state) must NOT have run: they still commit atomically as
@@ -136,9 +137,9 @@ func TestClearAllHistoryResetsProbeState(t *testing.T) {
 // themselves are batched autocommits (bounded WAL write-lock hold) and are
 // therefore already committed when events fails — acceptable BY DESIGN
 // because the operation is a WIPE: a retry deletes the remainder, so
-// partial completion converges instead of half-clearing. (Pre-batching,
-// this test pinned full rollback of the probes delete; pre-fix-11 code
-// silently ignored the errors and returned 200 — the original bug.)
+// partial completion converges instead of half-clearing. (A non-batched
+// implementation silently ignored the delete errors and returned 200 —
+// the shape this test originally pinned.)
 // The status-untouched assertion below is what still fails if someone
 // re-splits the small steps back into autocommit-with-ignored-errors.
 func TestClearHistoryAtomicOnFailure(t *testing.T) {

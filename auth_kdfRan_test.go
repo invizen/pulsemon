@@ -98,13 +98,13 @@ func TestCreateSessionPropagatesKdfRan(t *testing.T) {
 }
 
 // TestLoginQueuedWaitThenDisconnectRefunds is the operator-self-lockout
-// repro (the finding's failure mode 1): a multi-IP burst saturates
+// repro (failure mode 1): a multi-IP burst saturates
 // bcryptSem, a legitimate login QUEUES, and the client disconnects after
 // 40ms in the queue — longer than the old 25ms floor. The KDF never ran
-// (zero cost), so the per-IP admission must be refunded. Pre-fix, the
-// elapsed-time heuristic read the 40ms queue wait as "paid" and kept the
-// admission: repeated by real timeouts/double-submits, the operator's own
-// IP walked into the 5-minute lockout without a single wrong password.
+// (zero cost), so the per-IP admission must be refunded. An
+// elapsed-time heuristic would read the 40ms queue wait as "paid" and keep
+// the admission: repeated by real timeouts/double-submits, the operator's own
+// IP walks into the 5-minute lockout without a single wrong password.
 func TestLoginQueuedWaitThenDisconnectRefunds(t *testing.T) {
 	db := newTestDB(t)
 	srv := NewServer(db, NewProbeWorker(db))

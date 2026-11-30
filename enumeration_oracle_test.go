@@ -40,12 +40,13 @@ func postLoginStatus(t *testing.T, c *http.Client, base, user, pw string) int {
 	return resp.StatusCode
 }
 
-// TestUnknownUsernameLocksLikeKnown pins MINOR-22: the per-username
-// failure budget must count unknown names exactly like known ones. Pre-
-// fix recordUserFail was gated on s.auth.userExists(userKey), so a
-// multi-IP spray of an EXISTING name tripped the per-username lockout
+// TestUnknownUsernameLocksLikeKnown pins the enumeration-oracle contract:
+// the per-username
+// failure budget must count unknown names exactly like known ones. Gating
+// recordUserFail on s.auth.userExists(userKey) would let a
+// multi-IP spray of an EXISTING name trip the per-username lockout
 // (request #8 → 429 in <1ms) while the same spray of a phantom name never
-// did (request #8 → 401 after bcrypt + loginSlowDown) — a deterministic
+// would (request #8 → 401 after bcrypt + loginSlowDown) — a deterministic
 // username-enumeration oracle, exactly the leak the dummy-hash equalizer
 // and loginSlowDown exist to close.
 func TestUnknownUsernameLocksLikeKnown(t *testing.T) {
@@ -83,8 +84,8 @@ func TestUnknownUsernameLocksLikeKnown(t *testing.T) {
 	}
 
 	// The oracle itself: the identical shape against a name with NO
-	// account must land on the same 429 — pre-fix this was a 401 after
-	// the KDF, and the 429/401 split named the account.
+	// account must land on the same 429 — a 401 after the KDF here would
+	// let the 429/401 split name the account.
 	for i := 0; i < loginFailMax; i++ {
 		if code := postLoginStatus(t, c3, ts.URL, "ghost-user", "wrong-pw"); code != http.StatusUnauthorized {
 			t.Fatalf("ghost fail #%d: %d, want 401", i+1, code)
@@ -94,18 +95,18 @@ func TestUnknownUsernameLocksLikeKnown(t *testing.T) {
 	code := postLoginStatus(t, c4, ts.URL, "ghost-user", "wrong-pw")
 	fast := time.Since(start) < loginSlowDown
 	if code != http.StatusTooManyRequests {
-		t.Fatalf("ghost request %d from a fresh IP: %d, want 429 — unknown names must lock identically to known ones (pre-fix this 401'd: the enumeration oracle)", loginFailMax+1, code)
+		t.Fatalf("ghost request %d from a fresh IP: %d, want 429 — unknown names must lock identically to known ones (a 401 here would be the enumeration oracle)", loginFailMax+1, code)
 	}
 	if !fast {
 		t.Fatalf("ghost 429 took %v (>= loginSlowDown %v) — the per-username lockout did not short-circuit the KDF", time.Since(start), loginSlowDown)
 	}
 }
 
-// TestUserHourSweptForStaleNames pins the userHour half of MINOR-22's
-// fix: now that unknown (attacker-chosen) names are counted, the hourly
-// budget map must be swept with userFails — pre-fix it had "no sweep of
-// its own" and was bounded only by the account count, so a name-rotation
-// spray grew it without bound.
+// TestUserHourSweptForStaleNames pins the userHour sweep: unknown
+// (attacker-chosen) names are counted, so the hourly
+// budget map must be swept with userFails — without a sweep of its own it
+// would be bounded only by the account count, and a name-rotation
+// spray would grow it without bound.
 func TestUserHourSweptForStaleNames(t *testing.T) {
 	db := newTestDB(t)
 	a := NewAuthState(db)
@@ -134,11 +135,10 @@ func TestUserHourSweptForStaleNames(t *testing.T) {
 	}
 }
 
-// TestThrottleHardCapWipesUserHour pins the cap side of MINOR-22: the
+// TestThrottleHardCapWipesUserHour pins the cap side of the sweep: the
 // per-username hard-cap wipe (the spray backstop) must drop userHour with
-// userFails/userLock — pre-fix the cap "never wiped userHour here", so a
-// name-rotation spray that tripped the cap left every sprayed name's
-// hourly budget behind.
+// userFails/userLock — a cap that never wiped userHour here would leave
+// every sprayed name's hourly budget behind.
 func TestThrottleHardCapWipesUserHour(t *testing.T) {
 	db := newTestDB(t)
 	a := NewAuthState(db)

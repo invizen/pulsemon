@@ -13,8 +13,8 @@ import (
 	"pulsemon/internal/store"
 )
 
-// TestAuthStatusAndLoginCarryIsAdmin pins MINOR-25 (2026-11-25 external
-// review): /api/auth/status and /api/auth/login carry is_admin, so the UI
+// TestAuthStatusAndLoginCarryIsAdmin pins the is_admin contract:
+// /api/auth/status and /api/auth/login carry is_admin, so the UI
 // gates the admin surface from the response itself — no extra
 // /api/auth/users round-trip per page load (which non-admins 403'd into
 // the fail-closed path).

@@ -7,7 +7,7 @@ import (
 	"testing"
 )
 
-// F10 (2026-10-23 external review): the settings-save loop trimmed EVERY
+// F10: the settings-save loop trimmed EVERY
 // extra field, including the SMTP password, so a password with a leading
 // or trailing space was silently changed before storage. Credentials are
 // now stored raw; every other extra field keeps the trim.
@@ -95,10 +95,10 @@ func TestSMTPMaskComparedRaw(t *testing.T) {
 	}
 }
 
-// TestSMTPTLSModeNoneBlocksWhitespaceOnlyCredential pins the F27 guard on
-// raw presence: a spaces-only password (or username) is still a
-// credential and must be rejected under tls_mode=none. Pre-fix it trimmed
-// to "" and slipped through, storing a plaintext-mode config.
+// TestSMTPTLSModeNoneBlocksWhitespaceOnlyCredential pins the raw-presence
+// guard: a spaces-only password (or username) is still a
+// credential and must be rejected under tls_mode=none. A trim would
+// turn it into "" and slip through, storing a plaintext-mode config.
 func TestSMTPTLSModeNoneBlocksWhitespaceOnlyCredential(t *testing.T) {
 	db := newTestDB(t)
 	srv := NewServer(db, NewProbeWorker(db))

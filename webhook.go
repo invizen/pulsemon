@@ -149,7 +149,6 @@ func dialChecked(ctx context.Context, network, addr string) (net.Conn, error) {
 //     not open thousands of parallel TLS handshakes to one endpoint and
 //     slam its rate limit (Discord ~5 req/2s, Telegram ~1 msg/s); excess
 //     requests queue in the transport instead of dialing.
-//     History: docs/DECISIONS.md → recovery-storm-budget.
 var webhookTransport = func() *http.Transport {
 	t := http.DefaultTransport.(*http.Transport).Clone()
 	t.Proxy = nil
@@ -227,8 +226,7 @@ func webhookClientFor(u *url.URL) *http.Client {
 // handling is needed. Zone identifiers ([fe80::1%eth0], percent-encoded as
 // %25eth0 in the URL) SURVIVE url.Parse and net.ParseIP rejects them, so
 // they are refused explicitly (a webhook dial has no link scope; a zone'd
-// literal is never a valid alert destination) — the old "rejected at
-// URL-parse" claim was stale.
+// literal is never a valid alert destination).
 // validateWebhookURLNoDNS runs validateWebhookURL's checks WITHOUT the DNS
 // resolution pass: URL shape, scheme, IP-literal
 // blocklist, mDNS-suffix rejection. It returns the host and scheme so the
@@ -297,8 +295,8 @@ func validateWebhookURL(raw string) error {
 		return nil // IP literal: fully judged by the NoDNS pass.
 	}
 	// Resolve ONCE and reuse the answers for both the private-check (http
-	// relaxation) and the blocklist pass — the old code resolved twice
-	// (httpAllowsPrivate + LookupIP), doubling DNS and letting the two
+	// relaxation) and the blocklist pass — resolving twice
+	// (httpAllowsPrivate + LookupIP) would double DNS and let the two
 	// answers disagree across a round-robin/rebind boundary. Bounded at 5s:
 	// a bare net.LookupIP has no deadline and a hung resolver stalled the
 	// caller indefinitely.
@@ -307,7 +305,7 @@ func validateWebhookURL(raw string) error {
 	ips, err := webhookResolver.LookupIP(ctx, "ip", host)
 	if err != nil {
 		if scheme == "http" {
-			// Match the old failure shape: an http host whose privacy
+			// An http host whose privacy
 			// cannot be established is refused the same as a public one.
 			return fmt.Errorf("must be an https:// URL unless %q is a private RFC1918/ULA host (or CGNAT under PULSEMON_ALLOW_CGNAT)", host)
 		}
@@ -421,7 +419,6 @@ var cgnatCIDR = mustCIDR("100.64.0.0/10")
 // already relaxes the CGNAT blocklist under the opt-out, so a gate that
 // asked only ip.IsPrivate() would refuse exactly the addresses the
 // operator just allowed.
-// History: docs/DECISIONS.md → cgnat-private-gate-sharing.
 func isPrivateOrAllowedCGNAT(ip net.IP) bool {
 	if ip.IsPrivate() {
 		return true
@@ -489,9 +486,9 @@ func checkWebhookIP(ip net.IP, host string) error {
 // the ff ff 00 00 layout is load-bearing: it is what the :: in
 // ::ffff:0:a.b.c.d expands to, and a ULA/GUA with ffff:0000 in bytes
 // 8-11 and a non-zero prefix (e.g. fd12:3456::ffff:0:a9fe:1) is a
-// legitimate IPv6 destination — pre-fix its trailing 32 bits were judged
-// as IPv4, so a trailing quad that happened to sit in a blocked IPv4
-// range (169.254/16, 0/8, …) produced a false "blocked address" on a
+// legitimate IPv6 destination — judging its trailing 32 bits
+// as IPv4 would let a trailing quad that happened to sit in a blocked IPv4
+// range (169.254/16, 0/8, …) produce a false "blocked address" on a
 // perfectly good literal.
 func embeddedIPv4(ip net.IP) net.IP {
 	if len(ip) != 16 {

@@ -33,9 +33,9 @@ var (
 	// updateCheckMu guards the four state vars below ONLY — it is never
 	// held across the network fetch. The fetch itself is single-flighted
 	// by updateCheckFlight: concurrent cache misses coalesce into ONE
-	// upstream call (the old mutex-across-fetch serialized every poll
-	// behind one 10s miss AND raced updateCheckAttemptAt, whose throttle
-	// read happened before the lock).
+	// upstream call (a mutex-across-fetch would serialize every poll
+	// behind one 10s miss AND race updateCheckAttemptAt, whose throttle
+	// read happens before the lock).
 	updateCheckMu     sync.Mutex
 	updateCheckCached *updateCheckResult
 	updateCheckAt     time.Time

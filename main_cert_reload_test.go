@@ -8,10 +8,11 @@ import (
 	"time"
 )
 
-// TestHotReloadCertSizeFingerprint pins the size half of finding #7: a repair
+// TestHotReloadCertSizeFingerprint pins the size-fingerprint contract:
+// a repair
 // that lands with the SAME mtime as the broken state (in-place write inside
 // one coarse mtime tick) must be picked up as soon as the file SIZE differs.
-// mtime-only fingerprinting (the old code) pins the last-good pair forever
+// mtime-only fingerprinting would pin the last-good pair forever
 // here — the half-written stat and the final write share a tick, so the
 // "retry on change" trigger never fires.
 func TestHotReloadCertSizeFingerprint(t *testing.T) {
@@ -60,8 +61,8 @@ func TestHotReloadCertSizeFingerprint(t *testing.T) {
 	}
 }
 
-// TestHotReloadCertBackoffRecoversSameTickSameSize pins the backoff half of
-// finding #7: a repair that lands in the same mtime tick AND keeps the same
+// TestHotReloadCertBackoffRecoversSameTickSameSize pins the backoff
+// half: a repair that lands in the same mtime tick AND keeps the same
 // file size is invisible to the (mtime, size) fingerprint. certReloadRetry
 // must re-attempt the reload on the backoff even with an unchanged
 // fingerprint, so a renewal cannot be pinned out forever.

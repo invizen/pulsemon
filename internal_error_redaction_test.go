@@ -13,7 +13,7 @@ import (
 // g3 guard: no handler may answer a 500 with the raw error text (driver SQL,
 // filesystem paths). respondInternal logs the detail and returns a generic body.
 func TestFix_g3_NoRawErrorTextInInternalErrors(t *testing.T) {
-	// 502/503 joined the 500 class (review 2026-10-24): upstream-failure
+	// 502/503 joined the 500 class: upstream-failure
 	// bodies leak resolver/proxy/URL detail exactly like SQL text does.
 	// A deliberate, reviewed exception carries a `redaction-ok:` marker
 	// on the same line.
@@ -39,7 +39,7 @@ func TestFix_g3_NoRawErrorTextInInternalErrors(t *testing.T) {
 }
 
 // A DB query failing must give the generic 500 body, not sqlite text. The
-// graph is memory-backed (finding #8 — it no longer queries the probes table),
+// graph is memory-backed (it no longer queries the probes table),
 // so this exercises the sensors listing, which still reads the DB directly.
 func TestFix_g3_QueryErrorIsGeneric(t *testing.T) {
 	d := newTestDB(t)

@@ -12,7 +12,7 @@ import (
 )
 
 // TestRFC3339NanoStringCompareBoundary pins the "string compare on
-// variable-length RFC3339Nano timestamps" review finding, directly. Go's
+// variable-length RFC3339Nano timestamps" hazard, directly. Go's
 // RFC3339Nano strips trailing fractional zeros, so timestamps in the same
 // second have DIFFERENT lengths ("...SSZ" integer-second vs "...SS.5Z"). The
 // lexicographic order then diverges from chronological: because 'Z' (0x5A) >
@@ -24,7 +24,7 @@ func TestRFC3339NanoStringCompareBoundary(t *testing.T) {
 	intSec := time.Unix(1750000000, 0).UTC().Format(time.RFC3339Nano)
 	fracSec := time.Unix(1750000000, 0).Add(500 * time.Millisecond).UTC().Format(time.RFC3339Nano)
 
-	// Confirm the format really is variable-length (the finding's premise).
+	// Confirm the format really is variable-length (the premise).
 	if len(intSec) == len(fracSec) {
 		t.Fatalf("RFC3339Nano is not variable-length here: int=%q frac=%q", intSec, fracSec)
 	}
@@ -70,7 +70,7 @@ func TestRFC3339NanoStringCompareBoundary(t *testing.T) {
 }
 
 // TestPurgeOldNoEarlyDeletion drives the REAL purgeOld() and locks the safety
-// property the finding cares about most: it must NEVER delete a row that is
+// property that matters most: it must NEVER delete a row that is
 // inside the retention window, and it must delete rows that are clearly past
 // it. Offsets use comfortable margins (6h / 10s / 1h) so the sub-second
 // uncertainty in purgeOld's internal time.Now() can't flake the assertions.
@@ -101,7 +101,7 @@ func TestPurgeOldNoEarlyDeletion(t *testing.T) {
 	far := seed(-6 * time.Hour)        // well past the boundary -> must be DELETED
 	justOld := seed(-10 * time.Second) // just past the boundary -> must be DELETED
 	young := seed(1 * time.Hour)       // well inside the window -> must be KEPT
-	// 60 in-window filler rows (finding #6): the purge exempts each sensor's
+	// 60 in-window filler rows: the purge exempts each sensor's
 	// newest 60 rows, so the two past-boundary rows must fall OUTSIDE that
 	// tail to be deletion candidates. Every filler is newer than `young`,
 	// so the tail is exactly the fillers and far/justOld are outside it.
@@ -128,7 +128,7 @@ func TestPurgeOldNoEarlyDeletion(t *testing.T) {
 
 	// No early-deletion: the in-window row survives.
 	if !present[young] {
-		t.Fatalf("row %d (1h inside the window) was EARLY-DELETED — the finding's feared bug (purgeOld must never delete a young row)", young)
+		t.Fatalf("row %d (1h inside the window) was EARLY-DELETED (purgeOld must never delete a young row)", young)
 	}
 	// Retention works: both past-boundary rows are gone.
 	if present[far] {
@@ -141,7 +141,7 @@ func TestPurgeOldNoEarlyDeletion(t *testing.T) {
 }
 
 // TestPurgeOldMultiBatchPerSensor drives the per-sensor, batched purge
-// (2026-10-23 external review) through its multi-batch path: one sensor with
+// through its multi-batch path: one sensor with
 // 12,000 past-boundary rows forces three purgeBatchSize iterations
 // (5000+5000+2000), and a second all-young sensor exercises the empty
 // round-trip. It locks the two properties the rewrite must keep: EVERY
@@ -215,7 +215,7 @@ func TestPurgeOldMultiBatchPerSensor(t *testing.T) {
 	if err := db.QueryRow("SELECT COUNT(*) FROM probes WHERE sk IN (SELECT sk FROM sensors WHERE id = 'b')").Scan(&nB); err != nil {
 		t.Fatalf("count b: %v", err)
 	}
-	// Tail exemption (finding #6): 'a' keeps the 50 in-window rows PLUS its
+	// Tail exemption: 'a' keeps the 50 in-window rows PLUS its
 	// 10 newest past-boundary rows (the 60-row per-sensor tail; 'a' has
 	// 12,000 old rows, so exactly 50 of them fall outside the tail and purge).
 	if nA != seriesTailProbes {

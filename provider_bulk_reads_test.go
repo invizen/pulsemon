@@ -1,6 +1,6 @@
 package main
 
-// Review 2026-11-13 finding #6: provider settings reads via GetSetting
+// Provider settings reads via GetSetting
 // (swallow-to-"") vs GetSettingErr (fail-loud) were inconsistent across
 // resolveDestinationsFromDB (Enabled/HasURL half) and providerStatuses
 // (the entire providers array embedded in an otherwise fail-loud
@@ -22,9 +22,9 @@ import (
 // table the snapshot carries the google_chat dest (legacy: URL present,
 // no explicit flag → enabled). DROPping the settings table makes EVERY
 // settings read fail; the reload must abort and KEEP the last-good
-// snapshot. Pre-fix, Enabled/HasURL read through the swallowing
-// GetSetting: every provider looked unset, the load SUCCEEDED with zero
-// dests, and the empty snapshot was installed — the exact half-read
+// snapshot. Reading Enabled/HasURL through the swallowing
+// GetSetting would make every provider look unset, the load SUCCEED with zero
+// dests, and install the empty snapshot — the exact half-read
 // state reloadAlertSettings's comment forbids.
 func TestFix_SnapshotLoadFailsLoudOnProviderReads(t *testing.T) {
 	pw, db, _, cleanup := newStormTestWorker(t)
@@ -47,7 +47,7 @@ func TestFix_SnapshotLoadFailsLoudOnProviderReads(t *testing.T) {
 // the old per-key reads — including SMTP's display URL living in
 // smtp_host). Dead settings table: providerStatuses must return an error,
 // so settingsPayload (and with it GET and PUT /api/settings) answers 500
-// — pre-fix it returned a full statuses array with silent
+// — a swallowing read would return a full statuses array with silent
 // enabled:false/has_url:false states and nil error, inside an otherwise
 // fail-loud payload.
 func TestFix_ProviderStatusesFailLoud(t *testing.T) {

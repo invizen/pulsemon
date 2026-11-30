@@ -344,7 +344,6 @@ func TestWaitHealthyTimesOutOnDeadPort(t *testing.T) {
 // installed (possibly broken) binary. A wrong-arch new binary or an
 // init() crash made the old spawn fail in exactly the failure modes the
 // watchdog exists for, after which the restart proceeded with no guardian.
-// History: docs/DECISIONS.md → watchdog-prev-and-scope
 func TestBuildWatchdogCommandPrefersPrevBinary(t *testing.T) {
 	dir := t.TempDir()
 	exe := filepath.Join(dir, "pulsemon")
@@ -394,7 +393,6 @@ func TestBuildWatchdogCommandFallsBackToExe(t *testing.T) {
 // Setsid detach stays in pulsemon.service's cgroup, where
 // KillMode=control-group (the default) kills it on the very restart the
 // watchdog is guarding.
-// History: docs/DECISIONS.md → watchdog-prev-and-scope
 func TestBuildWatchdogCommandSystemdScope(t *testing.T) {
 	dir := t.TempDir()
 	exe := filepath.Join(dir, "pulsemon")

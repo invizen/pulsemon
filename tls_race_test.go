@@ -179,7 +179,7 @@ func openFileLinks() map[string]bool {
 }
 
 // TestTLSInstallFailureClosesTempBeforeRemove is the F15 Windows
-// temp-key-leak regression: the install-failure cleanup used to call
+// temp-key-leak regression: the install-failure cleanup would call
 // os.Remove while the temp files were still open (deferred Close) — on
 // Windows that Remove is a sharing violation and the .key.pem.tmp
 // residue (PRIVATE KEY material) is left on disk. The creator is
@@ -261,7 +261,7 @@ func TestAuthUserHardensDataDirBeforeFirstBoot(t *testing.T) {
 }
 
 // makeExpiredCertPEM generates a self-signed RSA pair whose validity
-// window is entirely in the past (the MAJOR-10 expiry pin input).
+// window is entirely in the past (the expiry pin input).
 func makeExpiredCertPEM(t *testing.T) (string, string) {
 	t.Helper()
 	k, err := rsa.GenerateKey(rand.Reader, 2048)
@@ -287,7 +287,7 @@ func makeExpiredCertPEM(t *testing.T) (string, string) {
 	return certPEM, keyPEM
 }
 
-// TestTLSUploadExpiredCertRejected is the MAJOR-10 expiry pin:
+// TestTLSUploadExpiredCertRejected is the expiry pin:
 // tlsValidatePair parsed the cert and matched the key but never checked
 // NotAfter, so an already-expired pair was installed, the process
 // restarted, and every TLS client failed the handshake while the
@@ -313,7 +313,7 @@ func TestTLSUploadExpiredCertRejected(t *testing.T) {
 	}
 }
 
-// TestTLSUploadEnvSourceConflict is the MAJOR-10 env-guard pin: DELETE
+// TestTLSUploadEnvSourceConflict is the env-guard pin: DELETE
 // refused to clobber an env-provided pair (409), but PUT had no such
 // guard — it wrote an UNUSED key to disk and restarted the process
 // while PULSEMON_CERT kept winning at boot.
@@ -336,11 +336,12 @@ func TestTLSUploadEnvSourceConflict(t *testing.T) {
 	}
 }
 
-// TestTLSUploadUnprivilegedPortRejected is the MAJOR-10 pre-flight pin:
+// TestTLSUploadUnprivilegedPortRejected pins the pre-flight port check:
 // the default port 443 pre-filled in Settings is unbindable on
 // unprivileged installs (Docker USER 1000:1000 cap_drop ALL, install.sh
-// systemd user unit) — pre-fix the PUT wrote the pair, stored 443, and
-// restarted into a `bind: permission denied` crash loop. The probe must
+// systemd user unit) — skipping the pre-flight check, the PUT would write
+// the pair, store 443, and
+// restart into a `bind: permission denied` crash loop. The probe must
 // refuse BEFORE any file is written, for EACCES and EADDRINUSE alike.
 func TestTLSUploadUnprivilegedPortRejected(t *testing.T) {
 	simulate := func(cause error, wantSubstr string) {
@@ -377,7 +378,7 @@ func TestTLSUploadUnprivilegedPortRejected(t *testing.T) {
 }
 
 // TestTLSUploadPreflightSkipsLivePort is the positive control for the
-// MAJOR-10 pre-flight: when the process already serves HTTPS on the
+// Pre-flight: when the process already serves HTTPS on the
 // target port, the probe must NOT run (it would report EADDRINUSE by
 // us and refuse a legitimate same-port re-upload).
 func TestTLSUploadPreflightSkipsLivePort(t *testing.T) {

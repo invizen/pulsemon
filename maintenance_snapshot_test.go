@@ -55,10 +55,10 @@ func TestEnterMaintenanceWithFreshSnapshot(t *testing.T) {
 // TestEnterMaintenanceAlreadyOnIsNoOp pins the in-tx mode re-check: a
 // second enter while maintenance is already ON (the double-click loser —
 // both requests read maintenance_mode "0" before their txs) must be a
-// no-op. Pre-fix it took a fresh snapshot, saw 0 active sensors (the
-// winner paused them all), and marshaled "null" over the winner's good
-// snapshot — leaving maintenance then resumed NOTHING and stranded the
-// whole fleet paused.
+// no-op. A fresh-snapshot re-read would see 0 active sensors (the
+// winner paused them all) and marshal "null" over the winner's good
+// snapshot — leaving maintenance then resume NOTHING and strand
+// the whole fleet paused.
 func TestEnterMaintenanceAlreadyOnIsNoOp(t *testing.T) {
 	d := newTestDB(t)
 	ins := func(id, state string) {
@@ -93,7 +93,7 @@ func TestEnterMaintenanceAlreadyOnIsNoOp(t *testing.T) {
 		t.Fatalf("snapshot is no longer valid JSON after a concurrent enter: %v (%q)", err, raw)
 	}
 	if len(snap) != 2 {
-		t.Fatalf("snapshot after a concurrent enter = %v, want the original 2 ids (pre-fix the loser overwrote it with null)", snap)
+		t.Fatalf("snapshot after a concurrent enter = %v, want the original 2 ids (a losing enter would overwrite it with null)", snap)
 	}
 
 	// Leave resumes the original set — the fleet is not stranded.
@@ -116,10 +116,10 @@ func TestEnterMaintenanceAlreadyOnIsNoOp(t *testing.T) {
 // Leaving maintenance is the mirror: the restore-set snapshot is read
 // INSIDE the resume transaction. A snapshot that fails to decode is a
 // HARD failure — mode stays ON, the snapshot stays on disk, sensors stay
-// paused, and the operator can fix the value and retry. Pre-fix
-// (2026-11-16 review M1) the handler read it with the swallow-to-""
-// GetSetting and a failed read/decode resumed NOTHING while wiping the
-// snapshot and the banner: every maintenance-paused sensor stranded
+// paused, and the operator can fix the value and retry. Reading it with
+// the swallow-to-""
+// GetSetting would resume NOTHING on a failed read/decode while wiping
+// the snapshot and the banner: every maintenance-paused sensor stranded
 // forever with no record of the set.
 
 func TestLeaveMaintenanceFromSnapshot(t *testing.T) {

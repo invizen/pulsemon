@@ -51,7 +51,7 @@ func seedSensorWithHistory(t *testing.T, id, name string) (*store.Store, *ProbeW
 	return db, pw, srv
 }
 
-// TestDeleteSensorRemovesCascade pins finding #5: deleting a sensor must
+// TestDeleteSensorRemovesCascade pins the cascade contract: deleting a sensor must
 // remove its ENTIRE cascade footprint (probes, events, sensor_tags,
 // alert_state) and stop its probe loop, not just the sensor row. The old code
 // ran a single `DELETE FROM sensors` that cascaded the whole footprint in one

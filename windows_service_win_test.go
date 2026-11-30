@@ -62,8 +62,8 @@ func TestDetectRestartWindows(t *testing.T) {
 	}
 }
 
-// TestPerformRestartWindowsExternalOnly pins the post-2026-11-24 contract
-// (windows-update-staged): performRestartWindows is the EXTERNAL path only
+// TestPerformRestartWindowsExternalOnly pins the staged-update contract:
+// performRestartWindows is the EXTERNAL path only
 // (an elevated console process — High-integrity tokens pass the SCM check)
 // and always performs the synchronous stop→start. The in-service branch
 // (self-restart via the SCM recovery action) is gone: the VSA cannot

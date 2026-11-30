@@ -8,16 +8,16 @@ import (
 	"time"
 )
 
-// TestShutdownAlertsPreDrainLetsFastDeliveryLand is the MINOR-19 pin: a
+// TestShutdownAlertsPreDrainLetsFastDeliveryLand pins the
+// drain-before-abort order: a
 // final-tick delivery (a recovery) that finishes quickly must COMPLETE
 // across shutdown — shutdownAlerts' pre-abort drain runs BEFORE
-// StopAlerts cancels stopCtx. Pre-fix (StopAlerts first), stopCtx
-// cancelled under the in-flight delivery: sendWebhook's stopCtx escape
-// reported NOT delivered, and the recovery's one retry
-// (scheduleRecoveryRetry) was scheduled and then aborted by the same
+// StopAlerts cancels stopCtx. Stopping alerts first would cancel
+// stopCtx under the in-flight delivery: sendWebhook's stopCtx escape
+// would report NOT delivered, and the recovery's one retry
+// (scheduleRecoveryRetry) would be scheduled and then aborted by the same
 // cancellation — permanently lost, because alert_state already says
 // "up" and no re-alert tick comes for a sensor that is up.
-// History: docs/DECISIONS.md → shutdown-alert-drain-first.
 func TestShutdownAlertsPreDrainLetsFastDeliveryLand(t *testing.T) {
 	withPlainTransport(t, func() {
 		db := newTestDB(t)
@@ -60,13 +60,12 @@ func TestShutdownAlertsPreDrainLetsFastDeliveryLand(t *testing.T) {
 }
 
 // TestShutdownAlertsBoundedWithHungDelivery pins the other half of the
-// MINOR-19 contract: a GENUINELY hung delivery (a relay that accepts and
+// Contract: a GENUINELY hung delivery (a relay that accepts and
 // never answers) must not hold shutdown for its full client timeout —
 // the pre-drain is bounded, StopAlerts aborts the in-flight POST at its
 // next read, and the cleanup drain is short. A pre-drain that regrows to
 // an unbounded (or 15s-class) backstop re-opens the slow-exit window the
 // sequence is designed to close.
-// History: docs/DECISIONS.md → shutdown-alert-drain-first.
 func TestShutdownAlertsBoundedWithHungDelivery(t *testing.T) {
 	withPlainTransport(t, func() {
 		pw := NewProbeWorker(nil)

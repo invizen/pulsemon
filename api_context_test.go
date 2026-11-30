@@ -14,11 +14,12 @@ import (
 )
 
 // TestFix_HandlerDBCallsHonorRequestContext pins the contract that HTTP
-// handler DB calls carry the request context (external review finding:
-// fetchSensors, handleSensorHistory, handleSensorGraph, handleEvents,
-// handleSensorClearHistory, handleClearAllHistory and handleTags ran
-// s.db.Query/QueryRow/Exec/Begin without ctx, unlike the PATCH path's
-// ImmediateTx(r.Context())).
+// handler DB calls carry the request context: fetchSensors,
+// handleSensorHistory, handleSensorGraph, handleEvents,
+// handleSensorClearHistory, handleClearAllHistory and handleTags must use
+// the ctx-bound forms (a bare s.db.Query/QueryRow/Exec/Begin, unlike the
+// PATCH path's ImmediateTx(r.Context()), would run past a client
+// cancel).
 //
 // The deterministic slice pinable here: a request whose context is already
 // dead (client disconnected) must NOT have its DB statements executed —
@@ -30,8 +31,8 @@ import (
 // busy_timeout is NOT interrupted by cancellation — the driver ignores the
 // ctx during the lock wait and runs the full timeout. So the pool-level
 // fast-fail at the call site is the guarantee the code can make, and this
-// test pins exactly that (pre-fix: the ctx was ignored, the wipe committed
-// with a 200 and the rows were gone).
+// test pins exactly that (a ctx-ignoring wipe would commit
+// with a 200 and the rows gone).
 func TestFix_HandlerDBCallsHonorRequestContext(t *testing.T) {
 	db := newTestDB(t)
 	srv := NewServer(db, NewProbeWorker(db))
@@ -48,8 +49,8 @@ func TestFix_HandlerDBCallsHonorRequestContext(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel() // simulate a client that disconnected before the DB call ran
 
-	// 1. handleClearAllHistory (write path): pre-fix Begin() + tx.Exec
-	// ignore the ctx and the wipe commits (200, rows gone). Post-fix
+	// 1. handleClearAllHistory (write path): a ctx-ignoring Begin() + tx.Exec
+	// would commit the wipe (200, rows gone).
 	// BeginTx surfaces the ctx error immediately and the store is intact.
 	req := httptest.NewRequest("DELETE", "/api/history", nil).WithContext(ctx)
 	rr := httptest.NewRecorder()
@@ -65,8 +66,8 @@ func TestFix_HandlerDBCallsHonorRequestContext(t *testing.T) {
 		t.Error("clear-all with a dead request ctx executed the wipe — the ctx was ignored")
 	}
 
-	// 2. handleSensors GET (read path, fetchSensors): pre-fix Query() ignores
-	// the ctx and returns the fleet (200). Post-fix QueryContext fails fast
+	// 2. handleSensors GET (read path, fetchSensors): a ctx-ignoring Query()
+	// would return the fleet (200). QueryContext fails fast
 	// → the nil sentinel → 500.
 	req = httptest.NewRequest("GET", "/api/sensors", nil).WithContext(ctx)
 	rr = httptest.NewRecorder()
@@ -90,8 +91,8 @@ func TestFix_HandlerDBCallsHonorRequestContext(t *testing.T) {
 	}
 }
 
-// TestFix_MaintenanceAndTagDeleteHonorRequestContext pins the 2026-10-30
-// review #5: the last four ctx-less DB calls on the request path —
+// TestFix_MaintenanceAndTagDeleteHonorRequestContext pins the ctx
+// contract: the last four ctx-less DB calls on the request path —
 // ActiveSensorIDs, EnterMaintenanceWithFreshSnapshot, LeaveMaintenanceFromSnapshot,
 // DeleteTag — now carry the request context. Same pool-level fast-fail
 // contract as TestFix_HandlerDBCallsHonorRequestContext: a dead ctx means
@@ -99,8 +100,8 @@ func TestFix_HandlerDBCallsHonorRequestContext(t *testing.T) {
 //
 // Handler-level (ActiveSensorIDs): on the maintenance-enable path it runs
 // BEFORE any ctx-aware call, so a dead-ctx request reaches it directly.
-// Pre-fix the query ran and the 500 surfaced at the settings tx ("begin
-// settings update"); post-fix the 500 surfaces at the pre-check itself
+// Running the query first would surface the 500 at the settings tx ("begin
+// settings update"); the pre-check surfaces it as
 // ("snapshot active sensors") — the label pin is precise.
 //
 // Method-level (the other three): each has a preceding ctx-aware call in
@@ -128,7 +129,8 @@ func TestFix_MaintenanceAndTagDeleteHonorRequestContext(t *testing.T) {
 	// fail fast with its own label, not run the query and 500 later.
 	// respondInternal logs the operation label (the body is a generic
 	// "internal error"), so the label pin is on the captured log line:
-	// post-fix "snapshot active sensors", pre-fix "begin settings update".
+	// the pre-check label is "snapshot active sensors" (a query-first order
+	// would log "begin settings update").
 	req := httptest.NewRequest("PUT", "/api/settings", strings.NewReader(`{"maintenance_mode":true}`)).WithContext(ctx)
 	rr := httptest.NewRecorder()
 	var logBuf bytes.Buffer
@@ -201,7 +203,7 @@ func TestFix_MaintenanceAndTagDeleteHonorRequestContext(t *testing.T) {
 	}
 }
 
-// TestSensorExistenceCheckDistinguishesErrors pins the 2026-11-03 finding:
+// TestSensorExistenceCheckDistinguishesErrors pins the error-distinction contract:
 // handleSensorHistory, handleSensorGraph and handleSensorClearHistory
 // collapsed EVERY existence-check error (context canceled, SQLITE_BUSY,
 // disk I/O) into a 404 "sensor not found", unlike handleSensorByID /
@@ -209,7 +211,7 @@ func TestFix_MaintenanceAndTagDeleteHonorRequestContext(t *testing.T) {
 // else to a 500. A canceled client ctx (disconnected) must now surface as
 // a 500 (a transient server error), while a genuinely-missing sensor (live
 // ctx) stays a 404 — a locked DB must not read as "the sensor was deleted".
-// The clone route joins the case list (review 2026-11-11): handleSensorClone's
+// The clone route joins the case list: handleSensorClone's
 // source-row read was the last site of this class left unconverted — its
 // own later queries already answered transient failures with 500.
 //
@@ -241,7 +243,7 @@ func TestSensorExistenceCheckDistinguishesErrors(t *testing.T) {
 	}
 
 	// 1. Dead request ctx (client disconnected before the DB call) → 500,
-	// NOT 404. Pre-fix the collapsed existence check returned 404.
+	// NOT 404. A collapsed existence check would return 404.
 	deadCtx, cancel := context.WithCancel(context.Background())
 	cancel()
 	for _, c := range cases {
@@ -281,7 +283,7 @@ func TestSensorExistenceCheckDistinguishesErrors(t *testing.T) {
 	}
 }
 
-// TestFix_SettingsAndTagsReadsFailLoudly pins review 2026-11-11 #5: the
+// TestFix_SettingsAndTagsReadsFailLoudly pins the fail-loud contract: the
 // last swallow-to-default reads on the request path — handleTags GET
 // (AllTags), handleSensorByID GET (SensorTags), fetchSensors
 // (SensorTagsFor) — now carry the request ctx AND surface DB errors, and
@@ -292,8 +294,8 @@ func TestSensorExistenceCheckDistinguishesErrors(t *testing.T) {
 // read failure (alert_scope "all", realert_min 30, maintenance off) can
 // be written back as operator intent, overwriting the real settings.
 //
-// Deterministic injections (same pool-level fast-fail the 2026-10-30
-// pins established): a canceled ctx fails AllTags/SensorTags/
+// Deterministic injections (same pool-level fast-fail the
+// request-context pins established): a canceled ctx fails AllTags/SensorTags/
 // SensorTagsFor at the pool, and a closed store fails the settings reads
 // with "database is closed". The closed-store check runs last so the
 // other phases keep a live store.
@@ -328,7 +330,7 @@ func TestFix_SettingsAndTagsReadsFailLoudly(t *testing.T) {
 
 	// Dead ctx: the tag reads must fail fast with an error (method-level
 	// pin covers the mid-handler window for the calls that a dead-ctx
-	// request can no longer reach, per the 2026-10-30 #5 pattern).
+	// request can no longer reach, per the fail-loud pattern).
 	if _, err := db.AllTags(ctx); err == nil {
 		t.Error("AllTags with canceled ctx returned no error — the ctx was ignored")
 	}
@@ -347,8 +349,8 @@ func TestFix_SettingsAndTagsReadsFailLoudly(t *testing.T) {
 		t.Errorf("tags GET with dead request ctx: %d, want 500 (the query result IS the payload; a failure must not render as an empty tag fleet)", rr.Code)
 	}
 
-	// Closed store: settings GET must 500 — pre-fix the GetSetting
-	// swallows turned the failure into a 200 of concrete defaults the
+	// Closed store: settings GET must 500 — swallow-to-defaults GetSetting
+	// reads would turn the failure into a 200 of concrete defaults the
 	// alerts form would later PUT back over the real settings.
 	if err := db.Close(); err != nil {
 		t.Fatal(err)
@@ -361,10 +363,10 @@ func TestFix_SettingsAndTagsReadsFailLoudly(t *testing.T) {
 	}
 }
 
-// TestFix_SettingsApplyPathHonorsRequestContext pins the settings PUT apply
-// phase (external review 2026-11-13): applyProviderUpdateInTx / guardSMTP-
-// NoCredsOverTLSInTx ran an unbound tx.QueryRow, and store.SetSettingInTx
-// an unbound tx.Exec. handleSettingsPut binds r.Context() at BeginTx and at
+// TestFix_SettingsApplyPathHonorsRequestContext pins the settings PUT
+// apply phase: an unbound tx.QueryRow in applyProviderUpdateInTx /
+// guardSMTP-NoCredsOverTLSInTx, and an unbound tx.Exec in
+// store.SetSettingInTx, would run past a client cancel. handleSettingsPut binds r.Context() at BeginTx and at
 // the txlock pin, so the tx itself IS context-bound (the database/sql
 // cancellation watcher rolls back on cancel and every later op on the tx
 // answers ErrTxDone) — a mid-handler disconnect never risks a partial
@@ -402,21 +404,21 @@ func TestFix_SettingsApplyPathHonorsRequestContext(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel() // "mid-handler": the request ctx died after BeginTx succeeded
 
-	// 1. guardSMTPNoCredsOverTLSInTx: post-fix the in-tx read fails fast
+	// 1. guardSMTPNoCredsOverTLSInTx: the in-tx read fails fast
 	// (ctx.Err() at the call site) and the guard fails CLOSED with that
-	// error. Pre-fix the read ignores the ctx, succeeds, and the guard
-	// returns the sentinel — the assertion distinguishes the two.
+	// error. A ctx-ignoring read would succeed and let the guard
+	// return the sentinel — the assertion distinguishes the two.
 	err = guardSMTPNoCredsOverTLSInTx(ctx, txLive, map[string]string{"tls_mode": "none"})
 	if err == nil {
 		t.Error("guard with canceled ctx: nil, want a fail-closed error")
 	} else if errors.Is(err, errSMTPNoneWithCreds) {
-		t.Error("guard with canceled ctx returned the sentinel — the in-tx read ran with the ctx ignored (pre-fix behavior)")
+		t.Error("guard with canceled ctx returned the sentinel — the in-tx read ran with the ctx ignored")
 	} else if !errors.Is(err, context.Canceled) {
 		t.Errorf("guard with canceled ctx: %v, want the ctx error", err)
 	}
 
 	// 2. applyProviderUpdateInTx: every write is ctx-bound, so a canceled
-	// ctx fails fast (nothing persisted). Pre-fix the writes ran.
+	// ctx fails fast (nothing persisted). Ctx-ignoring writes would persist.
 	if err := applyProviderUpdateInTx(ctx, txLive, "telegram", strPtr("https://api.telegram.org/botT/sendMessage"), boolPtr(true), nil, nil); err == nil {
 		t.Error("applyProviderUpdateInTx with canceled ctx: nil, want an error (writes must not run)")
 	}

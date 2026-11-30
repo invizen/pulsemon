@@ -66,8 +66,8 @@ func TestGraphTimeWindowRegression(t *testing.T) {
 		t.Fatalf("test setup: expected within1h=1 within24h=2, got %d/%d", within1h, within24h)
 	}
 
-	// Warm the stats cache: the graph is now served from the in-memory series
-	// (finding #8), so the probe history must be loaded before the request.
+	// Warm the stats cache: the graph is served from the in-memory series,
+	// so the probe history must be loaded before the request.
 	pw := NewProbeWorker(db)
 	pw.warmStats(context.Background())
 	srv := NewServer(db, pw)
@@ -102,8 +102,8 @@ func TestGraphTimeWindowRegression(t *testing.T) {
 	}
 }
 
-// TestGraphExcludesManualRows locks the F5 graph contract (2026-10-23
-// external review): "Pulse Now" rows (manual = 1) are diagnostic clicks, not
+// TestGraphExcludesManualRows locks the graph contract: "Pulse Now"
+// rows (manual = 1) are diagnostic clicks, not
 // scheduled samples — they must not appear in the graph's bucket totals,
 // loss counts, or uptime, so a lost pulse on a healthy sensor draws no loss
 // bucket. The card's in-memory aggregates (computeSensorStats) skip manual
@@ -140,13 +140,13 @@ func TestGraphExcludesManualRows(t *testing.T) {
 		}
 	}
 	// One LOST manual pulse 5 minutes ago — inside the 1h window, and the
-	// finding's scenario: a diagnostic click on an otherwise healthy sensor.
+	// the scenario: a diagnostic click on an otherwise healthy sensor.
 	if _, err := db.Exec("INSERT INTO probes (sk, ts_ms, rtt_ms, resolved_ip, manual) VALUES ((SELECT sk FROM sensors WHERE id = ?), ?, ?, '127.0.0.1', 1)",
 		id, now.Add(-5*time.Minute).UnixMilli(), nil); err != nil {
 		t.Fatalf("insert manual pulse: %v", err)
 	}
 
-	// Warm the stats cache (finding #8): the graph is served from the
+	// Warm the stats cache: the graph is served from the
 	// in-memory series, so the probe history must be loaded first.
 	pw := NewProbeWorker(db)
 	pw.warmStats(context.Background())

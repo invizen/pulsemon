@@ -12,8 +12,8 @@ import (
 // history after a restart": warmStats must load history for PAUSED sensors at
 // startup too, not just active ones. recordProbe starts a resumed sensor from
 // whatever is already in the cache and nothing else ever re-loads a sensor's
-// history, so pre-fix a paused-then-resumed sensor (the maintenance →
-// update --restart → resume sequence) came back with a blank 24h graph,
+// history, so without it a paused-then-resumed sensor (the maintenance →
+// update --restart → resume sequence) would come back with a blank 24h graph,
 // uptime counting only post-resume probes, and an empty 60-probe inspector —
 // while /history (a direct DB read) still showed the data. The raw tier is
 // capped per sensor (max(1h, last 60)), so warming paused sensors is
@@ -53,8 +53,8 @@ func TestWarmStatsLoadsPausedSensors(t *testing.T) {
 	pw := &ProbeWorker{db: db, statsCache: make(map[string]*probeSeries)}
 	pw.warmStats(context.Background())
 
-	// The core pin: the PAUSED sensor must be warmed. Pre-fix (WHERE state =
-	// 'active') it is absent from statsCache and this fails.
+	// The core pin: the PAUSED sensor must be warmed. An active-only WHERE
+	// clause would leave it absent from statsCache and this fails.
 	series, ok := pw.statsCache["paused-sensor"]
 	if !ok {
 		t.Fatalf("warmStats did not load the PAUSED sensor into statsCache — paused sensors must be warmed at startup so a resume after a restart keeps its history")

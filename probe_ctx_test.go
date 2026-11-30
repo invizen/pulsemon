@@ -9,11 +9,12 @@ import (
 	"time"
 )
 
-// TestDoProbeDropsResultWhenCancelled locks the finding-6 fix: when the
+// TestDoProbeDropsResultWhenCancelled locks the cancelled-probe contract:
+// when the
 // sensor loop's ctx is cancelled mid-probe (shutdown, sensor Remove or
 // Restart), doProbe must NOT write a probe row for the cancelled probe.
-// Pre-fix, the probe ran on context.Background() to completion and the row
-// was written regardless — for a deleted sensor that is an FK violation, and
+// Running the probe on context.Background() to completion would write the
+// row regardless — for a deleted sensor that is an FK violation, and
 // on shutdown it races db.Close().
 func TestDoProbeDropsResultWhenCancelled(t *testing.T) {
 	db, err := store.NewStore(filepath.Join(t.TempDir(), "ctxdrop.db"))
@@ -62,11 +63,11 @@ func TestDoProbeDropsResultWhenCancelled(t *testing.T) {
 	}
 }
 
-// TestRunReturnsWithinBudgetWhenProbeInFlight locks the shutdown path the
-// finding targets: a sensor with a 30s timeout (the API maximum) mid-probe
-// must not keep Run blocked past main's 10s worker budget. Pre-fix, doProbe
-// ran its full probe on context.Background(), so Run sat out the whole 30s —
-// shutdown then hit db.Close() with a live writer.
+// TestRunReturnsWithinBudgetWhenProbeInFlight locks the shutdown path: a
+// sensor with a 30s timeout (the API maximum) mid-probe
+// must not keep Run blocked past main's 10s worker budget. Running the full
+// probe on context.Background() would leave Run sitting out the whole 30s —
+// shutdown then hits db.Close() with a live writer.
 func TestRunReturnsWithinBudgetWhenProbeInFlight(t *testing.T) {
 	db, err := store.NewStore(filepath.Join(t.TempDir(), "runbudget.db"))
 	if err != nil {

@@ -11,7 +11,7 @@ import (
 	"pulsemon/internal/store"
 )
 
-// TestSeriesMemoryBounded locks the finding-#8 memory bound: a fast-interval
+// TestSeriesMemoryBounded locks the memory bound: a fast-interval
 // sensor's series holds max(1h, last-60) RAW entries plus per-minute buckets,
 // NOT a full 24h of raw probes (17,280 entries @ 5s ≈ 276 KB, up to ~2× with
 // slice slack). The raw tier must cap at the 1h window and the older 23h must
@@ -26,7 +26,7 @@ func TestSeriesMemoryBounded(t *testing.T) {
 	// Raw tier: bounded at the 1h window (721 entries @ 5s, the boundary
 	// second is inclusive), not the full 24h.
 	if got := s.len(); got > 721 {
-		t.Errorf("raw len = %d, want <= 721 (1h @ 5s, inclusive); the raw tier must not hold a full 24h of probes (finding #8)", got)
+		t.Errorf("raw len = %d, want <= 721 (1h @ 5s, inclusive); the raw tier must not hold a full 24h of probes", got)
 	}
 	// The older 23h folds into per-minute buckets (≤ 1440 for a 24h window).
 	if got := len(s.buckets) - s.bucketStart; got > 1440 {
@@ -50,7 +50,7 @@ func TestSeriesMemoryBounded(t *testing.T) {
 	}
 }
 
-// TestGraph24hFromMemoryMatchesSQL locks the finding-#8 graph path: the
+// TestGraph24hFromMemoryMatchesSQL locks the graph path: the
 // in-memory 24h graph (minute buckets folded into 15-min buckets, plus the raw
 // hour) must reproduce the SQL aggregate bucket-for-bucket — the same totals,
 // the same per-bucket total/lost/avg/max — so the per-request SQL aggregate can

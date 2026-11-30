@@ -9,7 +9,7 @@ import (
 	"time"
 )
 
-// TestPulseNowNeverAffectsStatus pins the 2026-10-20 external-review fix:
+// TestPulseNowNeverAffectsStatus pins the pulse/status isolation:
 // a "Pulse Now" row is RECORDED (sparkline honesty) but tagged manual=1
 // and excluded from status derivation, so a manual pulse can never count
 // toward loss % or the consecutive-loss/down_after test. Before the tag,
@@ -26,7 +26,7 @@ func TestPulseNowNeverAffectsStatus(t *testing.T) {
 		t.Fatalf("InitSchema: %v", err)
 	}
 	const id = "p1"
-	// down_after=2 is the finding's scenario: two consecutive losses
+	// down_after=2 is the scenario: two consecutive losses
 	// (as the status logic sees them) mean "error" + alert.
 	if _, err := db.Exec(`INSERT INTO sensors (id, name, target, type, interval_s, timeout_ms, loss_warn, down_after, spike_mult, state, status, created_at)
 		VALUES (?, ?, '127.0.0.1', 'icmp', 60, 2000, 25, 2, 3, 'active', 'up', ?)`,

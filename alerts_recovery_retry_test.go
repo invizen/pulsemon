@@ -5,14 +5,14 @@ import (
 	"time"
 )
 
-// Tests for the dropped-recovery retry (review 2026-11-10 M1): when a
+// Tests for the dropped-recovery retry: when a
 // recovery alert's first delivery fails — dropped on a full per-sensor
 // FIFO during provider degradation, or every provider down — it must be
 // re-offered exactly once after recoveryRetryDelay. The error direction
 // self-heals via scheduleAlertRetry + the re-alert tick, but recovery has
 // no such path (alert_state is already stamped "up" and maybeRealert only
-// runs on sustained-error ticks), so pre-fix a dropped recovery was lost
-// forever and the chat's last word for a recovered sensor stayed "error".
+// runs on sustained-error ticks), so a dropped recovery is lost
+// forever and the chat's last word for a recovered sensor stays "error".
 
 // withRecoveryRetryDelay shrinks the retry delay for tests and restores
 // the production value afterwards.
@@ -124,7 +124,7 @@ func TestRecoveryRetryAbortedByStop(t *testing.T) {
 }
 
 // TestInFifoRetryBudgetUnderRecoveryRetryDelay pins the alert-retry-budget
-// invariant (review 2026-11-11): the per-sensor alert FIFO drains SERIALLY,
+// invariant: the per-sensor alert FIFO drains SERIALLY,
 // so the worst-case single delivery job bounds the whole 8-slot queue's
 // drain, and a degraded provider must not be able to keep the queue full
 // past the scheduleRecoveryRetry deadline (recoveryRetryDelay) — a recovery
@@ -146,10 +146,10 @@ func TestInFifoRetryBudgetUnderRecoveryRetryDelay(t *testing.T) {
 	}
 	worst := 3*webhookAttempt + max(alertRetryDelays[0], maxAlertRetryAfter) + max(alertRetryDelays[1], maxAlertRetryAfter)
 	if worst >= recoveryRetryDelay {
-		t.Fatalf("worst in-band delivery job = %v >= recovery retry delay %v: a degraded provider can saturate the 8-slot FIFO past the retry window and permanently drop recovery alerts (docs/DECISIONS.md -> alert-retry-budget)", worst, recoveryRetryDelay)
+		t.Fatalf("worst in-band delivery job = %v >= recovery retry delay %v: a degraded provider can saturate the 8-slot FIFO past the retry window and permanently drop recovery alerts", worst, recoveryRetryDelay)
 	}
 	worstSMTP := 3*smtpConnDeadline + alertRetryDelays[0] + alertRetryDelays[1]
 	if worstSMTP >= recoveryRetryDelay {
-		t.Fatalf("worst in-band SMTP delivery job = %v >= recovery retry delay %v: a degraded relay can saturate the 8-slot FIFO past the retry window and permanently drop recovery alerts (docs/DECISIONS.md -> alert-retry-budget)", worstSMTP, recoveryRetryDelay)
+		t.Fatalf("worst in-band SMTP delivery job = %v >= recovery retry delay %v: a degraded relay can saturate the 8-slot FIFO past the retry window and permanently drop recovery alerts", worstSMTP, recoveryRetryDelay)
 	}
 }

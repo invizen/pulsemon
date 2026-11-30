@@ -7,12 +7,14 @@ import (
 	"time"
 )
 
-// TestResolveICMPTargetStaleFallbackBudget pins M2: when a valid stale IP
+// TestResolveICMPTargetStaleFallbackBudget pins the DNS sub-budget:
+// when a valid stale IP
 // exists and the resolver hangs (blackholing resolver), the re-resolution
 // must be capped to a sub-budget (500ms) instead of burning the whole
-// probe timeout — the stale IP is then served promptly. Pre-fix, the
-// sub-budget did not exist: pingHost wraps ctx with the probe timeout, the
-// resolver burned it, and resolveICMPTarget returned a stale IP with an
+// probe timeout — the stale IP is then served promptly. Without the
+// sub-budget,
+// pingHost wraps ctx with the probe timeout, the resolver burns it, and
+// resolveICMPTarget returns a stale IP with an
 // already-expired ctx, failing every probe.
 func TestResolveICMPTargetStaleFallbackBudget(t *testing.T) {
 	const target = "m2-budget-pulsemon-test.invalid"

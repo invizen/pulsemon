@@ -10,8 +10,8 @@ import (
 	"time"
 )
 
-// TestWebhookBodyDiag pins the Telegram-style error-envelope extraction
-// (MINOR-21): parameters.retry_after plus a truncated description, and
+// TestWebhookBodyDiag pins the Telegram-style error-envelope
+// extraction: parameters.retry_after plus a truncated description, and
 // (0, "") for empty / non-JSON / foreign shapes.
 func TestWebhookBodyDiag(t *testing.T) {
 	secs, desc := webhookBodyDiag([]byte(`{"ok":false,"error_code":429,"description":"Too Many Requests: retry later","parameters":{"retry_after":35}}`))
@@ -33,11 +33,11 @@ func TestWebhookBodyDiag(t *testing.T) {
 	}
 }
 
-// TestPostJSONHonorsBodyRetryAfter is the MINOR-21 flood-wait pin: a 429
+// TestPostJSONHonorsBodyRetryAfter pins the body retry-after: a 429
 // carrying parameters.retry_after ONLY in the JSON body (no Retry-After
 // header — Telegram's shape) must delay the in-band retry by that long.
-// Pre-fix the body was drained to io.Discard and the header-only parse
-// fell back to the fixed schedule (5ms here), re-hitting the provider
+// Draining the body to io.Discard and parsing the header only would
+// fall back to the fixed schedule (5ms here), re-hitting the provider
 // outside its flood window.
 func TestPostJSONHonorsBodyRetryAfter(t *testing.T) {
 	withPlainTransport(t, func() {
@@ -71,7 +71,7 @@ func TestPostJSONHonorsBodyRetryAfter(t *testing.T) {
 			t.Fatalf("hits = %d, want 2", len(hits))
 		}
 		if gap := hits[1].Sub(hits[0]); gap < 950*time.Millisecond {
-			t.Fatalf("retry after 429 came %v later, want >= ~1s (body parameters.retry_after: 1 — pre-fix the body was discarded)", gap)
+			t.Fatalf("retry after 429 came %v later, want >= ~1s (body parameters.retry_after: 1 — a discarded body would not delay)", gap)
 		}
 	})
 }
@@ -117,10 +117,10 @@ func TestPostJSON429HeaderBeatsBody(t *testing.T) {
 	})
 }
 
-// TestPostJSON400SurfacesBodyDescription pins the 4xx diagnostics (MINOR-
-// 21): a non-retryable 400 must carry the provider's description (a
+// TestPostJSON400SurfacesBodyDescription pins the 4xx diagnostics: a
+// non-retryable 400 must carry the provider's description (a
 // misconfigured Telegram chat: "chat not found") in the returned error —
-// pre-fix it reported only "endpoint returned 400".
+// a header-only report would say only "endpoint returned 400".
 func TestPostJSON400SurfacesBodyDescription(t *testing.T) {
 	withPlainTransport(t, func() {
 		pw := NewProbeWorker(nil)

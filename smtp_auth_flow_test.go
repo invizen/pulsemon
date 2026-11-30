@@ -8,7 +8,6 @@ package main
 // legacy stored configs — but a legacy config must not become a silent
 // cleartext credential leak on send. (The TLS/STARTTLS mode selection itself
 // is pinned by smtp_tls_mode_test.go; this pins the auth-flow credential guard.)
-// History: docs/DECISIONS.md → testing-benchmark-gaps
 
 import (
 	"context"

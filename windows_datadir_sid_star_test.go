@@ -18,8 +18,6 @@ import (
 // both grants to SIDs but left the user grant bare — real icacls rejects it,
 // the hardening fails closed, and every portable Windows run breaks. Both
 // grants must start with *S-1-5-.
-//
-// History: docs/DECISIONS.md → windows-icacls-user-sid-star
 func TestEnsureDataDirUserGrantCarriesStarPrefix(t *testing.T) {
 	src, err := os.ReadFile("main_windows.go")
 	if err != nil {

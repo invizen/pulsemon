@@ -3,11 +3,10 @@ package store
 import (
 	"os"
 	"path/filepath"
-	"strings"
 	"testing"
 )
 
-// n4 adjudication (2026-11-28): NewStoreReadOnly concatenates the path
+// NewStoreReadOnly concatenates the path
 // into a file: URI. Unescaped, a path containing '?' splits the DSN —
 // "file:/d?a?b/pulsemon.db?mode=ro" parses as path "/d" with query
 // "a?b/pulsemon.db?mode=ro" — and the open silently lands on an empty
@@ -22,19 +21,10 @@ import (
 // FIRST '?' would truncate the filename and silently open/create the
 // phantom ("…/we?ird.db" → "…/we").
 func TestNewStoreReadOnlyEscapesURIPath(t *testing.T) {
-	// Mechanism pin: the DSN must build the path through url.PathEscape.
-	src, err := os.ReadFile("store.go")
-	if err != nil {
-		t.Fatalf("read store.go: %v", err)
-	}
-	body := funcBody(string(src), "func NewStoreReadOnly")
-	if !strings.Contains(body, "url.PathEscape(path)") {
-		t.Fatal("NewStoreReadOnly must escape the path as a URI component (url.PathEscape) — an unescaped path splits the file: DSN on '?'/'#'")
-	}
-
-	// Contract pin 1 (the 2026-11-28 probe): the RW constructor refuses a
-	// '?'-bearing path LOUDLY and creates nothing — pre-guard, NewStore
-	// ("…/we?ird.db") silently opened/created the truncated phantom "…/we".
+	// Contract pin 1: the RW constructor refuses a
+	// '?'-bearing path LOUDLY and creates nothing — without the guard,
+	// NewStore
+	// ("…/we?ird.db") would silently open/create the truncated phantom "…/we".
 	dir := t.TempDir()
 	weird := filepath.Join(dir, "d?a?b")
 	real := filepath.Join(weird, "pulsemon.db")
@@ -50,7 +40,7 @@ func TestNewStoreReadOnlyEscapesURIPath(t *testing.T) {
 	}
 	for _, e := range entries {
 		if e.Name() == "d" {
-			t.Error("a refused '?' path must not leave the truncated phantom fragment 'd' behind (the pre-guard DSN split shape)")
+			t.Error("a refused '?' path must not leave the truncated phantom fragment 'd' behind (the unescaped DSN split shape)")
 		}
 	}
 

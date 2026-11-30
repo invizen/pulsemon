@@ -146,9 +146,9 @@ func TestCGNATOptOutSMTPSavePath(t *testing.T) {
 // TestCGNATOptOutCleartextWebhookGates: the PRIVATE gates — not just the
 // blocklist — must honor the opt-out. By default a CGNAT literal or host
 // is refused for http:// at save time AND dial time; under
-// PULSEMON_ALLOW_CGNAT it saves and dials. (MINOR-16: the opt-out used to
-// relax only checkWebhookIP, so http://100.64.x.y relays — ntfy/Gotify on
-// a WireGuard tailnet — saved nothing and dialed nothing.)
+// PULSEMON_ALLOW_CGNAT it saves and dials. (An opt-out that
+// relaxed only checkWebhookIP would leave http://100.64.x.y relays — ntfy/Gotify on
+// a WireGuard tailnet — saving nothing and dialing nothing.)
 func TestCGNATOptOutCleartextWebhookGates(t *testing.T) {
 	// Save-time, IP-literal form (validateWebhookURLNoDNS).
 	setAllowCGNAT(t, false)

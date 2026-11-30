@@ -9,11 +9,11 @@ import (
 
 // m5 pin: Enabled()'s mutex path re-checks the cache freshness after
 // acquiring enabledMu — N concurrent cold-cache misses run exactly one
-// SELECT COUNT(*), not N. History: docs/DECISIONS.md → enabled-double-check.
+// SELECT COUNT(*), not N.
 
 // TestEnabledConcurrentMissesSingleQuery: 8 goroutines hit Enabled() from
 // a cold cache and are ALL queued on enabledMu before any can refresh —
-// the pre-fix failure shape: N waiters, N serial COUNT(*)s. The
+// the unguarded shape: N waiters, N serial COUNT(*)s. The
 // double-check after the mutex must let the 7 late waiters reuse the
 // first caller's refresh.
 func TestEnabledConcurrentMissesSingleQuery(t *testing.T) {

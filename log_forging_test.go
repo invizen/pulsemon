@@ -14,8 +14,8 @@ import (
 	"testing"
 )
 
-// TestDeleteRestoreLogIsSafe pins n1 (v1.2.3 batch): the DELETE handler's
-// restore-state failure log used to format the raw request-derived id
+// TestDeleteRestoreLogIsSafe pins the log-safety contract: the DELETE handler's
+// restore-state failure log would format the raw request-derived id
 // (r.PathValue — a percent-encoded CRLF in the URL decodes to a real
 // newline) straight into log.Printf: CR/LF forges a fake log entry, other
 // control characters corrupt terminals and shippers. The id must go

@@ -11,12 +11,12 @@ import (
 	"time"
 )
 
-// TestPingNowCancelledRecordsNothing pins the m3 fix (review 2026-11-10):
+// TestPingNowCancelledRecordsNothing pins the cancelled-pulse contract:
 // PingNow probes on the REQUEST ctx, so a browser that closes the tab
-// mid-pulse leaves the outcome a pure cancellation artifact. Pre-fix,
-// PingNow — unlike doProbe — had no post-probe ctx guard, so every
-// abandoned pulse recorded a phantom manual LOSS row in the inspector
-// tail. probeTarget is stubbed so the probe "fails instantly" exactly
+// mid-pulse leaves the outcome a pure cancellation artifact. A PingNow
+// without the post-probe ctx guard (unlike doProbe) would record
+// a phantom manual LOSS row in the inspector tail for every abandoned pulse.
+// probeTarget is stubbed so the probe "fails instantly" exactly
 // as a cancelled ctx makes it.
 func TestPingNowCancelledRecordsNothing(t *testing.T) {
 	db := fcDB(t)
@@ -116,8 +116,7 @@ func TestEchoNowProbeRowCount(t *testing.T) {
 
 	// The sensor's configured timeout (8000ms), not a fixed 1s: the pulse
 	// is the same probe the sensor runs on schedule, so a slow-but-healthy
-	// target answers it (2026-10-23 external review F5 — this test used to
-	// pin the OLD fixed-1s behavior).
+	// target answers it (a fixed 1s timeout would lose every slow probe).
 	if captured == nil {
 		t.Fatal("pingNow was never called")
 	}
@@ -128,8 +127,8 @@ func TestEchoNowProbeRowCount(t *testing.T) {
 
 // TestPingNowZeroedTimeoutFallsBack locks the legacy-row fallback: a sensor
 // whose timeout_ms is zeroed (pre-validation rows; the API now enforces
-// 100-30000) gets the pingNowTimeout fallback, not a zero-duration (instant)
-// timeout that would lose every probe (2026-10-23 external review F5).
+// 100-30000) gets the pingNowTimeout fallback, not a zero-duration
+// (instant) timeout that would lose every probe.
 func TestPingNowZeroedTimeoutFallsBack(t *testing.T) {
 	db, err := store.NewStore(filepath.Join(t.TempDir(), "echoz.db"))
 	if err != nil {
@@ -187,7 +186,7 @@ func TestEchoNowUnknownSensorReturns404(t *testing.T) {
 	}
 }
 
-// TestEchoNowCooldownThrottles locks the m5 fix: a second manual pulse within
+// TestEchoNowCooldownThrottles locks the cooldown contract: a second manual pulse within
 // pulseNowCooldown is refused with 429 and NOT recorded, so an unthrottled
 // loop of "Pulse Now" clicks can't starve the probe queue.
 func TestEchoNowCooldownThrottles(t *testing.T) {
@@ -238,7 +237,7 @@ func TestEchoNowCooldownThrottles(t *testing.T) {
 	}
 }
 
-// TestPingNowCacheUsesPostProbeTimestamp locks the finding-10 fix: the
+// TestPingNowCacheUsesPostProbeTimestamp locks the post-probe timestamp contract: the
 // stats-cache entry for a manual pulse must carry the SAME post-probe
 // instant as the DB row (the lockstep doProbe maintains), not the pre-probe
 // cooldown timestamp. The stubbed probe sleeps >1s, so the pre- and

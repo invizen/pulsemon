@@ -15,7 +15,7 @@ import (
 // string format that the EVENTS table (and every API ts string) still uses:
 // fixed width, so lexicographic order == chronological order. The probes
 // table moved to INTEGER epoch-ms in migration 14, but the events table
-// stays TEXT by decision (docs/DECISIONS.md, probe-rows-int-schema), so
+// stays TEXT by decision, so
 // this format pin remains live for the events write path.
 
 func TestFix_TS_FixedWidthLexicographicEqualsChronological(t *testing.T) {
@@ -67,7 +67,7 @@ func TestPurgeOldDeletesOnlyRowsPast24hCutoff(t *testing.T) {
 	pw := NewProbeWorker(db)
 	old := time.Now().Add(-25 * time.Hour)
 	young := time.Now().Add(-23 * time.Hour)
-	// Seed BEYOND the per-sensor 60-row tail exemption (finding #6): 65 old
+	// Seed BEYOND the per-sensor 60-row tail exemption: 65 old
 	// + 2 young = 67 rows, so the sweep deletes exactly the 7 oldest. Hour
 	// spacing keeps every old row unambiguously past the 24h cutoff.
 	for i := 0; i < 63; i++ {

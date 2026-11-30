@@ -1,14 +1,13 @@
 package main
 
-// MAJOR-6 (2026-11-25): a mass recovery after an outage bypassed storm
-// coalescing (stormAdmit admitted every recovery unconditionally), fanned
-// out N×providers concurrent deliveries against unbounded transport dials
-// (MaxConnsPerHost 0) and uncapped SMTP sessions, and re-fired every
-// failed recovery in lockstep 60s later (unjittered recoveryRetryDelay) —
-// a second thundering herd that dropped most recovery alerts. These pins
-// cover the symmetric recovery storm budget, the transport/SMTP caps, and
-// the retry jitter.
-// History: docs/DECISIONS.md → recovery-storm-budget.
+// A mass recovery after an outage must ride the same storm coalescing as
+// the down direction: unconditional admission would fan out N×providers
+// concurrent deliveries against unbounded transport dials (MaxConnsPerHost
+// 0) and uncapped SMTP sessions, and an unjittered recoveryRetryDelay
+// would re-fire every failed recovery in lockstep 60s later — a second
+// thundering herd that drops most recovery alerts. These pins cover the
+// symmetric recovery storm budget, the transport/SMTP caps, and the retry
+// jitter.
 
 import (
 	"bufio"
@@ -164,10 +163,10 @@ func TestRecoveryStormDropsFlappedBack(t *testing.T) {
 // UPWARD only — [base, 1.5×base], 60..90s at the production 1m base. The
 // floor must stay at base: TestInFifoRetryBudgetUnderRecoveryRetryDelay
 // checks the worst in-band FIFO job (50s) against recoveryRetryDelay
-// (60s); a sub-base jitter (the finding's 45s floor) would re-open the
+// (60s); a sub-base jitter (below the 45s floor) would re-open the
 // permanent-drop window that invariant closes. The jitter is shared by
-// BOTH retry directions (recovery + storm-summary re-offers) since the
-// MAJOR-7 rename to retryJitter.
+// BOTH retry directions (recovery + storm-summary re-offers) via
+// retryJitter.
 func TestRecoveryRetryJitterRange(t *testing.T) {
 	const base = time.Minute
 	var maxD time.Duration

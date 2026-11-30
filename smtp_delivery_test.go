@@ -14,11 +14,11 @@ import (
 	"time"
 )
 
-// Tests for the SMTP delivery budget + classification fixes (external review
-// MAJOR-14): one 15s total transport budget (dial + conversation), a QUIT
-// failure after the MTA accepted the message must not fail the delivery
-// (no duplicate resends), and permanent 5xx server replies must not be
-// retried (no fail2ban/lockout factories).
+// Tests for the SMTP delivery budget + classification: one 15s total
+// transport budget (dial + conversation), a QUIT failure after the MTA
+// accepted the message must not fail the delivery (no duplicate
+// resends), and permanent 5xx server replies must not be retried (no
+// fail2ban/lockout factories).
 
 // plainSMTPServer speaks a minimal plaintext conversation and, per its
 // flags: onQuitDrops closes the socket on QUIT WITHOUT a 221 (an MTA that
@@ -93,10 +93,11 @@ func plainSMTPServer(t *testing.T, onQuitDrops, rejectRCPT bool) (host, port str
 	return h, p, func() int { mu.Lock(); defer mu.Unlock(); return n }
 }
 
-// TestSMTPQuitFailureAfterAcceptIsNotAnError pins the QUIT fix: the MTA
+// TestSMTPQuitFailureAfterAcceptIsNotAnError pins the QUIT-after-accept
+// contract: the MTA
 // returned 250 OK to the DATA end (the message is ACCEPTED), then drops the
-// socket on QUIT. Pre-fix sendSMTPWith returned c.Quit()'s error and
-// retryAlert resends the already-accepted email (up to 3x duplicates).
+// socket on QUIT. Returning c.Quit()'s error would make
+// retryAlert resend the already-accepted email (up to 3x duplicates).
 func TestSMTPQuitFailureAfterAcceptIsNotAnError(t *testing.T) {
 	host, port, attempts := plainSMTPServer(t, true, false)
 	loopbackDial(t)
@@ -119,15 +120,15 @@ func TestSMTPQuitFailureAfterAcceptIsNotAnError(t *testing.T) {
 
 // TestSMTPTotalBudgetCoversDial pins the 15s TOTAL budget: the dial phase
 // consumes budget time, so a dial that alone exceeds smtpConnDeadline must
-// fail fast. Pre-fix the dial had its own 10s context and the conversation
-// a separate 15s deadline (25s/attempt → 87s worst job, over the 60s FIFO
-// recovery budget).
+// fail fast. Giving the dial its own 10s context and the conversation
+// a separate 15s deadline would run 25s/attempt → 87s worst job, over the 60s FIFO
+// recovery budget.
 func TestSMTPTotalBudgetCoversDial(t *testing.T) {
 	host, port, _ := plainSMTPServer(t, false, false)
 	// A dial that SUCCEEDS, but only after 400ms — longer than the 250ms
-	// total budget below. Pre-fix (own 10s dial context) this dial
-	// succeeded and the send completed; post-fix the budget expires during
-	// the dial and the attempt fails at ~250ms.
+	// total budget below. With its own 10s dial context this dial
+	// would succeed and the send complete; under the total budget the
+	// deadline expires during the dial and the attempt fails at ~250ms.
 	origDial := smtpDial
 	smtpDial = func(ctx context.Context, network, addr string) (net.Conn, error) {
 		select {
@@ -158,8 +159,8 @@ func TestSMTPTotalBudgetCoversDial(t *testing.T) {
 // TestSMTPPermanent5xxNotRetried pins the retry classification end-to-end
 // through deliverOne: a permanent 5xx refusal (550 no such user — the
 // 535-auth case is covered by the unit pin) cannot succeed on retry and
-// re-hitting it is a fail2ban/account-lockout factory. Pre-fix deliverOne
-// retried every non-not-configured error: 3 attempts at the same refusal.
+// re-hitting it is a fail2ban/account-lockout factory. Retrying every
+// non-not-configured error would mean 3 attempts at the same refusal.
 // (Credential-free config: with a username stored, tls_mode=none is
 // refused by the plaintext-credential guard before AUTH is ever sent.)
 func TestSMTPPermanent5xxNotRetried(t *testing.T) {

@@ -1,6 +1,6 @@
 package main
 
-// 2026-10-24 review (m1): the alert consumer recovers a panicking job
+// The alert consumer recovers a panicking job
 // (sacrifice the delivery, keep the loop alive), but sendWebhook's `done`
 // channel is written by the job closure itself — a panic skips the write,
 // and the goroutine calling sendWebhook blocks on `<-done` forever (leaking
@@ -12,7 +12,7 @@ import (
 	"time"
 )
 
-// TestSendWebhookReturnsOnPanickedJob pins the m1 fix: a panicking job
+// TestSendWebhookReturnsOnPanickedJob pins the panic-recovery contract: a panicking job
 // still writes its `done` value (the delivery is sacrificed, the loop and
 // the caller's `<-done` wait survive). The panic is forced through the
 // deliverDestinations seam — destination resolution is the FIRST step of

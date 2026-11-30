@@ -7,14 +7,13 @@ import (
 	"testing"
 )
 
-// TestSettingsPayloadSingleSnapshot: settingsPayload used to read its six
+// TestSettingsPayloadSingleSnapshot: settingsPayload would read its six
 // keys with six separate GetSettingErr queries (each on its own pool
 // connection), so a concurrent PUT /api/settings could interleave the
 // reads and mix pre- and post-update values in one payload. The payload
 // now comes from a single GetAllSettings row-set; this pins every key by
 // value, so a typo'd key name (which would surface as a wrong default)
 // and a regression to per-key reads both fail here.
-// History: docs/DECISIONS.md → db-ctx-torn-reads-resources
 func TestSettingsPayloadSingleSnapshot(t *testing.T) {
 	d := newTestDB(t)
 	srv := NewServer(d, NewProbeWorker(d))

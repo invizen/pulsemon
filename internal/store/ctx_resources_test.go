@@ -7,13 +7,12 @@ import (
 	"testing"
 )
 
-// TestApplyMaintenanceTxHonorsCancelledCtx: applyMaintenanceTx used to
-// drop the caller's ctx (bare tx.Exec), so a dead request context could
-// not abort a maintenance transition. The ctx parameter is pinned at
+// TestApplyMaintenanceTxHonorsCancelledCtx: dropping the caller's ctx
+// (bare tx.Exec) would let a dead request context fail to abort a
+// maintenance transition. The ctx parameter is pinned at
 // the signature level (this call does not compile without it) and
 // behaviorally: a cancelled ctx must fail the transition, leave the tx
 // roll-back-able, and persist nothing.
-// History: docs/DECISIONS.md → db-ctx-torn-reads-resources
 func TestApplyMaintenanceTxHonorsCancelledCtx(t *testing.T) {
 	db := openTestStore(t)
 	if _, err := db.Exec(`INSERT INTO sensors (id, name, target, type, interval_s, timeout_ms, loss_warn, down_after, state, status)
@@ -49,7 +48,6 @@ func TestApplyMaintenanceTxHonorsCancelledCtx(t *testing.T) {
 // TestDeleteTagReturningRemovesAndLists: DELETE ... RETURNING must remove
 // exactly the tag's rows and hand back the sensor ids (the respawn list
 // for the probe loops), leaving other tags untouched.
-// History: docs/DECISIONS.md → db-ctx-torn-reads-resources
 func TestDeleteTagReturningRemovesAndLists(t *testing.T) {
 	db := openTestStore(t)
 	for _, id := range []string{"a", "b"} {
@@ -88,10 +86,9 @@ func TestDeleteTagReturningRemovesAndLists(t *testing.T) {
 }
 
 // TestInitSchemaRefusesNewerVersion: a DB stamped by a NEWER binary
-// (user_version > this build's head) used to be accepted silently — the
+// (user_version > this build's head) would be accepted silently — the
 // migration loop is a pure skip, so the server would boot against a
-// schema it cannot fully read. It must now fail loudly.
-// History: docs/DECISIONS.md → db-ctx-torn-reads-resources
+// schema it cannot fully read. It must fail loudly.
 func TestInitSchemaRefusesNewerVersion(t *testing.T) {
 	db := openTestStore(t)
 	if _, err := db.Exec("PRAGMA user_version = " + strconv.Itoa(schemaVersionHead+1)); err != nil {
@@ -108,11 +105,10 @@ func TestInitSchemaRefusesNewerVersion(t *testing.T) {
 
 // TestNewStoreProbeFailureReturnsError: a DSN that sql.Open accepts but
 // SELECT 1 rejects (an existing DIRECTORY) must come back as an error —
-// the failure path is where NewStore used to leak the handle (no
-// db.Close). *sql.DB exposes no observable closed state, so the Close
+// the failure path is where a missing db.Close would leak the handle.
+// *sql.DB exposes no observable closed state, so the Close
 // itself is verified by inspection; this pins the failure path stays a
 // clean error.
-// History: docs/DECISIONS.md → db-ctx-torn-reads-resources
 func TestNewStoreProbeFailureReturnsError(t *testing.T) {
 	dir := t.TempDir() // an existing directory: sqlite3_open is lazy, SELECT 1 fails
 	if _, err := NewStore(dir); err == nil {

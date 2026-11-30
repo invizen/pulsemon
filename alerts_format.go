@@ -97,7 +97,6 @@ func stormSummaryMarkdown(entries []stormEntry, maxRunes int, recovery bool) str
 		// one would mass-ping the channel on clients that ignore
 		// allowed_mentions.parse = []. The emphasis markers come from the format
 		// string.
-		// History: docs/DECISIONS.md → storm-summary-target-mention-safe.
 		lines[i] = "*" + mdEscape(discordMentionSafe(e.name)) + ": " + e.oldState + " → " + e.state + " (" + discordMentionSafe(alertTarget(e.target)) + ")*"
 	}
 	return truncateSummaryLines(header, lines, maxRunes)
@@ -176,7 +175,6 @@ var statusIcons = map[string]string{"up": "✅", "warning": "⚠️", "error": "
 // cannot sit inside userinfo — RFC 3986), and userinfo ends at the LAST
 // '@' in the authority (net/url permits a raw '@'; cutting at the first
 // '@' left a password fragment in the card).
-// History: docs/DECISIONS.md → alert-target-last-at, alert-target
 // parse-failure redaction, target-query-redaction.
 func alertTarget(target string) string {
 	prefix := authorityStart(target)
@@ -244,8 +242,8 @@ func validScheme(s string) bool {
 // containing the token) would fire a mass mention to the whole channel
 // when the card posts. A zero-width space inserted right AFTER the @
 // breaks the token for Discord's mention parser while keeping the @
-// visible in the rendered card (the old code replaced the @ entirely,
-// so "@everyone" rendered as "‌everyone" with no @).
+// visible in the rendered card (replacing the @ entirely would render
+// "@everyone" as "‌everyone" with no @).
 // Belt-and-braces with the payload's allowed_mentions.parse = []:
 // this covers clients/imports that ignore allowed_mentions.
 func discordMentionSafe(s string) string {
@@ -269,14 +267,13 @@ func discordMentionSafe(s string) string {
 //
 // Applied ONLY to the Markdown (google_chat/discord) builders — the
 // Telegram (HTML) and SMTP (plain) paths carry the data verbatim.
-// History: docs/DECISIONS.md → storm-summary-target-mention-safe.
 func mdEscape(s string) string {
 	return mdReplacer.Replace(s)
 }
 
 // mdReplacer is the single-pass table behind mdEscape: strings.Replacer
 // applies all six mappings in one scan (no per-character intermediate
-// allocations the old ReplaceAll loop made). Each replacement output carries
+// allocations a ReplaceAll loop would make). Each replacement output carries
 // a backslash, which is not itself a source character, so the single pass
 // cannot re-escape its own output.
 var mdReplacer = strings.NewReplacer(

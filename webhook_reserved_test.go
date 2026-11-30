@@ -6,8 +6,8 @@ import (
 	"testing"
 )
 
-// TestCheckWebhookIPReservedRanges pins the "add a CGNAT / benchmark blocklist"
-// review finding. Go's net.IP.IsPrivate() covers ONLY RFC1918 + ULA, so
+// TestCheckWebhookIPReservedRanges pins the CGNAT / benchmark blocklist:
+// Go's net.IP.IsPrivate() covers ONLY RFC1918 + ULA, so
 // IETF-reserved-for-testing (198.18.0.0/15) and Carrier-Grade NAT
 // (100.64.0.0/10) were passing checkWebhookIP — a webhook pointed at them
 // would silently never be delivered. This test locks those ranges as blocked

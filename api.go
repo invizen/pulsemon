@@ -16,7 +16,6 @@ import (
 // where handleStatic served it at /test/... — the app's test files
 // shipped on every dashboard. web/vendor is intentional (fonts + icon
 // CSS; the .woff2 Content-Type case in handleStatic exists for it).
-// History: docs/DECISIONS.md → embed-explicit-list.
 //
 //go:embed web/index.html web/app.js web/styles.css web/theme.js web/favicon.svg web/favicon-16x16.png web/favicon-32x32.png web/favicon-48x48.png web/apple-touch-icon.png web/vendor
 var content embed.FS
@@ -80,7 +79,7 @@ func (s *Server) routes() {
 	// an auth-off install, where requireAdmin stands down anyway) can at
 	// most degrade the version readout for ≤1h. The admin gate belongs
 	// on POST /api/update, where the action is downloading + executing
-	// new code. docs/DECISIONS.md → update-check-refresh-throttle.
+	// new code.
 	s.mux.HandleFunc("GET /api/update-check", s.requireAuth(s.handleUpdateCheck))
 	s.mux.HandleFunc("POST /api/update", s.requireAdmin(s.handleUpdate))
 	// Sensor routes: reads and Pulse Now are open to EVERY authenticated
@@ -110,7 +109,7 @@ func (s *Server) routes() {
 	// canonical 405 + Allow — the catch-all wins and returns an HTML
 	// 404, regressing the handler's JSON 405. The handler switches on
 	// r.Method; that is the correct form under this architecture. Do
-	// not "fix" to method-prefixed (docs/DECISIONS.md → bare-routes).
+	// not "fix" to method-prefixed.
 	// requireAuth per the rule above (the pattern these GET branches were
 	// written for): the GET branches of handleTags/handleEvents carry no
 	// session check of their own, so their authorization must not rest on
@@ -176,7 +175,7 @@ func (s *Server) handleHealthz(w http.ResponseWriter, r *http.Request) {
 	// everything except the bootstrap surface, so the "dashboard is open"
 	// rationale doesn't hold — and a pre-bootstrap host must not be able to
 	// fingerprint the exact version (the operator hasn't even set a password
-	// yet). History: docs/DECISIONS.md -> n2-healthz-version-pre-bootstrap.
+	// yet).
 	if !s.auth.Enabled() && s.auth.Bootstrapped() {
 		hz["version"] = Version
 	} else if _, ok := s.sessionCookieFrom(r); ok {
@@ -186,8 +185,8 @@ func (s *Server) handleHealthz(w http.ResponseWriter, r *http.Request) {
 	// so by the time healthz is reachable the outcome is known. Reporting it
 	// here closes the silent-failure mode: when BOTH transports fail
 	// (e.g. RHEL 8's default ping_group_range excludes the uid and there is
-	// no CAP_NET_RAW), the server used to start and report "ok" with no
-	// pings. Now it reports "degraded" + an explicit remediation hint.
+	// no CAP_NET_RAW), the server would start and report "ok" with no
+	// pings; it reports "degraded" + an explicit remediation hint.
 	switch m := EngineMode(); {
 	case m != "":
 		hz["icmp_mode"] = m

@@ -1,7 +1,7 @@
 package main
 
-// Review 2026-10-24 minor/hardening batch — update path:
-//   (a) installBinary used to verify the src PATH and then re-read it, so a
+// Update-path hardening:
+//   (a) installBinary would verify the src PATH and then re-read it, so a
 //       swap between verifyDownloadedAsset and the staging copy could install
 //       unverified bytes. installBinary now hashes the exact bytes it stages
 //       and refuses BEFORE touching dst when they drift from the verified

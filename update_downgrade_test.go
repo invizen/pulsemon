@@ -238,8 +238,8 @@ func servePinnedReleaseVerified(t *testing.T, tag string) string {
 }
 
 // TestUpdateExplicitPinRefusedWithoutOptOut: a version pin is NOT the
-// downgrade opt-out (pre-fix it implicitly was: version != "latest" fed the
-// guard's allow). Post-rollback (running v0.4.4, floor v0.4.6), a pinned
+// downgrade opt-out (treating version != "latest" as the
+// guard's allow would make it so). Post-rollback (running v0.4.4, floor v0.4.6), a pinned
 // v0.4.5 is newer than running — the ordering rule passes it — but below
 // the floor, so the API must 409 and point at "allow_downgrade".
 func TestUpdateExplicitPinRefusedWithoutOptOut(t *testing.T) {

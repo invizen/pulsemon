@@ -1,9 +1,9 @@
 package main
 
-// Finding #11 (2026-11-19): setAlertState bypassed the capped probe-write
-// handle and stamped alertMem for deleted sensors; maybeRealert left
-// alertMem cold on cache miss (a SQLite SELECT per tick) and reset the
-// re-alert clock on ANY db error, not just a missing row.
+// setAlertState must use the capped probe-write handle and must not
+// stamp alertMem for deleted sensors; maybeRealert must not leave
+// alertMem cold on cache miss (a SQLite SELECT per tick), and must reset
+// the re-alert clock on a missing row only, not on ANY db error.
 
 import (
 	"context"
@@ -69,8 +69,8 @@ func TestSetAlertStateRoutesCappedProbeHandle(t *testing.T) {
 
 // TestSetAlertStateDeletedSensorNoMemGhost: a guarded upsert that matches
 // no sensor row (concurrent delete) writes nothing (RowsAffected = 0) and
-// must NOT stamp the in-memory copy — pre-fix the stamp was
-// unconditional, leaving a ghost alertMem entry for a deleted sensor.
+// must NOT stamp the in-memory copy — an unconditional stamp would
+// leave a ghost alertMem entry for a deleted sensor.
 func TestSetAlertStateDeletedSensorNoMemGhost(t *testing.T) {
 	db := fcDB(t)
 	pw := NewProbeWorker(db)
@@ -107,8 +107,8 @@ func TestSetAlertStateDeletedSensorNoMemGhost(t *testing.T) {
 // TestMaybeRealertPopulatesAlertMemOnCacheMiss: with a COLD alertMem and a
 // durable row (same status, ts inside the re-alert interval), the first
 // tick performs one SELECT and STAMPS the in-memory copy, and steady
-// ticks hit zero SELECTs. Pre-fix the early-return paths (alert-once-only,
-// interval not elapsed) never wrote, so a cold process re-queried SQLite
+// ticks hit zero SELECTs. Early-return paths that never write
+// would leave a cold process re-querying SQLite
 // on every tick for the whole re-alert interval.
 func TestMaybeRealertPopulatesAlertMemOnCacheMiss(t *testing.T) {
 	db := fcDB(t)
@@ -148,7 +148,7 @@ func TestMaybeRealertPopulatesAlertMemOnCacheMiss(t *testing.T) {
 
 // TestMaybeRealertTransientDBErrorDoesNotSeed: a TRANSIENT db error from
 // the alert_state read (BUSY, I/O, deadline) must NOT seed alert_state
-// with "now" — pre-fix every error was treated like a missing row and
+// with "now" — treating every error like a missing row would
 // reset the re-alert clock, suppressing an imminent re-alert. Only
 // sql.ErrNoRows (a genuinely missing row) seeds.
 func TestMaybeRealertTransientDBErrorDoesNotSeed(t *testing.T) {

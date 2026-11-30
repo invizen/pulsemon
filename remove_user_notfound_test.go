@@ -13,9 +13,9 @@ import (
 	"testing"
 )
 
-// TestRemoveUserNonexistentReportsNotFound pins the 2026-10-20 external-review
-// fix: removing a username that doesn't exist must FAIL, not report success.
-// db.RemoveUser used to return nil for a nonexistent name (a "silent
+// TestRemoveUserNonexistentReportsNotFound pins the not-found contract:
+// removing a username that doesn't exist must FAIL, not report success.
+// db.RemoveUser would return nil for a nonexistent name (a "silent
 // no-op"), so the API answered 200 and the CLI printed
 // "User removed: <name>" for a mistyped username — a false success on an
 // admin operation. Now:

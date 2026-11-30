@@ -6,7 +6,7 @@ import (
 	"time"
 )
 
-// m1: pin the production server timeouts — slowloris protection
+// Pin the production server timeouts — slowloris protection
 // (read/idle/header caps) plus a server-level WriteTimeout that bounds a
 // client that never reads its response. The slow writers (the ~60s POST
 // /api/update, a max-timeout 30s sensor ping, a settings test on a hanging

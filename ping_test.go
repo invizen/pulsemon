@@ -10,11 +10,11 @@ import (
 	"time"
 )
 
-// TestDeliverStaleReplyDoesNotEvict locks the core fix for the seq-collision
-// bug: a reply for a seq that a DIFFERENT destination also uses must NOT
-// evict the live probe's slot. With the old seq-only key, deliver() removed
+// TestDeliverStaleReplyDoesNotEvict pins the seq-collision
+// contract: a reply for a seq that a DIFFERENT destination also uses must NOT
+// evict the live probe's slot. A seq-only key would let deliver() remove
 // the (overwritten) entry before its source-IP check, so the live probe's
-// genuine reply was later dropped as a false loss.
+// genuine reply is later dropped as a false loss.
 func TestDeliverStaleReplyDoesNotEvict(t *testing.T) {
 	dstA := net.ParseIP("10.0.0.1").To4()
 	dstB := net.ParseIP("10.0.0.2").To4()
@@ -58,10 +58,10 @@ func TestDeliverStaleReplyDoesNotEvict(t *testing.T) {
 	}
 }
 
-// TestDeliverSameSeqDifferentDsts locks the compound-key isolation: two
+// TestDeliverSameSeqDifferentDsts pins the compound-key isolation: two
 // in-flight probes that happen to share a seq but target different
-// destinations each receive their own reply. With the old seq-only key the
-// second insert overwrote the first, so neither probe was delivered.
+// destinations each receive their own reply. A seq-only key would let the
+// second insert overwrite the first, so neither probe is delivered.
 func TestDeliverSameSeqDifferentDsts(t *testing.T) {
 	dstA := net.ParseIP("10.0.0.1").To4()
 	dstB := net.ParseIP("10.0.0.2").To4()
@@ -117,7 +117,7 @@ func TestProbePayloadWithinCap(t *testing.T) {
 // TestResolveIPAddrWithTimeout locks the context-based resolver: literal IPs
 // pass through, and a lookup that exceeds the deadline is CANCELLED — the
 // function returns on time AND the resolver work does not keep running
-// (the old goroutine+net.ResolveIPAddr pattern leaked one goroutine per
+// (a goroutine+net.ResolveIPAddr pattern leaks one goroutine per
 // timed-out probe).
 func TestResolveIPAddrWithTimeout(t *testing.T) {
 	// Literal IP: no DNS involved.
@@ -136,9 +136,9 @@ func TestResolveIPAddrWithTimeout(t *testing.T) {
 	}
 
 	// Hanging resolver: a custom Dial that blocks until its context is done
-	// (simulates a blackholed nameserver). With the old goroutine +
-	// net.ResolveIPAddr pattern, that dial would never see the 150ms
-	// deadline and the goroutine would leak. The context-based implementation
+	// (simulates a blackholed nameserver). A goroutine +
+	// net.ResolveIPAddr pattern would never see the 150ms
+	// deadline on that dial and the goroutine would leak. The context-based implementation
 	// must return on the deadline with the dial cancelled, and no goroutines
 	// left behind.
 	old := net.DefaultResolver
@@ -174,9 +174,9 @@ func TestResolveIPAddrWithTimeout(t *testing.T) {
 // TestPingStartStampedAtPublish pins that a probe's start time is stamped
 // before the pendingPing is visible to the reader, so a reply processed
 // inside the send path (the tightest possible reader/probe overlap)
-// measures against a stamped start — not the zero time. On the old shape
-// (stamp after publish) the synchronous reply read p.start before its
-// write and the RTT came out as the distance from January 1, 1970.
+// measures against a stamped start — not the zero time. On a
+// stamp-after-publish shape the synchronous reply would read p.start
+// before its write and the RTT would come out as the distance from January 1, 1970.
 // The mutex is the synchronization edge; the fdMutex atomics in the real
 // send path made the old order benign in practice, not in law.
 func TestPingStartStampedAtPublish(t *testing.T) {
@@ -198,8 +198,8 @@ func TestPingStartStampedAtPublish(t *testing.T) {
 // TestDeliverRacesPublishStampSynchronized drives the memory-model edge
 // directly: with the start stamp taken under pendingMu at the publish
 // point, a reader that picks up the entry under the same mutex is ordered
-// against the stamp. Under the old shape (stamp after publish, outside
-// the lock) the reader's time.Since(p.start) and the stamp are two
+// against the stamp. Under a stamp-after-publish shape
+// (outside the lock) the reader's time.Since(p.start) and the stamp are two
 // unsynchronized accesses on different goroutines — -race fires.
 func TestDeliverRacesPublishStampSynchronized(t *testing.T) {
 	dst := net.ParseIP("10.9.9.8").To4()

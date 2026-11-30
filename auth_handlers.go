@@ -1,6 +1,5 @@
 // auth_handlers.go — the /api/auth/* HTTP handlers and the
 // requireAuth/requireAdmin middleware that wrap the rest of the API.
-// History: docs/DECISIONS.md -> login-lockout-429-refund,
 // oversized-login-guard, password-endpoint-userlock
 package main
 
@@ -20,9 +19,8 @@ type authStatusPayload struct {
 	Authed  bool   `json:"authed"`
 	User    string `json:"user,omitempty"`
 	// IsAdmin lets the UI gate the admin surface from the status/login
-	// response itself — no extra /api/auth/users round-trip per page load
-	// (2026-11-25 external review MINOR-25). The server is the authority;
-	// requireAdmin 403s the same surface.
+	// response itself — no extra /api/auth/users round-trip per page load.
+	// The server is the authority; requireAdmin 403s the same surface.
 	IsAdmin bool `json:"is_admin,omitempty"`
 	// Bootstrapped distinguishes the two "off" states for the UI: a
 	// fresh install (no account has ever existed) offers the bootstrap
@@ -35,8 +33,8 @@ type authStatusPayload struct {
 // authUserCtxKey is the request-context key for the authenticated
 // username, stashed by authGate after ValidSession succeeds. Handlers
 // read it via sessionFrom, which avoids the second SessionUser lookup
-// (and its second expiry slide) that the old per-handler cookie re-read
-// performed.
+// (and its second expiry slide) that a per-handler cookie re-read would
+// perform.
 type authUserCtxKey int
 
 const authUserCtxKeyVal authUserCtxKey = 0
@@ -57,7 +55,6 @@ func authUserFromContext(r *http.Request) string {
 // first-cookie read hands a stranger's value to the session lookup and
 // 401s a browser that holds a valid session (the login-loop DoS). Store
 // acceptance is the only discriminator cookie order cannot spoof.
-// History: docs/DECISIONS.md → session-cookie-shadowing.
 func sessionCookieValues(r *http.Request) []string {
 	var out []string
 	for _, c := range r.Cookies() {
@@ -123,12 +120,11 @@ func (s *Server) handleAuthStatus(w http.ResponseWriter, r *http.Request) {
 //
 //   - Body decoded first, then username/password length-checked
 //     (maxUsernameLen / 72) BEFORE anything else — a 1 MiB credential must
-//     not reach the throttle maps or a bcrypt KDF (History: docs/DECISIONS.md → oversized-login-guard).
+//     not reach the throttle maps or a bcrypt KDF.
 //   - beginAttempt (per-IP) and checkUserLock (per-username, known-good
 //     exempt) run BEFORE the KDF, count inside the admission lock, and
 //     answer 429 + Retry-After, never 401; non-KDF rejections refund the
-//     admission (History: docs/DECISIONS.md → login-lockout-429-refund,
-//     throttle-edge-cases).
+//     admission.
 //   - Every rejected 401 sleeps loginSlowDown (the timing equalizer);
 //     bcrypt runs under bcryptSem; setup mode is single-shot via the in-tx
 //     user_count check (see AddUser). Residual multi-IP botnet: OUT of
@@ -162,8 +158,8 @@ func (s *Server) handleAuthLogin(w http.ResponseWriter, r *http.Request) {
 		// creation and bcrypt rejects inputs over 72 bytes — a longer
 		// credential can never verify. Same category as empty credentials:
 		// no KDF runs, so 400, uncharged, and BEFORE the ToLower /
-		// checkUserLock hash / userExists binding an attacker used to pay
-		// 1 MiB per request (setup rejects these pre-KDF via sentinels).
+		// checkUserLock hash / userExists binding — a 1 MiB payment per
+		// request (setup rejects these pre-KDF via sentinels).
 		if len(req.Username) > maxUsernameLen {
 			respondWithError(w, http.StatusBadRequest, fmt.Sprintf("username exceeds %d characters", maxUsernameLen))
 		} else {
@@ -209,8 +205,8 @@ func (s *Server) handleAuthLogin(w http.ResponseWriter, r *http.Request) {
 		if r.Context().Err() != nil {
 			// Refund the per-IP admission only when the KDF never ran:
 			// kdfRan is the explicit acquire-site signal (see VerifyUser);
-			// the old elapsed-time floor misread fast-CPU paid KDFs and
-			// long queue waits. History: docs/DECISIONS.md → kdfRan-explicit-signal.
+			// an elapsed-time floor would misread fast-CPU paid KDFs and
+			// long queue waits.
 			if !kdfRan {
 				s.auth.refundAttempt(key)
 			}
@@ -218,12 +214,11 @@ func (s *Server) handleAuthLogin(w http.ResponseWriter, r *http.Request) {
 		}
 		// Count the failure against the NAME (across all IPs) — the
 		// per-username layer the per-IP budget can't see. Unknown names
-		// count TOO: the old userExists gate leaked an enumeration
+		// count TOO: a userExists gate would leak an enumeration
 		// oracle (a multi-IP spray of an existing name → fast 429, the
 		// same spray of a phantom name → slow 401). The maps are
 		// bounded by sweep + hard cap, not account count. Cold path:
-		// no timing oracle. History: docs/DECISIONS.md → userfails-
-		// unknown-names.
+		// no timing oracle.
 		s.auth.recordUserFail(userKey, key)
 		// Constant-time-ish delay on rejection: equalizes the unknown-user /
 		// wrong-password paths (closes the timing oracle), ~5 guesses/s/IP.
@@ -277,7 +272,6 @@ func (s *Server) requireAuth(h http.HandlerFunc) http.HandlerFunc {
 // admin surface (self-update, settings incl. test, TLS cert/key,
 // wipe-all-history): a regular account is lower-trust and must not swap
 // the binary, repoint alerts, change certs, or wipe data.
-// History: docs/DECISIONS.md → admin-gate double session check.
 func (s *Server) requireAdmin(h http.HandlerFunc) http.HandlerFunc {
 	return s.requireAuth(func(w http.ResponseWriter, r *http.Request) {
 		if s.auth.Enabled() && !s.auth.IsAdmin(s.sessionFrom(r)) {
@@ -315,8 +309,8 @@ func (s *Server) handleAuthUsers(w http.ResponseWriter, r *http.Request) {
 		var req struct {
 			Username string `json:"username"`
 			Password string `json:"password"`
-			// Required on the ADMIN-ADD path only (external review L1,
-			// 2026-11-23): the session minting a new account must prove
+			// Required on the ADMIN-ADD path only (the reauth contract):
+			// the session minting a new account must prove
 			// it is its owner. Ignored in setup mode (there is no
 			// session by definition) — the field is optional there.
 			Current string `json:"current_password"`
@@ -355,7 +349,7 @@ func (s *Server) handleAuthUsers(w http.ResponseWriter, r *http.Request) {
 			respondWithError(w, http.StatusForbidden, "admin only")
 			return
 		}
-		// External review L1 (2026-11-23): account creation is the
+		// External review L1: account creation is the
 		// sharpest stolen-cookie primitive — a backdoor account mints
 		// persistence that survives password rotation and every recovery
 		// short of a reinstall — so an authenticated add requires the
@@ -395,7 +389,6 @@ func (s *Server) handleAuthUsers(w http.ResponseWriter, r *http.Request) {
 			// the paid case would hand a scripted attacker an unbounded
 			// per-IP guessing channel (abort mid-KDF → budget refunded →
 			// re-spray, capped only by the global semaphore).
-			// History: docs/DECISIONS.md → throttle-edge-cases
 			if setup && setupNoKDF(err) {
 				s.auth.refundAttempt(setupKey)
 			}
@@ -459,7 +452,6 @@ func (s *Server) handleAuthUsers(w http.ResponseWriter, r *http.Request) {
 // you are who this session says you are", never the target account's
 // password. Returns true when the operation may proceed; false when a
 // response was already written.
-// History: docs/DECISIONS.md → reauth-destructive-account-ops.
 func (s *Server) reauthCurrentPassword(w http.ResponseWriter, r *http.Request, caller, current string) bool {
 	if current == "" {
 		respondWithError(w, http.StatusBadRequest, "current password required")
@@ -493,7 +485,7 @@ func (s *Server) reauthCurrentPassword(w http.ResponseWriter, r *http.Request, c
 	}
 	if _, ok, kdfRan := s.auth.VerifyUser(r.Context(), caller, current); !ok {
 		// Client gone while queued on bcryptSem: a disconnect is not a
-		// failed attempt — skip budget and delay; refund only when the KDF never ran (kdfRan — see VerifyUser; History: docs/DECISIONS.md → kdfRan-explicit-signal).
+		// failed attempt — skip budget and delay; refund only when the KDF never ran (kdfRan — see VerifyUser).
 		if r.Context().Err() != nil {
 			if !kdfRan {
 				s.auth.refundAttempt(key)
@@ -530,7 +522,6 @@ func (s *Server) reauthCurrentPassword(w http.ResponseWriter, r *http.Request, c
 // /api/auth/login: a session holder spraying current_password across many
 // IPs locks the account just like a login spray, and a locked account
 // 429s on BOTH endpoints (shared userFails/userLock maps).
-// History: docs/DECISIONS.md → password-endpoint-userlock,
 // change-password-prekdf-gate.
 func (s *Server) handleAuthUserPassword(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
@@ -566,7 +557,7 @@ func (s *Server) handleAuthUserPassword(w http.ResponseWriter, r *http.Request) 
 		// gate's empty-credential reject): SetUserPassword enforces the
 		// same floor, so this request can never succeed — reject in the
 		// empty-credential category (400, uncharged) BEFORE beginAttempt
-		// and before the KDF on req.Current that the old order paid first.
+		// and before the KDF on req.Current.
 		// Same sentinel text as the SetUserPassword 400 it replaces.
 		respondWithError(w, http.StatusBadRequest, errPasswordWeak.Error())
 		return
@@ -636,7 +627,7 @@ func (s *Server) handleAuthUserDelete(w http.ResponseWriter, r *http.Request) {
 	// db.RemoveUser stops it from ever locking the install out, and
 	// removing the last admin promotes the oldest remaining user.
 	//
-	// External review L1 (2026-11-23): like every destructive account
+	// External review L1: like every destructive account
 	// operation, a delete requires the session's own current password —
 	// a stolen cookie must not be able to erase accounts (including the
 	// real owner's, the clearest takeover tell).
@@ -664,8 +655,7 @@ func (s *Server) handleAuthUserDelete(w http.ResponseWriter, r *http.Request) {
 		// password endpoint (unknown username → 404, not 403, so the
 		// endpoint doesn't confirm which names exist). Checked before
 		// the last-user guard so a mistyped name in a single-user
-		// install is 404, not 400. This used to report SUCCESS for a
-		// nonexistent user.
+		// install is 404, not 400.
 		if errors.Is(err, store.ErrUserNotFound) {
 			respondWithError(w, http.StatusNotFound, err.Error())
 			return
@@ -696,7 +686,6 @@ func (s *Server) handleAuthUserDelete(w http.ResponseWriter, r *http.Request) {
 // it requires the session's own current password — a stolen cookie must
 // not be able to strip the credential gate from under the operator's
 // feet.
-// History: docs/DECISIONS.md → reauth-destructive-account-ops.
 func (s *Server) handleAuthDisable(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		respondWithError(w, http.StatusMethodNotAllowed, "method not allowed")

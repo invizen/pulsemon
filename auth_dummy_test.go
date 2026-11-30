@@ -9,9 +9,9 @@ import (
 	"time"
 )
 
-// TestVerifyUserDummyHash pins the "precompute the dummy bcrypt hash" review
-// finding. The finding's PREMISE (the per-call fmt.Sprintf is a meaningful
-// overhead) is a false positive — it's ~1-2µs against the ~39ms cost-10 KDF
+// TestVerifyUserDummyHash pins the precomputed dummy bcrypt hash. The
+// "precompute" premise (the per-call fmt.Sprintf is a meaningful
+// overhead) was a false positive — it's ~1-2µs against the ~39ms cost-10 KDF
 // it feeds, and brute-force is already IP-throttled. But its PROPOSED fix had
 // two real defects this test locks against:
 //
@@ -76,8 +76,9 @@ func TestVerifyUserDummyHash(t *testing.T) {
 	}
 	t.Logf("unknown-user path ran the KDF in %v (cost %d) — no timing oracle", elapsed, bcryptCost)
 
-	// (5) The reviewer's malformed literal would have FAILED this test: assert
-	//     the exact string from the finding is not well-formed, so a future
+	// (5) The reviewer's malformed literal would have FAILED this test:
+	//     assert the exact string from the review is not well-formed, so a
+	//     future
 	//     copy-paste of it is caught.
 	reviewer := []byte("$2a$10N9qo8uLOickgx2ZMRZoMyeIjZAgcfl7p92ldGxad68LJZdL17lhWy")
 	if len(reviewer) == 60 && reviewer[6] == '$' {

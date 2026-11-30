@@ -31,7 +31,7 @@ func captureLog(t *testing.T) *bytes.Buffer {
 	return buf
 }
 
-// TestClientIPUntrustedPeerXFFWarnsOnce (2026-10-23 external review F8):
+// TestClientIPUntrustedPeerXFFWarnsOnce:
 // a request from an UNTRUSTED peer carrying X-Forwarded-For is the
 // signature of a reverse proxy missing from PULSEMON_TRUSTED_PROXIES —
 // every client behind it shares the proxy's throttle bucket, so 7 bad

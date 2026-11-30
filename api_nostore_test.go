@@ -7,11 +7,11 @@ import (
 	"testing"
 )
 
-// TestFix_APINoStore pins the Cache-Control contract (external review
-// finding: static assets set no-cache but JSON API responses set no
-// Cache-Control at all, leaving sensitive payloads like /api/settings and
-// /api/auth/status exposed to intermediate proxies and aggressive browser
-// caching). The gate must answer no-store on EVERY /api/ response — 200s
+// TestFix_APINoStore pins the Cache-Control contract: static assets set
+// no-cache, but JSON API responses with no Cache-Control at all would
+// leave sensitive payloads like /api/settings and /api/auth/status
+// exposed to intermediate proxies and aggressive browser caching. The
+// gate must answer no-store on EVERY /api/ response — 200s
 // and error paths alike — while static assets keep their own no-cache
 // contract (set later in serveStatic, which this test guards against
 // regression).

@@ -9,12 +9,13 @@ import (
 	"time"
 )
 
-// TestStaleCertProbeDoesNotEvictFleetPool pins the M3 fix. A probe of sensor
+// TestStaleCertProbeDoesNotEvictFleetPool pins the fleet-pool isolation.
+// A probe of sensor
 // A whose cert is stale must NOT CloseIdleConnections on any other
-// sensor's pooled connection. Pre-fix, probeA's stale gate called
-// probeTransport.CloseIdleConnections() unconditionally, wiping sensor B's
-// idle pool every 10-min cycle — at fleet scale, one unreachable HTTPS
-// sensor wiped the whole pool every probe tick.
+// sensor's pooled connection. Calling
+// probeTransport.CloseIdleConnections() from a stale gate unconditionally would
+// wipe sensor B's idle pool every 10-min cycle — at fleet scale, one unreachable HTTPS
+// sensor wipes the whole pool every probe tick.
 //
 // Setup: sensors A and B on the same process. Probe A once (real handshake),
 // probe B twice (real handshake then keep-alive reuse — one distinct client

@@ -10,7 +10,7 @@ import (
 	"pulsemon/internal/store"
 )
 
-// TestRunAbortsInFlightProbesOnCancel pins the finding-6 shutdown contract:
+// TestRunAbortsInFlightProbesOnCancel pins the shutdown contract:
 // when Run's context is cancelled while per-sensor loops are mid-probe, the
 // in-flight probes ABORT (they run on the loop ctx, not
 // context.Background()) and none of them commit a row after the cancel
@@ -26,8 +26,8 @@ import (
 // TEST-NET-1 (192.0.2.1 — black-holed, so every probe runs the full 700ms
 // timeout deterministically). At any instant, probes are staggered across a
 // 1s window, so a cancel() mid-run catches at least one loop inside
-// doProbe. Under the OLD behavior those in-flight probes committed up to
-// 700ms AFTER cancel; under the new contract they abort, so no row may carry
+// doProbe. Without the abort those in-flight probes would commit up to
+// 700ms AFTER cancel; under the contract they abort, so no row may carry
 // a timestamp after cancel+100ms (the 100ms absorbs a microsecond-scale
 // race where a probe passed the ctx check a hair before the cancel landed).
 func TestRunAbortsInFlightProbesOnCancel(t *testing.T) {
@@ -91,7 +91,7 @@ func TestRunAbortsInFlightProbesOnCancel(t *testing.T) {
 
 	// 1. No probe committed after the cancel instant (±100ms race margin):
 	// the in-flight probes were aborted, so nothing wrote a row for the
-	// cancelled window. Under the old behavior this count was > 0 (the
+	// cancelled window. Without the abort this count would be > 0 (the
 	// in-flight probes landed up to 700ms late).
 	var after int
 	if err := db.QueryRow("SELECT COUNT(*) FROM probes WHERE ts_ms > ?",

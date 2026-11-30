@@ -9,7 +9,7 @@ import (
 )
 
 // TestInQueryChunking locks the IN(...) batch-size fix. Both batch queries
-// (SensorTagsFor and warmStats' probe load) used to build one IN-list with one
+// (SensorTagsFor and warmStats' probe load) would build one IN-list with one
 // placeholder per id, unbounded. modernc.org/sqlite accepts 32,766 bound
 // params (32,767 fails with "too many SQL variables" — verified against the
 // real driver), and warmStats repeats its id list twice (once per UNION arm),

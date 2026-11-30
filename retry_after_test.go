@@ -8,9 +8,9 @@ import (
 	"time"
 )
 
-// TestParseRetryAfter pins the Retry-After parsing behind the 2026-10-19
-// review M8 fix: integer seconds, HTTP-date relative to now, capped at
-// maxAlertRetryAfter, and 0 (use the fixed schedule) for anything else.
+// TestParseRetryAfter pins the Retry-After parsing: integer seconds,
+// HTTP-date relative to now, capped at maxAlertRetryAfter, and 0 (use
+// the fixed schedule) for anything else.
 func TestParseRetryAfter(t *testing.T) {
 	now := time.Date(2026, 10, 19, 12, 0, 0, 0, time.UTC)
 	cases := []struct {
@@ -35,8 +35,8 @@ func TestParseRetryAfter(t *testing.T) {
 
 // TestPostJSONHonorsRetryAfter: a 429 carrying Retry-After must delay the
 // next attempt by at least that long, even when the fixed schedule is
-// shorter — the old code re-hit a rate-limited provider on the fixed 2s/10s
-// regardless (2026-10-19 review M8). A 5xx keeps the fixed delay.
+// shorter — the fixed 2s/10s schedule would re-hit a
+// rate-limited provider regardless. A 5xx keeps the fixed delay.
 func TestPostJSONHonorsRetryAfter(t *testing.T) {
 	withPlainTransport(t, func() {
 		old := alertRetryDelays

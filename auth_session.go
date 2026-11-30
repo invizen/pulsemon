@@ -1,8 +1,6 @@
 // auth_session.go — in-memory session lifecycle: creation, sliding
 // renewal, the absolute max age, drops, and the cookie helpers that issue
 // sessions. Sessions are deliberately not persisted (see the auth.go header).
-// History: docs/DECISIONS.md -> session-absolute-max-age,
-// renewal-cookie-maxage-cap
 package main
 
 import (
@@ -50,11 +48,10 @@ func (a *AuthState) CreateSession(ctx context.Context, username, password string
 	// Re-verify the account STILL exists BEFORE minting, but OUTSIDE
 	// a.mu: userExists is a live SQLite query and a.mu is taken on every
 	// authenticated request in authGate — under write contention
-	// (15s busy_timeout) one login used to stall the whole API. A
+	// (15s busy_timeout) one login would stall the whole API. A
 	// concurrent RemoveUser landing in the query gap bumps removeGen
 	// (via dropUserSessions), forcing the re-check below. Mirrors
 	// IsAdmin's out-of-lock query + post-query re-validation.
-	// History: docs/DECISIONS.md → createsession-userexists-out-of-lock.
 	if !userExistsQuery(a, user) {
 		return "", false, true
 	}
@@ -164,10 +161,9 @@ func (a *AuthState) sessionWithinMaxAge(s authSession) bool {
 // login-time max age. The gate's per-request path uses
 // SessionUserAndRenewal (renew=true) so validation and the sliding-cookie
 // renewal share ONE lock pass; this is its renew=false form. The live
-// users-table query runs with NO a.mu held (IsAdmin pattern) — pre-fix a
-// cache miss stalled every concurrent authenticated request for the
+// users-table query runs with NO a.mu held (IsAdmin pattern) — running it
+// under the lock would stall every concurrent authenticated request for the
 // query's duration under a 15s busy_timeout.
-// History: docs/DECISIONS.md → session-absolute-max-age, auth-lock-io-split.
 func (a *AuthState) SessionUser(tok string) (string, bool) {
 	u, ok, _, _, _ := a.SessionUserAndRenewal(tok, false)
 	return u, ok
@@ -176,12 +172,11 @@ func (a *AuthState) SessionUser(tok string) (string, bool) {
 // SessionUserAndRenewal is the gate's per-request session check: liveness
 // (expiry + absolute max age), the TTL-cached owner re-check, the sliding
 // expiry, and — when renew — the sliding-cookie renewal decision, all in
-// ONE lock pass (pre-fix the gate took a.mu twice per request). The live
+// ONE lock pass (two passes per request would double the contention). The live
 // users-table COUNT runs between two short critical sections, with NO a.mu
 // held (IsAdmin pattern); the session is re-validated after the query so a
 // logout/remove landing in the I/O window still wins. On a cache hit the
-// whole check is a single lock acquisition, same as pre-fix.
-// History: docs/DECISIONS.md → auth-lock-io-split.
+// whole check is a single lock acquisition.
 func (a *AuthState) SessionUserAndRenewal(tok string, renew bool) (user string, ok, due, pinSecure bool, maxAge time.Duration) {
 	a.mu.Lock()
 	s, live := a.sessions[tok]
@@ -224,7 +219,6 @@ func (a *AuthState) SessionUserAndRenewal(tok string, renew bool) (user string, 
 			// and a stamped-without-emit check on a FAILED disable
 			// delayed the next real renewal by half a TTL. The stamp
 			// belongs to the emit (stampCookieIssued).
-			// History: docs/DECISIONS.md → no-renew-cookie-stamp.
 			due, pinSecure = true, s.cookieSecure
 		}
 	}
@@ -250,7 +244,6 @@ func (a *AuthState) SessionUserAndRenewal(tok string, renew bool) (user string, 
 // authSessionMaxAge − now) — uncapped, a renewal near the 30-day cap
 // handed the browser a week-long cookie for a session the server rejects
 // within a day. A session at/past the cap gets no renewal at all.
-// History: docs/DECISIONS.md → renewal-cookie-maxage-cap.
 func (a *AuthState) CookieRenewalDue(tok string) (due bool, pinSecure bool, maxAge time.Duration) {
 	if tok == "" {
 		return false, false, 0
@@ -341,7 +334,6 @@ func newSessionToken() (string, error) {
 // pinSecure carries the session's mint-time Secure decision through
 // renewals (see authSession.cookieSecure); non-renewal callers pass false
 // and the attribute is computed from this request alone.
-// History: docs/DECISIONS.md → renewal-cookie-maxage-cap.
 func (s *Server) setAuthCookie(w http.ResponseWriter, r *http.Request, value string, pinSecure bool) {
 	s.setAuthCookieLifetime(w, r, value, pinSecure, authSessionTTL)
 }

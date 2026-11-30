@@ -103,16 +103,16 @@ func TestCertFreshnessReusesConn(t *testing.T) {
 // TestCertReadKeyIsOriginalTarget pins the redirect cert-cache key: for an
 // HTTPS target that redirects, the cert read is recorded under the ORIGINAL
 // target (req.URL, the first hop) — the same key probeHTTP reads — not the
-// final hop. Pre-fix it was keyed on the final hop, so read and write used
-// different keys and a redirecting target forced a fresh handshake on every
-// probe.
+// final hop. Keying it on the final hop would split read and write
+// across different keys and force a fresh handshake on every
+// probe for a redirecting target.
 
 // TestCertReadKeyIsOriginalTarget pins the redirect cert-cache key: for an
 // HTTPS target that redirects, the cert read is recorded under the ORIGINAL
 // target (req.URL, the first hop) — the same key probeHTTP reads — not the
-// final hop. Pre-fix it was keyed on the final hop, so read and write used
-// different keys and a redirecting target forced a fresh handshake on every
-// probe.
+// final hop. Keying it on the final hop would split read and write
+// across different keys and force a fresh handshake on every
+// probe for a redirecting target.
 func TestCertReadKeyIsOriginalTarget(t *testing.T) {
 	const targetHost = "certkey-target.example.test"
 	cert := selfSignedTLSForHost(t, targetHost)
@@ -168,7 +168,7 @@ func TestCertReadKeyIsOriginalTarget(t *testing.T) {
 		t.Fatalf("certReadTimes not keyed under the original target %q; got %v", originKey, keys)
 	}
 	if finalOK {
-		t.Errorf("certReadTimes keyed under the final hop (pre-fix behavior)")
+		t.Errorf("certReadTimes keyed under the final hop")
 	}
 }
 
@@ -236,13 +236,12 @@ func TestStaleCertProbeForcesFreshDial(t *testing.T) {
 // the entry is backdated past certFreshness, so probe 3 forces a fresh
 // handshake (must see the NEW cert) and probe 4 (entry fresh again,
 // req.Close = false) must NOT reuse probe 2's old conn — it must report
-// the new cert. Pre-fix, probe 4 reused the pooled pre-renewal conn and
-// flipped the reported cert_expiry back to the old cert for up to
+// the new cert. A pooled pre-renewal conn would let
+// probe 4 flip the reported cert_expiry back to the old cert for up to
 // IdleConnTimeout (10 min) after every renewal, oscillating until the
 // target closed the idle socket. The server's cert slice is swapped at
 // renewal, so each fresh dial presents the new cert while existing conns
-// keep the cert from their original handshake. History: docs/DECISIONS.md
-// -> cert-freshness-pool-eviction
+// keep the cert from their original handshake.
 func TestCertRefreshEvictsPooledConn(t *testing.T) {
 	oldCert := testSelfSigned(t, time.Now().Add(24*time.Hour))
 	newCert := testSelfSigned(t, time.Now().Add(72*time.Hour))
@@ -302,8 +301,8 @@ func TestCertRefreshEvictsPooledConn(t *testing.T) {
 	if res3.CertExpiry == nil || !res3.CertExpiry.Equal(newLeaf.NotAfter) {
 		t.Fatalf("probe 3 reported cert expiry %v, want the renewed cert's %v (the renewal must land in the same probe)", res3.CertExpiry, newLeaf.NotAfter)
 	}
-	// Probe 4: entry fresh again -> pooled transport. Pre-fix this reused
-	// probe 2's old conn and reported the pre-renewal cert (the
+	// Probe 4: entry fresh again -> pooled transport. Reusing
+	// probe 2's old conn would report the pre-renewal cert (the
 	// cert_expiry oscillation).
 	res4 := probeHTTP(ctx, srv.URL, 5*time.Second)
 	if res4.Lost {

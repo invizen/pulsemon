@@ -591,10 +591,10 @@ func normPEM(in, wantType string) string {
 }
 
 // fullchainPEM returns canonical PEM text containing ALL CERTIFICATE blocks
-// in the upload, in order. The old normPEM path kept
-// only the FIRST block, so a fullchain upload (leaf + intermediates, the
-// normal "cat leaf.pem intermediate.pem" form) stored a leaf-only file and
-// clients failed with "unknown authority". Accepts the same input forms as
+// in the upload, in order. A first-block-only normalization would store a
+// leaf-only file for a fullchain upload (leaf + intermediates, the normal
+// "cat leaf.pem intermediate.pem" form), and clients would fail with
+// "unknown authority". Accepts the same input forms as
 // pemBlockFromUpload: direct PEM text (multiple blocks), base64 of PEM
 // text, or raw base64 DER (a single certificate — no chain possible).
 // Validation (tlsValidatePair) still checks the FIRST block (the leaf)

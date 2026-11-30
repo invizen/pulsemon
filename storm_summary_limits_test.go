@@ -8,14 +8,14 @@ import (
 	"unicode/utf8"
 )
 
-// --- Finding #12: storm-summary caps, maintenance gate, moved-on filter ---
+// --- Storm-summary caps, maintenance gate, moved-on filter ---
 //
 // Three defects, one scenario: a real rack/router outage is exactly what
-// storm coalescing exists for, and pre-fix the coalesced summary (a) was
-// dropped by providers over their content limit (non-retryable HTTP 400 —
-// the operator's ONLY outage alert vanished), (b) fired during maintenance
-// mode (no alertsEnabled() check on the storm path), and (c) listed sensors
-// that had already moved on (a partial-recovery card for an error ->
+// storm coalescing exists for. A coalesced summary without the caps (a)
+// is dropped by providers over their content limit (non-retryable HTTP 400 —
+// the operator's ONLY outage alert vanishes), (b) fires during maintenance
+// mode (no alertsEnabled() check on the storm path), and (c) lists sensors
+// that have already moved on (a partial-recovery card for an error ->
 // warning sensor, then a summary line saying it was down).
 
 // stormCapEntries builds n entries sized so the UNCAPPED plain body falls

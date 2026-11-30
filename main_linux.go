@@ -29,10 +29,10 @@ func defaultDBPath() string {
 // that dir hardened, and the platform default dir is only created/touched
 // when the default is in effect.
 //
-// F15/N1: two pre-fix footguns, both fixed here.
-//  1. A pre-existing parent dir was unconditionally chmod'd 0700 — a shared
-//     /data volume (other containers' files inside) got locked out, and a
-//     relative PULSEMON_DB chmod'd the process CWD on every start. Now ONLY
+// Two footguns live in this function.
+//  1. Unconditionally chmod'ing a pre-existing parent dir 0700 would lock
+//     out a shared /data volume (other containers' files inside), and a
+//     relative PULSEMON_DB would chmod the process CWD on every start. ONLY
 //     directories this process created (missing before, present after) are
 //     chmod'd; a pre-existing dir keeps its mode.
 //  2. A relative PULSEMON_DB is refused outright: it would put the DB — and
