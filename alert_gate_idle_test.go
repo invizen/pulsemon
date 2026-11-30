@@ -6,13 +6,11 @@ import (
 	"time"
 )
 
-// setAlertGateIdle shrinks the consumer's idle-exit window for the
-// duration of a test.
-func setAlertGateIdle(t *testing.T, d time.Duration) {
-	t.Helper()
-	old := alertGateIdle
-	alertGateIdle = d
-	t.Cleanup(func() { alertGateIdle = old })
+// setAlertGateIdle shrinks the consumer's idle-exit window on the worker
+// a test drives. The window is a ProbeWorker field, so the shrink is
+// per-worker — no global swap, no restore.
+func setAlertGateIdle(pw *ProbeWorker, d time.Duration) {
+	pw.alertGateIdle = d
 }
 
 // gateEntry reports whether id currently has an alert gate registered.
@@ -43,12 +41,12 @@ func waitGateGone(t *testing.T, pw *ProbeWorker, id string, deadline time.Durati
 // range ch" consumer lives forever — Remove drops the map entry, the
 // channel is never closed (a closed-channel send would panic an in-flight
 // sendWebhook), so one goroutine would leak per deleted sensor for the
-// process lifetime. The consumer therefore reaps itself after alertGateIdle
+// process lifetime. The consumer therefore reaps itself after its alertGateIdle
 // with an empty queue, and in this test (no Remove call) the ONLY thing
 // that can drop the entry is the exiting consumer.
 func TestAlertGateIdleExits(t *testing.T) {
-	setAlertGateIdle(t, 30*time.Millisecond)
 	pw := NewProbeWorker(nil)
+	setAlertGateIdle(pw, 30*time.Millisecond)
 
 	pw.enqueueAlert("s1", func() {})
 	waitGateGone(t, pw, "s1", 2*time.Second)
@@ -58,8 +56,8 @@ func TestAlertGateIdleExits(t *testing.T) {
 // the NEXT alert re-creates the gate and is delivered — idle exit must
 // not make the sensor deaf.
 func TestAlertGateIdleRecycles(t *testing.T) {
-	setAlertGateIdle(t, 30*time.Millisecond)
 	pw := NewProbeWorker(nil)
+	setAlertGateIdle(pw, 30*time.Millisecond)
 
 	got := make(chan int, 8)
 	pw.enqueueAlert("s1", func() { got <- 1 })
@@ -89,8 +87,8 @@ func TestAlertGateIdleRecycles(t *testing.T) {
 // passes on an EMPTY queue, so a non-empty queue at fire time resets the
 // timer and both jobs get delivered, in order.
 func TestAlertGateBusyKeepsConsumer(t *testing.T) {
-	setAlertGateIdle(t, 30*time.Millisecond)
 	pw := NewProbeWorker(nil)
+	setAlertGateIdle(pw, 30*time.Millisecond)
 
 	release := make(chan struct{})
 	got := make(chan int, 4)
@@ -121,8 +119,8 @@ func TestAlertGateBusyKeepsConsumer(t *testing.T) {
 // read and the send are one critical section, and the consumer's
 // exit check runs under the same lock.
 func TestAlertGateSendAfterIdleExit(t *testing.T) {
-	setAlertGateIdle(t, 30*time.Millisecond)
 	pw := NewProbeWorker(nil)
+	setAlertGateIdle(pw, 30*time.Millisecond)
 
 	pw.enqueueAlert("s1", func() {})
 	waitGateGone(t, pw, "s1", 2*time.Second)
@@ -143,8 +141,8 @@ func TestAlertGateSendAfterIdleExit(t *testing.T) {
 // a sensor's alerts are delivered strictly in launch order, even when the
 // enqueue fills the 8-slot buffer.
 func TestAlertGateFIFOOrder(t *testing.T) {
-	setAlertGateIdle(t, 30*time.Millisecond)
 	pw := NewProbeWorker(nil)
+	setAlertGateIdle(pw, 30*time.Millisecond)
 
 	const n = 8
 	got := make(chan int, n)

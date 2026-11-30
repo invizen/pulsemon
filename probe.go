@@ -473,7 +473,7 @@ type ProbeWorker struct {
 	// drains a small FIFO; jobs run strictly in queue order. Guarded by
 	// alertMu. The channel is NEVER closed: an in-flight sendWebhook may
 	// still hold it and send, and a send on a closed channel panics.
-	// Instead the consumer exits after alertGateIdle with an empty queue:
+	// Instead the consumer exits after its alertGateIdle window with an empty queue:
 	// a "range ch" consumer would live forever, leaking one goroutine per
 	// deleted sensor. Idle exit recycles both a deleted sensor's consumer
 	// (Remove drops the entry; the next idle fire finds an empty queue and
@@ -481,6 +481,16 @@ type ProbeWorker struct {
 	// re-creates the gate).
 	alertMu         sync.Mutex
 	alertOrderGates map[string]chan func()
+
+	// alertGateIdle is how long an idle per-sensor alert consumer waits for
+	// its next job before exiting and dropping its map entry. A field (not a
+	// package var) so each worker — and each test that builds one — owns its
+	// window: a test shrinks pw.alertGateIdle on the worker it drives
+	// instead of swapping shared package state. 10 minutes is far beyond any
+	// real alert cadence gap for a sensor that is alerting, so a live
+	// alerting sensor's consumer is effectively permanent — the idle exit
+	// only reclaims consumers whose sensor is quiet (deleted, or healthy).
+	alertGateIdle time.Duration
 
 	// alertMem is the in-memory copy of the alert_state rows the re-alert
 	// hot path reads (maybeRealert): setAlertState writes through, and
@@ -553,6 +563,7 @@ func NewProbeWorker(db *store.Store) *ProbeWorker {
 		lastPulse:       make(map[string]time.Time),
 		pulseSem:        make(chan struct{}, pulseMaxInFlight),
 		alertOrderGates: make(map[string]chan func()),
+		alertGateIdle:   10 * time.Minute,
 		alertMem:        make(map[string]alertMemEntry),
 		stopCtx:         ctx,
 		stopCancel:      cancel,
@@ -909,7 +920,7 @@ func (pw *ProbeWorker) removeSensorState(id string) {
 	// Same for the per-sensor alert gate: drop the
 	// map entry so the channel isn't pinned by the map. The consumer is
 	// NOT signalled — it reaps itself on its next idle fire (the queue is
-	// empty, so it exits within alertGateIdle); closing the channel here
+	// empty, so it exits within its alertGateIdle window); closing the channel here
 	// would panic an in-flight sendWebhook sending on it. See the alertOrderGates field comment.
 	pw.alertMu.Lock()
 	delete(pw.alertOrderGates, id)

@@ -20,14 +20,6 @@ func alertPanicRecovered(label string) {
 	}
 }
 
-// alertGateIdle is how long an idle per-sensor alert consumer waits for
-// its next job before exiting and dropping its map entry. A var so tests can shrink it; 10 minutes is far
-// beyond any real alert cadence gap for a sensor that is alerting, so a
-// live alerting sensor's consumer is effectively permanent — the idle
-// exit only reclaims consumers whose sensor is quiet (deleted, or simply
-// healthy).
-var alertGateIdle = 10 * time.Minute
-
 // enqueueAlert queues job on the sensor's FIFO and reports false if the
 // 8-slot buffer is full (never blocks under alertMu — a stuck sensor must
 // not stall every other sensor's enqueue). Invariant: map lookup, gate
@@ -42,10 +34,10 @@ func (pw *ProbeWorker) enqueueAlert(id string, job func()) bool {
 		ch = make(chan func(), 8)
 		pw.alertOrderGates[id] = ch
 		// The idle duration is captured HERE, on the caller's goroutine,
-		// and passed in: the consumer must not read the package var
-		// (tests swap it; a reader outliving the restore is a data race,
-		// caught by -race).
-		go pw.alertGateConsumer(id, ch, alertGateIdle)
+		// and passed in: the consumer must not read pw.alertGateIdle
+		// directly (it runs on its own goroutine; a later mutation of the
+		// field by a test is a data race, caught by -race).
+		go pw.alertGateConsumer(id, ch, pw.alertGateIdle)
 	}
 	select {
 	case ch <- job:
@@ -65,7 +57,8 @@ func (pw *ProbeWorker) enqueueAlert(id string, job func()) bool {
 // alertMu — the same lock enqueueAlert holds across its send — so
 // len(ch) == 0 under the lock means no job is queued AND no send is in
 // flight; exiting drops nothing. idleDur arrives as a parameter (the
-// consumer must NOT read the alertGateIdle package var; tests swap it). A
+// consumer must NOT read the pw.alertGateIdle field directly; it runs on
+// its own goroutine and a later mutation of it is a data race). A
 // Reset that skips draining a fired timer value reads as a spurious
 // idle-fire, hence the Stop/drain/Reset lifecycle below.
 func (pw *ProbeWorker) alertGateConsumer(id string, ch chan func(), idleDur time.Duration) {

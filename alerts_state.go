@@ -256,7 +256,7 @@ func (pw *ProbeWorker) scheduleRecoveryRetry(id, name, target, oldStatus, newSta
 	// reading a package var (tests swap it) inside the goroutine — the
 	// retry outlives the test's restore, and the unsynchronized read/write
 	// is a data race the detector flags (same discipline as enqueueAlert,
-	// which passes alertGateIdle as a parameter). The jitter is drawn here
+	// which passes its alertGateIdle window as a parameter). The jitter is drawn here
 	// too: a mass recovery schedules N retries at one instant, and they
 	// must not re-fire in lockstep (see retryJitter).
 	delay := retryJitter(recoveryRetryDelay)
