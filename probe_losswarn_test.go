@@ -108,16 +108,34 @@ func TestLossWarnIsARealGate(t *testing.T) {
 		}
 	}
 
-	// Steady state (newest two ok) with 3/8 = 37.5% loss reads warning: the
-	// up rule checks the window loss before returning up, so a flapping
-	// sensor above the threshold can't ride a 2-straight-good tick back to
-	// up. (Pre-v0.3.15 this shape read up — the short-circuit this fixes.)
+	// Steady state (newest two ok) with 3/8 = 37.5% loss from WARNING stays
+	// warning: the up rule's loss gate holds for a sensor in warning — it
+	// must wash the window back under the threshold. (Pre-v0.3.15 this
+	// shape read up via the 2-straight-good short-circuit; the v0.3.15 gate
+	// is preserved here, and the from-up hysteresis variant below covers
+	// the 2026-11-30 M1 refinement of the same shape.)
+	// History: docs/DECISIONS.md → losswarn-real-gate, fastrecovery-no-warn-flap
 	{
 		pw := seedSensor(t, db, "lw-steady-over", 25, 2, 3,
 			[]*float64{nil, f64(10), nil, f64(10), nil, f64(10), f64(10), f64(10)})
 		c := sensorConfig{id: "lw-steady-over", sk: sensorSK(t, db, "lw-steady-over"), lossWarn: 25, downAfter: 2}
-		if got := pw.deriveStatus(c, "up", context.Background()); got != "warning" {
-			t.Errorf("steady state at 37.5%% loss = %q, want warning (up rule honors loss_warn)", got)
+		if got := pw.deriveStatus(c, "warning", context.Background()); got != "warning" {
+			t.Errorf("steady state at 37.5%% loss from warning = %q, want warning (up rule honors loss_warn)", got)
+		}
+	}
+
+	// The SAME shape from UP reads up: hysteresis (M1, 2026-11-30) — a
+	// sensor already up does not drop to warning on stale window loss; the
+	// up -> warning edge requires a probe that was actually lost. Without
+	// this, the tick after a fast recovery from ERROR flapped back to
+	// warning for ~5 intervals (the outage's loss was still in the window).
+	// History: docs/DECISIONS.md → fastrecovery-no-warn-flap
+	{
+		pw := seedSensor(t, db, "lw-steady-over-from-up", 25, 2, 3,
+			[]*float64{nil, f64(10), nil, f64(10), nil, f64(10), f64(10), f64(10)})
+		c := sensorConfig{id: "lw-steady-over-from-up", sk: sensorSK(t, db, "lw-steady-over-from-up"), lossWarn: 25, downAfter: 2}
+		if got := pw.deriveStatus(c, "up", context.Background()); got != "up" {
+			t.Errorf("steady state at 37.5%% loss from up = %q, want up (hysteresis: up->warning only on a lost probe)", got)
 		}
 	}
 

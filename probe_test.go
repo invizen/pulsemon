@@ -221,6 +221,22 @@ func TestDeriveStatus(t *testing.T) {
 			want: "up",
 		},
 		{
+			id: "tick-after-fast-recovery", lossWarn: 25, downAfter: 2, spikeMult: 3,
+			// The tick AFTER fast recovery: the shortest possible outage
+			// (2 lost probes, down_after=2), then 2 good probes. The status
+			// window (newest 8) still holds the outage's 2 losses = 25% —
+			// exactly at loss_warn. The sensor fast-recovered to up on the
+			// first good probe (last="up"); pre-fix the steady-state rule
+			// saw the stale outage loss and read warning, contradicting the
+			// fast-recovery promise ("does not wait for the loss window to
+			// wash out"). Hysteresis: up -> warning only on a probe that
+			// was actually lost.
+			// History: docs/DECISIONS.md → fastrecovery-no-warn-flap
+			rtt:  append(f(10, 10, 10, 10, 10, 10), nil, nil, f64(10), f64(10)),
+			last: "up",
+			want: "up",
+		},
+		{
 			id: "still-down", lossWarn: 25, downAfter: 4, spikeMult: 3,
 			// Confirmed-down sensor, newest probe lost: still error (consec
 			// losses keep climbing, so the fast-retry loop keeps polling it

@@ -23,18 +23,24 @@ const statusWindow = 8
 //	            is sufficient proof of return); (b) a brand-new sensor with
 //	            a single recorded success; (c) steady state: the newest two
 //	            probes succeeded AND the window loss% (last `statusWindow`
-//	            probes) is BELOW loss_warn; (d) a single recent loss (newest
-//	            probe lost) amid sub-threshold window stats — a blip, shown
-//	            by the LOSS metric and the red sparkline bar.
+//	            probes) is BELOW loss_warn; (d) a sensor ALREADY up whose
+//	            newest two probes succeeded — even with the window loss at/
+//	            above loss_warn (stale outage loss does not re-warn a
+//	            recovered sensor); (e) a single recent loss (newest probe
+//	            lost) amid sub-threshold window stats — a blip, shown by the
+//	            LOSS metric and the red sparkline bar.
 //	error     — `down_after` consecutive losses from the newest probe
 //	warning   — window loss% (last `statusWindow` probes) >= loss_warn
 //	            (and not error)
 //
-// loss_warn is the SOLE warning gate, and the up rule honors it: the
-// steady-state branch checks the window loss% before returning up, so a
-// flapping sensor whose window loss has crossed loss_warn reads warning —
-// not up — on every tick (including 2-straight-good ticks) until the
-// window loss falls back under the threshold.
+// loss_warn is the SOLE warning gate, and the up rule honors it with
+// hysteresis: a sensor ENTERS warning on a loss probe at/above the
+// threshold and stays in warning on every later tick (including
+// 2-straight-good ticks) until the window loss falls back under it. A
+// sensor already up, by contrast, drops to warning only on a probe that
+// was actually lost — the up -> warning edge requires a real loss, so a
+// fast-recovered sensor's stale outage loss (still inside the status
+// window) does not flip it back to warning on the next tick.
 //
 // The window read is max(statusWindow, down_after) rows so that a sensor
 // configured with down_after > statusWindow still has enough history for
@@ -112,16 +118,21 @@ func (pw *ProbeWorker) deriveStatus(c sensorConfig, lastStatus string, ctx conte
 	// is either recovering from ERROR (fast recovery — one good reply is
 	// enough once it was confirmed down), a brand-new sensor with a single
 	// recorded success, or steady state (the previous probe also succeeded)
-	// with the window loss BELOW loss_warn. The steady-state branch is
-	// gated on the threshold so the up rule can't short-circuit the sole
-	// warning gate: a flapping sensor whose window loss has crossed
-	// loss_warn reads warning, not up, even on a 2-straight-good tick.
+	// with the window loss BELOW loss_warn — or ALREADY UP, where stale
+	// window loss never demotes it: the up -> warning edge requires a probe
+	// that was actually lost, so a fast-recovered sensor's outage loss
+	// (still inside the status window) does not flip it back to warning on
+	// the next tick. A sensor in WARNING is not rescued — it stays in
+	// warning until the window loss washes back under loss_warn. The
+	// c.lossWarn > 0 guard keeps a hand-zeroed row (DB surgery) degrading
+	// loudly — it never reads up.
+	// History: docs/DECISIONS.md → fastrecovery-no-warn-flap
 	upRule := false
 	if !isLost(recent[0]) {
 		switch {
 		case lastStatus == "error" || len(recent) == 1:
 			upRule = true
-		case !isLost(recent[1]) && lossPct < float64(c.lossWarn):
+		case !isLost(recent[1]) && (lossPct < float64(c.lossWarn) || (lastStatus == "up" && c.lossWarn > 0)):
 			upRule = true
 		}
 	}
