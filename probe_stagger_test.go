@@ -85,9 +85,9 @@ func TestFix_M1_ProbePanicIsContained(t *testing.T) {
 	fcSensor(t, db, "s1", "s1", "active")
 	pw := NewProbeWorker(db)
 	pw.sensors["s1"] = &ProbeState{id: "s1"}
-	old := probeTarget
-	defer func() { probeTarget = old }()
-	probeTarget = func(ctx context.Context, typ, target string, d time.Duration) probeOutcome { panic("boom") }
+	old := pw.probe
+	defer func() { pw.probe = old }()
+	pw.probe = func(ctx context.Context, typ, target string, d time.Duration) probeOutcome { panic("boom") }
 	// must not propagate
 	pw.safeProbe(context.Background(), sensorConfig{id: "s1", name: "s1", target: "10.0.0.1", probeType: "icmp", intervalS: 60, timeoutMS: 100, lossWarn: 25, downAfter: 2})
 }

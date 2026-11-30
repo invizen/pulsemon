@@ -13,7 +13,7 @@ import (
 
 // TestSensorLoopResetCadence pins the sensorLoop timer-reset behavior the
 // "drain the timer channel before Reset" hazard targets. It drives a
-// REAL sensorLoop (interval=1s) with a stubbed probeTarget, records each tick's
+// REAL sensorLoop (interval=1s) with a stubbed probe seam, records each tick's
 // wall-clock time, and asserts the loop maintains its intended cadence:
 //
 //   - No SPURIOUS rapid tick: every gap between consecutive ticks must be >=
@@ -58,16 +58,6 @@ func TestSensorLoopResetCadence(t *testing.T) {
 	var mu sync.Mutex
 	var stamps []time.Time
 	var calls atomic.Int64
-	origTarget := probeTarget
-	probeTarget = func(ctx context.Context, probeType, target string, timeout time.Duration) probeOutcome {
-		calls.Add(1)
-		mu.Lock()
-		stamps = append(stamps, time.Now())
-		mu.Unlock()
-		return probeOutcome{lost: false, rttMs: 5, ip: "127.0.0.1"} // a clean "up" probe
-	}
-	defer func() { probeTarget = origTarget }()
-
 	pw := &ProbeWorker{
 		sensors:         make(map[string]*ProbeState),
 		loops:           make(map[string]context.CancelFunc),
@@ -75,6 +65,15 @@ func TestSensorLoopResetCadence(t *testing.T) {
 		statsCache:      make(map[string]*probeSeries),
 		alertOrderGates: make(map[string]chan func()),
 	}
+	origTarget := pw.probe
+	pw.probe = func(ctx context.Context, probeType, target string, timeout time.Duration) probeOutcome {
+		calls.Add(1)
+		mu.Lock()
+		stamps = append(stamps, time.Now())
+		mu.Unlock()
+		return probeOutcome{lost: false, rttMs: 5, ip: "127.0.0.1"} // a clean "up" probe
+	}
+	defer func() { pw.probe = origTarget }()
 	pw.sensors[id] = &ProbeState{id: id}
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -173,16 +172,15 @@ func TestSensorLoopFastRetryMatchesInterval(t *testing.T) {
 	// Stub the probe transport: the sensor is DOWN — every probe is lost.
 	var mu sync.Mutex
 	var stamps []time.Time
-	origTarget := probeTarget
-	probeTarget = func(ctx context.Context, probeType, target string, timeout time.Duration) probeOutcome {
+	pw := NewProbeWorker(db)
+	origTarget := pw.probe
+	pw.probe = func(ctx context.Context, probeType, target string, timeout time.Duration) probeOutcome {
 		mu.Lock()
 		stamps = append(stamps, time.Now())
 		mu.Unlock()
 		return probeOutcome{lost: true}
 	}
-	defer func() { probeTarget = origTarget }()
-
-	pw := NewProbeWorker(db)
+	defer func() { pw.probe = origTarget }()
 	pw.syncSensors(lctx)
 
 	// Seed 8 prior losses into the DURABLE history: deriveStatus reads an
@@ -277,16 +275,15 @@ func TestSensorLoopFirstFastRetryNotDelayed(t *testing.T) {
 	// the (seeded all-loss) window error -> fastRetry=true.
 	var mu sync.Mutex
 	var stamps []time.Time
-	origTarget := probeTarget
-	probeTarget = func(ctx context.Context, probeType, target string, timeout time.Duration) probeOutcome {
+	pw := NewProbeWorker(db)
+	origTarget := pw.probe
+	pw.probe = func(ctx context.Context, probeType, target string, timeout time.Duration) probeOutcome {
 		mu.Lock()
 		stamps = append(stamps, time.Now())
 		mu.Unlock()
 		return probeOutcome{lost: true}
 	}
-	defer func() { probeTarget = origTarget }()
-
-	pw := NewProbeWorker(db)
+	defer func() { pw.probe = origTarget }()
 	pw.syncSensors(lctx)
 
 	// Seed 8 prior losses so the first live probe makes the window all-loss.

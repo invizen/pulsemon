@@ -16,7 +16,7 @@ import (
 // mid-pulse leaves the outcome a pure cancellation artifact. A PingNow
 // without the post-probe ctx guard (unlike doProbe) would record
 // a phantom manual LOSS row in the inspector tail for every abandoned pulse.
-// probeTarget is stubbed so the probe "fails instantly" exactly
+// the probe seam is stubbed so the probe "fails instantly" exactly
 // as a cancelled ctx makes it.
 func TestPingNowCancelledRecordsNothing(t *testing.T) {
 	db := fcDB(t)
@@ -25,11 +25,11 @@ func TestPingNowCancelledRecordsNothing(t *testing.T) {
 		t.Fatal(err)
 	}
 	pw := NewProbeWorker(db)
-	orig := probeTarget
-	probeTarget = func(ctx context.Context, probeType, target string, timeout time.Duration) probeOutcome {
+	orig := pw.probe
+	pw.probe = func(ctx context.Context, probeType, target string, timeout time.Duration) probeOutcome {
 		return probeOutcome{lost: true, ip: "192.0.2.1"}
 	}
-	t.Cleanup(func() { probeTarget = orig })
+	t.Cleanup(func() { pw.probe = orig })
 
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
@@ -67,12 +67,12 @@ func TestEchoNowProbeRowCount(t *testing.T) {
 	srv := NewServer(db, pw)
 
 	var captured *time.Duration
-	orig := probeTarget
-	probeTarget = func(ctx context.Context, probeType, target string, timeout time.Duration) probeOutcome {
+	orig := pw.probe
+	pw.probe = func(ctx context.Context, probeType, target string, timeout time.Duration) probeOutcome {
 		captured = &timeout
 		return probeOutcome{lost: true, ip: "192.0.2.1"}
 	}
-	defer func() { probeTarget = orig }()
+	defer func() { pw.probe = orig }()
 
 	count := func() int {
 		var n int
@@ -145,18 +145,18 @@ func TestPingNowZeroedTimeoutFallsBack(t *testing.T) {
 	pw := NewProbeWorker(db)
 
 	var captured *time.Duration
-	orig := probeTarget
-	probeTarget = func(ctx context.Context, probeType, target string, timeout time.Duration) probeOutcome {
+	orig := pw.probe
+	pw.probe = func(ctx context.Context, probeType, target string, timeout time.Duration) probeOutcome {
 		captured = &timeout
 		return probeOutcome{lost: true, ip: "192.0.2.1"}
 	}
-	defer func() { probeTarget = orig }()
+	defer func() { pw.probe = orig }()
 
 	if _, err := pw.PingNow(context.Background(), "echoz"); err != nil {
 		t.Fatalf("PingNow: %v", err)
 	}
 	if captured == nil {
-		t.Fatal("probeTarget was never called")
+		t.Fatal("probe was never called")
 	}
 	if *captured != pingNowTimeout {
 		t.Errorf("pulse timeout = %v, want %v (the legacy fallback for a zeroed timeout_ms)", *captured, pingNowTimeout)
@@ -205,11 +205,11 @@ func TestEchoNowCooldownThrottles(t *testing.T) {
 	pw := NewProbeWorker(db)
 	srv := NewServer(db, pw)
 
-	orig := probeTarget
-	probeTarget = func(ctx context.Context, probeType, target string, timeout time.Duration) probeOutcome {
+	orig := pw.probe
+	pw.probe = func(ctx context.Context, probeType, target string, timeout time.Duration) probeOutcome {
 		return probeOutcome{lost: true, ip: "192.0.2.1"}
 	}
-	defer func() { probeTarget = orig }()
+	defer func() { pw.probe = orig }()
 
 	// First pulse: 200.
 	req := httptest.NewRequest(http.MethodPost, "/api/sensors/echocd/ping", nil)
@@ -262,12 +262,12 @@ func TestPingNowCacheUsesPostProbeTimestamp(t *testing.T) {
 	}
 	pw := NewProbeWorker(db)
 
-	orig := probeTarget
-	probeTarget = func(ctx context.Context, probeType, target string, timeout time.Duration) probeOutcome {
+	orig := pw.probe
+	pw.probe = func(ctx context.Context, probeType, target string, timeout time.Duration) probeOutcome {
 		time.Sleep(1200 * time.Millisecond) // >1s: pre/post-probe instants are always different Unix seconds
 		return probeOutcome{lost: true}
 	}
-	defer func() { probeTarget = orig }()
+	defer func() { pw.probe = orig }()
 
 	if _, err := pw.PingNow(context.Background(), "echots"); err != nil {
 		t.Fatalf("PingNow: %v", err)
@@ -303,7 +303,7 @@ func TestPingNowCacheUsesPostProbeTimestamp(t *testing.T) {
 // OUTCOME: a real HTTP target that answers in 1.5s — longer than the OLD
 // hard-coded 1s pingNowTimeout, well within the sensor's 8s timeout — reads as
 // UP on a pulse, not a false loss. It drives the REAL probe path (no
-// probeTarget stub): PingNow -> probeTarget -> probeHTTP with the sensor's 8s
+// probe-seam stub): PingNow -> runProbe -> probeHTTP with the sensor's 8s
 // timeout. On the pre-F5 fixed-1s code this 1.5s target timed out and read as
 // lost, so a slow-but-healthy endpoint showed a spurious loss on every pulse.
 func TestPingNowSlowHTTPTargetReadsUp(t *testing.T) {

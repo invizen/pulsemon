@@ -341,7 +341,7 @@ type sensorConfig struct {
 	target string
 	// probeType is the probe transport: "icmp" (default), "http", or
 	// "tcp". It
-	// decides which probe probeTarget dispatches to; everything downstream
+	// decides which probe runProbe dispatches to; everything downstream
 	// (status derivation, loss/jitter, sparkline, alerts) is type-agnostic.
 	probeType string
 	tags      []string
@@ -362,6 +362,13 @@ type ProbeWorker struct {
 	mu      sync.Mutex
 	loops   map[string]context.CancelFunc
 	db      *store.Store
+	// probe dispatches one probe to the sensor's transport. A field (not a
+	// package global) so each worker — and each test that builds one — owns
+	// its seam: a test stubs pw.probe on the worker it drives instead of
+	// mutating shared package state, which is what lets tests run in
+	// parallel. Nil means "use the real transport" (realProbeTarget), so a
+	// bare &ProbeWorker{} literal probes for real.
+	probe probeFunc
 
 	// spawnedIDs records every id this worker has ever spawned a loop for,
 	// so syncSensors can tell a FIRST spawn (process start, brand-new
@@ -1202,9 +1209,9 @@ func (pw *ProbeWorker) PingNow(ctx context.Context, id string) (probeOutcome, er
 	if timeout <= 0 {
 		timeout = pingNowTimeout
 	}
-	o := probeTarget(ctx, probeType, target, timeout)
+	o := pw.runProbe(ctx, probeType, target, timeout)
 	// Cancelled-pulse guard: ctx is the REQUEST
-	// ctx, so a browser that closes the tab mid-pulse makes probeTarget
+	// ctx, so a browser that closes the tab mid-pulse makes runProbe
 	// fail instantly — o is then a pure cancellation artifact, not a
 	// measurement. doProbe has this same guard after its probe; without
 	// it, PingNow recorded a phantom manual loss row in the inspector
@@ -1290,12 +1297,27 @@ type probeOutcome struct {
 	dnsErr string
 }
 
-// probeTarget dispatches one probe to the sensor's transport. A var so a
-// test can stub the whole probe without opening a socket or making a request.
-// ctx bounds the probe (DNS + transport) so a cancelled probe — shutdown,
-// sensor removed, sensor reconfigured — aborts at its next read instead of
-// running out its full (up to 30s) timeout.
-var probeTarget = func(ctx context.Context, probeType, target string, timeout time.Duration) probeOutcome {
+// probeFunc is the transport seam: it dispatches one probe to the sensor's
+// transport and returns the normalized outcome. ProbeWorker.probe holds it
+// as a field so a test can stub the whole probe on the worker it drives —
+// no socket, no request — without touching shared package state.
+type probeFunc func(ctx context.Context, probeType, target string, timeout time.Duration) probeOutcome
+
+// runProbe dispatches one probe through the worker's probe seam, falling
+// back to the real transport when the seam is nil (a bare &ProbeWorker{}
+// literal, or production before any stub is installed).
+func (pw *ProbeWorker) runProbe(ctx context.Context, probeType, target string, timeout time.Duration) probeOutcome {
+	if pw.probe != nil {
+		return pw.probe(ctx, probeType, target, timeout)
+	}
+	return realProbeTarget(ctx, probeType, target, timeout)
+}
+
+// realProbeTarget is the production probeFunc: it dispatches one probe to
+// the sensor's transport. ctx bounds the probe (DNS + transport) so a
+// cancelled probe — shutdown, sensor removed, sensor reconfigured — aborts
+// at its next read instead of running out its full (up to 30s) timeout.
+func realProbeTarget(ctx context.Context, probeType, target string, timeout time.Duration) probeOutcome {
 	if probeType == "http" {
 		r := probeHTTP(ctx, target, timeout)
 		o := probeOutcome{lost: r.Lost, ip: r.IP, httpCode: r.Status, certExpiry: r.CertExpiry}
@@ -1341,7 +1363,7 @@ func (pw *ProbeWorker) doProbe(ctx context.Context, c sensorConfig) {
 	if timeout <= 0 {
 		timeout = pingNowTimeout
 	}
-	o := probeTarget(ctx, c.probeType, c.target, timeout)
+	o := pw.runProbe(ctx, c.probeType, c.target, timeout)
 	// If the probe was cancelled in flight (stop, sensor removed or
 	// reconfigured), drop the result: writing it would record a probe for a
 	// sensor that no longer exists (FK violation) or for a config that was

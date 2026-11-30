@@ -880,7 +880,7 @@ func pingHost(ctx context.Context, target string, timeout time.Duration) PingRes
 // a goroutine + net.ResolveIPAddr pattern would return on time but leave
 // the un-cancellable resolver goroutine behind, leaking one per probe.
 // It is a var (not a func) so tests can stub it and count/force resolutions
-// deterministically — the same pattern as probeTarget.
+// deterministically — the same pattern as realProbeTarget.
 var resolveIPAddrWithTimeout = func(ctx context.Context, host string, timeout time.Duration) (*net.IPAddr, error) {
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()

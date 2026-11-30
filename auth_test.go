@@ -2188,13 +2188,17 @@ func TestPasswordOver72Bytes(t *testing.T) {
 
 // ---------- admin-flag tests ----------
 
-func adminFlagServer(t *testing.T) (*store.Store, *httptest.Server) {
+// adminFlagServer builds a fresh test DB + server and returns the worker
+// alongside so a test that drives the probe surface (e.g. Pulse Now) can
+// stub the worker's probe seam directly instead of a shared global.
+func adminFlagServer(t *testing.T) (*store.Store, *httptest.Server, *ProbeWorker) {
 	t.Helper()
 	db := newTestDB(t)
-	srv := NewServer(db, NewProbeWorker(db))
+	pw := NewProbeWorker(db)
+	srv := NewServer(db, pw)
 	httpSrv := httptest.NewServer(srv.authGate())
 	t.Cleanup(httpSrv.Close)
-	return db, httpSrv
+	return db, httpSrv, pw
 }
 
 func userByName(t *testing.T, db *store.Store, name string) (store.AuthUser, bool) {
@@ -2215,7 +2219,7 @@ func userByName(t *testing.T, db *store.Store, name string) (store.AuthUser, boo
 // account created through the setup gate is the admin, and later accounts
 // (added by the admin) are regular users.
 func TestSetupBootstrapUserIsAdmin(t *testing.T) {
-	db, httpSrv := adminFlagServer(t)
+	db, httpSrv, _ := adminFlagServer(t)
 
 	jar, _ := cookiejar.New(nil)
 	client := &http.Client{Jar: jar}
@@ -2250,7 +2254,7 @@ func TestSetupBootstrapUserIsAdmin(t *testing.T) {
 // NOT be able to remove users (anyone's, including its own), add users, or
 // disable auth. Each attempt is a 403 AND the state must be unchanged.
 func TestNonAdminCannotManageUsers(t *testing.T) {
-	db, httpSrv := adminFlagServer(t)
+	db, httpSrv, _ := adminFlagServer(t)
 
 	jar, _ := cookiejar.New(nil)
 	admin := &http.Client{Jar: jar}
@@ -2317,7 +2321,7 @@ func TestNonAdminCannotManageUsers(t *testing.T) {
 // same transaction (the install is never left without an admin); and the
 // last user still cannot be removed at all.
 func TestAdminRemovalAndPromotion(t *testing.T) {
-	db, httpSrv := adminFlagServer(t)
+	db, httpSrv, _ := adminFlagServer(t)
 
 	jar, _ := cookiejar.New(nil)
 	admin := &http.Client{Jar: jar}

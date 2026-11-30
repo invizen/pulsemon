@@ -55,8 +55,9 @@ func TestResumeCreatedPausedSensorProbesPromptly(t *testing.T) {
 	}
 
 	probed := make(chan time.Time, 4)
-	old := probeTarget
-	probeTarget = func(ctx context.Context, probeType, target string, timeout time.Duration) probeOutcome {
+	pw := NewProbeWorker(db)
+	old := pw.probe
+	pw.probe = func(ctx context.Context, probeType, target string, timeout time.Duration) probeOutcome {
 		select {
 		case probed <- time.Now():
 		default:
@@ -64,11 +65,9 @@ func TestResumeCreatedPausedSensorProbesPromptly(t *testing.T) {
 		return probeOutcome{}
 	}
 	t.Cleanup(func() {
-		probeTarget = old
+		pw.probe = old
 		cancel()
 	})
-
-	pw := NewProbeWorker(db)
 	pw.syncSensors(ctx)
 	if _, ok := pw.loops[id]; ok {
 		t.Fatal("paused sensor got a loop on the first pass")

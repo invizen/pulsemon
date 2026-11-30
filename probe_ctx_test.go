@@ -33,12 +33,12 @@ func TestDoProbeDropsResultWhenCancelled(t *testing.T) {
 
 	// Simulate a long probe (e.g. 30s timeout) that is cut short by the
 	// cancellation: block until ctx is done, then return.
-	orig := probeTarget
-	probeTarget = func(ctx context.Context, probeType, target string, timeout time.Duration) probeOutcome {
+	orig := pw.probe
+	pw.probe = func(ctx context.Context, probeType, target string, timeout time.Duration) probeOutcome {
 		<-ctx.Done()
 		return probeOutcome{lost: true, ip: "127.0.0.1"}
 	}
-	defer func() { probeTarget = orig }()
+	defer func() { pw.probe = orig }()
 
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
@@ -86,13 +86,13 @@ func TestRunReturnsWithinBudgetWhenProbeInFlight(t *testing.T) {
 
 	var once sync.Once
 	started := make(chan struct{})
-	orig := probeTarget
-	probeTarget = func(ctx context.Context, probeType, target string, timeout time.Duration) probeOutcome {
+	orig := pw.probe
+	pw.probe = func(ctx context.Context, probeType, target string, timeout time.Duration) probeOutcome {
 		once.Do(func() { close(started) })
 		<-ctx.Done() // behaves like the 30s probe, aborting on cancel
 		return probeOutcome{lost: true, ip: "127.0.0.1"}
 	}
-	defer func() { probeTarget = orig }()
+	defer func() { pw.probe = orig }()
 
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})

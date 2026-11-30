@@ -120,7 +120,7 @@ func TestProbeTargetDispatchesTCP(t *testing.T) {
 	addr, cleanup := listenTCP(t)
 	defer cleanup()
 
-	o := probeTarget(context.Background(), "tcp", addr, 2*time.Second)
+	o := realProbeTarget(context.Background(), "tcp", addr, 2*time.Second)
 	if o.lost {
 		t.Fatalf("dispatched tcp probe lost: ip=%q", o.ip)
 	}

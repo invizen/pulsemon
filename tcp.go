@@ -10,7 +10,7 @@ import (
 
 // tcpProbeResult is the outcome of one TCP connect probe. It mirrors
 // httpProbeResult: a one-shot probe (no persistent socket or goroutine),
-// normalized by probeTarget into probeOutcome so doProbe, PingNow, and
+// normalized by realProbeTarget into probeOutcome so doProbe, PingNow, and
 // status derivation share one code path.
 type tcpProbeResult struct {
 	// Elapsed is the connect time — the TCP three-way handshake ONLY.
@@ -28,7 +28,7 @@ type tcpProbeResult struct {
 	// probes.dns_error.
 	Err error
 	// DNS is true when the loss happened at name resolution (before a
-	// target IP was known). probeTarget maps it to probeOutcome.dnsErr
+	// target IP was known). realProbeTarget maps it to probeOutcome.dnsErr
 	// so a dead local resolver reads as "DNS failure", not "N hosts
 	// down" — the same stance as ICMP (one root cause, an N-sensor
 	// storm).

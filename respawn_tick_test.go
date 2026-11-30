@@ -61,8 +61,9 @@ func TestRespawnLoopFirstTickCapped(t *testing.T) {
 	// no real socket. Record each tick's time.
 	var mu sync.Mutex
 	var stamps []time.Time
-	origTarget := probeTarget
-	probeTarget = func(ctx context.Context, probeType, target string, timeout time.Duration) probeOutcome {
+	pw := NewProbeWorker(db)
+	origTarget := pw.probe
+	pw.probe = func(ctx context.Context, probeType, target string, timeout time.Duration) probeOutcome {
 		mu.Lock()
 		stamps = append(stamps, time.Now())
 		mu.Unlock()
@@ -70,9 +71,7 @@ func TestRespawnLoopFirstTickCapped(t *testing.T) {
 	}
 	// LIFO: this restore runs FIRST at test end — after the explicit
 	// lcancel() below has stopped the loop, so no concurrent read.
-	defer func() { probeTarget = origTarget }()
-
-	pw := NewProbeWorker(db)
+	defer func() { pw.probe = origTarget }()
 
 	// (1) FIRST spawn: the staggered phase must be honored (anti-herd).
 	pw.syncSensors(lctx)
@@ -111,5 +110,5 @@ func TestRespawnLoopFirstTickCapped(t *testing.T) {
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
-	lcancel() // stop the loop before the probeTarget restore defer runs
+	lcancel() // stop the loop before the pw.probe restore defer runs
 }

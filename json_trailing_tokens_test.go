@@ -24,7 +24,7 @@ import (
 // settings), so the positive control proves decode-acceptance with no
 // side effect and no KDF.
 func TestJSONHandlersRejectTrailingTokens(t *testing.T) {
-	_, httpSrv := adminFlagServer(t)
+	_, httpSrv, _ := adminFlagServer(t)
 	jar, _ := cookiejar.New(nil)
 	client := &http.Client{Jar: jar}
 

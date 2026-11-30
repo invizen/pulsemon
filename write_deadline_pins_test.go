@@ -48,11 +48,11 @@ func TestSensorPingExtendsWriteDeadline(t *testing.T) {
 	}
 	pw := NewProbeWorker(db)
 	srv := NewServer(db, pw)
-	orig := probeTarget
-	probeTarget = func(ctx context.Context, probeType, target string, timeout time.Duration) probeOutcome {
+	orig := pw.probe
+	pw.probe = func(ctx context.Context, probeType, target string, timeout time.Duration) probeOutcome {
 		return probeOutcome{lost: true, ip: "192.0.2.1"}
 	}
-	t.Cleanup(func() { probeTarget = orig })
+	t.Cleanup(func() { pw.probe = orig })
 
 	req := httptest.NewRequest(http.MethodPost, "/api/sensors/pingwd/ping", nil)
 	w := &deadlineRecorder{ResponseRecorder: httptest.NewRecorder()}

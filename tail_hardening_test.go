@@ -163,10 +163,10 @@ func TestDoProbeZeroTimeoutUsesFallback(t *testing.T) {
 		t.Fatal(err)
 	}
 	pw := NewProbeWorker(db)
-	old := probeTarget
-	defer func() { probeTarget = old }()
+	old := pw.probe
+	defer func() { pw.probe = old }()
 	var got time.Duration
-	probeTarget = func(_ context.Context, _, _ string, d time.Duration) probeOutcome {
+	pw.probe = func(_ context.Context, _, _ string, d time.Duration) probeOutcome {
 		got = d
 		return probeOutcome{lost: true}
 	}

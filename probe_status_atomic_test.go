@@ -18,9 +18,9 @@ func TestDoProbeStatusAndEventCommitAtomically(t *testing.T) {
 	fcSensor(t, db, "a", "a", "active")
 	pw := NewProbeWorker(db)
 	pw.sensors["a"] = &ProbeState{id: "a", lastStatus: "up"}
-	old := probeTarget
-	defer func() { probeTarget = old }()
-	probeTarget = func(ctx context.Context, typ, target string, d time.Duration) probeOutcome {
+	old := pw.probe
+	defer func() { pw.probe = old }()
+	pw.probe = func(ctx context.Context, typ, target string, d time.Duration) probeOutcome {
 		// broken -> c.probeBroken -> deriveStatus = warning (lastStatus != "error"),
 		// a clean single up->warning transition with no probe-history seeding.
 		return probeOutcome{broken: true}

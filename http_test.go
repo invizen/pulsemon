@@ -955,7 +955,7 @@ func TestAPIHTTPViewFields(t *testing.T) {
 	}
 }
 
-// TestProbeTargetDispatch: probeTarget routes by type — http sensors call
+// TestProbeTargetDispatch: realProbeTarget routes by type — http sensors call
 // probeHTTP (status + cert captured), icmp sensors go through pingHost.
 func TestProbeTargetDispatch(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -963,7 +963,7 @@ func TestProbeTargetDispatch(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	o := probeTarget(context.Background(), "http", srv.URL, 5*time.Second)
+	o := realProbeTarget(context.Background(), "http", srv.URL, 5*time.Second)
 	if o.lost || o.httpCode == nil || *o.httpCode != 200 || o.certExpiry != nil {
 		t.Errorf("http dispatch = %+v, want up 200 no-cert (plain http)", o)
 	}
@@ -974,20 +974,20 @@ func TestProbeTargetDispatch(t *testing.T) {
 	// ICMP: 127.0.0.1 loopback should answer on any sane host. (If the test
 	// box has ICMP blocked, the lost flag may be true — both are valid
 	// outcomes; what matters is NO http fields leak into an icmp probe.)
-	oi := probeTarget(context.Background(), "icmp", "127.0.0.1", 2*time.Second)
+	oi := realProbeTarget(context.Background(), "icmp", "127.0.0.1", 2*time.Second)
 	if oi.httpCode != nil || oi.certExpiry != nil {
 		t.Errorf("icmp dispatch leaked http fields: %+v", oi)
 	}
 
 	// Unknown type falls through to icmp (the default).
-	ou := probeTarget(context.Background(), "nonsense", "127.0.0.1", 2*time.Second)
+	ou := realProbeTarget(context.Background(), "nonsense", "127.0.0.1", 2*time.Second)
 	if ou.httpCode != nil {
 		t.Errorf("unknown type leaked http fields: %+v", ou)
 	}
 }
 
 // TestPingNowHTTPSensor: Pulse Now on an HTTP sensor makes an HTTP request
-// (via probeTarget), records the row with http_status, and does NOT derive
+// (via realProbeTarget), records the row with http_status, and does NOT derive
 // status.
 func TestPingNowHTTPSensor(t *testing.T) {
 	db, err := store.NewStore(filepath.Join(t.TempDir(), "pnowhttp.db"))

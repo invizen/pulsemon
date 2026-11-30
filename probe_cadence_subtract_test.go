@@ -18,7 +18,7 @@ import (
 // with interval 5s + timeout 5s would probe every ~10s, not ~5s, and the
 // retention/status windows assume the configured pace.
 //
-// The probeTarget stub sleeps 300ms (the slow-probe case: a downed
+// The probe stub sleeps 300ms (the slow-probe case: a downed
 // sensor burning its timeout budget). intervalS=1 is the API minimum,
 // keeping the test fast: a non-subtracting re-arm gaps at ~1.3s vs
 // ~1.0s + timer overhead for the subtracting one. Every gap between consecutive ticks must stay in
@@ -46,16 +46,6 @@ func TestSensorLoopCadenceSubtractsProbeTime(t *testing.T) {
 	// configured interval — the cadence under test.
 	var mu sync.Mutex
 	var stamps []time.Time
-	origTarget := probeTarget
-	probeTarget = func(ctx context.Context, probeType, target string, timeout time.Duration) probeOutcome {
-		time.Sleep(300 * time.Millisecond)
-		mu.Lock()
-		stamps = append(stamps, time.Now())
-		mu.Unlock()
-		return probeOutcome{lost: false, rttMs: 5, ip: "127.0.0.1"}
-	}
-	defer func() { probeTarget = origTarget }()
-
 	pw := &ProbeWorker{
 		sensors:         make(map[string]*ProbeState),
 		loops:           make(map[string]context.CancelFunc),
@@ -63,6 +53,15 @@ func TestSensorLoopCadenceSubtractsProbeTime(t *testing.T) {
 		statsCache:      make(map[string]*probeSeries),
 		alertOrderGates: make(map[string]chan func()),
 	}
+	origTarget := pw.probe
+	pw.probe = func(ctx context.Context, probeType, target string, timeout time.Duration) probeOutcome {
+		time.Sleep(300 * time.Millisecond)
+		mu.Lock()
+		stamps = append(stamps, time.Now())
+		mu.Unlock()
+		return probeOutcome{lost: false, rttMs: 5, ip: "127.0.0.1"}
+	}
+	defer func() { pw.probe = origTarget }()
 	pw.sensors[id] = &ProbeState{id: id}
 
 	ctx, cancel := context.WithCancel(context.Background())

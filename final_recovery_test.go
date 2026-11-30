@@ -48,9 +48,9 @@ func TestFinalRecoveryAfterPartialRecoveryAlerts(t *testing.T) {
 			t.Fatalf("seed previous event: %v", err)
 		}
 		pw.sensors["fr1"] = &ProbeState{id: "fr1"}
-		old := probeTarget
-		defer func() { probeTarget = old }()
-		probeTarget = func(ctx context.Context, typ, target string, d time.Duration) probeOutcome {
+		old := pw.probe
+		defer func() { pw.probe = old }()
+		pw.probe = func(ctx context.Context, typ, target string, d time.Duration) probeOutcome {
 			return probeOutcome{rttMs: 1}
 		}
 		c := sensorConfig{id: "fr1", sk: sensorSK(t, db, "fr1"), name: "fr1", target: "10.0.0.1", probeType: "icmp", intervalS: 60, timeoutMS: 100, lossWarn: 25, downAfter: 2}
@@ -108,9 +108,9 @@ func TestWarningFlapRecoveryStaysSilent(t *testing.T) {
 			t.Fatal("precondition: alertableTransition(warning, up) must stay false (the gate matrix is unchanged)")
 		}
 		pw.sensors["fr2"] = &ProbeState{id: "fr2"}
-		old := probeTarget
-		defer func() { probeTarget = old }()
-		probeTarget = func(ctx context.Context, typ, target string, d time.Duration) probeOutcome {
+		old := pw.probe
+		defer func() { pw.probe = old }()
+		pw.probe = func(ctx context.Context, typ, target string, d time.Duration) probeOutcome {
 			return probeOutcome{rttMs: 1}
 		}
 		c := sensorConfig{id: "fr2", sk: sensorSK(t, db, "fr2"), name: "fr2", target: "10.0.0.1", probeType: "icmp", intervalS: 60, timeoutMS: 100, lossWarn: 25, downAfter: 2}

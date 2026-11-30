@@ -43,9 +43,9 @@ func TestFinalRecoveryRespectsMaintenanceGate(t *testing.T) {
 			t.Fatalf("seed previous event: %v", err)
 		}
 		pw.sensors["m1m"] = &ProbeState{id: "m1m"}
-		old := probeTarget
-		defer func() { probeTarget = old }()
-		probeTarget = func(ctx context.Context, typ, target string, d time.Duration) probeOutcome {
+		old := pw.probe
+		defer func() { pw.probe = old }()
+		pw.probe = func(ctx context.Context, typ, target string, d time.Duration) probeOutcome {
 			return probeOutcome{rttMs: 1}
 		}
 		c := sensorConfig{id: "m1m", sk: sensorSK(t, db, "m1m"), name: "m1m", target: "10.0.0.1", probeType: "icmp", intervalS: 60, timeoutMS: 100, lossWarn: 25, downAfter: 2}
@@ -86,9 +86,9 @@ func TestFinalRecoveryRespectsScopeGate(t *testing.T) {
 			t.Fatalf("seed previous event: %v", err)
 		}
 		pw.sensors["m1s"] = &ProbeState{id: "m1s"}
-		old := probeTarget
-		defer func() { probeTarget = old }()
-		probeTarget = func(ctx context.Context, typ, target string, d time.Duration) probeOutcome {
+		old := pw.probe
+		defer func() { pw.probe = old }()
+		pw.probe = func(ctx context.Context, typ, target string, d time.Duration) probeOutcome {
 			return probeOutcome{rttMs: 1}
 		}
 		c := sensorConfig{id: "m1s", sk: sensorSK(t, db, "m1s"), name: "m1s", target: "10.0.0.1", probeType: "icmp", intervalS: 60, timeoutMS: 100, lossWarn: 25, downAfter: 2}

@@ -9,7 +9,7 @@ package main
 // singleflight, and surfaces a DNS loss on the probe row (probes.dns_error)
 // instead of recording it as packet loss.
 //
-// Tests stub resolveIPAddrWithTimeout (a var, like probeTarget) and seed
+// Tests stub resolveIPAddrWithTimeout (a var, like realProbeTarget) and seed
 // dnsCache directly, so they are deterministic: no real network, no
 // /etc/hosts dependence, no resolver swapping.
 
@@ -292,11 +292,11 @@ func TestDoProbeRecordsDNSLossOnRow(t *testing.T) {
 	}
 	pw := NewProbeWorker(db)
 
-	orig := probeTarget
-	probeTarget = func(ctx context.Context, probeType, target string, timeout time.Duration) probeOutcome {
+	orig := pw.probe
+	pw.probe = func(ctx context.Context, probeType, target string, timeout time.Duration) probeOutcome {
 		return probeOutcome{lost: true, dnsErr: "DNS resolution of \"no-such-host-pulsemon-test.invalid\" timed out after 5s (test)"}
 	}
-	defer func() { probeTarget = orig }()
+	defer func() { pw.probe = orig }()
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
@@ -315,7 +315,7 @@ func TestDoProbeRecordsDNSLossOnRow(t *testing.T) {
 		VALUES ('pktr','pktr','127.0.0.1','icmp',15,1000,25,1,3,'active','up','2026-01-01T00:00:00Z')`); err != nil {
 		t.Fatalf("insert sensor: %v", err)
 	}
-	probeTarget = func(ctx context.Context, probeType, target string, timeout time.Duration) probeOutcome {
+	pw.probe = func(ctx context.Context, probeType, target string, timeout time.Duration) probeOutcome {
 		return probeOutcome{lost: true, ip: "127.0.0.1"}
 	}
 	pw.doProbe(ctx, sensorConfig{id: "pktr", sk: sensorSK(t, db, "pktr"), name: "pktr", target: "127.0.0.1", probeType: "icmp", intervalS: 15, timeoutMS: 1000, lossWarn: 25, downAfter: 1})

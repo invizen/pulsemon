@@ -10,7 +10,7 @@ import (
 )
 
 func TestNonAdminCannotDeleteTags(t *testing.T) {
-	_, httpSrv := adminFlagServer(t)
+	_, httpSrv, _ := adminFlagServer(t)
 
 	jar, _ := cookiejar.New(nil)
 	admin := &http.Client{Jar: jar}

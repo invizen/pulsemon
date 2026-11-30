@@ -35,13 +35,12 @@ func TestPulseNowNeverAffectsStatus(t *testing.T) {
 	}
 
 	// Stub the transport: every pulse is LOST.
-	origTarget := probeTarget
-	probeTarget = func(ctx context.Context, probeType, target string, timeout time.Duration) probeOutcome {
+	pw := NewProbeWorker(db)
+	origTarget := pw.probe
+	pw.probe = func(ctx context.Context, probeType, target string, timeout time.Duration) probeOutcome {
 		return probeOutcome{lost: true, ip: "127.0.0.1"}
 	}
-	defer func() { probeTarget = origTarget }()
-
-	pw := NewProbeWorker(db)
+	defer func() { pw.probe = origTarget }()
 
 	// (1) The reported sequence: a lost manual pulse, then one lost
 	// SCHEDULED probe.

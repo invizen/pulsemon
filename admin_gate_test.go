@@ -38,7 +38,7 @@ func requestStatus(t *testing.T, client *http.Client, method, url, body string) 
 // surface must be a 403 for a non-admin session, and the same routes
 // must reach the handler for an admin.
 func TestNonAdminCannotReachAdminSurface(t *testing.T) {
-	db, httpSrv := adminFlagServer(t)
+	db, httpSrv, _ := adminFlagServer(t)
 
 	jar, _ := cookiejar.New(nil)
 	admin := &http.Client{Jar: jar}
@@ -171,7 +171,7 @@ func TestNonAdminCannotReachAdminSurface(t *testing.T) {
 // manual-pulse operators: reads and Pulse Now stay open to every
 // session, and every mutation is a 403 that never reaches the handler.
 func TestNonAdminCannotMutateSensors(t *testing.T) {
-	db, httpSrv := adminFlagServer(t)
+	db, httpSrv, pw := adminFlagServer(t)
 
 	jar, _ := cookiejar.New(nil)
 	admin := &http.Client{Jar: jar}
@@ -194,13 +194,13 @@ func TestNonAdminCannotMutateSensors(t *testing.T) {
 	}
 
 	// Hermetic ping: the Pulse Now positive control must not depend on
-	// real ICMP in the test environment (the probeTarget stub idiom
+	// real ICMP in the test environment (the probe-seam stub idiom
 	// from ping_now_test.go).
-	origProbe := probeTarget
-	probeTarget = func(ctx context.Context, probeType, target string, timeout time.Duration) probeOutcome {
+	origProbe := pw.probe
+	pw.probe = func(ctx context.Context, probeType, target string, timeout time.Duration) probeOutcome {
 		return probeOutcome{rttMs: 1, ip: "127.0.0.1"}
 	}
-	defer func() { probeTarget = origProbe }()
+	defer func() { pw.probe = origProbe }()
 
 	// Admin creates the sensor the non-admin surface below targets.
 	req, _ := http.NewRequest(http.MethodPost, httpSrv.URL+"/api/sensors",

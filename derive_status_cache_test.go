@@ -47,9 +47,9 @@ func TestFix_M10a_DoProbeStopsReadingStatusPerTick(t *testing.T) {
 	fcSensor(t, db, "a", "a", "active")
 	pw := NewProbeWorker(db)
 	pw.sensors["a"] = &ProbeState{id: "a"}
-	old := probeTarget
-	defer func() { probeTarget = old }()
-	probeTarget = func(ctx context.Context, typ, target string, d time.Duration) probeOutcome {
+	old := pw.probe
+	defer func() { pw.probe = old }()
+	pw.probe = func(ctx context.Context, typ, target string, d time.Duration) probeOutcome {
 		return probeOutcome{rttMs: 1}
 	}
 	c := sensorConfig{id: "a", sk: sensorSK(t, db, "a"), name: "a", target: "10.0.0.1", probeType: "icmp", intervalS: 60, timeoutMS: 100, lossWarn: 25, downAfter: 2}
@@ -73,9 +73,9 @@ func TestFix_M10a_StatusStaysConsistentWhenUpdateFails(t *testing.T) {
 	fcSensor(t, db, "a", "a", "active")
 	pw := NewProbeWorker(db)
 	pw.sensors["a"] = &ProbeState{id: "a"}
-	old := probeTarget
-	defer func() { probeTarget = old }()
-	probeTarget = func(ctx context.Context, typ, target string, d time.Duration) probeOutcome {
+	old := pw.probe
+	defer func() { pw.probe = old }()
+	pw.probe = func(ctx context.Context, typ, target string, d time.Duration) probeOutcome {
 		return probeOutcome{lost: true}
 	}
 	// make the UPDATE fail: trigger raises on status change

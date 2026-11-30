@@ -675,7 +675,7 @@ func (s *Server) handleSensorByID(w http.ResponseWriter, r *http.Request) {
 		}
 		// A config change requires respawning the loop so the running probe
 		// picks up the new values: target/interval/timeout are read by the
-		// loop itself, type by probeTarget, and loss_warn/down_after by
+		// loop itself, type by realProbeTarget, and loss_warn/down_after by
 		// deriveStatus — all from the spawn-time config copy, none are
 		// hot-reloaded. name and tags respawn too: the
 		// alert path reads c.name (alert text) and c.tags (alertGates routing)
