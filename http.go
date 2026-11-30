@@ -51,7 +51,7 @@ const maxHTTPRedirects = 5
 // httpClient is shared by every HTTP sensor: the transport reuses
 // keep-alive connections per host, so N sensors hitting one host pay one
 // TCP handshake. HTTPS probes reuse the pooled connection while the cert
-// is fresh (< certFreshness, 10 min — the same window as IdleConnTimeout):
+// is fresh (< cert.freshness, 10 min — the same window as IdleConnTimeout):
 // probeHTTP sets req.Close only when the cert is stale, keeping the
 // displayed expiry current without one handshake per probe (renewal is a
 // ~90-day event). Redirect hops always force a fresh conn — the redirect
@@ -458,46 +458,61 @@ var httpClient = &http.Client{
 	Transport: uaRoundTripper{base: probeTransport, fresh: probeFreshTransport},
 }
 
-// certFreshness is the maximum age of a cached cert reading before
-// probeHTTP forces a fresh TLS handshake. It matches the transport's
-// IdleConnTimeout (10 min): a pooled connection's cert is at most that
-// old, so reusing it keeps the displayed expiry as current as the pool
-// itself. A cert renewal is rare (90 days for Let's Encrypt, a year for
-// a CA cert), so 10 min staleness is negligible. A var (not const) so
-// tests can shrink the window and exercise the force-fresh cadence in
-// seconds (TestCertFreshnessForcesHandshakeUnderContinuousPolling).
-var certFreshness = 10 * time.Minute
+// certTracker owns the per-host HTTPS cert freshness state: readTimes
+// tracks when each HTTPS host's cert was last read from a REAL handshake
+// (keyed by scheme://host, the same key the transport uses for connection
+// pooling); fingerprints is the leaf's serial|notAfter; lastPrune is the
+// prune watermark; freshness is the maximum age of a cached cert reading
+// before probeHTTP forces a fresh TLS handshake. probeHTTP takes one, so
+// a test drives its own tracker (including a shrunk freshness window)
+// instead of swapping a shared global; the production instance is
+// defaultCert.
+//
+// freshness matches the transport's IdleConnTimeout (10 min): a pooled
+// connection's cert is at most that old, so reusing it keeps the displayed
+// expiry as current as the pool itself. A cert renewal is rare (90 days
+// for Let's Encrypt, a year for a CA cert), so 10 min staleness is
+// negligible. A field (not a package var) so a test can shrink its own
+// tracker's window and exercise the force-fresh cadence in seconds
+// (TestCertFreshnessForcesHandshakeUnderContinuousPolling) without
+// touching shared state.
+//
+// readTimes is consulted before deciding whether to force a fresh
+// handshake; a probe whose final connection was freshly dialed
+// (httptrace.GotConn Reused == false) updates it. The update is
+// conditional on a fresh handshake on purpose: a keep-alive reuse reports
+// the cert from the pooled conn's ORIGINAL handshake, so recording "now"
+// on every successful probe would refresh the timestamp forever for any
+// sensor polling faster than freshness — the stale gate
+// (time.Since(lastRead) > freshness) would never fire, and a renewed
+// or expired cert would stay stale for the lifetime of the pooled
+// connection. Recording only on a real handshake makes the gate mean "the
+// cert was last seen from a handshake at most freshness ago."
+//
+// The map is pruned at most once per freshness window (lastPrune): a
+// full scan under mu on every HTTPS probe is O(hosts) per probe at fleet
+// scale. Stale entries carry no information — the only reader treats
+// "stale" exactly like "absent" (both force a fresh handshake) — so
+// window-granularity pruning is loss-free and keeps the map bounded by
+// the set of LIVE sensor hosts. Without any prune, edited or deleted
+// sensor targets would accumulate forever.
+type certTracker struct {
+	mu           sync.Mutex
+	readTimes    map[string]time.Time
+	fingerprints map[string]string
+	lastPrune    time.Time
+	freshness    time.Duration
+}
 
-// certReadTimes tracks when each HTTPS host's cert was last read from a
-// REAL handshake, keyed by scheme://host (the same key the transport uses
-// for connection pooling). probeHTTP consults it before deciding whether
-// to force a fresh handshake; a probe whose final connection was freshly
-// dialed (httptrace.GotConn Reused == false) updates it.
-//
-// The update is conditional on a fresh handshake on purpose: a keep-alive
-// reuse reports the cert from the pooled conn's ORIGINAL handshake, so
-// recording "now" on every successful probe would refresh the timestamp
-// forever for any sensor polling faster than certFreshness — the stale
-// gate (time.Since(lastRead) > certFreshness) would never fire, and a
-// renewed or expired cert would stay stale for the lifetime of the pooled
-// connection, which never goes idle while a fast poller keeps it warm.
-// Recording only on a real handshake makes the gate mean "the cert was
-// last seen from a handshake at most certFreshness ago."
-//
-// The map is pruned at most once per certFreshness window
-// (certReadLastPrune): a full scan under the global certReadMu on every
-// HTTPS probe is O(hosts) per probe at fleet scale. Stale entries carry
-// no information anyway — the only reader treats "stale" exactly like
-// "absent" (both force a fresh handshake) — so window-granularity
-// pruning is loss-free and keeps the map bounded by the set of LIVE
-// sensor hosts. Without any prune, edited or deleted sensor targets
-// would accumulate forever.
-var (
-	certReadMu        sync.Mutex
-	certReadTimes     = make(map[string]time.Time)
-	certFingerprints  = make(map[string]string)
-	certReadLastPrune time.Time
-)
+func newCertTracker() *certTracker {
+	return &certTracker{
+		readTimes:    make(map[string]time.Time),
+		fingerprints: make(map[string]string),
+		freshness:    10 * time.Minute,
+	}
+}
+
+var defaultCert = newCertTracker()
 
 // certVerifyError is a TLS verification failure carrying the leaf
 // certificate that failed. verifyHTTPCert now runs inside probeDialTLS
@@ -742,7 +757,7 @@ const drainBodyCap = 64 << 10
 // handshake are EXCLUDED, so an HTTPS
 // sensor's latency stays comparable to an HTTP sensor's and to what a
 // warm browser tab sees. A fresh handshake (forced when the cert is
-// stale, > certFreshness) still counts against the probe timeout and
+// stale, > cert.freshness) still counts against the probe timeout and
 // failure detection; it just no longer inflates the displayed number.
 // When no connection is ever established (dial/DNS/handshake failure),
 // GotConn never fires and Elapsed falls back to the full request time.
@@ -765,7 +780,7 @@ type httpProbeResult struct {
 // failure, a terminal 3xx/4xx/5xx, or a redirect loop — is a loss (the same
 // loss that drives the card's loss%, sparkline, and status state, exactly as
 // an ICMP loss does).
-func probeHTTP(ctx context.Context, target string, timeout time.Duration) httpProbeResult {
+func probeHTTP(ctx context.Context, target string, timeout time.Duration, cert *certTracker) httpProbeResult {
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	// Per-probe redirect pin map: CheckRedirect records each cross-host
@@ -804,7 +819,7 @@ func probeHTTP(ctx context.Context, target string, timeout time.Duration) httpPr
 	// The httptrace docs allow hooks on other goroutines (h2 does); a
 	// small mutex makes the captures future-proof even though h1 + the
 	// custom DialTLSContext (no h2) call GotConn on the caller goroutine.
-	// connReused (info.Reused) feeds the certReadTimes write gate: only a
+	// connReused (info.Reused) feeds the cert.readTimes write gate: only a
 	// freshly dialed conn re-read the cert, so only it may advance the
 	// freshness timestamp.
 	var mu sync.Mutex
@@ -839,18 +854,18 @@ func probeHTTP(ctx context.Context, target string, timeout time.Duration) httpPr
 	req.Header.Set("User-Agent", probeUserAgent)
 	if req.URL.Scheme == "https" {
 		// Reuse the pooled connection when the cert is fresh
-		// (< certFreshness): the transport's IdleConnTimeout is 10 min,
+		// (< cert.freshness): the transport's IdleConnTimeout is 10 min,
 		// so a pooled conn's cert is at most that old. A fresh handshake
 		// is forced only when the cert is stale, keeping the displayed
 		// expiry current without paying one handshake per probe.
 		hostKey := req.URL.Scheme + "://" + req.URL.Host
-		certReadMu.Lock()
-		lastRead, ok := certReadTimes[hostKey]
-		certReadMu.Unlock()
-		if !ok || time.Since(lastRead) > certFreshness {
+		cert.mu.Lock()
+		lastRead, ok := cert.readTimes[hostKey]
+		cert.mu.Unlock()
+		if !ok || time.Since(lastRead) > cert.freshness {
 			// Forced fresh handshake to keep the displayed cert current.
 			// We must NOT CloseIdleConnections() here: a single unreachable
-			// or TLS-failing host never updates certReadTimes and would
+			// or TLS-failing host never updates cert.readTimes and would
 			// wipe the whole fleet's idle pool every tick. Actual pool
 			// eviction happens in the write gate below — ONLY after a
 			// fresh handshake reports a different cert (a real renewal).
@@ -889,7 +904,7 @@ func probeHTTP(ctx context.Context, target string, timeout time.Duration) httpPr
 	// the cert. Draining (capped) before close lets the transport REUSE a
 	// keep-alive connection — but only when that connection will actually
 	// be kept. probeHTTP sets req.Close only when the cert is stale
-	// (> certFreshness), and net/http builds each redirect hop as a fresh
+	// (> cert.freshness), and net/http builds each redirect hop as a fresh
 	// request with Close = false, so the final
 	// hop's resp.Request.Close is the exact "will this conn be discarded"
 	// signal: drain only when it is false. Skipping the drain on a conn
@@ -910,7 +925,7 @@ func probeHTTP(ctx context.Context, target string, timeout time.Duration) httpPr
 		// reuse reports the cert from the pooled conn's ORIGINAL
 		// handshake, so refreshing the timestamp on every successful
 		// probe would defeat the freshness gate for any sensor polling
-		// faster than certFreshness (see the certReadTimes doc).
+		// faster than cert.freshness (see the cert.readTimes doc).
 		//
 		// Key on the ORIGINAL target (req.URL, before redirects) — the
 		// same key probeHTTP reads above — so a redirecting HTTPS target
@@ -923,15 +938,15 @@ func probeHTTP(ctx context.Context, target string, timeout time.Duration) httpPr
 		mu.Unlock()
 		if !reused {
 			hostKey := req.URL.Scheme + "://" + req.URL.Host
-			certReadMu.Lock()
+			cert.mu.Lock()
 			now := time.Now()
-			certReadTimes[hostKey] = now
+			cert.readTimes[hostKey] = now
 			// Cert fingerprint (serial + notAfter) of the leaf this
 			// probe actually saw.
 			presented0 := presented[0]
 			fp := fmt.Sprintf("%s|%s", presented0.SerialNumber.String(), presented0.NotAfter.UTC().Format(time.RFC3339))
-			prevFP, havePrev := certFingerprints[hostKey]
-			certFingerprints[hostKey] = fp
+			prevFP, havePrev := cert.fingerprints[hostKey]
+			cert.fingerprints[hostKey] = fp
 			// Evict the whole idle pool ONLY on an actual cert renewal:
 			// the write gate proves the fresh handshake saw a DIFFERENT
 			// cert, so the pool still holds the pre-renewal conn and must
@@ -943,20 +958,20 @@ func probeHTTP(ctx context.Context, target string, timeout time.Duration) httpPr
 			if havePrev && prevFP != fp {
 				probeTransport.CloseIdleConnections()
 			}
-			// Prune at most once per certFreshness window: a full map
+			// Prune at most once per cert.freshness window: a full map
 			// scan under the global lock on every HTTPS probe is O(N)
 			// per probe at fleet scale, and stale entries are
 			// indistinguishable from absent to the only reader.
-			if now.Sub(certReadLastPrune) > certFreshness {
-				certReadLastPrune = now
-				for k, v := range certReadTimes {
-					if now.Sub(v) > certFreshness {
-						delete(certReadTimes, k)
-						delete(certFingerprints, k)
+			if now.Sub(cert.lastPrune) > cert.freshness {
+				cert.lastPrune = now
+				for k, v := range cert.readTimes {
+					if now.Sub(v) > cert.freshness {
+						delete(cert.readTimes, k)
+						delete(cert.fingerprints, k)
 					}
 				}
 			}
-			certReadMu.Unlock()
+			cert.mu.Unlock()
 		}
 	}
 	if resp.Request == nil || !resp.Request.Close {

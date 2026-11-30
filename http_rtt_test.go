@@ -57,6 +57,7 @@ func (l *slowHandshakeListener) Accept() (net.Conn, error) {
 // is stale) still happens (the wall time proves it); it just no longer
 // inflates the metric.
 func TestProbeHTTPRTTExcludesHandshake(t *testing.T) {
+	ct := newCertTracker()
 	cert := testSelfSigned(t, time.Now().Add(48*time.Hour))
 	const handshakeDelay = 500 * time.Millisecond
 
@@ -79,7 +80,7 @@ func TestProbeHTTPRTTExcludesHandshake(t *testing.T) {
 	defer srv.Close()
 
 	start := time.Now()
-	r := probeHTTP(context.Background(), srv.URL, 10*time.Second)
+	r := probeHTTP(context.Background(), srv.URL, 10*time.Second, ct)
 	wall := time.Since(start)
 
 	if r.Lost {
@@ -102,6 +103,7 @@ func TestProbeHTTPRTTExcludesHandshake(t *testing.T) {
 // server's response time. A handler that sleeps 300ms produces a
 // reported RTT around 300ms (connection setup excluded).
 func TestProbeHTTPRTTIsServerResponseTime(t *testing.T) {
+	ct := newCertTracker()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		time.Sleep(300 * time.Millisecond)
 		w.WriteHeader(http.StatusOK)
@@ -111,10 +113,10 @@ func TestProbeHTTPRTTIsServerResponseTime(t *testing.T) {
 
 	// Warm the pooled connection so the measured probe is handler delay
 	// and nothing else.
-	if r := probeHTTP(context.Background(), srv.URL, 5*time.Second); r.Lost {
+	if r := probeHTTP(context.Background(), srv.URL, 5*time.Second, ct); r.Lost {
 		t.Fatalf("warm-up probe lost: %+v", r)
 	}
-	r := probeHTTP(context.Background(), srv.URL, 5*time.Second)
+	r := probeHTTP(context.Background(), srv.URL, 5*time.Second, ct)
 	if r.Lost {
 		t.Fatalf("probe lost: %+v", r)
 	}

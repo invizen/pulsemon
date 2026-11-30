@@ -1,6 +1,6 @@
 package main
 
-// Cert-freshness: a pooled conn is reused within certFreshness (no forced
+// Cert-freshness: a pooled conn is reused within ct.freshness (no forced
 // handshake), and the cert-cache key is the ORIGINAL target (not the final hop).
 
 import (
@@ -18,45 +18,33 @@ import (
 )
 
 // TestCertFreshnessReusesConn verifies the cert-freshness optimization:
-// after a successful HTTPS probe with cert data, certReadTimes records the
-// host; a subsequent probe within certFreshness reuses the pooled
+// after a successful HTTPS probe with cert data, the tracker records the
+// host; a subsequent probe within ct.freshness reuses the pooled
 // connection (no forced fresh handshake). After the threshold expires, a
 // fresh handshake is forced again.
 func TestCertFreshnessReusesConn(t *testing.T) {
+	ct := newCertTracker()
 	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
 	}))
 	defer srv.Close()
 
-	// Clear the map so the first probe definitely forces a fresh handshake.
-	certReadMu.Lock()
-	oldMap := certReadTimes
-	certReadTimes = make(map[string]time.Time)
-	certReadMu.Unlock()
-	t.Cleanup(func() {
-		certReadMu.Lock()
-		certReadTimes = oldMap
-		certReadMu.Unlock()
-	})
-
 	// Extract the host key the probe will use.
 	hostKey := "https://" + srv.Listener.Addr().String()
 
-	// 1. First probe: no entry in certReadTimes → req.Close = true
-	//    (fresh handshake). After the probe, certReadTimes must have an
+	// 1. First probe: no entry in ct.readTimes → req.Close = true
+	//    (fresh handshake). After the probe, ct.readTimes must have an
 	//    entry for the host.
-	res := probeHTTP(context.Background(), srv.URL, 5*time.Second)
+	res := probeHTTP(context.Background(), srv.URL, 5*time.Second, ct)
 	if res.Lost {
 		t.Fatalf("first probe lost: %+v", res)
 	}
 	if res.CertExpiry == nil {
 		t.Fatal("first probe: no cert expiry captured")
 	}
-	certReadMu.Lock()
-	firstRead, ok := certReadTimes[hostKey]
-	certReadMu.Unlock()
+	firstRead, ok := ct.readTimes[hostKey]
 	if !ok {
-		t.Fatalf("certReadTimes has no entry for %q after first probe", hostKey)
+		t.Fatalf("cert tracker has no entry for %q after first probe", hostKey)
 	}
 
 	// 2. Second probe (immediately after): cert is fresh → req.Close =
@@ -67,34 +55,28 @@ func TestCertFreshnessReusesConn(t *testing.T) {
 	//    case (which must NOT advance it) is pinned in
 	//    TestCertReadTimesNotRefreshedOnKeepAliveReuse.
 	time.Sleep(5 * time.Millisecond) // ensure a distinguishable timestamp
-	res = probeHTTP(context.Background(), srv.URL, 5*time.Second)
+	res = probeHTTP(context.Background(), srv.URL, 5*time.Second, ct)
 	if res.Lost {
 		t.Fatalf("second probe lost: %+v", res)
 	}
-	certReadMu.Lock()
-	secondRead, ok := certReadTimes[hostKey]
-	certReadMu.Unlock()
+	secondRead, ok := ct.readTimes[hostKey]
 	if !ok {
-		t.Fatal("certReadTimes entry disappeared after second probe")
+		t.Fatal("cert tracker entry disappeared after second probe")
 	}
 	if !secondRead.After(firstRead) {
-		t.Errorf("certReadTimes not updated: first=%v second=%v", firstRead, secondRead)
+		t.Errorf("cert tracker not updated: first=%v second=%v", firstRead, secondRead)
 	}
 
-	// 3. Simulate staleness: backdate the entry past certFreshness.
+	// 3. Simulate staleness: backdate the entry past ct.freshness.
 	//    The next probe must force a fresh handshake again (req.Close =
 	//    true). We verify this indirectly: the entry is updated again.
-	certReadMu.Lock()
-	certReadTimes[hostKey] = time.Now().Add(-certFreshness - time.Second)
-	certReadMu.Unlock()
+	ct.readTimes[hostKey] = time.Now().Add(-ct.freshness - time.Second)
 	time.Sleep(5 * time.Millisecond)
-	res = probeHTTP(context.Background(), srv.URL, 5*time.Second)
+	res = probeHTTP(context.Background(), srv.URL, 5*time.Second, ct)
 	if res.Lost {
 		t.Fatalf("third probe (stale cert) lost: %+v", res)
 	}
-	certReadMu.Lock()
-	thirdRead := certReadTimes[hostKey]
-	certReadMu.Unlock()
+	thirdRead := ct.readTimes[hostKey]
 	if thirdRead.IsZero() || thirdRead.Before(time.Now().Add(-time.Second)) {
 		t.Errorf("stale cert not re-read: entry=%v, want recent", thirdRead)
 	}
@@ -114,6 +96,7 @@ func TestCertFreshnessReusesConn(t *testing.T) {
 // across different keys and force a fresh handshake on every
 // probe for a redirecting target.
 func TestCertReadKeyIsOriginalTarget(t *testing.T) {
+	ct := newCertTracker()
 	const targetHost = "certkey-target.example.test"
 	cert := selfSignedTLSForHost(t, targetHost)
 
@@ -136,52 +119,40 @@ func TestCertReadKeyIsOriginalTarget(t *testing.T) {
 	probeDialer = loopbackDialer{}
 	t.Cleanup(func() { probeDialer = oldDialer })
 
-	// Clear the map so we can assert exactly which key the probe writes.
-	certReadMu.Lock()
-	oldMap := certReadTimes
-	certReadTimes = make(map[string]time.Time)
-	certReadMu.Unlock()
-	t.Cleanup(func() {
-		certReadMu.Lock()
-		certReadTimes = oldMap
-		certReadMu.Unlock()
-	})
-
 	originKey := "http://" + origin.Listener.Addr().String()
 
-	res := probeHTTP(context.Background(), origin.URL, 5*time.Second)
+	res := probeHTTP(context.Background(), origin.URL, 5*time.Second, ct)
 	if res.Lost {
 		t.Fatalf("probe lost, want 200: %+v", res)
 	}
 	if res.CertExpiry == nil {
 		t.Fatal("no cert captured (the TLS hop was not reached)")
 	}
-	certReadMu.Lock()
-	_, origOK := certReadTimes[originKey]
+	_, origOK := ct.readTimes[originKey]
 	var keys []string
-	for k := range certReadTimes {
+	for k := range ct.readTimes {
 		keys = append(keys, k)
 	}
-	_, finalOK := certReadTimes["https://"+fmt.Sprintf("%s:%d", targetHost, targetPort)]
-	certReadMu.Unlock()
+	_, finalOK := ct.readTimes["https://"+fmt.Sprintf("%s:%d", targetHost, targetPort)]
 	if !origOK {
-		t.Fatalf("certReadTimes not keyed under the original target %q; got %v", originKey, keys)
+		t.Fatalf("cert tracker not keyed under the original target %q; got %v", originKey, keys)
 	}
 	if finalOK {
-		t.Errorf("certReadTimes keyed under the final hop")
+		t.Errorf("cert tracker keyed under the final hop")
 	}
 }
 
 // TestStaleCertProbeForcesFreshDial proves the stale-cert refresh lands in
 // the SAME probe, not one probe late: probe 1 (no cert entry) dials and
 // closes, probe 2 (fresh cert) keep-alives into the pool, the entry is then
-// backdated past certFreshness, and probe 3 (req.Close set) must open a
+// backdated past ct.freshness, and probe 3 (req.Close set) must open a
 // THIRD connection — a fresh handshake whose cert is the one reported. On
 // the pooled transport req.Close rides probe 2's idle conn (getConn serves
 // it regardless of the flag; verified on Go 1.26), so the "fresh handshake"
 // the flag claimed to force was a lie until the flagged-request routing
 // (probeFreshTransport) made it real.
 func TestStaleCertProbeForcesFreshDial(t *testing.T) {
+	ct := newCertTracker()
 	cert := testSelfSigned(t, time.Now().Add(48*time.Hour))
 	var mu sync.Mutex
 	seen := map[string]bool{}
@@ -200,26 +171,15 @@ func TestStaleCertProbeForcesFreshDial(t *testing.T) {
 	})
 
 	hostKey := "https://" + srv.Listener.Addr().String()
-	certReadMu.Lock()
-	oldMap := certReadTimes
-	certReadTimes = make(map[string]time.Time)
-	certReadMu.Unlock()
-	t.Cleanup(func() {
-		certReadMu.Lock()
-		certReadTimes = oldMap
-		certReadMu.Unlock()
-	})
 
 	ctx := context.Background()
 	for i := 1; i <= 2; i++ {
-		if res := probeHTTP(ctx, srv.URL, 5*time.Second); res.Lost {
+		if res := probeHTTP(ctx, srv.URL, 5*time.Second, ct); res.Lost {
 			t.Fatalf("probe %d lost: %+v", i, res)
 		}
 	}
-	certReadMu.Lock()
-	certReadTimes[hostKey] = time.Now().Add(-certFreshness - time.Second)
-	certReadMu.Unlock()
-	if res := probeHTTP(ctx, srv.URL, 5*time.Second); res.Lost {
+	ct.readTimes[hostKey] = time.Now().Add(-ct.freshness - time.Second)
+	if res := probeHTTP(ctx, srv.URL, 5*time.Second, ct); res.Lost {
 		t.Fatalf("stale-cert probe lost: %+v", res)
 	}
 	mu.Lock()
@@ -233,7 +193,7 @@ func TestStaleCertProbeForcesFreshDial(t *testing.T) {
 // TestCertRefreshEvictsPooledConn proves the pool rotates when the target
 // RENEWS its cert: probe 1 dials (no cert entry), probe 2 keep-alives the
 // pre-renewal conn into the pooled transport, the target then renews and
-// the entry is backdated past certFreshness, so probe 3 forces a fresh
+// the entry is backdated past ct.freshness, so probe 3 forces a fresh
 // handshake (must see the NEW cert) and probe 4 (entry fresh again,
 // req.Close = false) must NOT reuse probe 2's old conn — it must report
 // the new cert. A pooled pre-renewal conn would let
@@ -243,6 +203,7 @@ func TestStaleCertProbeForcesFreshDial(t *testing.T) {
 // renewal, so each fresh dial presents the new cert while existing conns
 // keep the cert from their original handshake.
 func TestCertRefreshEvictsPooledConn(t *testing.T) {
+	ct := newCertTracker()
 	oldCert := testSelfSigned(t, time.Now().Add(24*time.Hour))
 	newCert := testSelfSigned(t, time.Now().Add(72*time.Hour))
 	newLeaf, err := x509.ParseCertificate(newCert.Certificate[0])
@@ -267,34 +228,23 @@ func TestCertRefreshEvictsPooledConn(t *testing.T) {
 	})
 
 	hostKey := "https://" + srv.Listener.Addr().String()
-	certReadMu.Lock()
-	oldMap := certReadTimes
-	certReadTimes = make(map[string]time.Time)
-	certReadMu.Unlock()
-	t.Cleanup(func() {
-		certReadMu.Lock()
-		certReadTimes = oldMap
-		certReadMu.Unlock()
-	})
 
 	ctx := context.Background()
 	// Probe 1: no cert entry -> fresh dial on the no-reuse transport.
-	if res := probeHTTP(ctx, srv.URL, 5*time.Second); res.Lost {
+	if res := probeHTTP(ctx, srv.URL, 5*time.Second, ct); res.Lost {
 		t.Fatalf("probe 1 lost: %+v", res)
 	}
 	// Probe 2: entry fresh -> pooled transport dials and keep-alives the
 	// pre-renewal conn into the idle pool.
-	if res := probeHTTP(ctx, srv.URL, 5*time.Second); res.Lost {
+	if res := probeHTTP(ctx, srv.URL, 5*time.Second, ct); res.Lost {
 		t.Fatalf("probe 2 lost: %+v", res)
 	}
 	// The target renews its cert, and the freshness window elapses.
 	srv.TLS.Certificates = []tls.Certificate{newCert}
-	certReadMu.Lock()
-	certReadTimes[hostKey] = time.Now().Add(-certFreshness - time.Second)
-	certReadMu.Unlock()
+	ct.readTimes[hostKey] = time.Now().Add(-ct.freshness - time.Second)
 	// Probe 3: stale entry -> forced fresh handshake: must see the NEW
 	// cert (also proves the renewal landed before this probe's dial).
-	res3 := probeHTTP(ctx, srv.URL, 5*time.Second)
+	res3 := probeHTTP(ctx, srv.URL, 5*time.Second, ct)
 	if res3.Lost {
 		t.Fatalf("probe 3 (stale) lost: %+v", res3)
 	}
@@ -304,7 +254,7 @@ func TestCertRefreshEvictsPooledConn(t *testing.T) {
 	// Probe 4: entry fresh again -> pooled transport. Reusing
 	// probe 2's old conn would report the pre-renewal cert (the
 	// cert_expiry oscillation).
-	res4 := probeHTTP(ctx, srv.URL, 5*time.Second)
+	res4 := probeHTTP(ctx, srv.URL, 5*time.Second, ct)
 	if res4.Lost {
 		t.Fatalf("probe 4 lost: %+v", res4)
 	}
@@ -314,11 +264,12 @@ func TestCertRefreshEvictsPooledConn(t *testing.T) {
 }
 
 // TestCertReadTimesPrunedOnWrite: the cert-read write path deletes entries
-// older than certFreshness. Pruning is loss-free (the only reader treats a
+// older than ct.freshness. Pruning is loss-free (the only reader treats a
 // stale entry exactly like a missing one — both force a fresh handshake),
 // and it is what bounds the map by LIVE HTTPS hosts: without it, every
 // edited or deleted sensor target leaves a permanent entry.
 func TestCertReadTimesPrunedOnWrite(t *testing.T) {
+	ct := newCertTracker()
 	cert := testSelfSigned(t, time.Now().Add(48*time.Hour))
 	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
@@ -328,39 +279,29 @@ func TestCertReadTimesPrunedOnWrite(t *testing.T) {
 	defer srv.Close()
 
 	hostKey := "https://" + srv.Listener.Addr().String()
-	certReadMu.Lock()
-	oldMap := certReadTimes
-	oldPrune := certReadLastPrune
-	certReadTimes = map[string]time.Time{
-		"https://ghost-a.invalid:443": time.Now().Add(-certFreshness - time.Minute),
-		"https://ghost-b.invalid:443": time.Now().Add(-certFreshness - time.Hour),
+	// Seed stale ghost entries plus one fresh entry that must survive the
+	// write-time prune.
+	ct.readTimes = map[string]time.Time{
+		"https://ghost-a.invalid:443": time.Now().Add(-ct.freshness - time.Minute),
+		"https://ghost-b.invalid:443": time.Now().Add(-ct.freshness - time.Hour),
 		"https://ghost-c.invalid:443": time.Now().Add(-time.Second), // fresh: must survive
 	}
 	// Prune-window precondition: the window has elapsed, so this write
 	// MUST run the scan (pruning is throttled to once per window).
-	certReadLastPrune = time.Time{}
-	certReadMu.Unlock()
-	t.Cleanup(func() {
-		certReadMu.Lock()
-		certReadTimes = oldMap
-		certReadLastPrune = oldPrune
-		certReadMu.Unlock()
-	})
+	ct.lastPrune = time.Time{}
 
-	if res := probeHTTP(context.Background(), srv.URL, 5*time.Second); res.Lost {
+	if res := probeHTTP(context.Background(), srv.URL, 5*time.Second, ct); res.Lost {
 		t.Fatalf("probe lost: %+v", res)
 	}
-	certReadMu.Lock()
-	defer certReadMu.Unlock()
-	if _, ok := certReadTimes[hostKey]; !ok {
-		t.Fatalf("live host %q not recorded: %v", hostKey, certReadTimes)
+	if _, ok := ct.readTimes[hostKey]; !ok {
+		t.Fatalf("live host %q not recorded: %v", hostKey, ct.readTimes)
 	}
-	for k := range certReadTimes {
+	for k := range ct.readTimes {
 		if strings.HasPrefix(k, "https://ghost-a") || strings.HasPrefix(k, "https://ghost-b") {
 			t.Errorf("stale entry %q survived the write-time prune", k)
 		}
 	}
-	if _, ok := certReadTimes["https://ghost-c.invalid:443"]; !ok {
-		t.Error("fresh entry pruned: prune window must be certFreshness, not every write")
+	if _, ok := ct.readTimes["https://ghost-c.invalid:443"]; !ok {
+		t.Error("fresh entry pruned: prune window must be ct.freshness, not every write")
 	}
 }

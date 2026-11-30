@@ -26,6 +26,7 @@ import (
 // report loss with the
 // 301 status and the presented cert intact.
 func TestHTTPSDowngradeRefusedBeforeDial(t *testing.T) {
+	ct := newCertTracker()
 	const originHost = "downgrade-origin.example.test"
 	cert := selfSignedTLSForHost(t, originHost)
 
@@ -49,21 +50,10 @@ func TestHTTPSDowngradeRefusedBeforeDial(t *testing.T) {
 	probeDialer = loopbackDialer{} // pinned IP -> where the test servers live
 	t.Cleanup(func() { probeDialer = oldDialer })
 
-	// A fresh cert-read map so the origin probe forces one real handshake.
-	certReadMu.Lock()
-	oldMap := certReadTimes
-	certReadTimes = make(map[string]time.Time)
-	certReadMu.Unlock()
-	t.Cleanup(func() {
-		certReadMu.Lock()
-		certReadTimes = oldMap
-		certReadMu.Unlock()
-	})
-
 	// Probe the HOSTNAME (not the 127.0.0.1 literal): the cert is for
 	// originHost, and the fake DNS + loopback dialer route it to the
 	// in-process server — the same shape as production (host → checked IP).
-	res := probeHTTP(context.Background(), fmt.Sprintf("https://%s:%d/", originHost, originPort), 5*time.Second)
+	res := probeHTTP(context.Background(), fmt.Sprintf("https://%s:%d/", originHost, originPort), 5*time.Second, ct)
 	if !res.Lost {
 		t.Fatalf("downgrade probe marked up, want loss: %+v", res)
 	}

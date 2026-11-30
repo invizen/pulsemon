@@ -126,6 +126,7 @@ func TestReqCloseRoutesFlaggedRequests(t *testing.T) {
 // resolved under the sensor's own lookup, not this probe's) — the exact
 // shape the pin map exists to close.
 func TestPinnedRedirectHopDialsFreshConn(t *testing.T) {
+	ct := newCertTracker()
 	const targetHost = "pinned-hop-target.example.test"
 	cert := selfSignedTLSForHost(t, targetHost)
 
@@ -156,25 +157,15 @@ func TestPinnedRedirectHopDialsFreshConn(t *testing.T) {
 		httpClient.Transport.(uaRoundTripper).base.(*http.Transport).CloseIdleConnections()
 	})
 
-	certReadMu.Lock()
-	oldMap := certReadTimes
-	certReadTimes = make(map[string]time.Time)
-	certReadMu.Unlock()
-	t.Cleanup(func() {
-		certReadMu.Lock()
-		certReadTimes = oldMap
-		certReadMu.Unlock()
-	})
-
 	ctx := context.Background()
 	targetURL := fmt.Sprintf("https://%s:%d/", targetHost, targetPort)
 	// Warm the pool for the redirect target: probe 1 forces a fresh
 	// handshake (no cert entry) and its conn is closed (req.Close), probe 2
 	// has a fresh cert -> keep-alive conn lands in the idle pool.
-	if res := probeHTTP(ctx, targetURL, 5*time.Second); res.Lost {
+	if res := probeHTTP(ctx, targetURL, 5*time.Second, ct); res.Lost {
 		t.Fatalf("warm probe 1 lost: %+v", res)
 	}
-	if res := probeHTTP(ctx, targetURL, 5*time.Second); res.Lost {
+	if res := probeHTTP(ctx, targetURL, 5*time.Second, ct); res.Lost {
 		t.Fatalf("warm probe 2 lost: %+v", res)
 	}
 	mu.Lock()
@@ -186,7 +177,7 @@ func TestPinnedRedirectHopDialsFreshConn(t *testing.T) {
 
 	// The redirect hop is flagged req.Close by CheckRedirect (pinned +
 	// HTTPS): it must open a NEW conn, so the target sees 3 in total.
-	if res := probeHTTP(ctx, origin.URL, 5*time.Second); res.Lost {
+	if res := probeHTTP(ctx, origin.URL, 5*time.Second, ct); res.Lost {
 		t.Fatalf("origin probe (redirect chain) lost: %+v", res)
 	}
 	mu.Lock()

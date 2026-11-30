@@ -1319,7 +1319,7 @@ func (pw *ProbeWorker) runProbe(ctx context.Context, probeType, target string, t
 // at its next read instead of running out its full (up to 30s) timeout.
 func realProbeTarget(ctx context.Context, probeType, target string, timeout time.Duration) probeOutcome {
 	if probeType == "http" {
-		r := probeHTTP(ctx, target, timeout)
+		r := probeHTTP(ctx, target, timeout, defaultCert)
 		o := probeOutcome{lost: r.Lost, ip: r.IP, httpCode: r.Status, certExpiry: r.CertExpiry}
 		if !r.Lost {
 			o.rttMs = r.Elapsed.Seconds() * 1000

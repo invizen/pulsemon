@@ -150,6 +150,7 @@ func fixLanIP(t *testing.T) net.IP {
 // for the final host a FALSE DOWN (repro: http://127.0.0.1:A -> 302 ->
 // https://<lan-ip>:B, cert valid for <lan-ip>, Lost=true).
 func TestFix_M6_CrossHostRedirectVerifiesFinalHost(t *testing.T) {
+	ct := newCertTracker()
 	lan := fixLanIP(t)
 
 	// B: HTTPS on the LAN ip, cert valid for exactly that IP.
@@ -168,7 +169,7 @@ func TestFix_M6_CrossHostRedirectVerifiesFinalHost(t *testing.T) {
 	bURL := fmt.Sprintf("https://%s:%d/", lan, port)
 
 	// Control: probing B directly works (cert is valid for B).
-	r0 := probeHTTP(context.Background(), bURL, 5*time.Second)
+	r0 := probeHTTP(context.Background(), bURL, 5*time.Second, ct)
 	if r0.Lost {
 		t.Fatalf("control: direct probe of B lost: %v", r0.Err)
 	}
@@ -179,7 +180,7 @@ func TestFix_M6_CrossHostRedirectVerifiesFinalHost(t *testing.T) {
 		http.Redirect(w, r, bURL, 302)
 	}))
 	defer a.Close()
-	r1 := probeHTTP(context.Background(), a.URL+"/", 5*time.Second)
+	r1 := probeHTTP(context.Background(), a.URL+"/", 5*time.Second, ct)
 	if r1.Lost {
 		t.Errorf("redirect A(127.0.0.1) -> B(https, valid self-signed cert for %s): lost=%v status=%v err=%v — the cert must be verified against the FINAL host, not the original",
 			lan, r1.Lost, r1.Status, r1.Err)

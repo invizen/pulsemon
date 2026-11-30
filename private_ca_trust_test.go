@@ -29,6 +29,7 @@ import (
 // at all: the bundle IS the probe trust store). The same test asserts
 // both directions, so only the bundle can be what flipped it.
 func TestProbeHTTPPrivateCAFile(t *testing.T) {
+	ct := newCertTracker()
 	notAfter := time.Now().Add(48 * time.Hour)
 
 	// CA + CA-signed leaf valid for 127.0.0.1 (mirrors testTLSChain, plus
@@ -81,7 +82,7 @@ func TestProbeHTTPPrivateCAFile(t *testing.T) {
 
 	// 1. Without the bundle: CA-signed, not self-signed -> loss (the
 	// exact path step-ca users hit today).
-	if r := probeHTTP(context.Background(), srv.URL, 5*time.Second); !r.Lost {
+	if r := probeHTTP(context.Background(), srv.URL, 5*time.Second, ct); !r.Lost {
 		t.Fatal("CA-signed cert without a trust bundle read UP; the default probe trust store must not know this CA")
 	}
 
@@ -95,7 +96,7 @@ func TestProbeHTTPPrivateCAFile(t *testing.T) {
 		t.Fatalf("initProbeCA: %v", err)
 	}
 	t.Cleanup(func() { probeCAPool = nil })
-	if r := probeHTTP(context.Background(), srv.URL, 5*time.Second); r.Lost {
+	if r := probeHTTP(context.Background(), srv.URL, 5*time.Second, ct); r.Lost {
 		t.Fatalf("private-CA sensor with PULSEMON_CA_FILE=%s read lost (err=%v): the documented trust path is broken", bundle, r.Err)
 	}
 	// Loud failure on a bundle with no certificates (fail-loud contract).

@@ -19,7 +19,7 @@ import (
 // TestProbeHTTPDrainsOnlyReusableConnections locks the drain contract:
 // probeHTTP drains the response body ONLY to let the transport reuse a
 // keep-alive connection, and only up to drainBodyCap. An HTTPS probe with
-// a stale cert (> certFreshness) forces a fresh TLS handshake
+// a stale cert (> the freshness window) forces a fresh TLS handshake
 // (req.Close = true), so its connection is discarded anyway — draining it
 // is pure waste (a 5s HTTPS sensor on a heavy UI like Proxmox/Nextcloud
 // would pull ~1 MB per probe). The fix drains only when the final
@@ -35,6 +35,7 @@ import (
 // platforms the autotuned buffer makes the byte count unreliable, so the
 // test is excluded from the build there (the fix itself is portable).
 func TestProbeHTTPDrainsOnlyReusableConnections(t *testing.T) {
+	ct := newCertTracker()
 	const bodySize = 1 << 20    // 1 MB
 	const maxWanted = 512 << 10 // 512 KB: an unbounded 1 MB drain writes ~bodySize
 
@@ -95,7 +96,7 @@ func TestProbeHTTPDrainsOnlyReusableConnections(t *testing.T) {
 		}
 		defer srv.Close()
 
-		r := probeHTTP(context.Background(), srv.URL, 10*time.Second)
+		r := probeHTTP(context.Background(), srv.URL, 10*time.Second, ct)
 		if r.Lost {
 			t.Fatalf("probe marked loss, want 200 up: err=%v", r.Err)
 		}

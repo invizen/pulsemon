@@ -131,6 +131,7 @@ func TestIsPublicProbeIP(t *testing.T) {
 // same target without userinfo must stay UP (the homelab pattern the gate
 // preserves).
 func TestProbeHTTPSUserinfoRefusesSelfSigned(t *testing.T) {
+	ct := newCertTracker()
 	// testSelfSigned's SANs are 127.0.0.1 + localhost — the exact cert an
 	// attacker would mint for this target.
 	cert := testSelfSigned(t, time.Now().Add(48*time.Hour))
@@ -146,13 +147,13 @@ func TestProbeHTTPSUserinfoRefusesSelfSigned(t *testing.T) {
 	defer srv.Close()
 
 	// Control: no userinfo -> the self-signed homelab pattern is accepted.
-	if r := probeHTTP(context.Background(), srv.URL, 5*time.Second); r.Lost {
+	if r := probeHTTP(context.Background(), srv.URL, 5*time.Second, ct); r.Lost {
 		t.Fatalf("control: no-userinfo probe of a self-signed target lost: %v", r.Err)
 	}
 
 	// Credential-bearing: refused BEFORE any request byte goes out.
 	target := strings.Replace(srv.URL, "://", "://user:pass@", 1)
-	if r := probeHTTP(context.Background(), target, 5*time.Second); !r.Lost {
+	if r := probeHTTP(context.Background(), target, 5*time.Second, ct); !r.Lost {
 		t.Fatal("credential-bearing probe of a self-signed target SUCCEEDED — the Basic auth header was exposed to a minted cert")
 	} else if r.Err == nil || !strings.Contains(r.Err.Error(), "credentials") {
 		t.Errorf("refusal should name the credentials rule, got: %v", r.Err)

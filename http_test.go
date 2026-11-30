@@ -82,13 +82,14 @@ func pkixName(cn string) pkix.Name {
 
 // TestProbeHTTPSuccess: 2xx → not lost, status recorded, IP resolved.
 func TestProbeHTTPSuccess(t *testing.T) {
+	ct := newCertTracker()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte("ok"))
 	}))
 	defer srv.Close()
 
-	r := probeHTTP(context.Background(), srv.URL, 5*time.Second)
+	r := probeHTTP(context.Background(), srv.URL, 5*time.Second, ct)
 	if r.Lost {
 		t.Fatalf("200 response marked lost: %+v", r)
 	}
@@ -107,6 +108,7 @@ func TestProbeHTTPSuccess(t *testing.T) {
 // decides. / → 302 → /other (200) is UP with status 200, which is the
 // common shape of a web UI that redirects to its login page.
 func TestProbeHTTPFollowsRedirect(t *testing.T) {
+	ct := newCertTracker()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/" {
 			http.Redirect(w, r, "/other", http.StatusFound) // 302
@@ -116,7 +118,7 @@ func TestProbeHTTPFollowsRedirect(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	r := probeHTTP(context.Background(), srv.URL, 5*time.Second)
+	r := probeHTTP(context.Background(), srv.URL, 5*time.Second, ct)
 	if r.Lost {
 		t.Fatalf("redirect chain ending in 200 marked loss, want up")
 	}
@@ -128,12 +130,13 @@ func TestProbeHTTPFollowsRedirect(t *testing.T) {
 // TestProbeHTTPRedirectLoopIsLoss: a host that redirects forever must not
 // hang the probe — the cap leaves the last 3xx as the terminal status (loss).
 func TestProbeHTTPRedirectLoopIsLoss(t *testing.T) {
+	ct := newCertTracker()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, r.URL.Path+"/", http.StatusFound) // 302 to self-ish, forever
 	}))
 	defer srv.Close()
 
-	r := probeHTTP(context.Background(), srv.URL, 5*time.Second)
+	r := probeHTTP(context.Background(), srv.URL, 5*time.Second, ct)
 	if !r.Lost {
 		t.Fatalf("redirect loop marked up, want loss")
 	}
@@ -144,11 +147,12 @@ func TestProbeHTTPRedirectLoopIsLoss(t *testing.T) {
 
 // TestProbeHTTPErrorsAreLoss: 4xx/5xx responses are losses, code recorded.
 func TestProbeHTTPErrorsAreLoss(t *testing.T) {
+	ct := newCertTracker()
 	for _, code := range []int{http.StatusNotFound, http.StatusServiceUnavailable} {
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "x", code)
 		}))
-		r := probeHTTP(context.Background(), srv.URL, 5*time.Second)
+		r := probeHTTP(context.Background(), srv.URL, 5*time.Second, ct)
 		srv.Close()
 		if !r.Lost {
 			t.Errorf("status %d marked up, want loss", code)
@@ -162,6 +166,7 @@ func TestProbeHTTPErrorsAreLoss(t *testing.T) {
 // TestProbeHTTPTimeout: a slow handler must produce a clean loss with no
 // status code when the per-probe deadline fires first.
 func TestProbeHTTPTimeout(t *testing.T) {
+	ct := newCertTracker()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		select {
 		case <-time.After(3 * time.Second):
@@ -172,7 +177,7 @@ func TestProbeHTTPTimeout(t *testing.T) {
 	defer srv.Close()
 
 	start := time.Now()
-	r := probeHTTP(context.Background(), srv.URL, 400*time.Millisecond)
+	r := probeHTTP(context.Background(), srv.URL, 400*time.Millisecond, ct)
 	if !r.Lost {
 		t.Fatalf("slow handler marked up, want loss")
 	}
@@ -189,6 +194,7 @@ func TestProbeHTTPTimeout(t *testing.T) {
 // does not apply). The probe is a LOSS, but the presented cert is still
 // captured so the card can show its expiry.
 func TestProbeHTTPUntrustedCACert(t *testing.T) {
+	ct := newCertTracker()
 	// 2-day expiry: well inside the warning window.
 	notAfter := time.Now().Add(48 * time.Hour)
 	cert, pool := testTLSChain(t, notAfter)
@@ -201,7 +207,7 @@ func TestProbeHTTPUntrustedCACert(t *testing.T) {
 	srv.StartTLS()
 	defer srv.Close()
 
-	r := probeHTTP(context.Background(), srv.URL, 5*time.Second)
+	r := probeHTTP(context.Background(), srv.URL, 5*time.Second, ct)
 	if !r.Lost {
 		t.Fatalf("untrusted-CA cert marked up, want loss (verification failed)")
 	}
@@ -275,6 +281,7 @@ func selfSignedTLSForHost(t *testing.T, host string) tls.Certificate {
 // matches the target is ACCEPTED — the probe is UP and the expiry is
 // captured. This is the homelab self-signed web-UI case the feature targets.
 func TestProbeHTTPSelfSignedAccepted(t *testing.T) {
+	ct := newCertTracker()
 	notAfter := time.Now().Add(48 * time.Hour)
 	cert := testSelfSigned(t, notAfter)
 
@@ -286,7 +293,7 @@ func TestProbeHTTPSelfSignedAccepted(t *testing.T) {
 	srv.StartTLS()
 	defer srv.Close()
 
-	r := probeHTTP(context.Background(), srv.URL, 5*time.Second)
+	r := probeHTTP(context.Background(), srv.URL, 5*time.Second, ct)
 	if r.Lost {
 		t.Fatalf("valid self-signed cert marked loss, want up: err=%v", r.Err)
 	}
@@ -309,6 +316,7 @@ func TestProbeHTTPSelfSignedAccepted(t *testing.T) {
 // target is a hostname (localhost), not an IP literal, because IP literals
 // never carry SNI (RFC 6066 §3) and so cannot exercise this path.
 func TestProbeHTTPEndToEndSNIRequired(t *testing.T) {
+	ct := newCertTracker()
 	cert := testSelfSigned(t, time.Now().Add(48*time.Hour))
 	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
@@ -326,7 +334,7 @@ func TestProbeHTTPEndToEndSNIRequired(t *testing.T) {
 	defer srv.Close()
 
 	url := strings.Replace(srv.URL, "127.0.0.1", "localhost", 1)
-	r := probeHTTP(context.Background(), url, 5*time.Second)
+	r := probeHTTP(context.Background(), url, 5*time.Second, ct)
 	if r.Lost {
 		t.Fatalf("SNI-dependent host marked loss (probeDialTLS not sending SNI): %v", r.Err)
 	}
@@ -339,6 +347,7 @@ func TestProbeHTTPEndToEndSNIRequired(t *testing.T) {
 // EXPIRED is still rejected — self-signed acceptance enforces expiry. The
 // probe is a loss and the cert expiry is captured.
 func TestProbeHTTPSelfSignedExpiredRejected(t *testing.T) {
+	ct := newCertTracker()
 	notAfter := time.Now().Add(-24 * time.Hour) // already expired
 	cert := testSelfSigned(t, notAfter)
 
@@ -349,7 +358,7 @@ func TestProbeHTTPSelfSignedExpiredRejected(t *testing.T) {
 	srv.StartTLS()
 	defer srv.Close()
 
-	r := probeHTTP(context.Background(), srv.URL, 5*time.Second)
+	r := probeHTTP(context.Background(), srv.URL, 5*time.Second, ct)
 	if !r.Lost {
 		t.Fatalf("expired self-signed cert marked up, want loss (expiry enforced)")
 	}
@@ -368,6 +377,7 @@ func TestProbeHTTPSelfSignedExpiredRejected(t *testing.T) {
 // test fails on that code: the server's handler runs (request received)
 // before the post-hoc verify rejects.
 func TestProbeHTTPUntrustedCertSendsNoRequest(t *testing.T) {
+	ct := newCertTracker()
 	var gotRequests int32
 	cert, _ := testTLSChain(t, time.Now().Add(48*time.Hour)) // untrusted CA
 
@@ -379,7 +389,7 @@ func TestProbeHTTPUntrustedCertSendsNoRequest(t *testing.T) {
 	srv.StartTLS()
 	defer srv.Close()
 
-	r := probeHTTP(context.Background(), srv.URL, 5*time.Second)
+	r := probeHTTP(context.Background(), srv.URL, 5*time.Second, ct)
 	if !r.Lost {
 		t.Fatalf("untrusted-CA cert marked up, want loss")
 	}
@@ -399,6 +409,7 @@ func TestProbeHTTPUntrustedCertSendsNoRequest(t *testing.T) {
 // check judging only the FINAL hop's cert would never verify a bad intermediate hop
 // at all (the request to it would be written regardless).
 func TestProbeHTTPRedirectHopUntrustedCertSendsNoRequest(t *testing.T) {
+	ct := newCertTracker()
 	var hopRequests int32
 	cert, _ := testTLSChain(t, time.Now().Add(48*time.Hour))
 
@@ -415,7 +426,7 @@ func TestProbeHTTPRedirectHopUntrustedCertSendsNoRequest(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	r := probeHTTP(context.Background(), srv.URL, 5*time.Second)
+	r := probeHTTP(context.Background(), srv.URL, 5*time.Second, ct)
 	if !r.Lost {
 		t.Fatalf("redirect to untrusted https hop marked up, want loss")
 	}
@@ -431,6 +442,7 @@ func TestProbeHTTPRedirectHopUntrustedCertSendsNoRequest(t *testing.T) {
 // This is the case the VerifyConnection-based fix would have gotten wrong
 // (empty ServerName → no host to verify against).
 func TestProbeHTTPIPMismatchSelfSignedRejected(t *testing.T) {
+	ct := newCertTracker()
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
 		t.Fatalf("key: %v", err)
@@ -459,7 +471,7 @@ func TestProbeHTTPIPMismatchSelfSignedRejected(t *testing.T) {
 	srv.StartTLS()
 	defer srv.Close()
 
-	r := probeHTTP(context.Background(), srv.URL, 5*time.Second)
+	r := probeHTTP(context.Background(), srv.URL, 5*time.Second, ct)
 	if !r.Lost {
 		t.Fatalf("self-signed cert for a DIFFERENT IP accepted on 127.0.0.1, want loss")
 	}
@@ -518,10 +530,10 @@ func TestVerifyConnectionServerNameBlanksIPLiterals(t *testing.T) {
 // probeConnCount runs three probes against srv and returns how many
 // DISTINCT client connections the server saw (by source address: a reused
 // connection keeps its source port, a fresh one gets a new ephemeral port).
-func probeConnCount(t *testing.T, url string, seen map[string]bool, mu *sync.Mutex) int {
+func probeConnCount(t *testing.T, url string, seen map[string]bool, mu *sync.Mutex, ct *certTracker) int {
 	t.Helper()
 	for i := 0; i < 3; i++ {
-		r := probeHTTP(context.Background(), url, 5*time.Second)
+		r := probeHTTP(context.Background(), url, 5*time.Second, ct)
 		if r.Lost {
 			t.Fatalf("probe %d lost: %v", i, r.Err)
 		}
@@ -540,6 +552,7 @@ func probeConnCount(t *testing.T, url string, seen map[string]bool, mu *sync.Mut
 func TestProbeHTTPKeepAlive(t *testing.T) {
 	var mu sync.Mutex
 	seen := map[string]bool{}
+	ct := newCertTracker()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		mu.Lock()
 		seen[r.RemoteAddr] = true
@@ -548,31 +561,23 @@ func TestProbeHTTPKeepAlive(t *testing.T) {
 		_, _ = w.Write([]byte("ok"))
 	}))
 	defer srv.Close()
-	if n := probeConnCount(t, srv.URL, seen, &mu); n != 1 {
+	if n := probeConnCount(t, srv.URL, seen, &mu, ct); n != 1 {
 		t.Fatalf("server saw %d distinct client connections over 3 same-host probes, want 1 (keep-alive reuse)", n)
 	}
 }
 
 // TestProbeHTTPTLSFreshHandshake: the first HTTPS probe to a host forces a
-// fresh TLS handshake (no cert in certReadTimes), and subsequent probes
-// within certFreshness (10 min) reuse the pooled connection — saving the
+// fresh TLS handshake (no cert in ct.readTimes), and subsequent probes
+// within the freshness window (10 min) reuse the pooled connection — saving the
 // handshake cost while keeping the cert as fresh as the pool's
 // IdleConnTimeout. This replaces the old per-probe-fresh-handshake test
 // (M5), which paid one handshake per probe.
 func TestProbeHTTPTLSFreshHandshake(t *testing.T) {
 	cert := testSelfSigned(t, time.Now().Add(48*time.Hour))
 
-	// Clear certReadTimes so the first probe definitely forces a fresh
-	// handshake.
-	certReadMu.Lock()
-	oldMap := certReadTimes
-	certReadTimes = make(map[string]time.Time)
-	certReadMu.Unlock()
-	t.Cleanup(func() {
-		certReadMu.Lock()
-		certReadTimes = oldMap
-		certReadMu.Unlock()
-	})
+	// Fresh (empty) tracker: the first probe finds no cert record and
+	// forces a fresh handshake, exactly as clearing the map used to.
+	ct := newCertTracker()
 
 	var mu sync.Mutex
 	seen := map[string]bool{}
@@ -586,7 +591,7 @@ func TestProbeHTTPTLSFreshHandshake(t *testing.T) {
 	srv.TLS = &tls.Config{Certificates: []tls.Certificate{cert}}
 	srv.StartTLS()
 	defer srv.Close()
-	if n := probeConnCount(t, srv.URL, seen, &mu); n != 2 {
+	if n := probeConnCount(t, srv.URL, seen, &mu, ct); n != 2 {
 		t.Fatalf("server saw %d distinct client connections over 3 HTTPS probes, want 2 (probe 1 fresh+closed, probes 2-3 reuse probe 2's pooled conn)", n)
 	}
 }
@@ -804,8 +809,9 @@ func TestVerifyHTTPCertIPLiteral(t *testing.T) {
 // The regression's signature is the exact "not trusted" error; a network
 // failure is a different error and just skips the test.
 func TestProbeHTTPPublicCertWithIntermediate(t *testing.T) {
+	ct := newCertTracker()
 	const target = "https://pulsemon.net"
-	r := probeHTTP(context.Background(), target, 10*time.Second)
+	r := probeHTTP(context.Background(), target, 10*time.Second, ct)
 	if r.Err != nil && strings.Contains(r.Err.Error(), "not trusted") {
 		t.Fatalf("%s rejected as untrusted (chain-building regression): %v", target, r.Err)
 	}
@@ -1037,6 +1043,7 @@ func TestPingNowHTTPSensor(t *testing.T) {
 // resolved the probe fine but recorded an EMPTY resolved_ip. This test
 // a regression fails this test.
 func TestProbeHTTPIp6TargetRecordsResolvedIP(t *testing.T) {
+	ct := newCertTracker()
 	ln, err := net.Listen("tcp6", "[::1]:0")
 	if err != nil {
 		t.Skip("IPv6 loopback unavailable on this host")
@@ -1048,7 +1055,7 @@ func TestProbeHTTPIp6TargetRecordsResolvedIP(t *testing.T) {
 	srv.Start()
 	defer srv.Close()
 
-	r := probeHTTP(context.Background(), srv.URL, 5*time.Second)
+	r := probeHTTP(context.Background(), srv.URL, 5*time.Second, ct)
 	if r.Lost {
 		t.Fatalf("IPv6 loopback probe marked lost: %+v", r)
 	}
@@ -1063,8 +1070,9 @@ func TestProbeHTTPIp6TargetRecordsResolvedIP(t *testing.T) {
 // pre-flight stacked on top of it. A guaranteed-NXDOMAIN host with a 500ms
 // timeout must complete near 500ms, not 500ms+5s.
 func TestProbeHTTPDNSErrorBoundedByProbeTimeout(t *testing.T) {
+	ct := newCertTracker()
 	start := time.Now()
-	r := probeHTTP(context.Background(), "http://nonexistent-pulsemon.invalid/", 500*time.Millisecond)
+	r := probeHTTP(context.Background(), "http://nonexistent-pulsemon.invalid/", 500*time.Millisecond, ct)
 	elapsed := time.Since(start)
 	if !r.Lost {
 		t.Fatalf("unresolvable host marked up, want loss: %+v", r)
@@ -1079,13 +1087,14 @@ func TestProbeHTTPDNSErrorBoundedByProbeTimeout(t *testing.T) {
 // REUSES a keep-alive connection — the case where no DNS lookup happens at
 // all and the old pre-flight was pure overhead.
 func TestProbeHTTPKeepAliveRecordsResolvedIP(t *testing.T) {
+	ct := newCertTracker()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
 	}))
 	defer srv.Close()
 
 	for i := 0; i < 2; i++ {
-		r := probeHTTP(context.Background(), srv.URL, 5*time.Second)
+		r := probeHTTP(context.Background(), srv.URL, 5*time.Second, ct)
 		if r.Lost {
 			t.Fatalf("probe %d lost: %+v", i, r)
 		}
@@ -1098,6 +1107,7 @@ func TestProbeHTTPKeepAliveRecordsResolvedIP(t *testing.T) {
 // TestProbeHTTPStampsUserAgent: probeHTTP stamps probeUserAgent on the
 // request it builds (the stamp lives here now, not in uaRoundTripper).
 func TestProbeHTTPStampsUserAgent(t *testing.T) {
+	ct := newCertTracker()
 	var mu sync.Mutex
 	var got string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -1107,7 +1117,7 @@ func TestProbeHTTPStampsUserAgent(t *testing.T) {
 		w.WriteHeader(http.StatusOK)
 	}))
 	defer srv.Close()
-	if res := probeHTTP(context.Background(), srv.URL, 5*time.Second); res.Lost {
+	if res := probeHTTP(context.Background(), srv.URL, 5*time.Second, ct); res.Lost {
 		t.Fatalf("probe lost: %+v", res)
 	}
 	mu.Lock()
@@ -1121,6 +1131,7 @@ func TestProbeHTTPStampsUserAgent(t *testing.T) {
 // because Client copies the initial request's headers onto each hop — the
 // property that made the in-wrapper stamp redundant.
 func TestProbeHTTPRedirectHopsCarryUA(t *testing.T) {
+	ct := newCertTracker()
 	var mu sync.Mutex
 	seen := map[string]string{} // role -> UA
 	dest := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -1137,7 +1148,7 @@ func TestProbeHTTPRedirectHopsCarryUA(t *testing.T) {
 		http.Redirect(w, r, dest.URL+"/", http.StatusFound)
 	}))
 	defer origin.Close()
-	if res := probeHTTP(context.Background(), origin.URL, 5*time.Second); res.Lost {
+	if res := probeHTTP(context.Background(), origin.URL, 5*time.Second, ct); res.Lost {
 		t.Fatalf("probe lost: %+v", res)
 	}
 	mu.Lock()

@@ -74,6 +74,7 @@ func TestRedirectTargetAllowed(t *testing.T) {
 // operator's configured target and is deliberately unguarded, so the guard
 // must reject the CROSS-HOP to 169.254.169.254 while never dialing it.
 func TestProbeHTTPCrossHostMetadataRedirectIsLoss(t *testing.T) {
+	ct := newCertTracker()
 	metadataHit := false
 	meta := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		metadataHit = true
@@ -87,7 +88,7 @@ func TestProbeHTTPCrossHostMetadataRedirectIsLoss(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	res := probeHTTP(context.Background(), srv.URL, 5*time.Second)
+	res := probeHTTP(context.Background(), srv.URL, 5*time.Second, ct)
 	if !res.Lost {
 		t.Fatalf("metadata redirect marked up, want loss (guard failed): %+v", res)
 	}
@@ -112,6 +113,7 @@ func TestProbeHTTPCrossHostMetadataRedirectIsLoss(t *testing.T) {
 // public IP directly (no re-resolution) and the loopback stand-in is never
 // reached.
 func TestProbeHTTPRedirectRebindingClosed(t *testing.T) {
+	ct := newCertTracker()
 	// Rebinding stand-in: a server on loopback. If the dial goes to
 	// 127.0.0.1:<port> (the rebinding IP), this server receives the
 	// request. If the dial goes to 203.0.113.1:<port> (the checked IP),
@@ -220,7 +222,7 @@ func TestProbeHTTPRedirectRebindingClosed(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	res := probeHTTP(context.Background(), srv.URL, 5*time.Second)
+	res := probeHTTP(context.Background(), srv.URL, 5*time.Second, ct)
 	if !res.Lost {
 		t.Fatalf("probe marked up, want loss (203.0.113.1 is not a real server): %+v", res)
 	}
@@ -272,6 +274,7 @@ func (loopbackDialer) DialContext(ctx context.Context, network, addr string) (ne
 // stubs the resolver (target → RFC1918 IP) and the dialer (pinned IP →
 // loopback) to exercise the hop.
 func TestProbeHTTPCrossHostRedirectKeepsHostname(t *testing.T) {
+	ct := newCertTracker()
 	const targetHost = "redirect-target.example.test"
 	cert := selfSignedTLSForHost(t, targetHost)
 
@@ -312,7 +315,7 @@ func TestProbeHTTPCrossHostRedirectKeepsHostname(t *testing.T) {
 	probeDialer = loopbackDialer{}
 	t.Cleanup(func() { probeDialer = oldDialer })
 
-	res := probeHTTP(context.Background(), origin.URL, 5*time.Second)
+	res := probeHTTP(context.Background(), origin.URL, 5*time.Second, ct)
 	if res.Lost {
 		t.Fatalf("cross-host redirect marked loss, want 200 (SNI/cert broken): %+v", res)
 	}

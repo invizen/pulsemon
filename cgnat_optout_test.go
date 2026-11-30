@@ -281,6 +281,7 @@ func selfSignedTLSForIP(t *testing.T, ip string) tls.Certificate {
 // environment; the probeDialer seam routes the dial to the in-process
 // server, exactly like the redirect-rebinding pins.)
 func TestCGNATProbeSelfSignedOptOut(t *testing.T) {
+	ct := newCertTracker()
 	const targetIP = "100.64.7.7"
 	cert := selfSignedTLSForIP(t, targetIP)
 	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -296,20 +297,9 @@ func TestCGNATProbeSelfSignedOptOut(t *testing.T) {
 	probeDialer = loopbackDialer{} // any dial -> where the test server lives
 	t.Cleanup(func() { probeDialer = oldDialer })
 
-	// A fresh cert-read map so each probe forces one real handshake.
-	certReadMu.Lock()
-	oldMap := certReadTimes
-	certReadTimes = make(map[string]time.Time)
-	certReadMu.Unlock()
-	t.Cleanup(func() {
-		certReadMu.Lock()
-		certReadTimes = oldMap
-		certReadMu.Unlock()
-	})
-
 	url := fmt.Sprintf("https://%s:%d/", targetIP, port)
 	setAllowCGNAT(t, false)
-	res := probeHTTP(context.Background(), url, 5*time.Second)
+	res := probeHTTP(context.Background(), url, 5*time.Second, ct)
 	if !res.Lost {
 		t.Fatalf("CGNAT probe by default marked up, want loss: %+v", res)
 	}
@@ -318,7 +308,7 @@ func TestCGNATProbeSelfSignedOptOut(t *testing.T) {
 	}
 
 	setAllowCGNAT(t, true)
-	res = probeHTTP(context.Background(), url, 5*time.Second)
+	res = probeHTTP(context.Background(), url, 5*time.Second, ct)
 	if res.Lost {
 		t.Fatalf("CGNAT probe with opt-out marked lost: %+v", res)
 	}
