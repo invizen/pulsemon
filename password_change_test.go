@@ -48,7 +48,7 @@ func authedStatus(t *testing.T, client *http.Client, baseURL string) bool {
 // legitimate second session for admin (how a stolen cookie looks to the
 // server) and tries to change the password WITHOUT knowing it.
 func TestChangePasswordRequiresCurrentPassword(t *testing.T) {
-	_, httpSrv, _ := adminFlagServer(t)
+	_, httpSrv, _, _ := adminFlagServer(t)
 
 	ojar, _ := cookiejar.New(nil)
 	owner := &http.Client{Jar: ojar}
@@ -121,7 +121,7 @@ func TestChangePasswordRequiresCurrentPassword(t *testing.T) {
 // channel the reviewer flagged ("ideally this also runs through
 // beginAttempt").
 func TestChangePasswordThrottled(t *testing.T) {
-	_, httpSrv, _ := adminFlagServer(t)
+	_, httpSrv, _, _ := adminFlagServer(t)
 
 	jar, _ := cookiejar.New(nil)
 	client := &http.Client{Jar: jar}
@@ -379,7 +379,7 @@ func TestChangePasswordLockout429RefundsFreshIP(t *testing.T) {
 //  3. Boundaries stay the real path: exactly 72 bytes for both fields
 //     reaches the KDF and succeeds.
 func TestFix_ChangePasswordOversizedRejectedPreKDF(t *testing.T) {
-	_, httpSrv, _ := adminFlagServer(t)
+	_, httpSrv, _, auth := adminFlagServer(t)
 	ojar, _ := cookiejar.New(nil)
 	admin := &http.Client{Jar: ojar}
 	bootstrapAdmin(t, admin, httpSrv.URL)
@@ -400,7 +400,7 @@ func TestFix_ChangePasswordOversizedRejectedPreKDF(t *testing.T) {
 		return resp.StatusCode, string(b)
 	}
 
-	release := fillBcryptSem()
+	release := fillBcryptSem(auth)
 	// No defer: released exactly once below, before the live-KDF arms.
 	for _, arm := range []struct{ body, want string }{
 		{`{"current_password":"secretpw","password":"` + big + `"}`, "exceeds 72 bytes"},
@@ -457,7 +457,7 @@ func TestFix_ChangePasswordOversizedRejectedPreKDF(t *testing.T) {
 // unchanged. A non-listed password of the same shape still succeeds —
 // the blocklist is a deterrent, not a wall.
 func TestChangePasswordRejectsCommon(t *testing.T) {
-	_, httpSrv, _ := adminFlagServer(t)
+	_, httpSrv, _, _ := adminFlagServer(t)
 	jar, _ := cookiejar.New(nil)
 	client := &http.Client{Jar: jar}
 	bootstrapAdmin(t, client, httpSrv.URL)

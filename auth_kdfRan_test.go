@@ -22,14 +22,14 @@ func TestVerifyUserKdfRanQueuedCancel(t *testing.T) {
 	t.Cleanup(func() {
 		for {
 			select {
-			case <-bcryptSem:
+			case <-a.bcryptSem:
 			default:
 				return
 			}
 		}
 	})
-	for i := 0; i < cap(bcryptSem); i++ {
-		bcryptSem <- struct{}{}
+	for i := 0; i < cap(a.bcryptSem); i++ {
+		a.bcryptSem <- struct{}{}
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
@@ -81,14 +81,14 @@ func TestCreateSessionPropagatesKdfRan(t *testing.T) {
 	t.Cleanup(func() {
 		for {
 			select {
-			case <-bcryptSem:
+			case <-a.bcryptSem:
 			default:
 				return
 			}
 		}
 	})
-	for i := 0; i < cap(bcryptSem); i++ {
-		bcryptSem <- struct{}{}
+	for i := 0; i < cap(a.bcryptSem); i++ {
+		a.bcryptSem <- struct{}{}
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
@@ -114,14 +114,14 @@ func TestLoginQueuedWaitThenDisconnectRefunds(t *testing.T) {
 	t.Cleanup(func() {
 		for {
 			select {
-			case <-bcryptSem:
+			case <-srv.auth.bcryptSem:
 			default:
 				return
 			}
 		}
 	})
-	for i := 0; i < cap(bcryptSem); i++ {
-		bcryptSem <- struct{}{}
+	for i := 0; i < cap(srv.auth.bcryptSem); i++ {
+		srv.auth.bcryptSem <- struct{}{}
 	}
 	key := throttleKey("192.0.2.1")
 	ctx, cancel := context.WithCancel(context.Background())

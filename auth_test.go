@@ -1663,20 +1663,21 @@ func TestLoginUnknownUserRecordsUserFail(t *testing.T) {
 // blocking semaphore (not select/default) queues the excess rather than
 // rejecting it — under attack the operator's login waits, it doesn't fail.
 func TestBcryptSemCapacity(t *testing.T) {
-	if cap(bcryptSem) != runtime.NumCPU() {
-		t.Fatalf("bcryptSem capacity = %d, want %d (runtime.NumCPU)", cap(bcryptSem), runtime.NumCPU())
+	a := NewAuthState(nil)
+	if cap(a.bcryptSem) != runtime.NumCPU() {
+		t.Fatalf("bcryptSem capacity = %d, want %d (runtime.NumCPU)", cap(a.bcryptSem), runtime.NumCPU())
 	}
 }
 
-// fillBcryptSem fills the semaphore so no slot frees until release is
+// fillBcryptSem fills a.bcryptSem so no slot frees until release is
 // called, and returns the release func.
-func fillBcryptSem() func() {
-	for i := 0; i < cap(bcryptSem); i++ {
-		bcryptSem <- struct{}{}
+func fillBcryptSem(a *AuthState) func() {
+	for i := 0; i < cap(a.bcryptSem); i++ {
+		a.bcryptSem <- struct{}{}
 	}
 	return func() {
-		for i := 0; i < cap(bcryptSem); i++ {
-			<-bcryptSem
+		for i := 0; i < cap(a.bcryptSem); i++ {
+			<-a.bcryptSem
 		}
 	}
 }
@@ -1694,7 +1695,7 @@ func TestBcryptSemCoversGenerate(t *testing.T) {
 	if err := a.AddUser(context.Background(), "semuser", "secretpw-1"); err != nil {
 		t.Fatalf("AddUser (live ctx, free sem): %v", err)
 	}
-	if n := len(bcryptSem); n != 0 {
+	if n := len(a.bcryptSem); n != 0 {
 		t.Fatalf("sem occupied after AddUser = %d, want 0 (slot leaked)", n)
 	}
 	if err := a.SetUserPassword(context.Background(), "semuser", "newpassword-1", ""); err != nil {
@@ -1704,7 +1705,7 @@ func TestBcryptSemCoversGenerate(t *testing.T) {
 		t.Fatalf("VerifyUser after SetUserPassword = %q, %v; want semuser, true", u, ok)
 	}
 
-	release := fillBcryptSem()
+	release := fillBcryptSem(a)
 	// No defer: release is called exactly once below — a second drain
 	// would block on the (already empty) channel.
 	ctx, cancel := context.WithCancel(context.Background())
@@ -1741,10 +1742,10 @@ func TestBcryptSemCoversGenerate(t *testing.T) {
 // ctx makes VerifyUser return WITHOUT taking a slot. The old blocking send
 // (bcryptSem <- struct{}{}) would have parked here until a slot freed.
 func TestVerifyUserCtxCancelSkipsQueuedKDF(t *testing.T) {
-	release := fillBcryptSem()
+	a := NewAuthState(newTestDB(t))
+	release := fillBcryptSem(a)
 	defer release()
 
-	a := NewAuthState(newTestDB(t))
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 
@@ -1768,7 +1769,7 @@ func TestVerifyUserCtxCancelSkipsQueuedKDF(t *testing.T) {
 		t.Fatal("VerifyUser did not return with a canceled ctx while the sem was full (blocking acquire?)")
 	}
 	// The semaphore must STILL be full: the call took no slot.
-	if free := cap(bcryptSem) - len(bcryptSem); free != 0 {
+	if free := cap(a.bcryptSem) - len(a.bcryptSem); free != 0 {
 		t.Fatalf("free sem slots after canceled VerifyUser = %d, want 0 (no slot taken)", free)
 	}
 }
@@ -2191,14 +2192,14 @@ func TestPasswordOver72Bytes(t *testing.T) {
 // adminFlagServer builds a fresh test DB + server and returns the worker
 // alongside so a test that drives the probe surface (e.g. Pulse Now) can
 // stub the worker's probe seam directly instead of a shared global.
-func adminFlagServer(t *testing.T) (*store.Store, *httptest.Server, *ProbeWorker) {
+func adminFlagServer(t *testing.T) (*store.Store, *httptest.Server, *ProbeWorker, *AuthState) {
 	t.Helper()
 	db := newTestDB(t)
 	pw := NewProbeWorker(db)
 	srv := NewServer(db, pw)
 	httpSrv := httptest.NewServer(srv.authGate())
 	t.Cleanup(httpSrv.Close)
-	return db, httpSrv, pw
+	return db, httpSrv, pw, srv.auth
 }
 
 func userByName(t *testing.T, db *store.Store, name string) (store.AuthUser, bool) {
@@ -2219,7 +2220,7 @@ func userByName(t *testing.T, db *store.Store, name string) (store.AuthUser, boo
 // account created through the setup gate is the admin, and later accounts
 // (added by the admin) are regular users.
 func TestSetupBootstrapUserIsAdmin(t *testing.T) {
-	db, httpSrv, _ := adminFlagServer(t)
+	db, httpSrv, _, _ := adminFlagServer(t)
 
 	jar, _ := cookiejar.New(nil)
 	client := &http.Client{Jar: jar}
@@ -2254,7 +2255,7 @@ func TestSetupBootstrapUserIsAdmin(t *testing.T) {
 // NOT be able to remove users (anyone's, including its own), add users, or
 // disable auth. Each attempt is a 403 AND the state must be unchanged.
 func TestNonAdminCannotManageUsers(t *testing.T) {
-	db, httpSrv, _ := adminFlagServer(t)
+	db, httpSrv, _, _ := adminFlagServer(t)
 
 	jar, _ := cookiejar.New(nil)
 	admin := &http.Client{Jar: jar}
@@ -2321,7 +2322,7 @@ func TestNonAdminCannotManageUsers(t *testing.T) {
 // same transaction (the install is never left without an admin); and the
 // last user still cannot be removed at all.
 func TestAdminRemovalAndPromotion(t *testing.T) {
-	db, httpSrv, _ := adminFlagServer(t)
+	db, httpSrv, _, _ := adminFlagServer(t)
 
 	jar, _ := cookiejar.New(nil)
 	admin := &http.Client{Jar: jar}

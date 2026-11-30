@@ -38,7 +38,7 @@ func requestStatus(t *testing.T, client *http.Client, method, url, body string) 
 // surface must be a 403 for a non-admin session, and the same routes
 // must reach the handler for an admin.
 func TestNonAdminCannotReachAdminSurface(t *testing.T) {
-	db, httpSrv, _ := adminFlagServer(t)
+	db, httpSrv, _, _ := adminFlagServer(t)
 
 	jar, _ := cookiejar.New(nil)
 	admin := &http.Client{Jar: jar}
@@ -171,7 +171,7 @@ func TestNonAdminCannotReachAdminSurface(t *testing.T) {
 // manual-pulse operators: reads and Pulse Now stay open to every
 // session, and every mutation is a 403 that never reaches the handler.
 func TestNonAdminCannotMutateSensors(t *testing.T) {
-	db, httpSrv, pw := adminFlagServer(t)
+	db, httpSrv, pw, _ := adminFlagServer(t)
 
 	jar, _ := cookiejar.New(nil)
 	admin := &http.Client{Jar: jar}

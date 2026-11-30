@@ -118,7 +118,7 @@ func TestSetupCtxCancelBeforeKDFRefunds(t *testing.T) {
 	db := newTestDB(t)
 	srv := NewServer(db, NewProbeWorker(db))
 
-	release := fillBcryptSem()
+	release := fillBcryptSem(srv.auth)
 	defer release()
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel() // client gone BEFORE the KDF starts

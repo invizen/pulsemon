@@ -115,30 +115,27 @@ var usernameRe = regexp.MustCompile(`^[a-zA-Z][a-zA-Z0-9._-]*$`)
 // authenticates against it. Never paste a real account's hash here.
 var dummyBcryptHash = []byte(fmt.Sprintf("$2a$%02d$N9qo8uLOickgx2ZMRZoMyeIjZAgcfl7p92ldGxad68LJZdL17lhWy", bcryptCost))
 
-// bcryptSem bounds CONCURRENT bcrypt KDFs to runtime.NumCPU, so a multi-IP
-// burst cannot drive more parallel KDFs than there are cores. Blocking (it
-// queues, never rejects) so under attack the operator's login waits for a
-// free core instead of 429ing — the exact regression a select/default
-// variant would cause. Both KDF flavors go through it (verify + generate;
-// setup mode is an unauthenticated surface). Acquire is ctx-aware: a
-// disconnected client stops waiting for a core.
-var bcryptSem = make(chan struct{}, runtime.NumCPU())
-
 // acquireBcryptSem blocks until a KDF slot frees up or ctx is canceled.
 // Returns false (no slot taken) when ctx completes first — the caller must
-// then skip the KDF entirely. The select makes the wait cancellable: a
+// then skip the KDF entirely. The semaphore (a.bcryptSem) bounds CONCURRENT
+// bcrypt KDFs to runtime.NumCPU, so a multi-IP burst cannot drive more
+// parallel KDFs than there are cores. Blocking (it queues, never rejects)
+// so under attack the operator's login waits for a free core instead of
+// 429ing — the exact regression a select/default variant would cause. Both
+// KDF flavors go through it (verify + generate; setup mode is an
+// unauthenticated surface). The select makes the wait cancellable: a
 // multi-IP burst whose clients time out no longer parks handlers on the
 // semaphore (and burns CPU on the queued KDFs) after the flood stops.
-func acquireBcryptSem(ctx context.Context) bool {
+func (a *AuthState) acquireBcryptSem(ctx context.Context) bool {
 	select {
-	case bcryptSem <- struct{}{}:
+	case a.bcryptSem <- struct{}{}:
 		return true
 	case <-ctx.Done():
 		return false
 	}
 }
 
-func releaseBcryptSem() { <-bcryptSem }
+func (a *AuthState) releaseBcryptSem() { <-a.bcryptSem }
 
 type authSession struct {
 	user   string
@@ -303,6 +300,12 @@ type AuthState struct {
 	// trusted for rate-limiting. Loaded from PULSEMON_TRUSTED_PROXIES at
 	// construction; empty (the default) means the header is never trusted.
 	trustedProxies []*net.IPNet
+
+	// bcryptSem bounds concurrent bcrypt KDFs to runtime.NumCPU (see
+	// acquireBcryptSem). Per-instance: the server constructs exactly one
+	// AuthState, so the bound is process-wide in production; a test's
+	// instance is isolated, which is what the saturating tests want.
+	bcryptSem chan struct{}
 }
 
 func NewAuthState(db *store.Store) *AuthState {
@@ -311,6 +314,7 @@ func NewAuthState(db *store.Store) *AuthState {
 		sessions:    map[string]authSession{},
 		userOKCache: map[string]time.Time{},
 		adminCache:  map[string]adminEntry{},
+		bcryptSem:   make(chan struct{}, runtime.NumCPU()),
 	}
 	a.trustedProxies = parseTrustedProxies(os.Getenv("PULSEMON_TRUSTED_PROXIES"))
 	return a
@@ -540,11 +544,11 @@ func (a *AuthState) AddUserMode(ctx context.Context, username, password string, 
 	// bootstrap POSTs would run NumCPU-or-more parallel KDFs. A canceled
 	// ctx (client gone) skips the KDF — it never ran, so the caller's
 	// throttle refund logic treats it as a no-KDF rejection.
-	if !acquireBcryptSem(ctx) {
+	if !a.acquireBcryptSem(ctx) {
 		return ctx.Err()
 	}
 	hash, err := bcrypt.GenerateFromPassword([]byte(password), bcryptCost)
-	releaseBcryptSem()
+	a.releaseBcryptSem()
 	if err != nil {
 		return err
 	}
@@ -717,11 +721,11 @@ func (a *AuthState) SetUserPassword(ctx context.Context, username, password, kee
 	// a KDF too — a session holder (or a throttled spray) must not drive
 	// NumCPU-or-more parallel GenerateFromPassword calls on top of the
 	// login-path KDFs.
-	if !acquireBcryptSem(ctx) {
+	if !a.acquireBcryptSem(ctx) {
 		return ctx.Err()
 	}
 	hash, err := bcrypt.GenerateFromPassword([]byte(password), bcryptCost)
-	releaseBcryptSem()
+	a.releaseBcryptSem()
 	if err != nil {
 		return err
 	}
@@ -756,17 +760,17 @@ func (a *AuthState) VerifyUser(ctx context.Context, username, password string) (
 		// bcryptSem: the dummy path is the one an unknown-username spray drives, so
 		// it needs the concurrency cap too. The acquire is ctx-aware: a disconnected
 		// client skips the KDF; the live-client timing equalizer is untouched.
-		if !acquireBcryptSem(ctx) {
+		if !a.acquireBcryptSem(ctx) {
 			return "", false, false // queued cancel: the KDF never ran
 		}
-		defer releaseBcryptSem()
+		defer a.releaseBcryptSem()
 		bcrypt.CompareHashAndPassword(dummyBcryptHash, []byte(password))
 		return "", false, true
 	}
-	if !acquireBcryptSem(ctx) {
+	if !a.acquireBcryptSem(ctx) {
 		return "", false, false // queued cancel: the KDF never ran
 	}
-	defer releaseBcryptSem()
+	defer a.releaseBcryptSem()
 	if bcrypt.CompareHashAndPassword([]byte(hash), []byte(password)) != nil {
 		return "", false, true
 	}

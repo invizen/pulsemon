@@ -43,14 +43,14 @@ func TestFix_QueuedCancelRefundsPerIPAttempt(t *testing.T) {
 	t.Cleanup(func() {
 		for {
 			select {
-			case <-bcryptSem:
+			case <-srv.auth.bcryptSem:
 			default:
 				return
 			}
 		}
 	})
-	for i := 0; i < cap(bcryptSem); i++ {
-		bcryptSem <- struct{}{}
+	for i := 0; i < cap(srv.auth.bcryptSem); i++ {
+		srv.auth.bcryptSem <- struct{}{}
 	}
 
 	key := throttleKey("192.0.2.1") // RemoteAddr of httptest.NewRequest
@@ -83,8 +83,8 @@ func TestFix_QueuedCancelRefundsPerIPAttempt(t *testing.T) {
 	// The operator-lockout repro end-to-end: release the slots and log in
 	// for real. Unrefunded zero-cost burns would set the 5-minute
 	// lockout, so this answers 429.
-	for i := 0; i < cap(bcryptSem); i++ {
-		<-bcryptSem
+	for i := 0; i < cap(srv.auth.bcryptSem); i++ {
+		<-srv.auth.bcryptSem
 	}
 	req := httptest.NewRequest("POST", "/api/auth/login",
 		strings.NewReader(`{"username":"admin","password":"secretpw"}`))

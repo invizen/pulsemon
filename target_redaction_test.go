@@ -15,7 +15,7 @@ import (
 // alertTarget (the alert cards' last-'@' userinfo strip) for non-admin
 // sessions only, on both read paths.
 func TestViewerTargetRedaction(t *testing.T) {
-	db, httpSrv, _ := adminFlagServer(t)
+	db, httpSrv, _, _ := adminFlagServer(t)
 
 	jar, _ := cookiejar.New(nil)
 	admin := &http.Client{Jar: jar}

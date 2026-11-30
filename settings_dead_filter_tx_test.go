@@ -26,7 +26,7 @@ import (
 // carries A's scope="tags". B's in-tx read must see the live state and
 // refuse.
 func TestSettingsPutDeadFilterInTxGuard(t *testing.T) {
-	db, httpSrv, _ := adminFlagServer(t)
+	db, httpSrv, _, _ := adminFlagServer(t)
 	jar, _ := cookiejar.New(nil)
 	client := &http.Client{Jar: jar}
 	bootstrapAdmin(t, client, httpSrv.URL)
@@ -79,7 +79,7 @@ func TestSettingsPutDeadFilterInTxGuard(t *testing.T) {
 // scope=tags with a non-empty filter, and scope=all with an empty
 // filter (all matches every sensor, so the empty filter is harmless).
 func TestSettingsPutValidRoutingSavesStillPass(t *testing.T) {
-	db, httpSrv, _ := adminFlagServer(t)
+	db, httpSrv, _, _ := adminFlagServer(t)
 	jar, _ := cookiejar.New(nil)
 	client := &http.Client{Jar: jar}
 	bootstrapAdmin(t, client, httpSrv.URL)
