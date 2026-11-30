@@ -681,7 +681,7 @@ var errNoIcmpTransport = errors.New("icmp: no transport available")
 // out) and doubled the query load on the local resolver. With a 30s TTL a
 // cache hit costs ~0 DNS; a target that changes address picks up the new
 // answer within one TTL.
-var dnsCacheTTL = 30 * time.Second
+const dnsCacheTTL = 30 * time.Second
 
 // dnsStaleMaxAge is how long an EXPIRED resolution keeps being served
 // while re-resolution FAILS (bounded staleness). The homelab resolver
@@ -694,12 +694,12 @@ var dnsCacheTTL = 30 * time.Second
 // after that the IP is too old to trust and the probe is a loss again,
 // with the DNS error surfaced on the row (probes.dns_error) instead of
 // masquerading as packet loss.
-var dnsStaleMaxAge = 10 * time.Minute
+const dnsStaleMaxAge = 10 * time.Minute
 
 // dnsStaleLogInterval rate-limits the per-target "serving stale IP" log:
 // a dead resolver re-triggers it on every probe, and a 5s-interval sensor
 // would otherwise log 12 lines/minute/target.
-var dnsStaleLogInterval = 30 * time.Second
+const dnsStaleLogInterval = 30 * time.Second
 
 type dnsCacheEntry struct {
 	ip           net.IP
@@ -707,18 +707,38 @@ type dnsCacheEntry struct {
 	lastStaleLog time.Time
 }
 
-var (
-	dnsCacheMu sync.Mutex
-	dnsCache   = map[string]dnsCacheEntry{}
-)
+// dnsResolver bundles the ICMP DNS state: the resolution function, the
+// short-TTL cache, and the singleflight group that collapses concurrent
+// same-name lookups into one shared lookup (when many hostname sensors'
+// cache entries expire at once, N probes would otherwise fire N lookups at
+// the same — possibly dying — resolver). A struct (not package globals) so
+// a test drives its OWN resolver: stub the resolve func, seed/clear the
+// cache — without mutating shared state, which is what lets the DNS tests
+// run in parallel. Production uses the shared defaultDNS.
+type dnsResolver struct {
+	mu       sync.Mutex
+	cache    map[string]dnsCacheEntry
+	sf       singleflight.Group
+	resolve  func(ctx context.Context, host string, timeout time.Duration) (*net.IPAddr, error)
+	ttl      time.Duration
+	staleMax time.Duration
+	staleLog time.Duration
+}
 
-// dnsLookups collapses concurrent resolutions of the same name into ONE
-// shared lookup: when many hostname sensors' cache entries expire at the
-// same moment (or the resolver stalls), N probes would otherwise fire N
-// concurrent lookups at the same (possibly dying) resolver.
-var dnsLookups singleflight.Group
+func newDNSResolver() *dnsResolver {
+	return &dnsResolver{
+		cache:    make(map[string]dnsCacheEntry),
+		resolve:  resolveIPAddr,
+		ttl:      dnsCacheTTL,
+		staleMax: dnsStaleMaxAge,
+		staleLog: dnsStaleLogInterval,
+	}
+}
 
-// dnsLookup is the singleflight-wrapped resolution. The shared call is
+// defaultDNS is the production resolver, shared across all ICMP probes.
+var defaultDNS = newDNSResolver()
+
+// lookup is the singleflight-wrapped resolution. The shared call is
 // bounded by its OWN 5s deadline rooted at context.Background(), not by
 // any single caller's probe ctx: the first caller to trigger the lookup
 // may be cancelled (shutdown, sensor removed) while other callers are
@@ -730,12 +750,12 @@ var dnsLookups singleflight.Group
 // 1s-timeout sensor must not stall 5s on a hung resolver, and shutdown
 // / remove must not wait out an in-flight lookup. The shared call keeps
 // running to completion for the other callers.
-func dnsLookup(ctx context.Context, target string) (*net.IPAddr, error) {
+func (d *dnsResolver) lookup(ctx context.Context, target string) (*net.IPAddr, error) {
 	// Capture the resolver once, before the shared goroutine is spawned: the
 	// shared call outlives this caller (tests and shutdown paths), so it must
-	// not read a mutable global after the caller has returned.
-	fn := resolveIPAddrWithTimeout
-	ch := dnsLookups.DoChan(target, func() (any, error) {
+	// not read a mutable field after the caller has returned.
+	fn := d.resolve
+	ch := d.sf.DoChan(target, func() (any, error) {
 		lctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		return fn(lctx, target, 5*time.Second)
@@ -751,7 +771,7 @@ func dnsLookup(ctx context.Context, target string) (*net.IPAddr, error) {
 	}
 }
 
-// resolveICMPTarget resolves target to an IPv4 address through the
+// resolveICMP resolves target to an IPv4 address through the
 // short-TTL cache (F24), with bounded staleness: when re-resolution FAILS,
 // the last good IP is served for up to dnsStaleMaxAge past the last
 // successful resolution (see dnsStaleMaxAge for the why). Literal IPs
@@ -760,27 +780,27 @@ func dnsLookup(ctx context.Context, target string) (*net.IPAddr, error) {
 // for the IPv4-only engine anyway, and caching a nil would pin the loss
 // for the whole TTL). ctx bounds the lookup phase; the caller bounds the
 // reply wait.
-func resolveICMPTarget(ctx context.Context, target string) (net.IP, error) {
+func (d *dnsResolver) resolveICMP(ctx context.Context, target string) (net.IP, error) {
 	if ip := net.ParseIP(target); ip != nil {
 		return ip.To4(), nil
 	}
 	var stale dnsCacheEntry
-	dnsCacheMu.Lock()
-	if e, ok := dnsCache[target]; ok {
+	d.mu.Lock()
+	if e, ok := d.cache[target]; ok {
 		if time.Now().Before(e.expires) {
-			dnsCacheMu.Unlock()
+			d.mu.Unlock()
 			return e.ip, nil
 		}
 		stale = e // expired — keep as fallback if re-resolution fails
 	}
-	dnsCacheMu.Unlock()
+	d.mu.Unlock()
 
 	// When a fresh stale IP exists, cap the re-resolution to a sub-budget:
 	// a blackholing resolver must not burn the whole probe timeout before
 	// we fall back to the stale IP (M2).
 	var ip *net.IPAddr
 	var err error
-	staleFresh := stale.ip != nil && time.Since(stale.expires) < dnsStaleMaxAge
+	staleFresh := stale.ip != nil && time.Since(stale.expires) < d.staleMax
 	if staleFresh {
 		// Cap the sub-budget by the parent's REMAINING time: sensor_spec
 		// allows timeout_ms down to 100ms, so a fixed 500ms budget would
@@ -798,45 +818,45 @@ func resolveICMPTarget(ctx context.Context, target string) (net.IP, error) {
 		}
 		lctx, cancel := context.WithTimeout(ctx, budget)
 		defer cancel()
-		ip, err = dnsLookup(lctx, target)
+		ip, err = d.lookup(lctx, target)
 	} else {
-		ip, err = dnsLookup(ctx, target)
+		ip, err = d.lookup(ctx, target)
 	}
 	if err == nil {
 		v4 := ip.IP.To4()
 		if v4 == nil {
 			return nil, fmt.Errorf("no IPv4 address found for %s", target)
 		}
-		dnsCacheMu.Lock()
-		dnsCache[target] = dnsCacheEntry{ip: v4, expires: time.Now().Add(dnsCacheTTL)}
+		d.mu.Lock()
+		d.cache[target] = dnsCacheEntry{ip: v4, expires: time.Now().Add(d.ttl)}
 		// Opportunistic sweep so the map cannot grow unbounded as sensor
 		// targets churn: drop entries EXPIRED past the staleness window
 		// (an entry inside the window is still a live fallback for a
 		// failing re-resolution — sweeping it here would destroy it).
-		if len(dnsCache) > 128 {
-			cutoff := time.Now().Add(-dnsStaleMaxAge)
-			for k, e := range dnsCache {
+		if len(d.cache) > 128 {
+			cutoff := time.Now().Add(-d.staleMax)
+			for k, e := range d.cache {
 				if cutoff.After(e.expires) {
-					delete(dnsCache, k)
+					delete(d.cache, k)
 				}
 			}
 		}
-		dnsCacheMu.Unlock()
+		d.mu.Unlock()
 		return v4, nil
 	}
 	// Bounded staleness: re-resolution failed — serve the last good IP
 	// while it is young enough to trust. Never fall back on a parent-
 	// cancellation: shutdown/delete must abort, not probe a stale address.
 	if staleFresh && !errors.Is(ctx.Err(), context.Canceled) {
-		dnsCacheMu.Lock()
-		if e, ok := dnsCache[target]; ok && e.ip.Equal(stale.ip) {
-			if now := time.Now(); now.Sub(e.lastStaleLog) >= dnsStaleLogInterval {
+		d.mu.Lock()
+		if e, ok := d.cache[target]; ok && e.ip.Equal(stale.ip) {
+			if now := time.Now(); now.Sub(e.lastStaleLog) >= d.staleLog {
 				e.lastStaleLog = now
-				dnsCache[target] = e
-				log.Printf("dns: %s: re-resolution failed (%v); serving stale IP %s for up to %s more", target, err, stale.ip, dnsStaleMaxAge)
+				d.cache[target] = e
+				log.Printf("dns: %s: re-resolution failed (%v); serving stale IP %s for up to %s more", target, err, stale.ip, d.staleMax)
 			}
 		}
-		dnsCacheMu.Unlock()
+		d.mu.Unlock()
 		return stale.ip, nil
 	}
 	return nil, err
@@ -846,7 +866,7 @@ func resolveICMPTarget(ctx context.Context, target string) (net.IP, error) {
 // ping the resolved IP through the shared engine. ctx bounds BOTH phases
 // (DNS + reply wait) so a cancelled probe (shutdown, remove, restart)
 // aborts immediately instead of running out its full timeout.
-func pingHost(ctx context.Context, target string, timeout time.Duration) PingResult {
+func pingHost(ctx context.Context, target string, timeout time.Duration, dns *dnsResolver) PingResult {
 	// Bound DNS + reply wait TOGETHER by `timeout` (mirror of probeTCP and
 	// probeHTTP, which wrap their ctx in WithTimeout before resolving).
 	// Without this, the DNS lookup (up to its own 5s cap) runs IN ADDITION
@@ -856,7 +876,7 @@ func pingHost(ctx context.Context, target string, timeout time.Duration) PingRes
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	dst, err := resolveICMPTarget(ctx, target)
+	dst, err := dns.resolveICMP(ctx, target)
 	if err != nil {
 		return PingResult{Lost: true, Error: err, DNS: true}
 	}
@@ -874,14 +894,14 @@ func pingHost(ctx context.Context, target string, timeout time.Duration) PingRes
 	return res
 }
 
-// resolveIPAddrWithTimeout resolves an IP with a hard deadline so a hung
-// DNS lookup can't wedge a sensor's probe (it becomes a loss row instead of
-// a permanent block). Uses a context so the lookup is CANCELLED on timeout —
-// a goroutine + net.ResolveIPAddr pattern would return on time but leave
-// the un-cancellable resolver goroutine behind, leaking one per probe.
-// It is a var (not a func) so tests can stub it and count/force resolutions
-// deterministically — the same pattern as realProbeTarget.
-var resolveIPAddrWithTimeout = func(ctx context.Context, host string, timeout time.Duration) (*net.IPAddr, error) {
+// resolveIPAddr resolves an IP with a hard deadline so a hung DNS lookup
+// can't wedge a sensor's probe (it becomes a loss row instead of a permanent
+// block). Uses a context so the lookup is CANCELLED on timeout — a goroutine
+// + net.ResolveIPAddr pattern would return on time but leave the
+// un-cancellable resolver goroutine behind, leaking one per probe. It is the
+// default dnsResolver.resolve; a test installs its own on a resolver it
+// drives.
+func resolveIPAddr(ctx context.Context, host string, timeout time.Duration) (*net.IPAddr, error) {
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 

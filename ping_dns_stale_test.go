@@ -9,16 +9,15 @@ package main
 // singleflight, and surfaces a DNS loss on the probe row (probes.dns_error)
 // instead of recording it as packet loss.
 //
-// Tests stub resolveIPAddrWithTimeout (a var, like realProbeTarget) and seed
-// dnsCache directly, so they are deterministic: no real network, no
-// /etc/hosts dependence, no resolver swapping.
+// Tests drive a per-test dnsResolver instance (stub resolve func + seeded
+// cache), so they are deterministic: no real network, no /etc/hosts
+// dependence, no shared resolver state.
 
 import (
 	"context"
 	"errors"
 	"fmt"
 	"net"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -27,39 +26,38 @@ import (
 	"pulsemon/internal/store"
 )
 
-// stubResolver replaces resolveIPAddrWithTimeout for the test and restores
-// the real one afterwards.
-func stubResolver(t *testing.T, fn func(ctx context.Context, host string, timeout time.Duration) (*net.IPAddr, error)) {
+// stubResolver returns a fresh dnsResolver whose resolve func is fn. A test
+// drives this instance (resolveICMP/lookup/cache) instead of a shared global,
+// so DNS tests can run in parallel.
+func stubResolver(t *testing.T, fn func(ctx context.Context, host string, timeout time.Duration) (*net.IPAddr, error)) *dnsResolver {
 	t.Helper()
-	orig := resolveIPAddrWithTimeout
-	resolveIPAddrWithTimeout = fn
-	t.Cleanup(func() { resolveIPAddrWithTimeout = orig })
+	d := newDNSResolver()
+	d.resolve = fn
+	return d
 }
 
-// clearDNSCache drops one target from the cache.
-func clearDNSCache(t *testing.T, target string) {
-	t.Helper()
-	dnsCacheMu.Lock()
-	delete(dnsCache, target)
-	dnsCacheMu.Unlock()
+// clearDNSCache drops one target from the resolver's cache.
+func clearDNSCache(d *dnsResolver, target string) {
+	d.mu.Lock()
+	delete(d.cache, target)
+	d.mu.Unlock()
 }
 
 // seedDNSCache writes a cache entry whose expiry is `age` in the PAST
 // (age > 0 = already expired; age < 0 = still fresh). Seeding directly lets
 // a test start from an expired-without-a-failure state, which is exactly the
 // resolver-death moment.
-func seedDNSCache(t *testing.T, target string, ip net.IP, age time.Duration) {
-	t.Helper()
-	dnsCacheMu.Lock()
-	dnsCache[target] = dnsCacheEntry{ip: ip, expires: time.Now().Add(-age)}
-	dnsCacheMu.Unlock()
-	t.Cleanup(func() { clearDNSCache(t, target) })
+func seedDNSCache(d *dnsResolver, target string, ip net.IP, age time.Duration) {
+	d.mu.Lock()
+	d.cache[target] = dnsCacheEntry{ip: ip, expires: time.Now().Add(-age)}
+	d.mu.Unlock()
 }
 
-// failResolver makes every resolution fail (a dead resolver).
-func failResolver(t *testing.T) {
+// failResolver returns a dnsResolver whose every resolution fails (a dead
+// resolver).
+func failResolver(t *testing.T) *dnsResolver {
 	t.Helper()
-	stubResolver(t, func(ctx context.Context, host string, timeout time.Duration) (*net.IPAddr, error) {
+	return stubResolver(t, func(ctx context.Context, host string, timeout time.Duration) (*net.IPAddr, error) {
 		return nil, errors.New("resolver down (test)")
 	})
 }
@@ -70,10 +68,10 @@ func failResolver(t *testing.T) {
 func TestResolveICMPTargetServesStaleOnResolutionFailure(t *testing.T) {
 	const target = "stale-serve-pulsemon-test.invalid"
 	good := net.ParseIP("10.9.9.9").To4()
-	seedDNSCache(t, target, good, time.Second) // expired 1s ago
-	failResolver(t)
+	d := failResolver(t)
+	seedDNSCache(d, target, good, time.Second) // expired 1s ago
 
-	got, err := resolveICMPTarget(context.Background(), target)
+	got, err := d.resolveICMP(context.Background(), target)
 	if err != nil {
 		t.Fatalf("stale resolution returned an error (the resolver-death loss): %v", err)
 	}
@@ -87,10 +85,10 @@ func TestResolveICMPTargetServesStaleOnResolutionFailure(t *testing.T) {
 // eternal).
 func TestResolveICMPTargetStaleBound(t *testing.T) {
 	const target = "stale-bound-pulsemon-test.invalid"
-	seedDNSCache(t, target, net.ParseIP("10.9.9.9").To4(), dnsStaleMaxAge+time.Minute)
-	failResolver(t)
+	d := failResolver(t)
+	seedDNSCache(d, target, net.ParseIP("10.9.9.9").To4(), dnsStaleMaxAge+time.Minute)
 
-	if _, err := resolveICMPTarget(context.Background(), target); err == nil {
+	if _, err := d.resolveICMP(context.Background(), target); err == nil {
 		t.Fatal("an IP older than the staleness window was served; the DNS error must surface")
 	}
 }
@@ -102,28 +100,31 @@ func TestResolveICMPTargetRecoversAfterResolverReturns(t *testing.T) {
 	const target = "recover-pulsemon-test.invalid"
 	old := net.ParseIP("10.9.9.9").To4()
 	fresh := net.ParseIP("10.9.9.25").To4()
-	seedDNSCache(t, target, old, time.Second) // expired
+	d := newDNSResolver()
+	seedDNSCache(d, target, old, time.Second) // expired
 
 	// Resolver is down → stale IP served.
-	failResolver(t)
-	if got, err := resolveICMPTarget(context.Background(), target); err != nil || !got.Equal(old) {
+	d.resolve = func(ctx context.Context, host string, timeout time.Duration) (*net.IPAddr, error) {
+		return nil, errors.New("resolver down (test)")
+	}
+	if got, err := d.resolveICMP(context.Background(), target); err != nil || !got.Equal(old) {
 		t.Fatalf("stale phase: got %v, %v; want the stale %v", got, err, old)
 	}
 
 	// Resolver recovers → a fresh resolution is cached and returned.
-	stubResolver(t, func(ctx context.Context, host string, timeout time.Duration) (*net.IPAddr, error) {
+	d.resolve = func(ctx context.Context, host string, timeout time.Duration) (*net.IPAddr, error) {
 		return &net.IPAddr{IP: fresh}, nil
-	})
-	got, err := resolveICMPTarget(context.Background(), target)
+	}
+	got, err := d.resolveICMP(context.Background(), target)
 	if err != nil {
 		t.Fatalf("post-recovery resolution failed: %v", err)
 	}
 	if !got.Equal(fresh) {
 		t.Fatalf("post-recovery IP = %v, want the fresh %v", got, fresh)
 	}
-	dnsCacheMu.Lock()
-	e := dnsCache[target]
-	dnsCacheMu.Unlock()
+	d.mu.Lock()
+	e := d.cache[target]
+	d.mu.Unlock()
 	if !e.ip.Equal(fresh) || !time.Now().Before(e.expires) {
 		t.Fatalf("the recovered resolution did not refresh the cache entry (ip=%v expires=%v)", e.ip, e.expires)
 	}
@@ -135,9 +136,8 @@ func TestResolveICMPTargetRecoversAfterResolverReturns(t *testing.T) {
 // it is independent of the resolver's own internal behavior.
 func TestDNSLookupSingleflight(t *testing.T) {
 	const target = "singleflight-host-pulsemon-test.invalid"
-	clearDNSCache(t, target)
 	var calls int32
-	stubResolver(t, func(ctx context.Context, host string, timeout time.Duration) (*net.IPAddr, error) {
+	d := stubResolver(t, func(ctx context.Context, host string, timeout time.Duration) (*net.IPAddr, error) {
 		atomic.AddInt32(&calls, 1)
 		time.Sleep(150 * time.Millisecond) // force real overlap
 		return nil, errors.New("dns down (test)")
@@ -150,7 +150,7 @@ func TestDNSLookupSingleflight(t *testing.T) {
 		wg.Add(1)
 		go func(i int) {
 			defer wg.Done()
-			_, errs[i] = resolveICMPTarget(context.Background(), target)
+			_, errs[i] = d.resolveICMP(context.Background(), target)
 		}(i)
 	}
 	wg.Wait()
@@ -160,7 +160,7 @@ func TestDNSLookupSingleflight(t *testing.T) {
 		}
 	}
 	if got := atomic.LoadInt32(&calls); got != 1 {
-		t.Fatalf("resolveIPAddrWithTimeout calls = %d, want 1 (singleflight must collapse concurrent same-name lookups)", got)
+		t.Fatalf("resolver calls = %d, want 1 (singleflight must collapse concurrent same-name lookups)", got)
 	}
 }
 
@@ -171,10 +171,9 @@ func TestDNSLookupSingleflight(t *testing.T) {
 // to completion for the other callers.
 func TestDNSLookupCtxBounded(t *testing.T) {
 	const target = "ctx-bound-pulsemon-test.invalid"
-	clearDNSCache(t, target)
 	// The shared resolver call blocks well past the second caller's ctx
 	// deadline.
-	stubResolver(t, func(ctx context.Context, host string, timeout time.Duration) (*net.IPAddr, error) {
+	d := stubResolver(t, func(ctx context.Context, host string, timeout time.Duration) (*net.IPAddr, error) {
 		select {
 		case <-time.After(1500 * time.Millisecond):
 			return &net.IPAddr{IP: net.ParseIP("10.0.0.1")}, nil
@@ -188,7 +187,7 @@ func TestDNSLookupCtxBounded(t *testing.T) {
 	first := make(chan struct{})
 	go func() {
 		defer close(first)
-		_, _ = dnsLookup(context.Background(), target)
+		_, _ = d.lookup(context.Background(), target)
 	}()
 	// Give the shared lookup a moment to be in-flight.
 	time.Sleep(100 * time.Millisecond)
@@ -198,7 +197,7 @@ func TestDNSLookupCtxBounded(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
 	defer cancel()
 	start := time.Now()
-	_, err := dnsLookup(ctx, target)
+	_, err := d.lookup(ctx, target)
 	elapsed := time.Since(start)
 	if !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("second caller err = %v, want context.DeadlineExceeded", err)
@@ -217,35 +216,27 @@ func TestDNSLookupCtxBounded(t *testing.T) {
 func TestResolveICMPTargetSweepKeepsStaleWindow(t *testing.T) {
 	const keep = "sweep-keep-pulsemon-test.invalid"
 	const drop = "sweep-drop-pulsemon-test.invalid"
-	seedDNSCache(t, keep, net.ParseIP("10.1.1.1").To4(), time.Minute)              // expired, inside the window
-	seedDNSCache(t, drop, net.ParseIP("10.1.2.2").To4(), dnsStaleMaxAge+time.Hour) // expired past the window
-	dnsCacheMu.Lock()
+	d := newDNSResolver()
+	seedDNSCache(d, keep, net.ParseIP("10.1.1.1").To4(), time.Minute)              // expired, inside the window
+	seedDNSCache(d, drop, net.ParseIP("10.1.2.2").To4(), dnsStaleMaxAge+time.Hour) // expired past the window
+	d.mu.Lock()
 	now := time.Now()
 	for i := 0; i < 130; i++ {
-		dnsCache[fmt.Sprintf("sweep-fill-%03d", i)] = dnsCacheEntry{ip: net.ParseIP("10.2.0.1").To4(), expires: now.Add(time.Minute)}
+		d.cache[fmt.Sprintf("sweep-fill-%03d", i)] = dnsCacheEntry{ip: net.ParseIP("10.2.0.1").To4(), expires: now.Add(time.Minute)}
 	}
-	dnsCacheMu.Unlock()
-	t.Cleanup(func() {
-		dnsCacheMu.Lock()
-		defer dnsCacheMu.Unlock()
-		for k := range dnsCache {
-			if strings.HasPrefix(k, "sweep-") {
-				delete(dnsCache, k)
-			}
-		}
-	})
+	d.mu.Unlock()
 
 	// Trigger the sweep with a successful resolution.
-	stubResolver(t, func(ctx context.Context, host string, timeout time.Duration) (*net.IPAddr, error) {
+	d.resolve = func(ctx context.Context, host string, timeout time.Duration) (*net.IPAddr, error) {
 		return &net.IPAddr{IP: net.ParseIP("127.0.0.1")}, nil
-	})
-	if _, err := resolveICMPTarget(context.Background(), "localhost"); err != nil {
+	}
+	if _, err := d.resolveICMP(context.Background(), "localhost"); err != nil {
 		t.Fatalf("trigger resolution failed: %v", err)
 	}
-	dnsCacheMu.Lock()
-	keepAlive := dnsCache[keep].ip != nil
-	dropGone := dnsCache[drop].ip != nil
-	dnsCacheMu.Unlock()
+	d.mu.Lock()
+	keepAlive := d.cache[keep].ip != nil
+	dropGone := d.cache[drop].ip != nil
+	d.mu.Unlock()
 	if !keepAlive {
 		t.Fatal("the sweep dropped an entry that is still inside its staleness window")
 	}
@@ -258,10 +249,9 @@ func TestResolveICMPTargetSweepKeepsStaleWindow(t *testing.T) {
 // DNS (surfaced on the probe row), not recorded as a plain packet loss.
 func TestPingHostDNSFailureMarked(t *testing.T) {
 	const target = "no-such-host-pulsemon-test.invalid"
-	clearDNSCache(t, target)
-	failResolver(t)
+	d := failResolver(t)
 
-	res := pingHost(context.Background(), target, time.Second)
+	res := pingHost(context.Background(), target, time.Second, d)
 	if !res.Lost {
 		t.Fatal("expected a lost probe")
 	}

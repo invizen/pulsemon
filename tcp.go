@@ -14,7 +14,7 @@ import (
 // status derivation share one code path.
 type tcpProbeResult struct {
 	// Elapsed is the connect time — the TCP three-way handshake ONLY.
-	// The stamp lands after resolveICMPTarget, so name resolution is NOT
+	// The stamp lands after resolveICMP, so name resolution is NOT
 	// counted (unlike the HTTP probe's TTFB stance, DNS + TCP + TLS +
 	// response); connect-only is the number that means "port RTT" here.
 	// Meaningful only when !Lost.
@@ -64,7 +64,7 @@ func validTCPTarget(t string) bool {
 // name is a loss — the same loss that drives the card's loss%,
 // sparkline, and status state, exactly as an ICMP loss does.
 //
-// Name resolution goes through resolveICMPTarget (the ICMP path's
+// Name resolution goes through resolveICMP (the ICMP path's
 // bounded, cached resolver) rather than letting net.Dial resolve: it is
 // deadline-bounded (a hung resolver becomes a loss row, never a wedged
 // tick), it reuses the short-TTL DNS cache with stale fallback, and its
@@ -85,7 +85,7 @@ func probeTCP(ctx context.Context, target string, timeout time.Duration) tcpProb
 		return tcpProbeResult{Lost: true, Err: fmt.Errorf("target port out of range: %q", portStr)}
 	}
 
-	ip, rerr := resolveICMPTarget(ctx, host)
+	ip, rerr := defaultDNS.resolveICMP(ctx, host)
 	if rerr != nil {
 		return tcpProbeResult{Lost: true, Err: rerr, DNS: true}
 	}

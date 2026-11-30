@@ -1338,7 +1338,7 @@ func realProbeTarget(ctx context.Context, probeType, target string, timeout time
 		return o
 	}
 	// icmp (default)
-	res := pingHost(ctx, target, timeout)
+	res := pingHost(ctx, target, timeout, defaultDNS)
 	o := probeOutcome{lost: res.Lost, ip: res.ResolvedIP, broken: res.Broken}
 	if res.DNS {
 		if res.Error != nil {
@@ -1662,7 +1662,7 @@ func (pw *ProbeWorker) purgeOld(ctx context.Context) {
 // Save-time validation is FORMAT hygiene, not a resolvability promise:
 // a target that doesn't resolve on this box simply probes down with a
 // clear DNS error. That is safe because the probe's resolver is
-// deadline-bounded (resolveIPAddrWithTimeout) — a hung lookup becomes a
+// deadline-bounded (resolveIPAddr) — a hung lookup becomes a
 // loss row, never a wedged tick. (The earlier stance rejected
 // bare single labels for fear of per-tick DNS hangs; the bounded
 // resolver closed that hole, and the rejection was asymmetric with

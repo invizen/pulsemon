@@ -14,13 +14,12 @@ import (
 // probe timeout — the stale IP is then served promptly. Without the
 // sub-budget,
 // pingHost wraps ctx with the probe timeout, the resolver burns it, and
-// resolveICMPTarget returns a stale IP with an
+// resolveICMP returns a stale IP with an
 // already-expired ctx, failing every probe.
 func TestResolveICMPTargetStaleFallbackBudget(t *testing.T) {
 	const target = "m2-budget-pulsemon-test.invalid"
 	good := net.ParseIP("10.7.7.7").To4()
-	seedDNSCache(t, target, good, time.Second) // expired 1s ago, inside the window
-	stubResolver(t, func(ctx context.Context, host string, timeout time.Duration) (*net.IPAddr, error) {
+	d := stubResolver(t, func(ctx context.Context, host string, timeout time.Duration) (*net.IPAddr, error) {
 		select {
 		case <-time.After(1500 * time.Millisecond):
 			return &net.IPAddr{IP: good}, nil
@@ -28,9 +27,10 @@ func TestResolveICMPTargetStaleFallbackBudget(t *testing.T) {
 			return nil, ctx.Err()
 		}
 	})
+	seedDNSCache(d, target, good, time.Second) // expired 1s ago, inside the window
 
 	start := time.Now()
-	got, err := resolveICMPTarget(context.Background(), target)
+	got, err := d.resolveICMP(context.Background(), target)
 	elapsed := time.Since(start)
 	if err != nil {
 		t.Fatalf("stale resolution returned an error: %v", err)
@@ -39,7 +39,7 @@ func TestResolveICMPTargetStaleFallbackBudget(t *testing.T) {
 		t.Fatalf("stale IP = %v, want the last good %v", got, good)
 	}
 	if elapsed > 700*time.Millisecond {
-		t.Fatalf("resolveICMPTarget blocked %v before falling back to the stale IP; the sub-budget must cap it (~500ms)", elapsed)
+		t.Fatalf("resolveICMP blocked %v before falling back to the stale IP; the sub-budget must cap it (~500ms)", elapsed)
 	}
 }
 
@@ -49,8 +49,7 @@ func TestResolveICMPTargetStaleFallbackBudget(t *testing.T) {
 func TestResolveICMPTargetNeverFallsBackOnCancel(t *testing.T) {
 	const target = "m2-cancel-pulsemon-test.invalid"
 	good := net.ParseIP("10.7.7.8").To4()
-	seedDNSCache(t, target, good, time.Second)
-	stubResolver(t, func(ctx context.Context, host string, timeout time.Duration) (*net.IPAddr, error) {
+	d := stubResolver(t, func(ctx context.Context, host string, timeout time.Duration) (*net.IPAddr, error) {
 		select {
 		case <-time.After(1500 * time.Millisecond):
 			return &net.IPAddr{IP: good}, nil
@@ -58,10 +57,11 @@ func TestResolveICMPTargetNeverFallsBackOnCancel(t *testing.T) {
 			return nil, ctx.Err()
 		}
 	})
+	seedDNSCache(d, target, good, time.Second)
 
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	if got, err := resolveICMPTarget(ctx, target); err == nil {
+	if got, err := d.resolveICMP(ctx, target); err == nil {
 		t.Fatalf("cancelled parent ctx fell back to stale IP %v; the call must abort", got)
 	}
 }

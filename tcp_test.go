@@ -168,7 +168,7 @@ func TestSensorSpecValidateTCP(t *testing.T) {
 
 // TestProbeTCPIPv6LiteralIsCleanLoss pins the probeTCP nil-IP guard: an IPv6
 // literal (a hand-edited row; save-time validation rejects these) resolves to
-// no IPv4 (resolveICMPTarget returns nil, nil). Before the fix probeTCP dialed
+// no IPv4 (resolveICMP returns nil, nil). Before the fix probeTCP dialed
 // ":port" (an empty host is localhost); now it is a clean loss.
 func TestProbeTCPIPv6LiteralIsCleanLoss(t *testing.T) {
 	res := probeTCP(context.Background(), "[2001:db8::1]:80", time.Second)

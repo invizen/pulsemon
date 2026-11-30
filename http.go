@@ -26,7 +26,7 @@ import (
 //
 // The resolved_ip diagnostic is captured from the REAL connection via
 // httptrace.GotConn — not from a separate pre-flight DNS lookup. The old
-// pre-flight (resolveIPAddrWithTimeout before the request) was redundant
+// pre-flight (resolveIPAddr before the request) was redundant
 // (httpClient resolves again, or not at all on a keep-alive reuse), ran
 // OUTSIDE the probe timeout (a slow DNS added up to 5s on top of
 // timeout_ms, uncounted in Elapsed), and was IPv4-only (validURL accepts

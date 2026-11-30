@@ -1033,7 +1033,7 @@ func TestPingNowHTTPSensor(t *testing.T) {
 // TestProbeHTTPIp6TargetRecordsResolvedIP locks the resolved-IP contract: an IPv6
 // target (validURL explicitly allows https://[::1]:9443/) must record its
 // resolved_ip. The old pre-flight resolver was IPv4-only
-// (resolveIPAddrWithTimeout filters To4() != nil), so an IPv6-only host
+// (resolveIPAddr filters To4() != nil), so an IPv6-only host
 // resolved the probe fine but recorded an EMPTY resolved_ip. This test
 // a regression fails this test.
 func TestProbeHTTPIp6TargetRecordsResolvedIP(t *testing.T) {

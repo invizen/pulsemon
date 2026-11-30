@@ -17,7 +17,7 @@ import (
 // and 0ms probing).
 //
 // The resolver stub blocks until the shared lookup ctx fires, so the
-// time resolveICMPTarget takes to return IS the budget the code gave the
+// time resolveICMP takes to return IS the budget the code gave the
 // re-resolution. With a 200ms parent: an uncapped 500ms sub-budget would
 // let the caller's select
 // wait out the full 200ms (the sub-budget outlives the parent); the capped
@@ -35,12 +35,11 @@ import (
 func TestResolveICMPTargetDNSBudgetCappedByRemaining(t *testing.T) {
 	const target = "budget-cap-pulsemon-test.invalid"
 	good := net.ParseIP("10.7.7.7").To4()
-	seedDNSCache(t, target, good, time.Second) // expired 1s ago, inside the staleness window
 
 	// A blackholing resolver: blocks until its ctx fires (the shared
 	// lookup ctx is 5s, so the 600ms cap bounds the background goroutine
 	// for test hygiene).
-	stubResolver(t, func(ctx context.Context, host string, timeout time.Duration) (*net.IPAddr, error) {
+	d := stubResolver(t, func(ctx context.Context, host string, timeout time.Duration) (*net.IPAddr, error) {
 		select {
 		case <-ctx.Done():
 			return nil, ctx.Err()
@@ -48,12 +47,13 @@ func TestResolveICMPTargetDNSBudgetCappedByRemaining(t *testing.T) {
 			return nil, errors.New("resolver blackholed (test)")
 		}
 	})
+	seedDNSCache(d, target, good, time.Second) // expired 1s ago, inside the staleness window
 
 	// A 200ms-timeout sensor: the parent ctx has 200ms of life.
 	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
 	defer cancel()
 	start := time.Now()
-	got, err := resolveICMPTarget(ctx, target)
+	got, err := d.resolveICMP(ctx, target)
 	elapsed := time.Since(start)
 
 	if err != nil {
@@ -71,7 +71,7 @@ func TestResolveICMPTargetDNSBudgetCappedByRemaining(t *testing.T) {
 		t.Fatalf("parent ctx exhausted by DNS re-resolution (ctx.Err() = %v) — cap the sub-budget to the parent's remaining time so the fallback fires with the probe window intact", ctx.Err())
 	}
 	if elapsed < 50*time.Millisecond {
-		t.Fatalf("resolveICMPTarget returned in %v — the resolver failed before the sub-budget could be measured (the pin would defend nothing)", elapsed)
+		t.Fatalf("resolveICMP returned in %v — the resolver failed before the sub-budget could be measured (the pin would defend nothing)", elapsed)
 	}
 	if elapsed > 150*time.Millisecond {
 		t.Fatalf("DNS re-resolution burned %v of the 200ms probe budget — the fixed 500ms sub-budget outlives short-timeout parents; cap it to remaining/2 (~100ms) so the probe keeps its time", elapsed)

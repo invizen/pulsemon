@@ -121,7 +121,7 @@ func TestProbePayloadWithinCap(t *testing.T) {
 // timed-out probe).
 func TestResolveIPAddrWithTimeout(t *testing.T) {
 	// Literal IP: no DNS involved.
-	ip, err := resolveIPAddrWithTimeout(context.Background(), "10.1.2.3", 5*time.Second)
+	ip, err := resolveIPAddr(context.Background(), "10.1.2.3", 5*time.Second)
 	if err != nil {
 		t.Fatalf("literal IP: %v", err)
 	}
@@ -130,7 +130,7 @@ func TestResolveIPAddrWithTimeout(t *testing.T) {
 	}
 
 	// Non-existent hostname: must fail (NXDOMAIN or no address), not hang.
-	_, err = resolveIPAddrWithTimeout(context.Background(), "nonexistent-host-pulsemon-test.invalid", 5*time.Second)
+	_, err = resolveIPAddr(context.Background(), "nonexistent-host-pulsemon-test.invalid", 5*time.Second)
 	if err == nil {
 		t.Fatal("unresolvable host: got nil error, want a failure")
 	}
@@ -150,7 +150,7 @@ func TestResolveIPAddrWithTimeout(t *testing.T) {
 	net.DefaultResolver = &net.Resolver{PreferGo: true, Dial: hangDial}
 	base := runtime.NumGoroutine()
 	start := time.Now()
-	ip, err = resolveIPAddrWithTimeout(context.Background(), "hanging-host-pulsemon-test.invalid", 150*time.Millisecond)
+	ip, err = resolveIPAddr(context.Background(), "hanging-host-pulsemon-test.invalid", 150*time.Millisecond)
 	elapsed := time.Since(start)
 	if ip != nil {
 		t.Fatal("hanging resolver: expected nil IP")
@@ -230,15 +230,14 @@ func TestDeliverRacesPublishStampSynchronized(t *testing.T) {
 // not make a 200ms probe take 1s.
 func TestPingHostBoundsDNSToTimeout(t *testing.T) {
 	const target = "slowdns.example"
-	stubResolver(t, func(ctx context.Context, host string, timeout time.Duration) (*net.IPAddr, error) {
+	d := stubResolver(t, func(ctx context.Context, host string, timeout time.Duration) (*net.IPAddr, error) {
 		// Simulate a slow/hung resolver (far longer than the probe timeout).
 		<-time.After(1 * time.Second)
 		return &net.IPAddr{IP: net.ParseIP("192.0.2.1")}, nil
 	})
-	clearDNSCache(t, target)
 
 	start := time.Now()
-	res := pingHost(context.Background(), target, 200*time.Millisecond)
+	res := pingHost(context.Background(), target, 200*time.Millisecond, d)
 	elapsed := time.Since(start)
 	if !res.Lost || !res.DNS {
 		t.Fatalf("1s-slow DNS on a 200ms timeout: want a DNS loss, got %+v", res)
@@ -246,12 +245,10 @@ func TestPingHostBoundsDNSToTimeout(t *testing.T) {
 	if elapsed > 800*time.Millisecond {
 		t.Fatalf("pingHost took %v; the DNS phase must be bounded by the 200ms probe timeout, not added on top of it", elapsed)
 	}
-	// Drain the background singleflight call so the stub-swap cleanup in
-	// t.Cleanup doesn't race the still-running shared-call goroutine: a
-	// second dnsLookup on the same target JOINS the in-flight call and
-	// blocks until it completes — the channel receive is the happens-before
-	// edge that orders the cleanup's write after the shared call's read.
-	// (pingHost returned early via ctx.Done() without joining, so without
-	// this the -race run flags the stub swap.)
-	_, _ = dnsLookup(context.Background(), target)
+	// Drain the background singleflight call so it completes before the test
+	// ends: a second lookup on the same target JOINS the in-flight call and
+	// blocks until it completes. (pingHost returned early via ctx.Done()
+	// without joining, so without this the in-flight goroutine would outlive
+	// the test.)
+	_, _ = d.lookup(context.Background(), target)
 }
