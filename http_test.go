@@ -247,6 +247,35 @@ func testSelfSigned(t *testing.T, notAfter time.Time) tls.Certificate {
 	return tls.Certificate{Certificate: [][]byte{der}, PrivateKey: key}
 }
 
+// testSelfSignedSerial is testSelfSigned with an explicit serial, so two
+// certs can share an expiry but differ by serial — the load balancer / CDN
+// cert-rotation case the multi-cert pool-eviction pin needs (testSelfSigned
+// is fixed to serial 1).
+func testSelfSignedSerial(t *testing.T, serial int64, notAfter time.Time) tls.Certificate {
+	t.Helper()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("key: %v", err)
+	}
+	tmpl := &x509.Certificate{
+		SerialNumber:          big.NewInt(serial),
+		Subject:               pkixName("pulsemon test self-signed"),
+		NotBefore:             time.Now().Add(-time.Hour),
+		NotAfter:              notAfter,
+		IPAddresses:           []net.IP{net.ParseIP("127.0.0.1")},
+		DNSNames:              []string{"localhost"},
+		IsCA:                  true,
+		BasicConstraintsValid: true,
+		KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+	if err != nil {
+		t.Fatalf("self-signed cert: %v", err)
+	}
+	return tls.Certificate{Certificate: [][]byte{der}, PrivateKey: key}
+}
+
 // selfSignedTLSForHost builds a genuinely self-signed tls.Certificate
 // (issuer == subject) whose ONLY SAN is the DNS name host — no IP SAN —
 // expiring 48h out. The no-IP-SAN property is what makes it a clean

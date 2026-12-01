@@ -461,7 +461,9 @@ var httpClient = &http.Client{
 // certTracker owns the per-host HTTPS cert freshness state: readTimes
 // tracks when each HTTPS host's cert was last read from a REAL handshake
 // (keyed by scheme://host, the same key the transport uses for connection
-// pooling); fingerprints is the leaf's serial|notAfter; lastPrune is the
+// pooling); notAfter is the leaf's expiry from the last real handshake — a
+// genuine renewal extends it, a multi-cert LB/CDN rotation keeps it the
+// same; lastPrune is the
 // prune watermark; freshness is the maximum age of a cached cert reading
 // before probeHTTP forces a fresh TLS handshake. probeHTTP takes one, so
 // a test drives its own tracker (including a shrunk freshness window)
@@ -497,18 +499,18 @@ var httpClient = &http.Client{
 // the set of LIVE sensor hosts. Without any prune, edited or deleted
 // sensor targets would accumulate forever.
 type certTracker struct {
-	mu           sync.Mutex
-	readTimes    map[string]time.Time
-	fingerprints map[string]string
-	lastPrune    time.Time
-	freshness    time.Duration
+	mu        sync.Mutex
+	readTimes map[string]time.Time
+	notAfter  map[string]time.Time
+	lastPrune time.Time
+	freshness time.Duration
 }
 
 func newCertTracker() *certTracker {
 	return &certTracker{
-		readTimes:    make(map[string]time.Time),
-		fingerprints: make(map[string]string),
-		freshness:    10 * time.Minute,
+		readTimes: make(map[string]time.Time),
+		notAfter:  make(map[string]time.Time),
+		freshness: 10 * time.Minute,
 	}
 }
 
@@ -941,21 +943,25 @@ func probeHTTP(ctx context.Context, target string, timeout time.Duration, cert *
 			cert.mu.Lock()
 			now := time.Now()
 			cert.readTimes[hostKey] = now
-			// Cert fingerprint (serial + notAfter) of the leaf this
-			// probe actually saw.
-			presented0 := presented[0]
-			fp := fmt.Sprintf("%s|%s", presented0.SerialNumber.String(), presented0.NotAfter.UTC().Format(time.RFC3339))
-			prevFP, havePrev := cert.fingerprints[hostKey]
-			cert.fingerprints[hostKey] = fp
-			// Evict the whole idle pool ONLY on an actual cert renewal:
-			// the write gate proves the fresh handshake saw a DIFFERENT
-			// cert, so the pool still holds the pre-renewal conn and must
-			// not be reused (the next probe would reuse it and keep
-			// reporting the stale cert for up to IdleConnTimeout).
-			// This is rare: a 90-day Let's Encrypt / 1-year CA renewal per
-			// host, so a 600-sensor fleet evicts ~7 pools per renewal
-			// cycle, not every stale probe.
-			if havePrev && prevFP != fp {
+			// Track the leaf's expiry (notAfter) this probe saw. A genuine
+			// renewal presents a cert whose expiry is LATER than the last
+			// one seen; a load balancer / CDN serving different certs from
+			// different nodes presents certs of the SAME (or non-increasing)
+			// expiry. Comparing expiries — not the serial|expiry fingerprint
+			// the code used to keep — is what keeps the latter from flipping
+			// on every 10-min forced handshake.
+			prevNA, havePrev := cert.notAfter[hostKey]
+			cert.notAfter[hostKey] = na
+			// Evict the whole idle pool ONLY when the new expiry is later
+			// than the old one (what an actual renewal looks like): the pool
+			// still holds the pre-renewal conn and must not be reused (the
+			// next probe would reuse it and keep reporting the stale cert
+			// for up to IdleConnTimeout). A multi-cert host rotates serials
+			// at the same expiry and stays quiet; a 90-day Let's Encrypt /
+			// 1-year CA renewal extends the expiry and fires. So a
+			// 600-sensor fleet evicts ~7 pools per renewal cycle, not on
+			// every multi-cert handshake.
+			if havePrev && na.After(prevNA) {
 				probeTransport.CloseIdleConnections()
 			}
 			// Prune at most once per cert.freshness window: a full map
@@ -967,7 +973,7 @@ func probeHTTP(ctx context.Context, target string, timeout time.Duration, cert *
 				for k, v := range cert.readTimes {
 					if now.Sub(v) > cert.freshness {
 						delete(cert.readTimes, k)
-						delete(cert.fingerprints, k)
+						delete(cert.notAfter, k)
 					}
 				}
 			}
