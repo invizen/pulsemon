@@ -37,7 +37,7 @@ const $ = id => document.getElementById(id);
 function dataArgs(...vals) {
   return 'data-args="' + JSON.stringify(vals).replace(/&/g, '&amp;').replace(/"/g, '&quot;') + '"';
 }
-const ACT_NEEDS_EL = new Set(['confirmClearActivity', 'confirmRemoveTLSCert', 'confirmDisableAuth', 'confirmClearHistory', 'echoPing', 'confirmInlineDelete', 'toggleScopeItem']);
+const ACT_NEEDS_EL = new Set(['confirmClearActivity', 'confirmRemoveTLSCert', 'confirmDisableAuth', 'confirmClearHistory', 'echoPing', 'confirmInlineDelete', 'toggleScopeItem', 'startUpdate']);
 const ACT = {
   openSettings, toggleTheme, openAlerts, openSensorModal, setViewMode,
   confirmClearActivity, closeModal, closeSettings, toggleMaint, checkUpdate,
@@ -1212,16 +1212,40 @@ function renderUpdateUI(r) {
 // ---------- Update (one-click on native installs, copy-command on Docker) ----------
 // Last release tag reported by /api/update-check; the update button targets it.
 let UPDATE_LATEST = null;
+let updateConfirmTimer = null;
 
-async function startUpdate() {
+async function startUpdate(btn) {
   const target = UPDATE_LATEST;
   if (!target) { setMsg('no update target known — re-check for updates first', 'bad'); return; }
-  const btn = $('update-btn');
-  if (btn) { btn.disabled = true; btn.classList.add('opacity-50'); }
-  if (!confirm('Update pulsemon to ' + target + ' now?\nThe new binary is downloaded and verified before it is installed. On some installs the service restarts automatically (the dashboard goes briefly unavailable); on others you are told how to restart it.')) {
-    if (btn) { btn.disabled = false; btn.classList.remove('opacity-50'); }
+  if (!btn) return;
+
+  // Themed two-click confirm — replaces the native confirm(), which was the
+  // last blocking browser dialog in the app and broke the dashboard's dark
+  // theme. The update card is NOT in the 5s poll re-render path (checkUpdate
+  // runs on init + every 10 min), so a plain dataset arm survives the confirm
+  // window without the id-keyed re-arm the per-sensor delete needs.
+  if (btn.dataset.confirming !== "true") {
+    btn.dataset.confirming = "true";
+    btn.dataset.originalHtml = btn.innerHTML;
+    btn.innerHTML = '<span class="font-bold">confirm ' + esc(target) + '?</span>';
+    btn.classList.add('bg-ok/20');
+    btn.title = 'Click again to download, verify, and install ' + esc(target) +
+      '. The service may restart (the dashboard goes briefly unavailable).';
+    if (updateConfirmTimer) clearTimeout(updateConfirmTimer);
+    updateConfirmTimer = setTimeout(() => {
+      btn.dataset.confirming = "false";
+      if (btn.dataset.originalHtml) btn.innerHTML = btn.dataset.originalHtml;
+      btn.classList.remove('bg-ok/20');
+      btn.title = 'Download and install ' + esc(target) + ' now';
+    }, 8000);
     return;
   }
+
+  // Second click: the arm is spent — run the update.
+  if (updateConfirmTimer) { clearTimeout(updateConfirmTimer); updateConfirmTimer = null; }
+  btn.dataset.confirming = "false";
+  btn.disabled = true;
+  btn.classList.add('opacity-50');
   try {
     const res = await api('/api/update', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
     if (res.status === 'restarting') {
@@ -1236,7 +1260,8 @@ async function startUpdate() {
     }
   } catch (e) {
     setMsg('update failed: ' + (e.message || e), 'bad');
-    if (btn) { btn.disabled = false; btn.classList.remove('opacity-50'); }
+    btn.disabled = false;
+    btn.classList.remove('opacity-50');
   }
 }
 

@@ -4240,3 +4240,10 @@ The load-bearing discovery: **Go 1.24+ snapshots the response header map at `Wri
 **Pinned by:** nothing (docs + one comment; no behavior changed). The two claims easiest to get wrong are now stated against the code they describe: the bootstrap gate is quoted from `auth_handlers.go` and the four provider kinds from `alerts_transport.go`.
 **Gate:** gofmt/vet/build clean on esthero-zentest (Go 1.27.4); no test behavior touched. No release, tag, or deploy.
 
+## update-confirm-themed (web/app.js, 2026-12-01)
+
+**Decision:** the self-update button's confirmation no longer uses a native browser `confirm()` — it was the last blocking browser dialog in the app and rendered as an unthemed OS popup over the dark dashboard. `startUpdate(btn)` now uses the dashboard's existing two-click inline-confirm idiom (same as `confirmDisableAuth` / `confirmClearActivity`): the first click arms the button ("confirm vX.Y.Z?" + a `bg-ok/20` highlight + a `title` tooltip carrying the download/verify/restart safety note), the second click runs the update. `startUpdate` is added to `ACT_NEEDS_EL` so the delegated click handler passes the button element.
+**Why:** consistency — every other confirm in the dashboard (delete, clear-activity, disable-auth) is a themed two-click arm; the native `confirm()` was a holdout that broke the visual theme and the app's no-blocking-dialog convention. The update card is not in the 5s poll re-render path (`checkUpdate` runs on init + every 10 min), so a plain `dataset.confirming` arm survives the 8s confirm window without the id-keyed re-arm the per-sensor delete needs. No password gate (unlike disable-auth) because self-update is admin-gated server-side.
+**Pinned by:** the 30 frontend regression pins (web/test/*.mjs) pass unchanged; `node --check` clean. No new pin — the change is a UI-consistency swap with no behavior contract beyond "two clicks, themed."
+**Gate:** node --check clean; all 30 frontend pins pass; visual verified via a harness on the real vendor/tailwind.css (themed green two-click arm, not a native dialog). No release, tag, or deploy.
+
