@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"math"
 	"net/http"
 	"pulsemon/internal/store"
 	"strconv"
@@ -74,20 +75,45 @@ type SensorView struct {
 	CertExpiry *time.Time `json:"cert_expiry,omitempty"`
 }
 
+// optF is a float64 that marshals to the same JSON as a *float64 (a number,
+// null, or the -2 no-data sentinel) WITHOUT a per-element heap allocation:
+// NaN encodes null (a lost probe), -2 the no-data sentinel, anything else the
+// value. Recent and Hour are []optF so a fleet poll doesn't allocate one
+// *float64 per probe (~90/sensor, ~45k/500-sensor poll per tab). The format
+// selection mirrors encoding/json's floatEncoder exactly, so the wire bytes
+// are unchanged.
+type optF float64
+
+func (v optF) MarshalJSON() ([]byte, error) {
+	f := float64(v)
+	if f != f { // NaN -> null (lost)
+		return []byte("null"), nil
+	}
+	abs := math.Abs(f)
+	fmt := byte('f')
+	if abs != 0 && (abs < 1e-6 || abs >= 1e21) {
+		fmt = 'e'
+	}
+	return strconv.AppendFloat(nil, f, fmt, -1, 64), nil
+}
+
+// isOptNaN reports whether an optF is the null (lost) sentinel.
+func isOptNaN(v optF) bool { return float64(v) != float64(v) }
+
 // SensorStats is a 60-probe window summary (SPEC §4).
 type SensorStats struct {
-	RTTLast     *float64   `json:"rtt_last"`
-	RTTMin      *float64   `json:"rtt_min"`
-	RTTAvg      *float64   `json:"rtt_avg"`
-	RTTMax      *float64   `json:"rtt_max"`
-	LossPct     float64    `json:"loss_pct"`
-	LostCount   int        `json:"lost_count"`
-	Total       int        `json:"total"`
-	Recent      []*float64 `json:"recent"`        // last 30 probes, newest first, null = lost (kept for compat)
-	Hour        []*float64 `json:"hour"`          // 60 one-minute buckets, oldest->newest: min RTT ms, null = lost, -2 = no data
-	HourLossPct float64    `json:"hour_loss_pct"` // % of past-hour probes that were lost
-	HourRTTAvg  *float64   `json:"hour_rtt_avg"`  // avg RTT ms over the past hour
-	Uptime24h   float64    `json:"uptime_24h"`    // % of last-24h probes that replied
+	RTTLast     *float64 `json:"rtt_last"`
+	RTTMin      *float64 `json:"rtt_min"`
+	RTTAvg      *float64 `json:"rtt_avg"`
+	RTTMax      *float64 `json:"rtt_max"`
+	LossPct     float64  `json:"loss_pct"`
+	LostCount   int      `json:"lost_count"`
+	Total       int      `json:"total"`
+	Recent      []optF   `json:"recent"`        // last 30 probes, newest first, null = lost (kept for compat)
+	Hour        []optF   `json:"hour"`          // 60 one-minute buckets, oldest->newest: min RTT ms, null = lost, -2 = no data
+	HourLossPct float64  `json:"hour_loss_pct"` // % of past-hour probes that were lost
+	HourRTTAvg  *float64 `json:"hour_rtt_avg"`  // avg RTT ms over the past hour
+	Uptime24h   float64  `json:"uptime_24h"`    // % of last-24h probes that replied
 	// StatusWindow fields mirror the window deriveStatus actually uses (the
 	// last statusWindow probes). The inspector shows them so the badge is
 	// directly explained: a green UP can coexist with a high 60p loss% while

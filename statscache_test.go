@@ -124,12 +124,11 @@ func sqlStats(t *testing.T, db *store.Store, id string) *SensorStats {
 		}
 		if rn <= 30 {
 			if rtt != nil {
-				// Round like the API does (rttToPtr): the reference must
+				// Round like the API does (rttToOpt): the reference must
 				// compare against the rounded wire values.
-				v := roundRTT(*rtt)
-				st.Recent = append(st.Recent, &v)
+				st.Recent = append(st.Recent, optF(roundRTT(*rtt)))
 			} else {
-				st.Recent = append(st.Recent, nil)
+				st.Recent = append(st.Recent, optF(math.NaN()))
 			}
 		}
 		if rtt != nil {
@@ -208,10 +207,9 @@ func sqlStats(t *testing.T, db *store.Store, id string) *SensorStats {
 	}
 
 	// (4) Past-1-hour sparkline: 60 one-minute buckets, min RTT per bucket.
-	nd := -2.0
-	st.Hour = make([]*float64, 60)
+	st.Hour = make([]optF, 60)
 	for i := range st.Hour {
-		st.Hour[i] = &nd
+		st.Hour[i] = -2
 	}
 	r4, err := db.Query(`SELECT (ts_ms / 60000) * 60 AS bucket, MIN(rtt_ms)
 		FROM probes WHERE sk IN (SELECT sk FROM sensors WHERE id = ?) AND manual = 0 AND ts_ms >= ? GROUP BY bucket`, id, hcutoff)
@@ -231,12 +229,11 @@ func sqlStats(t *testing.T, db *store.Store, id string) *SensorStats {
 			continue
 		}
 		if minRTT != nil {
-			v := roundRTT(*minRTT)
-			st.Hour[pos] = &v
+			st.Hour[pos] = optF(roundRTT(*minRTT))
 		} else {
 			// Probes existed in the bucket, all lost: production maps
-			// that to nil, overriding the -2 sentinel above.
-			st.Hour[pos] = nil
+			// that to null, overriding the -2 sentinel above.
+			st.Hour[pos] = optF(math.NaN())
 		}
 	}
 
@@ -300,29 +297,29 @@ func compareStats(t *testing.T, label string, got, want *SensorStats) {
 		t.Errorf("%s: Recent len = %d, want %d", label, len(got.Recent), len(want.Recent))
 	}
 	for i := range want.Recent {
-		if (got.Recent[i] == nil) != (want.Recent[i] == nil) {
-			t.Errorf("%s: Recent[%d] nil mismatch", label, i)
+		if isOptNaN(got.Recent[i]) != isOptNaN(want.Recent[i]) {
+			t.Errorf("%s: Recent[%d] null mismatch", label, i)
 			continue
 		}
-		if got.Recent[i] != nil && !closeEnough(*got.Recent[i], *want.Recent[i]) {
-			t.Errorf("%s: Recent[%d] = %v, want %v", label, i, *got.Recent[i], *want.Recent[i])
+		if !isOptNaN(got.Recent[i]) && !closeEnough(float64(got.Recent[i]), float64(want.Recent[i])) {
+			t.Errorf("%s: Recent[%d] = %v, want %v", label, i, got.Recent[i], want.Recent[i])
 		}
 	}
-	// Hour sparkline: 60 buckets; -2 sentinel and nil are distinct.
+	// Hour sparkline: 60 buckets; -2 sentinel and null are distinct.
 	if len(got.Hour) != len(want.Hour) {
 		t.Fatalf("%s: Hour len = %d, want %d", label, len(got.Hour), len(want.Hour))
 	}
 	for i := range want.Hour {
 		gv, gw := got.Hour[i], want.Hour[i]
-		if (gv == nil) != (gw == nil) {
-			t.Errorf("%s: Hour[%d] nil mismatch", label, i)
+		if isOptNaN(gv) != isOptNaN(gw) {
+			t.Errorf("%s: Hour[%d] null mismatch", label, i)
 			continue
 		}
-		if gv == nil {
+		if isOptNaN(gv) {
 			continue
 		}
-		if !closeEnough(*gv, *gw) {
-			t.Errorf("%s: Hour[%d] = %v, want %v", label, i, *gv, *gw)
+		if !closeEnough(float64(gv), float64(gw)) {
+			t.Errorf("%s: Hour[%d] = %v, want %v", label, i, gv, gw)
 		}
 	}
 }
@@ -479,13 +476,13 @@ func TestManualPulseExcludedFromAggregates(t *testing.T) {
 		t.Errorf("status window = %d lost / %v%%, want 0/0 (the badge derives from scheduled probes only)", got.StatusLostCount, got.StatusLossPct)
 	}
 	// Sparkline: the pulse's minute holds only the manual loss → "no data"
-	// (-2 sentinel), NOT "all lost" (nil).
+	// (-2 sentinel), NOT "all lost" (null).
 	nowMin := testNowUnix / 60 * 60
 	pos := 59 - int((nowMin-(testNowUnix/60*60))/60)
-	if got.Hour[pos] == nil {
-		t.Error("sparkline current minute = nil (all-lost) — the manual loss leaked into the sparkline; want the -2 no-data sentinel")
-	} else if *got.Hour[pos] != -2 {
-		t.Errorf("sparkline current minute = %v, want the -2 no-data sentinel", *got.Hour[pos])
+	if isOptNaN(got.Hour[pos]) {
+		t.Error("sparkline current minute = null (all-lost) — the manual loss leaked into the sparkline; want the -2 no-data sentinel")
+	} else if float64(got.Hour[pos]) != -2 {
+		t.Errorf("sparkline current minute = %v, want the -2 no-data sentinel", got.Hour[pos])
 	}
 }
 

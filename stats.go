@@ -54,6 +54,17 @@ func rttToPtr(rtt float32) *float64 {
 	return &v
 }
 
+// rttToOpt is rttToPtr without the allocation: it returns the optF JSON value
+// directly (NaN = lost -> null, else the 1µs-rounded widened float64). Used
+// to build Recent/Hour as []optF so a fleet poll allocates no *float64 per
+// probe.
+func rttToOpt(rtt float32) optF {
+	if isLost(rtt) {
+		return optF(math.NaN())
+	}
+	return optF(roundRTT(float64(rtt)))
+}
+
 // roundRTT rounds an RTT (ms) to 1µs — the resolution a float32 RTT can
 // meaningfully support once widened to the JSON float64. Applied at every
 // response-exit site (rttToPtr, RTTLast, RTTMin/Max/Avg, HourRTTAvg, the
@@ -526,6 +537,9 @@ func computeSensorStats(entries []probeEntry, nowUnix int64, total24, lost24 int
 		return nil
 	}
 	var st SensorStats
+	// Preallocate Recent to its 30-probe cap so the window loop below appends
+	// without growing (one allocation, not ~6).
+	st.Recent = make([]optF, 0, 30)
 	var min, max, sum float64
 	have := false
 
@@ -547,7 +561,7 @@ func computeSensorStats(entries []probeEntry, nowUnix int64, total24, lost24 int
 			st.RTTLast = rttToPtr(rtt)
 		}
 		if len(st.Recent) < 30 {
-			st.Recent = append(st.Recent, rttToPtr(rtt))
+			st.Recent = append(st.Recent, rttToOpt(rtt))
 		}
 		if isLost(rtt) {
 			st.LostCount++
@@ -640,12 +654,11 @@ func computeSensorStats(entries []probeEntry, nowUnix int64, total24, lost24 int
 	}
 
 	// Past-1-hour sparkline: 60 fixed one-minute buckets, oldest -> newest.
-	// Bucket = min RTT in that minute; nil = probes existed, all lost; the -2
+	// Bucket = min RTT in that minute; null = probes existed, all lost; the -2
 	// sentinel marks a minute with no probes (a sensor newer than 1h).
-	nd := -2.0
-	st.Hour = make([]*float64, 60)
+	st.Hour = make([]optF, 60)
 	for i := range st.Hour {
-		st.Hour[i] = &nd
+		st.Hour[i] = -2 // no-data sentinel
 	}
 	type bmin struct {
 		minRTT float64
@@ -682,10 +695,9 @@ func computeSensorStats(entries []probeEntry, nowUnix int64, total24, lost24 int
 	}
 	for i := range buckets {
 		if buckets[i].hasRTT {
-			v := roundRTT(buckets[i].minRTT)
-			st.Hour[i] = &v // at least one reply this minute
+			st.Hour[i] = optF(roundRTT(buckets[i].minRTT)) // at least one reply this minute
 		} else if buckets[i].hasAny {
-			st.Hour[i] = nil // probes existed, all lost
+			st.Hour[i] = optF(math.NaN()) // probes existed, all lost (null)
 		}
 	}
 

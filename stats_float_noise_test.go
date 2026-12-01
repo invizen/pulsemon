@@ -88,19 +88,19 @@ func TestComputeSensorStatsRTTWireValuesAreClean(t *testing.T) {
 		t.Fatalf("HourRTTAvg = %v, want 14.005", ptrFloat(st.HourRTTAvg))
 	}
 	for i, r := range st.Recent {
-		if r == nil {
-			t.Fatalf("Recent[%d] = nil, want a value (no lost probes seeded)", i)
+		if isOptNaN(r) {
+			t.Fatalf("Recent[%d] = null, want a value (no lost probes seeded)", i)
 		}
-		if *r != lo && *r != hi {
-			t.Fatalf("Recent[%d] = %v, want a 1µs-clean value (got widening noise)", i, *r)
+		if float64(r) != lo && float64(r) != hi {
+			t.Fatalf("Recent[%d] = %v, want a 1µs-clean value (got widening noise)", i, r)
 		}
 	}
 	for i, h := range st.Hour {
-		if h == nil {
-			continue // a bucket with no reply is legitimately nil
+		if isOptNaN(h) {
+			continue // a bucket with no reply is legitimately null
 		}
-		if *h != lo && *h != hi {
-			t.Fatalf("Hour[%d] = %v, want a 1µs-clean value (got widening noise)", i, *h)
+		if float64(h) != lo && float64(h) != hi {
+			t.Fatalf("Hour[%d] = %v, want a 1µs-clean value (got widening noise)", i, h)
 		}
 	}
 
@@ -158,4 +158,54 @@ func ptrFloat(p *float64) string {
 		return "nil"
 	}
 	return strconv.FormatFloat(*p, 'g', -1, 64)
+}
+
+// TestOptFJSONByteIdentical pins the wire contract of optF: it must marshal
+// to the EXACT same bytes the old []*float64 fields produced — a value as a
+// number, the lost (NaN) sentinel as null, and the -2 no-data sentinel as
+// -2. The fleet poll's JSON shape is a frontend contract; this locks it
+// byte-for-byte so the per-probe allocation fix cannot change the wire.
+func TestOptFJSONByteIdentical(t *testing.T) {
+	cases := []struct {
+		name string
+		got  string
+		want string
+	}{
+		{"value", string(mustMarshal(t, optF(12.34))), "12.34"},
+		{"lost", string(mustMarshal(t, optF(math.NaN()))), "null"},
+		{"nodata", string(mustMarshal(t, optF(-2))), "-2"},
+		{"int-valued", string(mustMarshal(t, optF(100))), "100"},
+	}
+	for _, c := range cases {
+		if c.got != c.want {
+			t.Errorf("optF %s marshals to %s, want %s (wire bytes changed)", c.name, c.got, c.want)
+		}
+	}
+
+	// Whole-struct shape: a value, a lost probe, and a no-data bucket must
+	// marshal as [number, null, -2, ...] in recent and hour.
+	st := SensorStats{
+		Recent: []optF{optF(12.34), optF(math.NaN()), optF(5.5)},
+		Hour:   []optF{optF(-2), optF(math.NaN()), optF(10)},
+	}
+	body, err := json.Marshal(st)
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	s := string(body)
+	if !strings.Contains(s, `"recent":[12.34,null,5.5]`) {
+		t.Errorf("recent JSON = %s, want [12.34,null,5.5] (optF wire shape must match the old []*float64 bytes)", s)
+	}
+	if !strings.Contains(s, `"hour":[-2,null,10]`) {
+		t.Errorf("hour JSON = %s, want [-2,null,10] (optF wire shape must match the old []*float64 bytes)", s)
+	}
+}
+
+func mustMarshal(t *testing.T, v any) []byte {
+	t.Helper()
+	b, err := json.Marshal(v)
+	if err != nil {
+		t.Fatalf("marshal %v: %v", v, err)
+	}
+	return b
 }
