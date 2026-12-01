@@ -23,14 +23,9 @@ import (
 	"pulsemon/internal/store"
 )
 
-// lastTestDBPath records the most recent newTestDB path so sibling-handle
-// tests (out-of-band writes, like the host CLI) can reopen the same store.
-var lastTestDBPath string
-
 func newTestDB(t *testing.T) *store.Store {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), "auth.db")
-	lastTestDBPath = path
 	db, err := store.NewStore(path)
 	if err != nil {
 		t.Fatalf("store.NewStore: %v", err)
@@ -445,13 +440,24 @@ func TestAuthInAppMutationIsInstant(t *testing.T) {
 // the Enabled() cache, out-of-band writes are honored within enabledTTL
 // (in-app mutations are instant via refreshEnabledNow).
 func TestAuthStateRefreshSeesExternalWrite(t *testing.T) {
-	db := newTestDB(t)
+	// Own path (not newTestDB) so the sibling handle below reopens the same
+	// file without a shared package var.
+	dir := t.TempDir()
+	path := filepath.Join(dir, "auth.db")
+	db, err := store.NewStore(path)
+	if err != nil {
+		t.Fatalf("store.NewStore: %v", err)
+	}
+	t.Cleanup(func() { db.Close() })
+	if err := db.InitSchema(); err != nil {
+		t.Fatalf("InitSchema: %v", err)
+	}
 	a := NewAuthState(db)
 	if a.Enabled() {
 		t.Fatal("Enabled before any user exists")
 	}
 	// A sibling process (host CLI) writes through its own DB handle.
-	sibling, err := store.NewStore(lastTestDBPath)
+	sibling, err := store.NewStore(path)
 	if err != nil {
 		t.Fatal(err)
 	}
