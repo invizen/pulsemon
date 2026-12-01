@@ -259,8 +259,8 @@ its most recent probes, checked in this order:
   interval; set the interval to **0** to alert exactly once per outage
   (one "error" alert; the "recovered" alert still fires when it comes back).
 - Alerts fan out to **every enabled destination** with a configured URL
-  (Google Chat and Discord). A fresh install has none configured — nothing
-  sends until you add a URL in Settings.
+  (Google Chat, Discord, Telegram, and SMTP). A fresh install has none
+  configured — nothing sends until you add a URL in Settings.
 - **Maintenance mode** (Settings) silences all alerts without stopping
   probes; re-alert timers reset when it's turned off.
 
@@ -291,7 +291,7 @@ GET    /api/auth/status            auth enabled? current session valid? + userna
 POST   /api/auth/login             {"username": "...", "password": "..."} → session cookie (30d)
 POST   /api/auth/logout            end the current session
 GET    /api/auth/users             list accounts (session)
-POST   /api/auth/users             {"username","password"} create an account (session; open while auth is off — bootstrap)
+POST   /api/auth/users             {"username","password"} create an account (admin; unauthenticated only on a fresh install with no prior account — bootstrap)
 POST   /api/auth/users/{u}/password  change the CALLER's own password (session)
 DELETE /api/auth/users/{u}         delete an account; the last one is refused (session)
 POST   /api/auth/disable           remove ALL accounts — turns auth off (session)
@@ -315,15 +315,18 @@ PULSEMON_DB=./data/pulsemon.db ./pulsemon
 ## Project layout
 
 ```
-api.go      REST API + sensor CRUD + settings + auth gate
-probe.go    probe worker, status derivation, alerting, webhooks
-ping.go     ICMP ping (shared socket: unprivileged datagram socket, raw fallback; seq dispatch)
-db.go       SQLite schema, migrations, seed
-main.go     entrypoint, -healthz flag, CLI subcommands
-listener.go HTTP/HTTPS listener + restart orchestration
-tls_settings.go   dashboard TLS certificate install (validate + store + restart)
-auth.go     dashboard authentication (username/password, sessions, gate middleware)
-web/        single-page dashboard (no build step)
-Dockerfile  golang:1.26-alpine → FROM scratch
+api.go             HTTP server: routing, /api/healthz, static dashboard, embed
+api_sensors.go     sensor endpoints: CRUD, stats, history, tags, graph, events, ping
+api_settings.go    settings + alert destinations + maintenance endpoints
+api_middleware.go  auth gate middleware (Host gate, unauth-mutation gate)
+probe.go           probe worker, status derivation, alerting, webhooks
+ping.go            ICMP ping (shared socket: unprivileged datagram socket, raw fallback; seq dispatch)
+main.go            entrypoint, -healthz flag, CLI subcommands
+listener.go        HTTP/HTTPS listener + restart orchestration
+tls_settings.go    dashboard TLS certificate install (validate + store + restart)
+auth.go            dashboard authentication (users, sessions, login throttle)
+web/               single-page dashboard (no build step)
+internal/store/    SQLite store: schema, migrations, seed
+Dockerfile         golang:1.27.4-alpine → FROM scratch
 compose.yaml
 ```

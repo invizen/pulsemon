@@ -22,7 +22,8 @@ import (
 
 // Authentication: the users table is the single source of truth for who may
 // log in; sessions are in-memory (a restart logs everyone out) and only
-// /api/auth/{status,login,logout} and /api/setup are unauthenticated.
+// /api/auth/{status,login,logout} and the first-user bootstrap
+// (POST /api/auth/users on a fresh install) are unauthenticated.
 //
 // Invariants:
 //   - the last user cannot be removed, only disabled; the CLI
