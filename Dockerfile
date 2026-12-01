@@ -8,7 +8,12 @@
 # can drift behind a Go security release, and GOTOOLCHAIN=auto inside the
 # builder silently downloads a second toolchain per image build. Bump all four
 # (go.mod toolchain, this FROM, ci.yml, windows-release.yml) together.
-FROM golang:1.27.4-alpine AS builder
+# The base image is pinned by DIGEST, not just the tag, for supply-chain
+# reproducibility — the same discipline CI applies to Actions (commit SHA): a
+# tag re-push (a compromised registry) cannot silently change what we build
+# from. On a Go bump, refresh the digest with:
+#   docker buildx imagetools inspect golang:<ver>-alpine | grep -m1 'name:'
+FROM golang:1.27.4-alpine@sha256:70bd7ddea8b6cbe5d6943cde279d6b67feb10cc924fb9100d1d8757c1575b280 AS builder
 # WITHOUT this ARG declaration, BuildKit leaves
 # ${TARGETARCH} EMPTY even for `docker buildx build --platform linux/arm64`,
 # so the `:-amd64` fallback silently shipped an AMD64 binary in an arm64
@@ -16,7 +21,9 @@ FROM golang:1.27.4-alpine AS builder
 # from the requested platform.
 ARG TARGETARCH
 WORKDIR /app
-RUN apk add --no-cache git
+# No `apk add git`: `go mod download` fetches every module through GOPROXY
+# (proxy.golang.org) — none of go.mod's dependencies need a VCS fetch, so git
+# would only bloat the builder and add a package to the supply chain.
 COPY go.mod go.sum ./
 RUN go mod download
 COPY . .

@@ -701,6 +701,12 @@ const dnsStaleMaxAge = 10 * time.Minute
 // would otherwise log 12 lines/minute/target.
 const dnsStaleLogInterval = 30 * time.Second
 
+// dnsSweepInterval rate-limits the opportunistic cache sweep: once the
+// cache passes 128 entries a per-lookup sweep is an O(n) scan on the hot
+// probe path, so the sweep runs at most once per interval (the
+// auth-throttle nextSweep idiom) instead of on every successful lookup.
+const dnsSweepInterval = 30 * time.Second
+
 type dnsCacheEntry struct {
 	ip           net.IP
 	expires      time.Time
@@ -723,6 +729,10 @@ type dnsResolver struct {
 	ttl      time.Duration
 	staleMax time.Duration
 	staleLog time.Duration
+	// nextSweep rate-limits the opportunistic cache sweep (see
+	// dnsSweepInterval): a per-lookup sweep is O(n) once the cache is
+	// large, so it runs at most once per interval.
+	nextSweep time.Time
 }
 
 func newDNSResolver() *dnsResolver {
@@ -833,13 +843,18 @@ func (d *dnsResolver) resolveICMP(ctx context.Context, target string) (net.IP, e
 		// targets churn: drop entries EXPIRED past the staleness window
 		// (an entry inside the window is still a live fallback for a
 		// failing re-resolution — sweeping it here would destroy it).
-		if len(d.cache) > 128 {
-			cutoff := time.Now().Add(-d.staleMax)
+		// Rate-limited by nextSweep (the auth-throttle idiom): once the
+		// cache passes 128 entries a per-lookup sweep is O(n) on the hot
+		// path, so it runs at most once per dnsSweepInterval.
+		if len(d.cache) > 128 && !time.Now().Before(d.nextSweep) {
+			now := time.Now()
+			cutoff := now.Add(-d.staleMax)
 			for k, e := range d.cache {
 				if cutoff.After(e.expires) {
 					delete(d.cache, k)
 				}
 			}
+			d.nextSweep = now.Add(dnsSweepInterval)
 		}
 		d.mu.Unlock()
 		return v4, nil

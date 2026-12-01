@@ -245,6 +245,50 @@ func TestResolveICMPTargetSweepKeepsStaleWindow(t *testing.T) {
 	}
 }
 
+// TestResolveICMPTargetSweepRateLimited: the opportunistic sweep is
+// rate-limited to once per dnsSweepInterval. A fresh resolver sweeps on the
+// first successful write past 128 entries (nextSweep is zero), then arms the
+// interval; a second successful resolution WITHIN the interval must NOT
+// re-scan the cache, so an entry that just aged past the staleness window
+// survives until the next interval.
+func TestResolveICMPTargetSweepRateLimited(t *testing.T) {
+	const late = "sweep-rate-late-pulsemon-test.invalid"
+	d := newDNSResolver()
+	d.mu.Lock()
+	now := time.Now()
+	for i := 0; i < 130; i++ {
+		d.cache[fmt.Sprintf("rl-fill-%03d", i)] = dnsCacheEntry{ip: net.ParseIP("10.2.0.1").To4(), expires: now.Add(time.Minute)}
+	}
+	d.mu.Unlock()
+	d.resolve = func(ctx context.Context, host string, timeout time.Duration) (*net.IPAddr, error) {
+		return &net.IPAddr{IP: net.ParseIP("127.0.0.1")}, nil
+	}
+	// First resolution: nextSweep is zero, so the sweep runs and arms it.
+	if _, err := d.resolveICMP(context.Background(), "localhost"); err != nil {
+		t.Fatalf("first resolution failed: %v", err)
+	}
+	d.mu.Lock()
+	armed := d.nextSweep.After(time.Now())
+	d.mu.Unlock()
+	if !armed {
+		t.Fatal("the first sweep did not arm nextSweep")
+	}
+	// Age an entry past the staleness window, then resolve again within the
+	// interval: the sweep must be skipped, so the past-window entry survives.
+	d.mu.Lock()
+	d.cache[late] = dnsCacheEntry{ip: net.ParseIP("10.1.9.9").To4(), expires: time.Now().Add(-(dnsStaleMaxAge + time.Hour))}
+	d.mu.Unlock()
+	if _, err := d.resolveICMP(context.Background(), "localhost-2"); err != nil {
+		t.Fatalf("second resolution failed: %v", err)
+	}
+	d.mu.Lock()
+	survived := d.cache[late].ip != nil
+	d.mu.Unlock()
+	if !survived {
+		t.Fatal("the sweep ran within the rate-limit interval; it must be skipped until nextSweep elapses")
+	}
+}
+
 // TestPingHostDNSFailureMarked: a probe lost at name resolution is marked
 // DNS (surfaced on the probe row), not recorded as a plain packet loss.
 func TestPingHostDNSFailureMarked(t *testing.T) {
