@@ -265,22 +265,25 @@ func (pw *ProbeWorker) sendSMTPWith(ctx context.Context, cfg smtpConfig, subject
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	// Concurrency cap (see smtpSem): ctx-aware so shutdown never blocks on
-	// the semaphore.
+	// M8: one absolute budget (smtpConnDeadline) covers the semaphore
+	// wait AND dial AND the whole conversation. Previously the budget
+	// started AFTER the smtpSem select, so a send queued behind 8
+	// in-flight SMTP jobs had no time bound on the queue wait (ctx may
+	// be Background) — an unbounded stall that broke the alert-retry-
+	// budget invariant (3×15s + 2 in-band delays < recoveryRetryDelay).
+	// The conn deadline is the budget's deadline, and budget cancellation
+	// (shutdown, abandoned test) closes the conn — the only way to abort
+	// a blocked net/smtp read.
+	budget, cancel := context.WithTimeout(ctx, smtpConnDeadline)
+	defer cancel()
+	// Concurrency cap (see smtpSem): budget-aware so a full queue never
+	// blocks past the budget.
 	select {
 	case smtpSem <- struct{}{}:
 		defer func() { <-smtpSem }()
-	case <-ctx.Done():
-		return ctx.Err()
+	case <-budget.Done():
+		return budget.Err()
 	}
-	// One absolute budget (smtpConnDeadline) covers dial AND the whole
-	// conversation: the per-attempt bound the alert-retry-budget invariant
-	// pins (3×15s + 2 in-band delays < recoveryRetryDelay). The conn
-	// deadline is the budget's deadline, and ctx cancellation (shutdown,
-	// abandoned test) closes the conn — the only way to abort a blocked
-	// net/smtp read.
-	budget, cancel := context.WithTimeout(ctx, smtpConnDeadline)
-	defer cancel()
 	conn, err := smtpDial(budget, "tcp", addr)
 	if err != nil {
 		return fmt.Errorf("smtp dial %s: %w", addr, err)

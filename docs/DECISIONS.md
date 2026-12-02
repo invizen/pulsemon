@@ -4598,3 +4598,30 @@ empty) and `TestAddUserModeBootstrapsFreshInstall` (control: a genuinely fresh
 install with no flag still bootstraps the first admin, flag set to `'1'` — the
 backstop must not over-refuse). Sabotage-verified: disabling the `'1'` refusal
 turns the disabled-install pin red (`AddUserMode = <nil>`); restore passes.
+
+## smtp-budget-before-semaphore + realert-jitter (M8)
+
+**Problem:** external review M8, two of three sub-claims (claim 1 — re-alert
+storm coalescing — is a larger design change and is DEFERRED).
+
+- **#3 (invariant violation):** `sendSMTPWith` acquired `smtpSem` BEFORE creating
+  the `smtpConnDeadline` budget, so a send queued behind 8 in-flight SMTP jobs
+  had no time bound on the queue wait (the alert path's ctx may be
+  `context.Background()`). An unbounded stall broke the alert-retry-budget
+  invariant the recovery path pins (3×15s + 2 in-band delays < recoveryRetryDelay).
+- **#2 (scaling bug):** `scheduleAlertRetry` backdated every failed alert's
+  `last_ts` to the SAME instant, so N sensors that drop at once re-alerted in
+  lockstep — a herd that hammered the providers at one instant.
+
+**Decision:** create the `smtpConnDeadline` budget FIRST and make the `smtpSem`
+select budget-aware (a full queue now times out at the budget instead of
+blocking indefinitely). Jitter `scheduleAlertRetry`'s backdate with the existing
+`retryJitter` helper (adds 0–50% of the base), spreading a mass failure's
+~1-minute retries over ~1–1.5 minutes.
+
+**Pinned by:** `smtp_budget_m8_test.go` — `TestSMTPBudgetPrecedesSemaphore`
+(source shape: the budget is created before the `smtpSem` select in
+`sendSMTPWith`) and `TestScheduleAlertRetryBackdateUsesJitter` (source shape:
+`scheduleAlertRetry`'s backdate goes through `retryJitter`). Sabotage-verified:
+moving the budget back after the select AND removing the jitter turns both pins
+red; restore passes.

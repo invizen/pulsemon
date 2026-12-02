@@ -188,7 +188,11 @@ func (pw *ProbeWorker) scheduleAlertRetry(id, status string) {
 	if m == 0 {
 		return
 	}
-	back := time.Duration(m)*time.Minute - alertRetryAfter
+	// M8: jitter the backdate so a mass failure (N sensors drop at once)
+	// does not re-alert in lockstep — the zero-jitter herd hammered the
+	// providers at one instant. retryJitter adds 0-50% of the base, so
+	// each sensor's ~1-minute retry is spread over ~1-1.5 minutes.
+	back := time.Duration(m)*time.Minute - retryJitter(alertRetryAfter)
 	if back < 0 {
 		back = 0
 	}
