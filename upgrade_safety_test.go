@@ -80,23 +80,31 @@ func TestInstallerPreStopDBBackup(t *testing.T) {
 // runs inside the server; a second connection pool on the same file is
 // the second-pool shape), and the CLI path passes nil (it has no
 // in-process store).
-func TestSelfUpdateBacksUpDBBeforeSwap(t *testing.T) {
-	for _, file := range []string{"update_api.go", "update.go"} {
-		src := readSource(t, file)
-		b := regexp.MustCompile(`backupDatabasePreUpdate\(`).FindStringIndex(src)
-		i := regexp.MustCompile(`installBinary\(tmp, exe, digest\)`).FindStringIndex(src)
-		if b == nil {
-			t.Fatalf("%s: backupDatabasePreUpdate() call missing from the update path", file)
-		}
-		if i == nil || i[0] < b[0] {
-			t.Fatalf("%s: the binary swap (installBinary) runs BEFORE the pre-update DB backup - a data-losing swap would have no safety copy", file)
-		}
+func TestSelfUpdatePreUpdateBackupShape(t *testing.T) {
+	// M10: only the API auto-restart branch (which spawns the in-process
+	// watchdog) writes a .preupdate safety copy, via
+	// backupPreUpdateForWatchdog (backs up through the live store, removes a
+	// stale baseline on failure). installBinary only replaces the
+	// executable — it never touches the DB — so the backup is a
+	// pre-RESTART safety copy, not a pre-swap one. The CLI path has no
+	// watchdog consumer, so it must NOT write a stranded copy (residual
+	// secrets + stale-baseline wipe trap).
+
+	// API path: the auto-restart branch backs up via the live store.
+	if !regexp.MustCompile(`backupPreUpdateForWatchdog\(s\.db\)`).MatchString(readSource(t, "update_api.go")) {
+		t.Fatal("update_api.go: the auto-restart branch must back up via backupPreUpdateForWatchdog(s.db), not open a second store on the same file")
 	}
-	if !regexp.MustCompile(`backupDatabasePreUpdate\(s\.db\)`).MatchString(readSource(t, "update_api.go")) {
-		t.Fatal("update_api.go: handleUpdate must back up via the live store (backupDatabasePreUpdate(s.db)), not open a second store on the same file")
+
+	// CLI path: NO stranded .preupdate (M10). No watchdog consumes it, so
+	// writing one leaves residual secrets + a stale-baseline wipe trap.
+	if regexp.MustCompile(`backupDatabasePreUpdate\(`).MatchString(readSource(t, "update.go")) {
+		t.Fatal("update.go: the CLI update path must NOT write a stranded .preupdate (M10) — no watchdog consumes it")
 	}
-	if !regexp.MustCompile(`backupDatabasePreUpdate\(nil\)`).MatchString(readSource(t, "update.go")) {
-		t.Fatal("update.go: the CLI update path must call backupDatabasePreUpdate(nil) — it has no in-process store")
+
+	// The watchdog-branch backup removes a stale .preupdate on failure
+	// (stale-baseline protection — never validate against an old copy).
+	if !regexp.MustCompile(`removeStalePreUpdateBackup\(\)`).MatchString(readSource(t, "update_install.go")) {
+		t.Fatal("update_install.go: backupPreUpdateForWatchdog must remove a stale .preupdate on backup failure")
 	}
 }
 

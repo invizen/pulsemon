@@ -267,10 +267,11 @@ func (s *Server) handleUpdate(w http.ResponseWriter, r *http.Request) {
 	// Safety copy of the data DB BEFORE the swap (VACUUM INTO, consistent
 	// while serving): the update watchdog compares the post-restart
 	// sensor count against this backup and restores it if the update lost
-	// data. Best effort - it never blocks the update. s.db: this handler
-	// runs inside the server, so back up through the live store instead
-	// of opening a second connection pool on the same file.
-	backupDatabasePreUpdate(s.db)
+	// M10: the .preupdate safety copy is written ONLY in the watchdog
+	// branch below (the sole consumer). The install-and-hint branch
+	// (Windows / no live service) has no watchdog, so writing it here
+	// would strand a full DB copy on disk and a stale baseline for a
+	// later update's watchdog.
 	if err := installBinary(tmp, exe, digest); err != nil {
 		respondInternal(w, "install", err)
 		return
@@ -320,6 +321,10 @@ func (s *Server) handleUpdate(w http.ResponseWriter, r *http.Request) {
 	// runs the PREVIOUS binary (exe may now be the broken one) and, on
 	// systemd, in its own scope cgroup so the restart cannot kill it. If
 	// the spawn fails, proceed with the restart and log it (per spec).
+	// Write the pre-update safety copy now (the watchdog is the sole
+	// consumer). On failure, drop any stale copy so the watchdog skips
+	// verification rather than restoring a months-old baseline (M10).
+	backupPreUpdateForWatchdog(s.db)
 	if werr := spawnUpdateWatchdog(exe, d); werr != nil {
 		fmt.Fprintf(os.Stderr, "pulsemon: watchdog spawn failed (proceeding without it): %v\n", werr)
 	}

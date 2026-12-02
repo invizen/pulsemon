@@ -4650,3 +4650,37 @@ follow-up.
 kinds, no URLs, 200 — the cap must not over-refuse). Sabotage-verified: removing
 the cap + duplicate block turns the first two pins red (200 instead of 400);
 restore passes.
+
+## preupdate-strand (M10)
+
+**Problem:** external review M10 — `runUpdate` (CLI) and the Windows API path
+(`apiAutoRestart == false`) both wrote `pulsemon.db.preupdate` (a full DB
+snapshot: bcrypt hashes, webhook tokens, SMTP passwords) yet neither spawned the
+in-process watchdog that consumes it, so the file was stranded on disk forever.
+Two hazards: (1) **stale-baseline wipe** — a later dashboard update's `BackupTo`
+fails (disk pressure, or a `root:root 0600` file from an earlier `sudo pulsemon
+update`) and leaves a months-old `.preupdate` readable by the watchdog, which
+then compares the current (legitimately reduced) sensor count against the
+months-old backup and overwrites the live DB; (2) **residual secrets** — every
+CLI/Windows update permanently left a full copy of the DB on disk.
+
+**Decision:** the `.preupdate` safety copy is now written ONLY by the API
+auto-restart branch, which actually spawns the watchdog to consume and delete
+it. Concretely:
+- `backupDatabasePreUpdate` now returns an `error` (was best-effort void).
+- New `preUpdateBackupPath()` and `removeStalePreUpdateBackup()` helpers.
+- New `backupPreUpdateForWatchdog(live)`: on a failed backup it removes any
+  pre-existing stale `.preupdate` so the watchdog never validates against an
+  old baseline (the watchdog skips verification when the file is absent).
+- CLI `runUpdate` no longer writes `.preupdate` (no watchdog consumer).
+- API `handleUpdate` writes `.preupdate` only in the watchdog branch, via
+  `backupPreUpdateForWatchdog`.
+
+**Pinned by:** `update_preupdate_m10_test.go` — `TestPreUpdateBackupPath`
+(stable path), `TestRemoveStalePreUpdateBackup` (idempotent removal),
+`TestBackupPreUpdateForWatchdogRemovesStaleOnFailure` (a failed backup — forced
+deterministically by making the destination a directory — drops the stale
+copy), `TestBackupPreUpdateForWatchdogKeepsFreshOnSuccess` (control: a
+successful backup leaves a fresh, openable copy with the right sensor count).
+Sabotage-verified: making `backupPreUpdateForWatchdog` skip the removal turns
+the failure-pin red ("stale .preupdate (dir) still present"); restore passes.

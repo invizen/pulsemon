@@ -5,6 +5,7 @@ import (
 	"crypto/tls"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -432,11 +433,12 @@ func waitHealthyWithTimeout(db *store.Store, timeout time.Duration) (bool, strin
 // serving from (the API update path runs INSIDE the server) — reusing it
 // avoids a second connection pool on the same file; the CLI update path
 // has no in-process store and passes nil (one short-lived pool).
-// Best effort: a failed backup must NEVER block an update; it degrades to
-// "no verification", which is exactly today's behavior.
-func backupDatabasePreUpdate(live *store.Store) {
+// Best effort at the CALL SITE: a failed backup must never block an
+// update; it degrades to "no verification". The error is returned so
+// the watchdog branch can drop a stale copy on failure (M10).
+func backupDatabasePreUpdate(live *store.Store) error {
 	dbPath := healthzDBPath()
-	backup := filepath.Join(filepath.Dir(dbPath), "pulsemon.db.preupdate")
+	backup := preUpdateBackupPath()
 	st := live
 	owned := false
 	if st == nil {
@@ -444,7 +446,7 @@ func backupDatabasePreUpdate(live *store.Store) {
 		st, err = store.NewStore(dbPath)
 		if err != nil {
 			uWarn("pre-update DB backup skipped: " + err.Error())
-			return
+			return err
 		}
 		owned = true
 	}
@@ -453,6 +455,36 @@ func backupDatabasePreUpdate(live *store.Store) {
 	}
 	if err := st.BackupTo(backup); err != nil {
 		uWarn("pre-update DB backup failed: " + err.Error())
+		return err
+	}
+	return nil
+}
+
+// preUpdateBackupPath is the on-disk location of the pre-update DB
+// safety copy (next to the data DB). ONLY the in-process watchdog
+// (the API auto-restart branch) consumes and deletes it — a path
+// with no consumer (CLI / Windows install-and-hint) must not leave
+// one behind (M10: residual secrets + stale-baseline wipe trap).
+func preUpdateBackupPath() string {
+	return filepath.Join(filepath.Dir(healthzDBPath()), "pulsemon.db.preupdate")
+}
+
+// removeStalePreUpdateBackup drops any pre-existing .preupdate so the
+// watchdog never validates the live DB against an old baseline (M10).
+// Idempotent: a missing file is not an error.
+func removeStalePreUpdateBackup() {
+	if err := os.Remove(preUpdateBackupPath()); err != nil && !errors.Is(err, os.ErrNotExist) {
+		log.Printf("update: remove stale pre-update backup: %v", err)
+	}
+}
+
+// backupPreUpdateForWatchdog writes the pre-update safety copy for the
+// watchdog to consume. On failure it removes any stale copy so the
+// verifier skips the check instead of restoring a months-old baseline
+// over a legitimately smaller live DB (M10).
+func backupPreUpdateForWatchdog(live *store.Store) {
+	if err := backupDatabasePreUpdate(live); err != nil {
+		removeStalePreUpdateBackup()
 	}
 }
 

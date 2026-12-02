@@ -489,11 +489,13 @@ func runUpdate(args []string) int {
 	}
 	uInfo("sha256:  " + digest + " ✓")
 
-	// Safety copy of the data DB BEFORE the swap (VACUUM INTO, consistent
-	// while serving): the post-restart verifier compares the sensor count
-	// against this backup. Best effort - it never blocks the update.
-	// nil: the CLI path has no in-process store of its own.
-	backupDatabasePreUpdate(nil)
+	// M10: the CLI path does NOT spawn the in-process watchdog, so there
+	// is no consumer for a .preupdate safety copy. Writing one would
+	// strand a full DB copy (bcrypt hashes, webhook tokens, SMTP
+	// passwords) on disk forever AND leave a stale baseline a later
+	// dashboard update's watchdog could restore over a legitimately
+	// smaller live DB. Only the API auto-restart branch (which spawns
+	// the watchdog) writes it — see backupPreUpdateForWatchdog.
 
 	if err := installBinary(tmp, exe, digest); err != nil {
 		uErr("install: " + err.Error())
