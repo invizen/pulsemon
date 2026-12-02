@@ -142,6 +142,13 @@ async function checkAuth() {
   }
   if (res && res.ok) {
     authState = await res.json();
+    // M12: a 200 status is proof the server is reachable — clear the
+    // server-down state so the conn banner cannot mask the auth gate
+    // after a restart / session expiry (the trap: a 401 set serverDown,
+    // which hid the gate checkAuth had just shown).
+    connFails = 0;
+    serverDown = false;
+    updateConnBanner();
   } else if (authState === null) {
     // First load with no status answer (a 5xx proxy blip, a network
     // down): FAIL CLOSED on the STATE — { enabled: true, authed: false }
@@ -217,7 +224,9 @@ async function api(path, opts) {
   const r = await fetch(path, opts);
   if (r.status === 401) {
     await checkAuth();
-    throw new Error('authentication required');
+    const e = new Error('authentication required');
+    e.auth = true; // M12: tag it so refresh() does not treat a 401 as a server outage
+    throw e;
   }
   if (!r.ok) {
     let msg = r.status + ' ' + r.statusText;
@@ -335,6 +344,7 @@ async function refresh() {
     }
     pollRender();
   } catch (err) {
+    if (err && err.auth) return; // M12: a 401 is not a server outage — the auth gate owns it
     console.error('refresh failed', err);
     connFails++;
     serverDown = true;

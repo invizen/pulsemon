@@ -4723,3 +4723,28 @@ pins, so it's a follow-up.
 cert.pem). Sabotage-verified: removing the CAS dedup breaks the build
 (`atomic` unused) — the guard is load-bearing; reversing the DELETE order turns
 the key-before-cert pin red; restore passes.
+
+## frontend-auth-trap (M12)
+
+**Problem:** external review M12 — on an auth-enabled install, when a session
+expired or the server restarted (wiping in-memory sessions), every open
+dashboard tab was permanently trapped on a misleading "Cannot reach the
+pulsemon server" banner until a manual reload. The deadlock: `refresh()` got a
+401 from `api('/api/sensors')`, `api()` showed `#auth-gate` then threw
+`'authentication required'`, and `refresh()`'s `catch` did not distinguish 401
+from a network outage — it set `serverDown = true` and called
+`updateConnBanner()`, which hid the login form `checkAuth()` had just opened.
+Every subsequent 5s poll then saw `serverDown === true` and kept the gate
+hidden.
+
+**Decision (pure JS, `web/app.js`):**
+- `api()` tags 401 errors with `e.auth = true` before throwing.
+- `checkAuth()` clears `serverDown` and `connFails` (and calls
+  `updateConnBanner()`) on any 2xx `/api/auth/status`, so a live server with an
+  expired session reopens the gate instead of staying trapped.
+- `refresh()`'s `catch` returns early on `err.auth`, so a 401 no longer counts
+  as a server outage (no `serverDown`, no `connFails++`).
+
+**Verification:** `node --check web/app.js` passes (syntax); all three changes
+confirmed in place. The repo has no JS test harness, so this is verified by
+syntax check + code inspection (no behavioral pin).
