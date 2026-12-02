@@ -4429,3 +4429,29 @@ the race is pinned deterministically — no timing, no `-count` roulette.
   must still spawn (the skip must not swallow new sensors).
 
 Both sabotage-verified (pre-fix guard fails the first pin).
+
+## maintenance-resume-skips-deleting (M2)
+
+`applyMaintenanceTx` (the shared body of both maintenance transitions) ran
+`UPDATE sensors SET state = ? WHERE id IN (...)` with no state guard. The
+leave path (`LeaveMaintenanceFromSnapshot`) replays the enter-time snapshot —
+sensors that were `active` when maintenance began. If one of them was
+`DELETE /api/sensors/X`d while maintenance was on, the handler had marked it
+`state='deleting'` and the batched cascade was tearing down its rows. Leaving
+maintenance then flipped X back to `active` mid-cascade, letting `syncSensors`
+respawn a zombie loop that wrote probes into a row about to be deleted (FK
+errors, alerts, statsCache churn).
+
+**Fix**: the resume UPDATE now carries `AND state <> 'deleting'`. On the enter
+path this is a no-op (the snapshot is built from `state='active'` rows in the
+same tx); on the leave path it leaves a deleting sensor `deleting` so the
+cascade completes. The handler's in-memory fast path
+(`SetPaused(id, false)` over the returned snapshot ids) is a no-op for a
+removed sensor (`SetPaused` returns early when `pw.sensors[id]` is absent), so
+no probe-worker change is needed.
+
+**Pin** (`internal/store/maintenance_deleting_test.go`):
+`TestLeaveMaintenanceDoesNotReviveDeletingSensor` — enter maintenance with two
+sensors, mark one `deleting`, leave: the survivor resumes to `active`, the
+deleting sensor stays `deleting`, mode is off. Sabotage-verified (dropping the
+constraint fails the assertion).

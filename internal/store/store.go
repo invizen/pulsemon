@@ -1055,7 +1055,14 @@ func applyMaintenanceTx(ctx context.Context, tx *sql.Tx, on bool, ids []string, 
 				q[j] = "?"
 				args = append(args, id)
 			}
-			if _, err := tx.ExecContext(ctx, "UPDATE sensors SET state = ? WHERE id IN ("+strings.Join(q, ",")+")", args...); err != nil {
+			// AND state <> 'deleting': a snapshot id may have been DELETEd
+			// while maintenance was on (handler marked 'deleting', cascade
+			// in flight). Reviving it to 'active' mid-cascade lets
+			// syncSensors respawn a zombie loop that writes probes into a
+			// row about to be deleted (FK errors, alerts, statsCache
+			// churn). On the enter path this is a no-op: the snapshot is
+			// built from state='active' rows in the same tx.
+			if _, err := tx.ExecContext(ctx, "UPDATE sensors SET state = ? WHERE id IN ("+strings.Join(q, ",")+") AND state <> 'deleting'", args...); err != nil {
 				return err
 			}
 		}
