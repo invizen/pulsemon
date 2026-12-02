@@ -4684,3 +4684,42 @@ copy), `TestBackupPreUpdateForWatchdogKeepsFreshOnSuccess` (control: a
 successful backup leaves a fresh, openable copy with the right sensor count).
 Sabotage-verified: making `backupPreUpdateForWatchdog` skip the removal turns
 the failure-pin red ("stale .preupdate (dir) still present"); restore passes.
+
+## tls-settings-hazards (M11)
+
+**Problem:** external review M11 — several hazards in `tls_settings.go`:
+(1) the delayed `requestRestart()` fired 200ms AFTER `tlsSettingsMu` was
+released, so two rapid TLS PUTs scheduled two independent restarts and the
+first SIGTERM/re-exec could fire mid-rename of the second `install()`, booting
+onto a mismatched key.pem + cert.pem; (3) a plain-HTTP port-only PUT needlessly
+called `requestRestart()`, kicking out all in-memory sessions even though the
+HTTP listener was unchanged; (4) DELETE removed `cert.pem` BEFORE `key.pem`, so
+a failed key removal orphaned the private key on disk and made subsequent
+DELETEs 409; (5) on Windows, `os.Open(dir)` + `d.Sync()` always failed with
+Access Denied (spurious error log every install).
+
+**Decision:**
+- `scheduleTLSRestart()` now deduplicates via an `atomic.CompareAndSwapInt32`
+  guard on `tlsRestartPending` and acquires `tlsSettingsMu` before calling
+  `requestRestart()`, so concurrent/rapid TLS requests coalesce into one
+  restart and the restart can't fire mid-install.
+- A plain-HTTP port-only PUT (`c.certPath == ""` and `cert == ""`) skips
+  `requestRestart()` — the HTTP listener is unchanged.
+- DELETE removes `key.pem` BEFORE `cert.pem`, so a partial failure leaves
+  `cert.pem` in place and a retry completes (no orphaned private key, no
+  permanent 409).
+- The install dir `Sync()` is skipped on Windows (`runtime.GOOS != "windows"`),
+  where it always fails with Access Denied.
+
+**Deferred:** sub-claim #2 (TOCTOU on `loadListenerCfg`/`tlsTestBind` running
+outside `tlsSettingsMu`, and comparing the DB port rather than the live bound
+port) — the practical exploit window is narrow (concurrent PUT+DELETE with
+specific timing); a lock restructure risks breaking the existing install-test
+pins, so it's a follow-up.
+
+**Pinned by:** `tls_settings_m11_test.go` — `TestScheduleTLSRestartDeduplicates`
+(two rapid `scheduleTLSRestart()` calls produce exactly one restart),
+`TestTLSSettingsDeleteRemovesKeyBeforeCert` (DELETE removes key.pem before
+cert.pem). Sabotage-verified: removing the CAS dedup breaks the build
+(`atomic` unused) — the guard is load-bearing; reversing the DELETE order turns
+the key-before-cert pin red; restore passes.

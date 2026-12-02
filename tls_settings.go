@@ -16,7 +16,9 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 )
@@ -293,6 +295,37 @@ var tlsTestBind = func(network, addr string) error {
 // critical section only.
 var tlsSettingsMu sync.Mutex
 
+// M11: tlsRestartPending deduplicates rapid PUT/DELETE restart
+// scheduling — only the first schedules a restart, so two fast TLS
+// changes can't schedule two independent restarts whose first
+// SIGTERM/re-exec fires mid-rename of the second install (booting onto
+// a mismatched key/cert pair). tlsRestartFn is a test seam for
+// requestRestart (platform-specific, not stubbable otherwise).
+var tlsRestartPending int32
+var tlsRestartFn = requestRestart
+
+// scheduleTLSRestart schedules a single delayed restart (M11). The
+// atomic guard deduplicates (only the first call schedules); the 200ms
+// delay gives net/http time to flush the response; and the
+// tlsSettingsMu acquisition before tlsRestartFn() ensures the restart
+// fires after any in-progress install's renames complete — a
+// scheduled restart can never fire mid-rename and boot onto a
+// mismatched pair.
+func scheduleTLSRestart() {
+	go func() {
+		if !atomic.CompareAndSwapInt32(&tlsRestartPending, 0, 1) {
+			return
+		}
+		time.Sleep(200 * time.Millisecond)
+		tlsSettingsMu.Lock()
+		tlsSettingsMu.Unlock()
+		out := tlsRestartFn()
+		if out.hint != "" {
+			log.Printf("TLS config applied but auto-restart unavailable: %s", out.hint)
+		}
+	}()
+}
+
 // handleTLSSettingsPut: POST /api/settings/tls
 // Body: {"cert": "<pem-or-base64>", "key": "<pem-or-base64>", "port": 443}
 // cert+key together = install/replace the pair; port alone = change port.
@@ -480,12 +513,16 @@ func (s *Server) handleTLSSettingsPut(w http.ResponseWriter, r *http.Request) {
 				return err
 			}
 			// Make the two renames durable (best effort — some
-			// filesystems do not support directory fsync).
-			if d, derr := os.Open(dir); derr == nil {
-				if serr := d.Sync(); serr != nil {
-					log.Printf("TLS: directory fsync after install failed: %v", serr)
+			// filesystems do not support directory fsync). M11: skip on
+			// Windows, where FlushFileBuffers on a directory handle fails
+			// with Access Denied (a spurious error log on every install).
+			if runtime.GOOS != "windows" {
+				if d, derr := os.Open(dir); derr == nil {
+					if serr := d.Sync(); serr != nil {
+						log.Printf("TLS: directory fsync after install failed: %v", serr)
+					}
+					d.Close()
 				}
-				d.Close()
 			}
 			return nil
 		}
@@ -527,13 +564,15 @@ func (s *Server) handleTLSSettingsPut(w http.ResponseWriter, r *http.Request) {
 	if f, ok := w.(http.Flusher); ok {
 		f.Flush()
 	}
-	go func() {
-		time.Sleep(200 * time.Millisecond)
-		out := requestRestart()
-		if out.hint != "" {
-			log.Printf("TLS config applied but auto-restart unavailable: %s", out.hint)
-		}
-	}()
+	// M11: a plain-HTTP port-only change (no dashboard cert installed
+	// and no pair in this request) does not touch the active listener —
+	// the HTTPS port is unused — so a restart would only kick out
+	// in-memory sessions for no effect. Restart only when a TLS pair is
+	// involved (a new install, a replace, or an existing pair whose port
+	// moved).
+	if c.certPath != "" || cert != "" {
+		scheduleTLSRestart()
+	}
 }
 
 // handleTLSSettingsDelete: DELETE /api/settings/tls — remove the
@@ -556,12 +595,17 @@ func (s *Server) handleTLSSettingsDelete(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	dir := tlsDir(s.db)
-	if err := os.Remove(filepath.Join(dir, "cert.pem")); err != nil && !errors.Is(err, os.ErrNotExist) {
-		respondInternal(w, "remove cert", err)
-		return
-	}
+	// M11: remove key.pem FIRST. If cert.pem were removed first and the
+	// key removal then failed, loadListenerCfg would see cert.pem missing
+	// (source == "") and a subsequent DELETE would 409 — orphaning the
+	// private key on disk, unremovable via the API. Key-first means a
+	// partial failure leaves cert.pem in place, so a retry completes.
 	if err := os.Remove(filepath.Join(dir, "key.pem")); err != nil && !errors.Is(err, os.ErrNotExist) {
 		respondInternal(w, "remove key", err)
+		return
+	}
+	if err := os.Remove(filepath.Join(dir, "cert.pem")); err != nil && !errors.Is(err, os.ErrNotExist) {
+		respondInternal(w, "remove cert", err)
 		return
 	}
 	log.Printf("TLS: certificate removed — reverting to plain HTTP on %s", listenAddr())
@@ -572,13 +616,7 @@ func (s *Server) handleTLSSettingsDelete(w http.ResponseWriter, r *http.Request)
 	if f, ok := w.(http.Flusher); ok {
 		f.Flush()
 	}
-	go func() {
-		time.Sleep(200 * time.Millisecond)
-		out := requestRestart()
-		if out.hint != "" {
-			log.Printf("TLS removal applied but auto-restart unavailable: %s", out.hint)
-		}
-	}()
+	scheduleTLSRestart()
 }
 
 // normPEM returns canonical PEM text (header + wrapped base64 + footer)
