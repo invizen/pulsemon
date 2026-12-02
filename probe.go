@@ -654,6 +654,13 @@ func (pw *ProbeWorker) Run(ctx context.Context) {
 	}
 }
 
+// syncSensorsGapHook is a test seam, called in the read→apply gap (after
+// the sensor rows are read, before the under-lock reconcile, with no lock
+// held). Production: nil. It exists to pin the gap deterministically — a
+// Remove() landing between read and reconcile (M1: a gap-deleted sensor
+// must not be respawned as a zombie loop).
+var syncSensorsGapHook func(pw *ProbeWorker)
+
 func (pw *ProbeWorker) syncSensors(ctx context.Context) {
 	// Capture the per-sensor generation fingerprint BEFORE any DB read.
 	// Restart/SetPaused bump pw.gens under pw.mu; a fingerprint taken now lets
@@ -740,18 +747,32 @@ func (pw *ProbeWorker) syncSensors(ctx context.Context) {
 	// fires a fresh pass with the new config; SetPaused already set isPaused in
 	// place). Every other sensor's config + state are current at read time, so
 	// the pre-read values are applied as-is — no re-read needed.
+	if syncSensorsGapHook != nil {
+		syncSensorsGapHook(pw)
+	}
 	pw.mu.Lock()
 	defer pw.mu.Unlock()
 
 	seen := make(map[string]bool, len(configs))
 	for _, c := range configs {
 		seen[c.id] = true
-		if g, ok := pw.gens[c.id]; ok && g != genAtRead[c.id] {
-			// Stale read: a config change landed in the read→apply gap. Skip —
-			// the bumping op owns the re-sync. Any running loop keeps its
-			// current in-memory state; the fresh pass re-reads and respawns if
-			// needed (a row deleted in the gap is simply absent from the next
-			// pass's configs, so the vanished-sensor pass owns it there).
+		if g, ok := pw.gens[c.id]; ok {
+			if g != genAtRead[c.id] {
+				// Stale read: a config change landed in the read→apply gap. Skip —
+				// the bumping op owns the re-sync. Any running loop keeps its
+				// current in-memory state; the fresh pass re-reads and respawns if
+				// needed (a row deleted in the gap is simply absent from the next
+				// pass's configs, so the vanished-sensor pass owns it there).
+				continue
+			}
+		} else if _, hadGen := genAtRead[c.id]; hadGen {
+			// M1: the gen existed at read time but is gone now — Remove() ran in
+			// the read→apply gap (a DELETE marked 'deleting' and dropped the
+			// state). Spawning here would resurrect a zombie loop for the
+			// deleting sensor: fresh probes/events, alerts, statsCache
+			// repopulation, and FK errors once the row goes away. The row is
+			// 'deleting' (excluded from every filter) and disappears with the
+			// cascade, so the next pass simply won't read it.
 			continue
 		}
 		if c.state == "paused" {

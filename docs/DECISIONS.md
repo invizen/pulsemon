@@ -4399,3 +4399,33 @@ serviceStateFn, service reports "activating" and refuses the stop →
 data loss detected, NOTHING restored). Sabotage-verified: reverting the
 mapping to the pre-C4 fail-open shape makes all six subtests fail
 (including the end-to-end restore-under-live-writer).
+
+## probe-worker-remove-gap-no-respawn (M1)
+
+`syncSensors` snapshots the generation map (`genAtRead`) under `pw.mu`, releases
+the lock, reads sensor rows from SQLite, and reconciles under the lock. The
+stale-read guard was `if g, ok := pw.gens[c.id]; ok && g != genAtRead[c.id]` —
+a sensor whose gen was **deleted** in the read→apply gap (`Remove()` from a
+`DELETE /api/sensors/X` that marked the row `deleting` and dropped the state)
+had `ok == false`, bypassing the guard entirely. Reconcile then spawned a fresh
+`sensorLoop` for the deleting sensor: new probes/events, alerts, `statsCache`
+repopulation, and FK errors until the row finally vanished and the next 5s pass
+cleaned it up.
+
+**Fix**: the gen fingerprint already encodes the deletion — gen present at read
+time, absent under the lock ⟺ removed in the gap (the only writer that deletes
+gen entries is `removeSensorState`). The guard now skips
+`!ok && hadGen` in addition to `ok && changed`. No new fields, no tombstone map
+(the finding's suggested `removedAt` map was never cleared — an unbounded leak).
+
+**Test seam**: `syncSensorsGapHook` (nil in production) fires in the gap, so
+the race is pinned deterministically — no timing, no `-count` roulette.
+
+**Pins** (`probe_sync_remove_gap_test.go`):
+- `TestSyncSensorsSkipsSensorRemovedInGap` — gap-Remove must not respawn
+  (loop, ProbeState, gen all stay dropped).
+- `TestSyncSensorsSpawnsSensorCreatedInGap` — control: a sensor with no gen at
+  read time and none under the lock is a fresh install, not a gap-deletion; it
+  must still spawn (the skip must not swallow new sensors).
+
+Both sabotage-verified (pre-fix guard fails the first pin).
