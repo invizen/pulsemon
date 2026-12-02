@@ -4254,3 +4254,39 @@ The load-bearing discovery: **Go 1.24+ snapshots the response header map at `Wri
 **Pinned by:** `TestResolveICMPTargetSweepRateLimited` (new) — a fresh resolver sweeps on the first write past 128 (nextSweep zero) and arms the interval; a second resolution within the interval skips the sweep, so an entry that just aged past the staleness window survives. The existing `TestResolveICMPTargetSweepKeepsStaleWindow` (sweep correctness: keeps in-window, drops past-window) passes unchanged.
 **Gate:** gofmt/vet/build clean; both DNS sweep tests green (`go test -race -run TestResolveICMPTargetSweep`); no-git build proven (fresh GOMODCACHE + proxy-only GOPROXY → 0 git invocations, build ok); digest verified (resolves, tag→digest mapping matches); real `docker build` succeeds with the digest pin + no git. No release, tag, or deploy.
 
+
+## sensor-sk-seq (internal/store/store.go, internal/store/sensor_sk_seq_test.go, internal/store/probes_int_schema_test.go, 2026-12-02)
+
+**Decision:** Migration 15 replaces the rowid-based `sensors.sk`
+autogeneration with a monotonic high-water-mark sequence: new table
+`sensor_sk_seq (next_sk)` seeded with `COALESCE(MAX(sk), 0) + 1`, and
+`sensors_sk_autogen` rewritten to assign `next_sk` and increment it.
+sk is now never reused, on every insertion path (API create, clone,
+CLI, tests) — the trigger shape (AFTER INSERT, WHEN NEW.sk IS NULL) is
+unchanged, so explicit-sk inserts (test fixtures) are untouched.
+
+**Why:** sk was `rowid` (migration 14), and rowid is REUSABLE: deleting
+the max-rowid sensor hands that rowid — and thus that sk — to the next
+INSERT (proven on the deployed driver, SQLite 3.45.1: delete the
+rowid-5 sensor → next sensor gets rowid 5, sk 5). An in-flight PingNow
+(probe up to 30s, not cancelled by DELETE) that captured the deleted
+sensor's sk then passes the `probes(sk)` FK check and writes its row
+into the NEW sensor's history (proven end-to-end: the stale row landed
+in the replacement sensor). The review's headline mechanism — `VACUUM
+INTO` (BackupTo) compacting implicit rowids to 1..N and permanently
+wedging the trigger after a restore — does NOT reproduce: VACUUM INTO
+preserves rowids in 3.45.1 (proven), so the 409-misreport symptom on
+the create path had no live trigger; the `isUniqueConstraintErr` → 409
+mapping is accurate for the only constraint that can now fire there
+(sensors.name). The sequence is still the right fix: it closes the real
+delete+create corruption path, and it keeps the trigger collision-free
+under any rowid renumbering an external restore tool would apply (a
+`.dump`/`.recover` restore assigns 1..N, which WOULD wedge the
+rowid-based trigger).
+
+**Pinned by:** TestSensorSKSeqNoReuseAfterDelete (rowid reuse premise,
+sk non-reuse, monotonic +1, stale-probe FK rejection) and
+TestSensorSKSeqVacuumRestore (BackupTo → file-swap restore → create
+succeeds with a unique sk). Sabotage-verified: reverting the trigger to
+`sk = rowid` makes TestSensorSKSeqNoReuseAfterDelete fail with "sk …
+reused after delete".

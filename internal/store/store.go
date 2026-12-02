@@ -659,6 +659,46 @@ var schemaMigrations = []schemaMigration{
 			return nil
 		},
 	},
+	{
+		// sensors.sk is a monotonic, never-reused key: drawn from the
+		// sensor_sk_seq high-water mark, not from rowid. rowid is
+		// REUSABLE (deleting the max-rowid sensor hands that rowid to the
+		// next INSERT), and a reused sk would let an in-flight probe row
+		// of a deleted sensor pass the probes(sk) FK and land in the new
+		// sensor's history. The sequence also keeps the trigger
+		// collision-free under any rowid renumbering an external restore
+		// tool applies (a dump/recover restore assigns 1..N).
+		// History: docs/DECISIONS.md → sensor-sk-seq
+		name: "sensor sk -> monotonic sequence",
+		run: func(db *Store, tx *sql.Tx) error {
+			if _, err := tx.Exec(`CREATE TABLE IF NOT EXISTS sensor_sk_seq (next_sk INTEGER NOT NULL)`); err != nil {
+				return err
+			}
+			// Seed guard: a FROM-less SELECT, so NOT EXISTS yields zero
+			// rows on replay (an aggregate SELECT returns one NULL row
+			// even when the WHERE excludes everything — that shape
+			// inserted a duplicate seq row on every boot).
+			if _, err := tx.Exec(`INSERT INTO sensor_sk_seq (next_sk)
+				SELECT (SELECT COALESCE(MAX(sk), 0) + 1 FROM sensors)
+				WHERE NOT EXISTS (SELECT 1 FROM sensor_sk_seq)`); err != nil {
+				return err
+			}
+			if _, err := tx.Exec(`DROP TRIGGER IF EXISTS sensors_sk_autogen`); err != nil {
+				return err
+			}
+			if _, err := tx.Exec(`CREATE TRIGGER sensors_sk_autogen AFTER INSERT ON sensors
+				WHEN NEW.sk IS NULL
+				BEGIN
+					UPDATE sensors SET sk = (SELECT next_sk FROM sensor_sk_seq)
+					  WHERE rowid = NEW.rowid;
+					UPDATE sensor_sk_seq SET next_sk = next_sk + 1;
+				END`); err != nil {
+				return err
+			}
+			log.Println("schema: migrated sensor sk -> monotonic sequence")
+			return nil
+		},
+	},
 }
 
 // schemaVersionHead is the applied-migration count a fully-migrated DB

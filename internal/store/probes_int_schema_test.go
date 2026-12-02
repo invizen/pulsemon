@@ -116,7 +116,7 @@ func TestSensorsSkAutogen(t *testing.T) {
 		t.Fatalf("explicit sk = %d, want 4242 (the trigger must not clobber it)", skB)
 	}
 	// A fresh INSERT must not collide with an existing sk: the trigger
-	// assigns rowid, which is unique by construction.
+	// assigns the next sequence value, which is unique by construction.
 	if _, err := db.Exec(seed, "c", "c", Now()); err != nil {
 		t.Fatalf("seed c: %v", err)
 	}
