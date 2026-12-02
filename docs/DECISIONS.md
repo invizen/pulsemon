@@ -4493,3 +4493,25 @@ response body.
 
 All four sabotage-verified (reverting any of the three fixes fails the
 matching pin).
+
+## xff-proto-rightmost-token (M4)
+- `Server.cookieSecure` and `Server.requestScheme` read `X-Forwarded-Proto`
+  via `r.Header.Get` (first header line only, no comma split), while
+  `AuthState.ClientIP` joins ALL `X-Forwarded-For` lines and walks
+  right-to-left. Behind an appending HTTPS proxy a client-sent
+  `X-Forwarded-Proto: http` produces `http, https` (or two lines), so
+  `cookieSecure` returned false — minting a non-Secure session cookie and
+  pinning `cookieSecure=false` for up to 30 days — and `requestScheme`
+  returned "http", breaking every mutating request with 403 CSRF errors.
+- Fix: a shared `forwardedProto(r)` helper reads the RIGHTMOST non-empty
+  token across all `X-Forwarded-Proto` lines (the same right-to-left
+  convention as ClientIP — the trusted hop appends last, so the last token
+  is the one the trusted proxy set). Both `cookieSecure` and
+  `requestScheme` now use it.
+- Why rightmost and not first: appending/chained proxies leave the
+  client-supplied value FIRST and append the trusted hop LAST. Reading the
+  first token trusts the client; reading the last trusts the proxy.
+- Pins: TestForwardedProto (helper table: single/comma/two-line/empty/
+  case-insensitive), TestCookieSecureAppendProxy,
+  TestRequestSchemeChainedProxy (both fail under the old Header.Get code).
+  Contrast: TestOriginGate* (CSRF) unchanged and green.

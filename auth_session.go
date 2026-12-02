@@ -376,12 +376,33 @@ func (s *Server) setAuthCookieLifetime(w http.ResponseWriter, r *http.Request, v
 // original scheme as https. The header is only trusted from a peer we've
 // explicitly whitelisted (the same rule ClientIP uses for X-Forwarded-For),
 // so a direct attacker cannot spoof it into a Secure cookie (or dodge one).
+// forwardedProto returns the rightmost non-empty scheme token across ALL
+// X-Forwarded-Proto header lines. HAProxy-style proxies APPEND a new header
+// line (or a comma to a shared one) instead of overwriting, so the
+// client-controlled value ends up left and the trusted hop's value right —
+// the same append semantics ClientIP relies on for X-Forwarded-For.
+// r.Header.Get (first line only) reads the CLIENT'S value behind an
+// appending proxy, which downgraded the Secure cookie flag and broke the
+// CSRF scheme gate (M4).
+func forwardedProto(r *http.Request) string {
+	vals := r.Header.Values("X-Forwarded-Proto")
+	for i := len(vals) - 1; i >= 0; i-- {
+		parts := strings.Split(vals[i], ",")
+		for j := len(parts) - 1; j >= 0; j-- {
+			if p := strings.TrimSpace(parts[j]); p != "" {
+				return p
+			}
+		}
+	}
+	return ""
+}
+
 func (s *Server) cookieSecure(r *http.Request) bool {
 	if r.TLS != nil {
 		return true
 	}
 	return s.auth.trustedPeer(peerIP(r)) &&
-		strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https")
+		strings.EqualFold(forwardedProto(r), "https")
 }
 
 // requestScheme reports the EXTERNAL scheme of the request: "https" over
@@ -396,7 +417,7 @@ func (s *Server) requestScheme(r *http.Request) string {
 		return "https"
 	}
 	if s.auth.trustedPeer(peerIP(r)) &&
-		strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https") {
+		strings.EqualFold(forwardedProto(r), "https") {
 		return "https"
 	}
 	return "http"
