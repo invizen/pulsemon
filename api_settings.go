@@ -266,7 +266,24 @@ func (s *Server) validateSettingsPut(w http.ResponseWriter, r *http.Request, req
 	// the rest of this handler has; the in-tx SMTP guard is the backstop
 	// for the one rule where stored state is security-relevant.)
 	storedExtras = make([]map[string]string, len(req.Providers))
+	// M9: cap the providers array AND reject duplicate kinds. Each
+	// provider triggers a 5s context.Background() DNS lookup in
+	// validateWebhookURL/validateSMTPHost, so an unbounded array pins
+	// the request goroutine for minutes (a LAN DoS). A homelab monitor
+	// has at most a handful of alert channels; 10 is generous. A second
+	// provider of the same kind is meaningless (the system can't tell
+	// two google_chat URLs apart) — rejecting it also bounds the array.
+	if len(req.Providers) > 10 {
+		respondWithError(w, http.StatusBadRequest, "providers cannot exceed 10 entries")
+		return nil, nil, false
+	}
+	seenKind := make(map[string]bool, len(req.Providers))
 	for i, prov := range req.Providers {
+		if seenKind[prov.Kind] {
+			respondWithError(w, http.StatusBadRequest, "duplicate provider kind: "+prov.Kind)
+			return nil, nil, false
+		}
+		seenKind[prov.Kind] = true
 		storedExtras[i] = providerExtrasFrom(pre, prov.Kind)
 		if err := validateProviderUpdate(prov.Kind, prov.URL, prov.Enabled, prov.Extra, storedExtras[i]); err != nil {
 			respondWithError(w, http.StatusBadRequest, err.Error())

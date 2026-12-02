@@ -4625,3 +4625,28 @@ blocking indefinitely). Jitter `scheduleAlertRetry`'s backdate with the existing
 `scheduleAlertRetry`'s backdate goes through `retryJitter`). Sabotage-verified:
 moving the budget back after the select AND removing the jitter turns both pins
 red; restore passes.
+
+## provider-array-cap + duplicate-kind (M9)
+
+**Problem:** external review M9 — `validateSettingsPut` iterated an unbounded
+`providers` array, and each provider triggers a 5s `context.Background()` DNS
+lookup in `validateWebhookURL`/`validateSMTPHost`. A LAN host could PUT a
+1000-provider body and pin the request goroutine for ~83 minutes of DNS (a DoS
+against the dashboard).
+
+**Decision:** cap the `providers` array at 10 (a homelab monitor has at most a
+handful of alert channels) AND reject duplicate kinds (a second `google_chat`
+is meaningless — the system can't tell two of them apart). Together these bound
+the DNS work to 10×5s max and remove the meaningless-duplicate vector.
+
+**Deferred:** threading `r.Context()` into `validateWebhookURL`/`validateSMTPHost`
+(cancellable DNS) requires a signature change across ~30 call sites (mostly
+tests); the cap is the primary DoS fix, so it ships now and the ctx work is a
+follow-up.
+
+**Pinned by:** `settings_provider_cap_m9_test.go` — `TestSettingsPutProvidersCapped`
+(an 11-provider PUT 400s), `TestSettingsPutRejectsDuplicateProviderKind` (two
+`google_chat` 400s), `TestSettingsPutAcceptsUniqueProviders` (control: 4 unique
+kinds, no URLs, 200 — the cap must not over-refuse). Sabotage-verified: removing
+the cap + duplicate block turns the first two pins red (200 instead of 400);
+restore passes.
