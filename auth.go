@@ -578,6 +578,24 @@ func (a *AuthState) AddUserMode(ctx context.Context, username, password string, 
 			// username was fine, the install just isn't fresh anymore.
 			return errBootstrapped
 		}
+		if setupMode {
+			// M7: Bootstrapped() reads the flag via GetSetting, which
+			// swallows transient DB errors and returns "" — so a flaky
+			// read opens the setup gate on an intentionally-disabled
+			// install (0 users, auth_bootstrapped='1'). Re-check the flag
+			// INSIDE the tx, failing closed: a non-ErrNoRows read error
+			// returns (no bootstrap on an unknown state), and '1' refuses
+			// the re-bootstrap. The user_count check above is not enough
+			// because a disabled install has 0 users by design.
+			var bs string
+			if err := c.QueryRowContext(txCtx,
+				"SELECT value FROM settings WHERE setting_key = 'auth_bootstrapped'").Scan(&bs); err != nil && !errors.Is(err, sql.ErrNoRows) {
+				return err
+			}
+			if bs == "1" {
+				return errBootstrapped
+			}
+		}
 		admin := 0
 		if n == 0 {
 			admin = 1 // first account = the admin (the account panel is admin-gated)

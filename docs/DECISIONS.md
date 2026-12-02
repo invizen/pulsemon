@@ -4574,3 +4574,27 @@ matching pin).
   TestDisableBumpsGenAndEvictsCache. The pre-existing
   auth_createsession_lock_test.go pins (unconditional check runs exactly once
   on the no-removal path; a.mu acquirable during the query) remain green.
+
+## bootstrap-failclosed-into-tx (M7)
+
+**Problem:** external review M7 — `Bootstrapped()` reads `auth_bootstrapped` via
+`GetSetting`, which swallows transient DB errors and returns `""`. On an
+intentionally-disabled install (0 users, `auth_bootstrapped='1'`), a flaky read
+makes `Bootstrapped()` false, opening the setup gate
+(`setup := !Enabled() && caller=="" && !Bootstrapped()`) to an unauthenticated
+LAN host. Inside `AddUserMode`'s `ImmediateTx`, `setupMode` only checked
+`SELECT COUNT(*) FROM users` (0 for a disabled install) and never re-checked the
+flag — so the intruder re-bootstrapped an admin and locked the operator out.
+
+**Decision:** when `setupMode` is true, re-check `auth_bootstrapped` INSIDE the
+tx, failing closed. A non-`sql.ErrNoRows` read error returns (no bootstrap on an
+unknown state); a value of `'1'` returns `errBootstrapped`. The user-count check
+stays (it covers the fresh-vs-existing race) but is not sufficient alone because
+a disabled install has 0 users by design.
+
+**Pinned by:** `auth_bootstrap_m7_test.go` — `TestAddUserModeRejectsDisabledInstall`
+(a disabled install: 0 users, flag `'1'` → `errBootstrapped`, users table stays
+empty) and `TestAddUserModeBootstrapsFreshInstall` (control: a genuinely fresh
+install with no flag still bootstraps the first admin, flag set to `'1'` — the
+backstop must not over-refuse). Sabotage-verified: disabling the `'1'` refusal
+turns the disabled-install pin red (`AddUserMode = <nil>`); restore passes.
