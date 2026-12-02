@@ -730,8 +730,10 @@ func TestAuthGateEndToEnd(t *testing.T) {
 	t.Run("logout locks out again", func(t *testing.T) {
 		resp := post("/api/auth/logout", "{}")
 		// The deletion cookie must carry Max-Age=0 ("delete now" per
-		// RFC 6265) — a negative MaxAge would OMIT the attribute and
-		// leave only the clock-absolute 1970 Expires.
+		// RFC 6265). Go's cookie parser reports a PRESENT Max-Age=0 as
+		// MaxAge == -1; MaxAge == 0 means the attribute is ABSENT (only the
+		// clock-absolute 1970 Expires), which defeats the client-clock-skew
+		// resilience (m1).
 		var del *http.Cookie
 		for _, c := range resp.Cookies() {
 			if c.Name == authSessionName {
@@ -741,8 +743,8 @@ func TestAuthGateEndToEnd(t *testing.T) {
 		if del == nil {
 			t.Fatalf("logout did not send a deletion cookie: %v", resp.Cookies())
 		}
-		if del.MaxAge != 0 {
-			t.Fatalf("deletion cookie MaxAge = %d, want 0", del.MaxAge)
+		if del.MaxAge != -1 {
+			t.Fatalf("deletion cookie MaxAge = %d, want -1 (Max-Age=0 present)", del.MaxAge)
 		}
 		resp.Body.Close()
 		if resp.StatusCode != 200 {

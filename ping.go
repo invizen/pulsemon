@@ -615,17 +615,26 @@ func SharedEngine(ctx context.Context) (*Engine, error) {
 	// loop sleeps up to 22.5s, and a healthz read must not wait on it.
 	e, err := NewEngine(ctx)
 	if err != nil {
-		sharedEngineMu.Lock()
-		if sharedEngineErr == nil {
-			sharedEngineErr = err
+		// m6: a CANCELLED caller ctx (a short-timeout sensor's PingNow at
+		// boot, racing the Windows up-to-22.5s retryOpenDgram loop) is not a
+		// real engine failure. Caching it would mark ICMP dead for the
+		// process lifetime; only a genuine open failure is cached.
+		if ctx.Err() == nil {
+			sharedEngineMu.Lock()
+			if sharedEngineErr == nil {
+				sharedEngineErr = err
+			}
+			sharedEngineMu.Unlock()
 		}
-		sharedEngineMu.Unlock()
 		return nil, err
 	}
+	// m6: start the reader goroutine BEFORE publishing the engine, so a
+	// concurrent reader that sees sharedEngineInst != nil never gets an
+	// engine whose reader has not started.
+	e.run()
 	sharedEngineMu.Lock()
 	sharedEngineInst = e
 	sharedEngineMu.Unlock()
-	e.run()
 	return e, nil
 }
 

@@ -226,7 +226,13 @@ func downgradeGuard(db *store.Store, tag string, allow bool) error {
 	if allow || db == nil {
 		return nil
 	}
-	stored := db.GetSetting(maxVersionSeenSetting)
+	stored, err := db.GetSettingErr(maxVersionSeenSetting)
+	if err != nil {
+		// m4: fail CLOSED on the anti-downgrade control. GetSetting swallows
+		// a transient SQLite read error to "", which the old code read as
+		// "no recorded floor" and let a downgrade slip through on a flaky DB.
+		return fmt.Errorf("downgrade guard: reading %s: %w", maxVersionSeenSetting, err)
+	}
 	if stored == "" {
 		return nil
 	}

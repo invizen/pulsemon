@@ -58,11 +58,11 @@ func TestVerifyHTTPCertRefusesSelfSignedWithUserinfo(t *testing.T) {
 		t.Fatal(err)
 	}
 	// Control: no userinfo, private IP, valid self-signed -> accepted.
-	if err := verifyHTTPCert([]*x509.Certificate{leaf}, "192.168.1.50", false); err != nil {
+	if err := verifyHTTPCert([]*x509.Certificate{leaf}, "192.168.1.50", nil, false); err != nil {
 		t.Fatalf("control: self-signed for a private IP without userinfo rejected: %v", err)
 	}
 	// Credential-bearing target -> refused.
-	if err := verifyHTTPCert([]*x509.Certificate{leaf}, "192.168.1.50", true); err == nil {
+	if err := verifyHTTPCert([]*x509.Certificate{leaf}, "192.168.1.50", nil, true); err == nil {
 		t.Fatal("self-signed cert ACCEPTED for a credential-bearing target — a minted matching cert would harvest the Basic auth header")
 	}
 }
@@ -77,7 +77,7 @@ func TestVerifyHTTPCertRefusesSelfSignedPublicIP(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := verifyHTTPCert([]*x509.Certificate{pubLeaf}, "93.184.216.34", false); err == nil {
+	if err := verifyHTTPCert([]*x509.Certificate{pubLeaf}, "93.184.216.34", nil, false); err == nil {
 		t.Fatal("self-signed cert for a PUBLIC ip accepted — want refuse (pin via PULSEMON_CA_FILE)")
 	}
 	priv := selfSignedIPCert(t, net.ParseIP("10.0.0.5"))
@@ -85,7 +85,7 @@ func TestVerifyHTTPCertRefusesSelfSignedPublicIP(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := verifyHTTPCert([]*x509.Certificate{privLeaf}, "10.0.0.5", false); err != nil {
+	if err := verifyHTTPCert([]*x509.Certificate{privLeaf}, "10.0.0.5", nil, false); err != nil {
 		t.Fatalf("control: self-signed cert for a private ip rejected: %v", err)
 	}
 }

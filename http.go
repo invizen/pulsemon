@@ -303,8 +303,17 @@ func probeDialTLS(ctx context.Context, network, addr string) (net.Conn, error) {
 	// can surface its expiry on the card. hasUserinfo (tlsUserinfoKey)
 	// tells verifyHTTPCert the target carries credentials — self-signed
 	// certs are refused for such targets.
+	// m3: the peer IP (conn.RemoteAddr()) is what isPublicProbeIP needs for
+	// a hostname target — the name alone is not enough to judge
+	// public/private (isPublicProbeIP returns false for any hostname, so a
+	// self-signed cert served from a globally routable IP on a public
+	// hostname would otherwise be accepted).
+	peerIP := net.IP(nil)
+	if sa, ok := conn.RemoteAddr().(*net.TCPAddr); ok {
+		peerIP = sa.IP
+	}
 	hasUserinfo, _ := ctx.Value(tlsUserinfoKey{}).(bool)
-	if err := verifyHTTPCert(tlsConn.ConnectionState().PeerCertificates, host, hasUserinfo); err != nil {
+	if err := verifyHTTPCert(tlsConn.ConnectionState().PeerCertificates, host, peerIP, hasUserinfo); err != nil {
 		tlsConn.Close()
 		return nil, err
 	}
@@ -608,7 +617,7 @@ func initProbeCA() error {
 // literal is normalized so x509 matches it against IP SANs, not DNS names.
 // A nil/empty presented slice (plain HTTP, or no certs) is accepted — there
 // is nothing to verify.
-func verifyHTTPCert(presented []*x509.Certificate, host string, hasUserinfo bool) error {
+func verifyHTTPCert(presented []*x509.Certificate, host string, peerIP net.IP, hasUserinfo bool) error {
 	if len(presented) == 0 {
 		return nil
 	}
@@ -617,6 +626,15 @@ func verifyHTTPCert(presented []*x509.Certificate, host string, hasUserinfo bool
 	}
 	if ip := net.ParseIP(host); ip != nil {
 		host = ip.String()
+	}
+	// m3: for a hostname target, judge public/private by the RESOLVED peer
+	// IP (conn.RemoteAddr()), not the name — isPublicProbeIP returns false
+	// for any hostname, so a self-signed cert served from a globally
+	// routable IP on a public hostname would otherwise slip through branch
+	// (b). An IP-literal host is judged as before.
+	effHost := host
+	if net.ParseIP(host) == nil && peerIP != nil && len(peerIP) > 0 {
+		effHost = peerIP.String()
 	}
 	leaf := presented[0]
 
@@ -669,7 +687,7 @@ func verifyHTTPCert(presented []*x509.Certificate, host string, hasUserinfo bool
 	// cert would harvest the Basic auth header) and no public IP literal
 	// (a self-signed cert on a globally routable IP is not an operator's
 	// device — pin it via PULSEMON_CA_FILE instead).
-	if selfSigned && !hasUserinfo && !isPublicProbeIP(host) {
+	if selfSigned && !hasUserinfo && !isPublicProbeIP(effHost) {
 		roots := x509.NewCertPool()
 		roots.AddCert(leaf)
 		optsB := x509.VerifyOptions{Roots: roots, Intermediates: inter, KeyUsages: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}}
@@ -684,7 +702,7 @@ func verifyHTTPCert(presented []*x509.Certificate, host string, hasUserinfo bool
 	switch {
 	case selfSigned && hasUserinfo:
 		reason = "TLS certificate is self-signed, but the target carries credentials (user:pass@) — self-signed certs are refused for credential-bearing targets (an on-path attacker minting a matching cert would harvest the Basic auth header); install a CA-signed cert or pin the issuing CA via PULSEMON_CA_FILE"
-	case selfSigned && isPublicProbeIP(host):
+	case selfSigned && isPublicProbeIP(effHost):
 		reason = "TLS certificate is self-signed for a public IP — refused; pin the exact cert (CA:TRUE) or its issuing CA via PULSEMON_CA_FILE"
 	default:
 		reason = "TLS certificate is not trusted and is not a self-signed cert matching the target"
@@ -970,18 +988,16 @@ func probeHTTP(ctx context.Context, target string, timeout time.Duration, cert *
 			// on every 10-min forced handshake.
 			prevNA, havePrev := cert.notAfter[hostKey]
 			cert.notAfter[hostKey] = na
-			// Evict the whole idle pool ONLY when the new expiry is later
-			// than the old one (what an actual renewal looks like): the pool
-			// still holds the pre-renewal conn and must not be reused (the
-			// next probe would reuse it and keep reporting the stale cert
-			// for up to IdleConnTimeout). A multi-cert host rotates serials
-			// at the same expiry and stays quiet; a 90-day Let's Encrypt /
-			// 1-year CA renewal extends the expiry and fires. So a
-			// 600-sensor fleet evicts ~7 pools per renewal cycle, not on
-			// every multi-cert handshake.
-			if havePrev && na.After(prevNA) {
-				probeTransport.CloseIdleConnections()
-			}
+			// m8: evict the whole idle pool on ANY expiry change (not just a
+			// later one): the pool holds the conn handshaken against the
+			// PREVIOUS cert, which must not be reused after a replacement —
+			// including replacing a long-lived cert with a shorter-lived one
+			// (earlier expiry), which na.After(prevNA) misses. A multi-cert
+			// host rotates serials at the SAME expiry and stays quiet. The
+			// decision is made under cert.mu; the pool is closed OUTSIDE it
+			// (CloseIdleConnections can block and must not hold the global
+			// cert lock).
+			evict := havePrev && !na.Equal(prevNA)
 			// Prune at most once per cert.freshness window: a full map
 			// scan under the global lock on every HTTPS probe is O(N)
 			// per probe at fleet scale, and stale entries are
@@ -996,6 +1012,9 @@ func probeHTTP(ctx context.Context, target string, timeout time.Duration, cert *
 				}
 			}
 			cert.mu.Unlock()
+			if evict {
+				probeTransport.CloseIdleConnections()
+			}
 		}
 	}
 	if resp.Request == nil || !resp.Request.Close {

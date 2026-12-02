@@ -40,12 +40,27 @@ var permittedReleaseHosts = map[string]bool{
 // (not a plain func) so tests that exercise the full runUpdate/handleUpdate
 // flow over plain http httptest servers can stub it; production keeps the
 // real implementation.
+// releaseHostAllowed is the single host allowlist for every updater
+// path: the exact permittedReleaseHosts map plus the GitHub-owned
+// githubusercontent.com CDN zone (dotted-suffix match, so the lookalike
+// evilgithubusercontent.com is not admitted). releaseURLAllowed (the
+// initial asset URL) and releaseCheckRedirect (every redirect hop) both
+// use it, so a direct release-assets.githubusercontent.com
+// browser_download_url is accepted the same as a redirect to one — the
+// two policies can no longer drift.
+func releaseHostAllowed(host string) bool {
+	if permittedReleaseHosts[host] {
+		return true
+	}
+	return host == "githubusercontent.com" || strings.HasSuffix(host, ".githubusercontent.com")
+}
+
 var releaseURLAllowed = func(u string) bool {
 	p, err := url.Parse(u)
 	if err != nil || p.Scheme != "https" {
 		return false
 	}
-	return permittedReleaseHosts[p.Hostname()]
+	return releaseHostAllowed(p.Hostname())
 }
 
 // releaseCheckRedirect is the updater client's redirect policy. The bare
@@ -67,17 +82,7 @@ func releaseCheckRedirect(req *http.Request, via []*http.Request) error {
 		return fmt.Errorf("refusing non-https redirect to %s", req.URL)
 	}
 	host := req.URL.Hostname()
-	if permittedReleaseHosts[host] {
-		return nil
-	}
-	// GitHub rotates asset-CDN hosts without notice — asset delivery
-	// moved to release-assets.githubusercontent.com and the
-	// exact-host map silently broke every self-update. The
-	// githubusercontent.com zone is entirely GitHub-owned, so any host
-	// INSIDE it (dotted suffix) stays within GitHub infrastructure.
-	// Dotted-suffix match: a bare HasSuffix would admit the lookalike
-	// evilgithubusercontent.com.
-	if host == "githubusercontent.com" || strings.HasSuffix(host, ".githubusercontent.com") {
+	if releaseHostAllowed(host) {
 		return nil
 	}
 	return fmt.Errorf("refusing redirect to non-GitHub host %s", host)
@@ -226,13 +231,19 @@ func downloadAsset(client *http.Client, url, dir string) (string, error) {
 	// gets its own 90s budget (with ResponseHeaderTimeout) separate from the
 	// short fetchRelease client: handleUpdate's write deadline is 90s, and a
 	// 30s client timeout would cut off a slow WAN transfer despite that.
+	// m5: clone http.DefaultTransport instead of a bare &http.Transport{} —
+	// the bare one has Proxy: nil (breaking HTTPS_PROXY, which fetchRelease
+	// honors), no TLSHandshakeTimeout, no IdleConnTimeout, and no HTTP/2.
+	// The clone carries the environment proxy + sane TLS/idle timeouts; we
+	// only override ResponseHeaderTimeout and close the idle pool on exit.
+	dlTransport := http.DefaultTransport.(*http.Transport).Clone()
+	dlTransport.ResponseHeaderTimeout = 10 * time.Second
 	downloadClient := &http.Client{
 		Timeout:       90 * time.Second,
 		CheckRedirect: releaseCheckRedirect,
-		Transport: &http.Transport{
-			ResponseHeaderTimeout: 10 * time.Second,
-		},
+		Transport:     dlTransport,
 	}
+	defer downloadClient.CloseIdleConnections()
 	req, err := http.NewRequest("GET", url, nil)
 	if err != nil {
 		return "", err

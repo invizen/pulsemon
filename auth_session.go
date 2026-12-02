@@ -388,12 +388,15 @@ func (s *Server) setAuthCookie(w http.ResponseWriter, r *http.Request, value str
 // for a session about to die.
 func (s *Server) setAuthCookieLifetime(w http.ResponseWriter, r *http.Request, value string, pinSecure bool, lifetime time.Duration) {
 	expires := time.Now().Add(lifetime)
-	maxAge := int(lifetime.Seconds())
+	// m1: max(1, ...) so a sub-second renewal lifetime does not truncate
+	// to 0, which in Go's http.Cookie OMITS Max-Age entirely.
+	maxAge := max(1, int(lifetime.Seconds()))
 	if value == "" {
 		expires = time.Unix(0, 0) // past: delete the cookie
-		maxAge = 0                // Max-Age=0: delete NOW. (Not -1 — a
-		// negative MaxAge OMITS the attribute in Go's http.Cookie,
-		// leaving only the 1970 Expires.)
+		// m1: MaxAge < 0 makes Go emit "Max-Age=0" (delete NOW). MaxAge == 0
+		// OMITS the attribute, leaving only the 1970 Expires and defeating
+		// the client-clock-skew resilience below.
+		maxAge = -1
 	}
 	// Both Expires and Max-Age are sent: RFC 6265 §5.3 gives Max-Age
 	// precedence, and it is relative to the client's receipt time — an

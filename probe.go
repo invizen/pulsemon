@@ -49,6 +49,13 @@ type ProbeState struct {
 	// the card shows an expiry note when it is near, but it never feeds
 	// status. Kept alongside lastHTTPStatus for the same reason.
 	lastCertExpiry *time.Time
+	// m9: gen is bumped by ResetStatsFor/ResetStatsAll (a history clear).
+	// An in-flight doProbe captures gen before its probe (up to 30s) and
+	// discards its stale status write if gen changed mid-probe — writing
+	// ps.lastStatus / ps.fastRetry / the alert back would resurrect
+	// pre-clear state and emit a spurious recovery alert on the next good
+	// tick.
+	gen uint64
 }
 
 func (ps *probeSeries) len() int { return len(ps.raw) - ps.rawStart }
@@ -1272,9 +1279,27 @@ func (pw *ProbeWorker) PingNow(ctx context.Context, id string) (probeOutcome, er
 		dnsErrVal = o.dnsErr
 	}
 	// Same INTEGER layout as doProbe (migration 14): sk + epoch-ms.
-	if _, err := pw.db.ProbeExecContext(writeCtx, "INSERT INTO probes (sk, ts_ms, rtt_ms, resolved_ip, http_status, dns_error, manual) VALUES (?, ?, ?, ?, ?, ?, 1)",
-		sk, ts.UnixMilli(), rttVal, o.ip, o.httpCode, dnsErrVal); err != nil {
+	// m7: the INSERT is guarded by the sensor's LIVE state (SELECT ... FROM
+	// sensors WHERE id = ? AND state <> 'deleting'). runProbe runs up to the
+	// sensor's timeout (~30s) with no cancellation on DELETE, so a DELETE can
+	// mark the row 'deleting' and call Remove(id) AFTER the state check at
+	// the top of PingNow; an unguarded INSERT would then succeed and
+	// recordProbe below would repopulate statsCache[id] for a vanished
+	// sensor (syncSensors' vanished pass only iterates pw.loops, so the
+	// orphaned entry leaks). The guarded form writes the row only if the
+	// sensor still exists and is not deleting.
+	res, err := pw.db.ProbeExecContext(writeCtx, "INSERT INTO probes (sk, ts_ms, rtt_ms, resolved_ip, http_status, dns_error, manual) SELECT ?, ?, ?, ?, ?, ?, 1 FROM sensors WHERE id = ? AND state <> 'deleting'",
+		sk, ts.UnixMilli(), rttVal, o.ip, o.httpCode, dnsErrVal, id)
+	if err != nil {
 		return o, fmt.Errorf("record echo probe: %w", err)
+	}
+	aff, _ := res.RowsAffected()
+	if aff == 0 {
+		// The sensor was deleted mid-pulse (state='deleting'): the row is
+		// being cascaded, so record neither the probe nor a statsCache entry
+		// for it. The probe itself ran and is reported to the caller; only
+		// the recording is skipped.
+		return o, nil
 	}
 	// Keep the in-memory stats cache in lockstep with the DB row (the same
 	// lockstep doProbe maintains), so the dashboard reflects the echo. The
@@ -1386,6 +1411,15 @@ func realProbeTarget(ctx context.Context, probeType, target string, timeout time
 }
 
 func (pw *ProbeWorker) doProbe(ctx context.Context, c sensorConfig) {
+	// m9: capture the sensor's generation BEFORE the probe (up to 30s). A
+	// history clear (ResetStatsFor/All) bumps it; if it changes while we're
+	// in flight, we discard our stale status write below.
+	pw.mu.Lock()
+	var gen uint64
+	if ps, ok := pw.sensors[c.id]; ok {
+		gen = ps.gen
+	}
+	pw.mu.Unlock()
 	// timeout_ms<=0 fallback for a legacy zeroed row:
 	// the API's create default is 1000ms and PingNow falls back to the
 	// same value (pingNowTimeout). Without this, a zeroed row reads 100%
@@ -1459,6 +1493,14 @@ func (pw *ProbeWorker) doProbe(ctx context.Context, c sensorConfig) {
 	// shows "HTTP 503" / "cert expires in 3d" without a DB read per poll.
 	pw.mu.Lock()
 	if ps, ok := pw.sensors[c.id]; ok {
+		if ps.gen != gen {
+			// m9: a history clear ran while this probe was in flight. Discard
+			// the stale status write — writing ps.fastRetry / lastStatus / the
+			// alert back would resurrect pre-clear state and emit a spurious
+			// recovery alert on the next good tick.
+			pw.mu.Unlock()
+			return
+		}
 		ps.fastRetry = newStatus == "error"
 		if c.probeType == "http" {
 			ps.lastHTTPStatus = o.httpCode

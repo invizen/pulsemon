@@ -341,15 +341,23 @@ func (pw *ProbeWorker) warmStats(ctx context.Context) {
 		// fresher entry while this chunk query was in flight. Carry the
 		// newer tail over so the warm snapshot never goes backwards
 		// (append keeps counters coherent).
-		if old := pw.statsCache[sid]; old != nil && a.series.len() > 0 {
-			newest := a.series.lastTs()
-			old.mu.RLock()
+		// m9: carry `old` forward even when the warm snapshot is EMPTY — a
+		// sensor with no historical probes must not be wiped by an empty
+		// snapshot if a live PingNow landed in statsCache during the warm
+		// read. Take the WRITE lock (not RLock) so the carry-over is mutually
+		// exclusive with a concurrent recordProbe append to the same series,
+		// and use >= (not >) with a live lastTs() so a probe that landed in
+		// the same UTC second as the snapshot's newest entry is kept, not
+		// dropped (an empty snapshot reports lastTs()==0, so every live entry
+		// is carried over in that case).
+		if old := pw.statsCache[sid]; old != nil {
+			old.mu.Lock()
 			for _, e := range old.snapshot() {
-				if e.ts > newest {
+				if e.ts >= a.series.lastTs() {
 					a.series.append(e)
 				}
 			}
-			old.mu.RUnlock()
+			old.mu.Unlock()
 		}
 		pw.statsCache[sid] = a.series
 		built += a.series.len()
@@ -476,6 +484,7 @@ func (pw *ProbeWorker) ResetStatsFor(id string) {
 		ps.fastRetry = false
 		ps.lastHTTPStatus = nil
 		ps.lastCertExpiry = nil
+		ps.gen++ // m9: invalidate any in-flight doProbe status write
 	}
 	pw.mu.Unlock()
 	pw.statsMu.Lock()
@@ -495,6 +504,7 @@ func (pw *ProbeWorker) ResetStatsAll() {
 		ps.fastRetry = false
 		ps.lastHTTPStatus = nil
 		ps.lastCertExpiry = nil
+		ps.gen++ // m9: invalidate any in-flight doProbe status write
 	}
 	pw.mu.Unlock()
 	pw.statsMu.Lock()

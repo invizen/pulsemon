@@ -4774,3 +4774,190 @@ exactly once after the queue drains — no loop), `TestErrorRetrySkippedWhenSens
 Sabotage-verified: re-adding the old `realertMin()==0` no-op gate to
 `scheduleErrorRetry` turns the dropped-alert pin red ("error deliveries after
 retry = 0, want 1"); restore passes.
+
+## cookie-max-age (m1)
+
+**Problem:** external review m1 — `setAuthCookieLifetime` set `maxAge = 0` for
+cookie deletion with a comment claiming a negative `MaxAge` omits the attribute.
+Go's `net/http.Cookie` does the opposite: `MaxAge == 0` *omits* `Max-Age`, while
+`MaxAge < 0` emits `Max-Age=0`. So logout / auth-disable / self-delete cookies
+sent only `Expires=1970`, defeating the client-clock-skew resilience the code
+documents. A renewal with `0 < lifetime < 1s` also truncated
+`int(lifetime.Seconds())` to `0` (omitting `Max-Age`).
+
+**Decision:** `maxAge := max(1, int(lifetime.Seconds()))` for a live cookie (a
+sub-second lifetime still advertises `Max-Age>=1`), and `maxAge = -1` for a
+deletion (Go emits `Max-Age=0`, "delete now"). The existing
+`TestAuthGateEndToEnd/logout_locks_out_again` pin was updated to expect
+`del.MaxAge == -1` (Go's parser value for a present `Max-Age=0`), not `0`.
+
+**Pinned by:** `TestAuthGateEndToEnd/logout_locks_out_again` (the deletion
+cookie carries `Max-Age=0`). Sabotage-verified: reverting to `maxAge = 0` turns
+the subtest red; restore passes.
+
+## downgrade-guard-fail-closed (m4)
+
+**Problem:** external review m4 — `downgradeGuard` read the version floor via
+`db.GetSetting`, which swallows a transient SQLite read error to `""`; the guard
+treated `""` as "no recorded floor" and allowed the update — failing OPEN on the
+anti-downgrade security control.
+
+**Decision:** read the floor via `db.GetSettingErr` (absent key → `("", nil)`,
+real failure → `("", err)`) and return an error on any non-nil `err`, so a
+flaky DB cannot silently let a downgrade through.
+
+**Pinned by:** `TestDowngradeGuardFailsClosedOnReadError` (source shape: the
+floor is read via `GetSettingErr` and the `err != nil` path returns an error).
+Sabotage-verified: reverting to `GetSetting` turns the pin red; restore passes.
+
+## shared-engine-cancel (m6)
+
+**Problem:** external review m6 — `SharedEngine(ctx)` (a) cached
+`sharedEngineErr` on ANY `NewEngine` error, so a cancelled caller ctx (a
+short-timeout sensor's `PingNow` at boot, racing Windows's up-to-22.5s
+`retryOpenDgram` loop) permanently marked ICMP dead for the process lifetime;
+and (b) published `sharedEngineInst = e` BEFORE `e.run()` started the reader
+goroutine, so a concurrent reader could get an engine whose reader had not
+started.
+
+**Decision:** (a) only cache `sharedEngineErr` when `ctx.Err() == nil` (a
+cancelled ctx is not a real engine failure); (b) call `e.run()` BEFORE
+publishing `sharedEngineInst`.
+
+**Pinned by:** `TestSharedEngineCancelAndPublishOrder` (source shape: the error
+cache is gated on `ctx.Err() == nil`, and `e.run()` precedes
+`sharedEngineInst = e`). Sabotage-verified: reverting both turns the pin red;
+restore passes.
+
+## record-user-fail-lockout (m2) — ADJUDICATED STALE
+
+**Finding:** external review m2 claimed `recordUserFail` could overwrite and
+shorten an active 1-hour lockout to 5 minutes.
+
+**Adjudication:** INVALID against the current tree. The finding describes the
+pre-M3 `recordUserFail`, which managed the lockout. After M3, the lockout lives
+in `beginUserAttempt`, which returns early on an ACTIVE lockout
+(`now.Before(until)` → refuse) and on a known-good pair — both BEFORE any
+`userLock[username]` write. The lockout-write lines are only reachable once the
+prior lockout has elapsed (and been cleared), so overwriting there is correct.
+The described "t=60m fail shortens the t=119m lockout to t=65m" path is
+unreachable. No change made.
+
+## tls-public-hostname-selfsigned (m3)
+
+**Problem:** external review m3 — `verifyHTTPCert` judged a target's
+public/private status with `isPublicProbeIP(host)`, which returns `false` for
+ANY hostname (`net.ParseIP` fails on a name). So a public HTTPS hostname sensor
+(e.g. `https://example.com`) accepted a self-signed MITM / captive-portal /
+misconfigured cert and reported UP, even when the cert was served from a
+globally routable IP — the exact case a browser would fail.
+
+**Decision:** `probeDialTLS` now extracts the peer IP from
+`conn.RemoteAddr()` and passes it to
+`verifyHTTPCert(presented, host, peerIP, hasUserinfo)`. For a hostname target,
+the public/private check evaluates the RESOLVED peer IP (`effHost`); an
+IP-literal target is judged as before. A self-signed cert for a public hostname
+served from a public peer IP is now refused; the same cert from a private peer
+IP (the homelab pattern) or with no resolved peer IP stays accepted. All 24
+existing `verifyHTTPCert` test call sites were updated to the 4-arg signature
+with `nil` peer IP, preserving their behavior.
+
+**Pinned by:** `TestVerifyHTTPCertPublicHostnameSelfSignedByPeerIP` (public
+peer IP → refused; private peer IP → accepted; nil peer IP → legacy
+acceptance). Sabotage-verified: removing the peer-IP override turns the pin
+red; restore passes.
+
+## cert-pool-evict-any-change (m8)
+
+**Problem:** external review m8 — `probeHTTP` evicted `probeTransport`'s idle
+pool only when `na.After(prevNA)` (a LATER expiry). Replacing a long-lived cert
+with a shorter-lived one (an EARLIER expiry) never evicted, so the pooled conn
+handshaken against the replaced cert stayed active (its IdleConnTimeout resets
+every poll) and the dashboard oscillated between the two expiries. Separately,
+`CloseIdleConnections()` ran while holding `cert.mu`.
+
+**Decision:** evict on ANY expiry change — `evict := havePrev &&
+!na.Equal(prevNA)` — decided under `cert.mu`, then `probeTransport
+.CloseIdleConnections()` is called AFTER `cert.mu.Unlock()` (the pool close can
+block and must not hold the global cert lock). A multi-cert host that rotates
+serials at the SAME expiry stays quiet.
+
+**Pinned by:** `TestProbeHTTPCertEvictAnyChangeOutsideLock` (source shape: the
+evict condition is `!na.Equal`, the later-only `na.After` form is gone, and the
+close is gated on `evict` outside the lock). Sabotage-verified: reverting to
+`na.After` turns the pin red; restore passes.
+
+## updater-transport-and-allowlist (m5)
+
+**Problem:** external review m5 — (1) `downloadAsset` built a bare
+`&http.Transport{ResponseHeaderTimeout: 10s}`: `Proxy` was nil (breaking
+`HTTPS_PROXY`, which `fetchRelease` honored), `TLSHandshakeTimeout`/
+`IdleConnTimeout` were 0 (unbounded), HTTP/2 was off, and
+`CloseIdleConnections()` was never called (leaking idle TLS sockets). (2)
+`releaseURLAllowed` checked only the exact `permittedReleaseHosts` map, while
+`releaseCheckRedirect` also accepted the `*.githubusercontent.com` CDN zone —
+so a DIRECT `release-assets.githubusercontent.com` `browser_download_url` (no
+redirect) was dropped by `selectAssets`, and the two host policies could drift.
+
+**Decision:** `downloadAsset` now clones `http.DefaultTransport` (carrying the
+environment proxy + sane TLS/idle timeouts + HTTP/2), overrides
+`ResponseHeaderTimeout: 10s`, and `defer`s
+`downloadClient.CloseIdleConnections()`. A new shared `releaseHostAllowed(host)`
+helper (exact map + dotted-suffix `githubusercontent.com` zone, rejecting the
+`evilgithubusercontent.com` lookalike) is used by BOTH `releaseURLAllowed` and
+`releaseCheckRedirect`, so the two policies cannot drift.
+
+**Pinned by:** `TestReleaseURLAllowedGitHubusercontent` (a direct
+release-assets URL is allowed; the lookalike and non-https are rejected) and
+`TestDownloadAssetTransportShape` (DefaultTransport clone + ResponseHeaderTimeout
++ CloseIdleConnections). Sabotage-verified: reverting both turns the pins red;
+restore passes.
+
+## pingnow-delete-race (m7)
+
+**Problem:** external review m7 — `PingNow` checks `state == "deleting"` at the
+top, then runs `runProbe` for up to ~30s with no cancellation on DELETE. A
+DELETE that fires mid-pulse (row still `'deleting'` during `deleteRowsBatched`,
+`Remove(id)` already run) lets the post-probe `INSERT INTO probes` succeed and
+`recordProbe` recreate `statsCache[id]` for a vanished sensor. `syncSensors`'s
+vanished pass only iterates `pw.loops`, so the orphaned entry leaks (~57 KB /
+sensor across delete cycles).
+
+**Decision:** `PingNow`'s probe INSERT is now guarded by the sensor's LIVE
+state — `INSERT INTO probes (...) SELECT ... FROM sensors WHERE id = ? AND
+state <> 'deleting'` — and `recordProbe` runs only when
+`RowsAffected() > 0`. A sensor deleted mid-pulse writes neither a probe row nor
+a statsCache entry (the probe itself still ran and is reported to the caller).
+
+**Pinned by:** `TestPingNowInsertGuardedByDeletingState` (source shape: the
+INSERT is the guarded SELECT form and `recordProbe` is gated on
+`RowsAffected() > 0`). Sabotage-verified: reverting to the unguarded INSERT
+turns the pin red; restore passes.
+
+## stats-warm-and-reset-races (m9)
+
+**Problem:** external review m9 — (1) `warmStats` carried `old` over only when
+`old != nil && a.series.len() > 0`, so a sensor with no historical probes was
+wiped by an empty warm snapshot if a live PingNow had landed in `statsCache`
+during the warm read; it also took `old.mu.RLock()` (not exclusive with a
+concurrent `recordProbe` append) and used `e.ts > newest` (dropping a probe that
+landed in the same UTC second as the snapshot's newest entry). (2)
+`ResetStatsFor`/`ResetStatsAll` cleared `ps.lastStatus`/`ps.fastRetry`/
+`alertMem` without coordinating with an in-flight `doProbe`, which could write
+the pre-clear `"error"` back into `ps.lastStatus` and `alert_state` and emit a
+spurious recovery alert on the next good tick.
+
+**Decision:** (1) `warmStats` now carries `old` forward even when the warm
+snapshot is empty, takes `old.mu.Lock()` (write lock, exclusive with a
+concurrent `recordProbe`), and uses `e.ts >= a.series.lastTs()` (live, per
+entry) so same-second probes are kept. (2) `ProbeState` now carries a `gen
+uint64`, bumped by `ResetStatsFor`/`ResetStatsAll`; `doProbe` captures `gen`
+before its probe and discards its stale status write (fastRetry / lastStatus /
+alert) if `gen` changed mid-probe.
+
+**Pinned by:** `TestWarmStatsCarryOverShape` (no `a.series.len() > 0` guard,
+write lock, `>=`), `TestResetBumpsGeneration` (gen field + `ps.gen != gen`
+check + `ps.gen++`), and `TestResetStatsForBumpsGen` (behavioral: the reset
+bumps the generation). Sabotage-verified: reverting the warmStats carry-over and
+removing the doProbe gen check each turn the corresponding pin red; restore
+passes.
