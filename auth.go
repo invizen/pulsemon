@@ -191,6 +191,14 @@ type AuthState struct {
 	// RemoveUser). Guarded by mu.
 	removeGen uint64
 
+	// credGen: per-username credential generation, bumped under mu in
+	// dropUserSessionsExcept (a password change). CreateSession captures it
+	// before the KDF and aborts a mint if it changed (the verified password
+	// is stale). Per-user (not global) so a password change for one account
+	// doesn't abort a concurrent login for another. Bounded by the user
+	// count; entries are deleted on RemoveUser/Disable. Guarded by mu.
+	credGen map[string]uint64
+
 	// userOKCache: username → last time we confirmed the account exists
 	// in the users table (see userOKTTL). Guarded by mu. Sessions are
 	// in-memory, so an out-of-band `pulsemon auth-user remove` (a separate
@@ -315,6 +323,7 @@ func NewAuthState(db *store.Store) *AuthState {
 		sessions:    map[string]authSession{},
 		userOKCache: map[string]time.Time{},
 		adminCache:  map[string]adminEntry{},
+		credGen:     map[string]uint64{},
 		bcryptSem:   make(chan struct{}, runtime.NumCPU()),
 	}
 	a.trustedProxies = parseTrustedProxies(os.Getenv("PULSEMON_TRUSTED_PROXIES"))
@@ -785,6 +794,15 @@ func (a *AuthState) Disable() error {
 	}
 	a.mu.Lock()
 	a.sessions = map[string]authSession{}
+	// M6: disable invalidates any in-flight login. Bump the removal
+	// generation and evict every existence-cache + credential-generation
+	// entry so a zombie session can't be minted (or ride the cache) after
+	// auth is disabled.
+	a.removeGen++
+	for u := range a.userOKCache {
+		delete(a.userOKCache, u)
+	}
+	a.credGen = map[string]uint64{}
 	a.mu.Unlock()
 	a.purgeAllUserThrottle() // every account is gone, so every per-user entry is stale
 	a.refreshEnabledNow()    // all users gone — open the dashboard immediately

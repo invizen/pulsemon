@@ -4542,3 +4542,35 @@ matching pin).
   control was dropped: bcrypt runs to completion regardless of ctx, so a
   pre-handler cancel is racy and the kdfRan=false refund path is
   pre-existing/unchanged.
+
+## session-mint-race-generations (M6)
+- Session minting raced password changes / user deletion / Disable() in four
+  ways: (1) the removal generation was captured AFTER the KDF, and
+  dropUserSessionsExcept did not bump it, so a mint that verified the OLD hash
+  survived a rotation; (2) the removeGen re-check was single-shot, so a second
+  RemoveUser could land between the re-check's query and the mint; (3)
+  Disable() cleared sessions without bumping removeGen; (4) the drop/disable
+  paths did not evict userOKCache, giving a zombie session up to userOKTTL of
+  extra life.
+- Fix: capture removeGen AND a per-user credGen BEFORE the KDF. Bump removeGen
+  in dropUserSessionsExcept and Disable; bump credGen[user] in
+  dropUserSessionsExcept; evict userOKCache (and the credGen entry) in all
+  three drop/disable paths. CreateSession now runs an UNCONDITIONAL existence
+  check (the common path, outside a.mu) then a generation gate that loops on
+  removeGen changes (re-verifying existence each time) and aborts IMMEDIATELY
+  on a credGen change (a password change invalidates the verified password and
+  will not become valid again, so retrying would spin).
+- Loop discipline: the re-anchor happens UNDER a.mu and the lock is released
+  BEFORE the existence re-verify, so each iteration re-locks a free mutex
+  (sync.Mutex is not reentrant — a first cut that re-locked at the tail
+  self-deadlocked on the next iteration, caught by the regression pins).
+- credGen is per-user (not global) so a password change for one account does
+  not abort a concurrent login for another; it is bounded by the user count
+  and entries are deleted on RemoveUser/Disable.
+- Pins: TestCreateSessionAbortsOnConcurrentPasswordChange (credGen gate),
+  TestCreateSessionAbortsOnConcurrentUserRemoval (removeGen + existence),
+  TestCreateSessionSucceedsWithoutRace (control),
+  TestDropUserSessionsExceptBumpsGensAndEvictsCache,
+  TestDisableBumpsGenAndEvictsCache. The pre-existing
+  auth_createsession_lock_test.go pins (unconditional check runs exactly once
+  on the no-removal path; a.mu acquirable during the query) remain green.

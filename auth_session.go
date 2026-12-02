@@ -32,38 +32,69 @@ var maxSessionsPerUser = 32
 // token tied to the user. The third return, kdfRan, is VerifyUser's
 // explicit KDF-cost signal (see VerifyUser) propagated to the login
 // disconnect arm's throttle-refund decision.
+// createSessionPostVerifyHook is a test seam, called in CreateSession right
+// after VerifyUser succeeds (after the generation capture, before the mint
+// gate). Production: nil. It lets a test simulate a concurrent password
+// change / user removal landing in the capture->mint window (M6).
+var createSessionPostVerifyHook func(user string)
+
 func (a *AuthState) CreateSession(ctx context.Context, username, password string, cookieSecure bool) (string, bool, bool) {
+	// Capture the removal generation AND this user's credential generation
+	// BEFORE the KDF (M6): a dropUserSessions / dropUserSessionsExcept /
+	// Disable landing at any point during this login bumps removeGen, and a
+	// password change bumps credGen[user]. The post-KDF gate below
+	// invalidates a mint that raced either. Capturing after the KDF left a
+	// window where a password change verified against the OLD hash minted a
+	// session that survived the rotation.
+	lowerUser := strings.ToLower(username)
+	a.mu.Lock()
+	gen := a.removeGen
+	credGenBefore := a.credGen[lowerUser]
+	a.mu.Unlock()
+
 	user, ok, kdfRan := a.VerifyUser(ctx, username, password)
 	if !ok {
 		return "", false, kdfRan
+	}
+	if createSessionPostVerifyHook != nil {
+		createSessionPostVerifyHook(user)
 	}
 	tok, err := newSessionToken()
 	if err != nil {
 		return "", false, true
 	}
-	a.mu.Lock()
 	now := time.Now()
-	gen := a.removeGen
-	a.mu.Unlock()
-	// Re-verify the account STILL exists BEFORE minting, but OUTSIDE
-	// a.mu: userExists is a live SQLite query and a.mu is taken on every
-	// authenticated request in authGate — under write contention
-	// (15s busy_timeout) one login would stall the whole API. A
-	// concurrent RemoveUser landing in the query gap bumps removeGen
-	// (via dropUserSessions), forcing the re-check below. Mirrors
-	// IsAdmin's out-of-lock query + post-query re-validation.
+	// Unconditional existence check, OUTSIDE a.mu: the common path, and the
+	// backstop that a deleted user never gets a session. userExists is a
+	// live SQLite query and a.mu is taken on every authenticated request in
+	// authGate — under write contention (15s busy_timeout) one login would
+	// stall the whole API, so the query runs with the lock released.
 	if !userExistsQuery(a, user) {
 		return "", false, true
 	}
-	a.mu.Lock()
-	if a.removeGen != gen {
-		// A user-session drop landed during the check: re-verify with
-		// the lock released before minting.
-		a.mu.Unlock()
+	// Generation gate (M6): loop while removeGen changed since the capture,
+	// re-verifying existence each time (a concurrent removal lands in the
+	// query gap; a SINGLE re-check left a window for a second removal). A
+	// credential-generation change (password change) aborts IMMEDIATELY —
+	// the verified password is stale and will not become valid again, so
+	// retrying would spin. credGenBefore is never re-anchored for that
+	// reason. The re-anchor happens UNDER the lock and the lock is released
+	// before the existence re-verify, so the next iteration re-locks a free
+	// mutex (sync.Mutex is not reentrant).
+	for {
+		a.mu.Lock()
+		if a.credGen[user] != credGenBefore {
+			a.mu.Unlock()
+			return "", false, true
+		}
+		if a.removeGen == gen {
+			break // stable: proceed to mint, still under the lock
+		}
+		gen = a.removeGen // re-anchor under the lock
+		a.mu.Unlock()     // release before the existence re-verify
 		if !userExistsQuery(a, user) {
 			return "", false, true
 		}
-		a.mu.Lock()
 	}
 	// Opportunistic GC: see sweepExpiredSessions. Bounded O(n) work, run
 	// only once the map is large enough that abandoned sessions are the
@@ -300,6 +331,11 @@ func (a *AuthState) dropUserSessions(username string) {
 		}
 	}
 	a.removeGen++
+	// M6: evict the existence cache and the credential generation so a
+	// zombie session can't ride the cache and a re-created name starts
+	// clean.
+	delete(a.userOKCache, username)
+	delete(a.credGen, username)
 	a.mu.Unlock()
 }
 
@@ -310,6 +346,14 @@ func (a *AuthState) dropUserSessionsExcept(username, keepTok string) {
 			delete(a.sessions, tok)
 		}
 	}
+	// M6: a password change invalidates any in-flight login that verified
+	// the OLD hash. Bump the global removal generation AND this user's
+	// credential generation (CreateSession's post-KDF gate aborts a mint
+	// that raced the change), and evict the existence cache so a zombie
+	// session can't ride it.
+	a.removeGen++
+	a.credGen[username]++
+	delete(a.userOKCache, username)
 	a.mu.Unlock()
 }
 
