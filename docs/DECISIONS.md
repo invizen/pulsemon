@@ -4290,3 +4290,35 @@ TestSensorSKSeqVacuumRestore (BackupTo → file-swap restore → create
 succeeds with a unique sk). Sabotage-verified: reverting the trigger to
 `sk = rowid` makes TestSensorSKSeqNoReuseAfterDelete fail with "sk …
 reused after delete".
+
+## http-userinfo-fresh-dial (http.go, tls_selfsigned_policy_test.go, 2026-12-02)
+
+**Decision:** A credential-bearing HTTPS first hop (target URL carries
+`user:pass@`) now always sets `req.Close = true` in `probeHTTP`, routing
+it to `probeFreshTransport` (DisableKeepAlives): it dials fresh through
+`probeDialTLS` → `verifyHTTPCert(hasUserinfo=true)` and the connection
+dies after the response. The pool is never read from AND never written
+to by such probes. Redirect hops were already covered (every HTTPS hop
+is Close-flagged by CheckRedirect); the first hop was the gap.
+
+**Why:** `probeTransport` pools idle conns by (scheme, host:port) — no
+userinfo — and `cert.readTimes` is keyed `scheme://host` the same way.
+A no-userinfo probe's accepted self-signed conn (the homelab allowance)
+sits idle for up to 10 min; a later credential-bearing probe to the same
+host saw fresh `readTimes`, kept `req.Close = false`, and reused that
+conn WITHOUT running `verifyHTTPCert` — transmitting the
+`Authorization: Basic *** header over a handshake that never applied
+the userinfo rules. An on-path attacker minting a matching self-signed
+cert (milliseconds) harvests the credentials; the refusal documented at
+`tlsUserinfoKey` was defeated whenever the host had (or previously had)
+a non-userinfo sensor. The pre-existing end-to-end pin
+(TestProbeHTTPSUserinfoRefusesSelfSigned) could not catch it: its
+single no-userinfo probe used the stale-cert fresh transport, so no
+conn ever reached the pool — the leak needs two no-userinfo probes to
+prime readTimes AND the pool.
+
+**Pinned by:** TestProbeHTTPSUserinfoNeverRidesPooledConn (two
+no-userinfo probes prime the state; the userinfo probe must lose with
+the credentials rule and the server must see zero Authorization
+headers). Sabotage-verified: removing the `hasUserinfo → req.Close`
+line makes the pin fail with the pooled-conn success message.

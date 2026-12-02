@@ -162,3 +162,52 @@ func TestProbeHTTPSUserinfoRefusesSelfSigned(t *testing.T) {
 		t.Errorf("server saw an Authorization header %d time(s) — the cert gate must reject before the request is written", authSeen)
 	}
 }
+
+// TestProbeHTTPSUserinfoNeverRidesPooledConn pins the pool-keying gap in
+// the MITM gate: the pool is keyed (scheme, host:port) — NO userinfo — so
+// a self-signed cert accepted for a no-userinfo probe can sit in an idle
+// conn, and a later credential-bearing probe to the same host would ride
+// that conn and ship the Authorization: Basic *** header over a
+// handshake that never ran the userinfo rules. Two no-userinfo probes
+// prime the state (the first stamps cert.readTimes, the second leaves the
+// idle conn in the pool); the userinfo probe must refuse with the
+// credentials rule and write zero request bytes.
+func TestProbeHTTPSUserinfoNeverRidesPooledConn(t *testing.T) {
+	ct := newCertTracker()
+	cert := testSelfSigned(t, time.Now().Add(48*time.Hour))
+	var authSeen int
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "" {
+			authSeen++
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	srv.TLS = &tls.Config{Certificates: []tls.Certificate{cert}}
+	srv.StartTLS()
+	defer srv.Close()
+
+	// Probe 1 (no userinfo): stamps cert.readTimes — its conn dies
+	// (stale-cert fresh transport, DisableKeepAlives), so the pool is
+	// still empty.
+	if r := probeHTTP(context.Background(), srv.URL, 5*time.Second, ct); r.Lost {
+		t.Fatalf("probe 1 lost: %v", r.Err)
+	}
+	// Probe 2 (no userinfo): readTimes is fresh, so this one rides the
+	// POOLED transport and leaves its conn idle in the pool — the exact
+	// state a MITM'd self-signed host presents.
+	if r := probeHTTP(context.Background(), srv.URL, 5*time.Second, ct); r.Lost {
+		t.Fatalf("probe 2 lost: %v", r.Err)
+	}
+	// Probe 3 (userinfo, same host): must refuse the self-signed cert
+	// BEFORE any request byte — riding probe 2's pooled conn would
+	// expose the Basic auth header.
+	target := strings.Replace(srv.URL, "://", "://user:pass@", 1)
+	if r := probeHTTP(context.Background(), target, 5*time.Second, ct); !r.Lost {
+		t.Fatal("credential-bearing probe SUCCEEDED after a no-userinfo probe — it rode the pooled conn's self-signed handshake")
+	} else if r.Err == nil || !strings.Contains(r.Err.Error(), "credentials") {
+		t.Errorf("refusal should name the credentials rule, got: %v", r.Err)
+	}
+	if authSeen != 0 {
+		t.Errorf("server saw an Authorization header %d time(s) — the pooled-conn handshake skipped the userinfo cert gate", authSeen)
+	}
+}

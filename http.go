@@ -52,9 +52,11 @@ const maxHTTPRedirects = 5
 // keep-alive connections per host, so N sensors hitting one host pay one
 // TCP handshake. HTTPS probes reuse the pooled connection while the cert
 // is fresh (< cert.freshness, 10 min — the same window as IdleConnTimeout):
-// probeHTTP sets req.Close only when the cert is stale, keeping the
-// displayed expiry current without one handshake per probe (renewal is a
-// ~90-day event). Redirect hops always force a fresh conn — the redirect
+// probeHTTP sets req.Close when the cert is stale, or whenever the target
+// carries userinfo — a credential-bearing first hop never rides the pool
+// (the pool key has no userinfo, so a pooled conn's handshake may have run
+// under a no-userinfo sensor's self-signed allowance). Redirect hops
+// always force a fresh conn — the redirect
 // target's cert is what we capture. Handshake time is EXCLUDED from
 // reported latency (measured from connection-established), so HTTPS
 // numbers stay comparable to HTTP ones. The pool stays bounded (100 conns
@@ -793,13 +795,16 @@ func probeHTTP(ctx context.Context, target string, timeout time.Duration, cert *
 	ctx = context.WithValue(ctx, pinsKey{}, &redirectPins{m: make(map[string]net.IP)})
 
 	origScheme := ""
+	hasUserinfo := false
 	if u, err := url.Parse(target); err == nil {
 		origScheme = strings.ToLower(u.Scheme)
 		// A user:pass@ target sends Authorization: Basic *** to every
 		// hop carrying the credentials — carry the flag to the dial hook
 		// so verifyHTTPCert refuses self-signed certs for this probe
-		// (see tlsUserinfoKey).
+		// (see tlsUserinfoKey), and force the first hop off the pooled
+		// transport below (see the req.Close note there).
 		if u.User != nil {
+			hasUserinfo = true
 			ctx = context.WithValue(ctx, tlsUserinfoKey{}, true)
 		}
 	}
@@ -855,6 +860,19 @@ func probeHTTP(ctx context.Context, target string, timeout time.Duration, cert *
 	// TestProbeHTTPRedirectHopsCarryUA).
 	req.Header.Set("User-Agent", probeUserAgent)
 	if req.URL.Scheme == "https" {
+		// A credential-bearing first hop NEVER rides the pool: the pool
+		// is keyed (scheme, host:port) — no userinfo — so an idle conn's
+		// TLS handshake ran under the rules of the sensor that dialed
+		// it, and a self-signed cert accepted for a no-userinfo sensor
+		// must not carry an Authorization: Basic *** header. req.Close
+		// routes the hop to probeFreshTransport (DisableKeepAlives): it
+		// always dials, verifyHTTPCert runs with hasUserinfo=true, and
+		// the conn dies after the response — it can never be pooled for
+		// a later no-userinfo probe either.
+		// History: docs/DECISIONS.md → http-userinfo-fresh-dial
+		if hasUserinfo {
+			req.Close = true
+		}
 		// Reuse the pooled connection when the cert is fresh
 		// (< cert.freshness): the transport's IdleConnTimeout is 10 min,
 		// so a pooled conn's cert is at most that old. A fresh handshake
