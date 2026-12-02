@@ -129,6 +129,13 @@ func (s *Server) handleAuthStatus(w http.ResponseWriter, r *http.Request) {
 //     bcrypt runs under bcryptSem; setup mode is single-shot via the in-tx
 //     user_count check (see AddUser). Residual multi-IP botnet: OUT of
 //     this tool's threat model — cap it at the reverse proxy.
+//
+// authDisconnectHook is a test seam, called on the login/reauth failure
+// path right before the client-disconnect check — after the KDF has run
+// (kdfRan=true) — so a test can cancel the request ctx at exactly that
+// moment and pin the M5 path deterministically. Production: nil.
+var authDisconnectHook func()
+
 func (s *Server) handleAuthLogin(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		respondWithError(w, http.StatusMethodNotAllowed, "method not allowed")
@@ -206,16 +213,26 @@ func (s *Server) handleAuthLogin(w http.ResponseWriter, r *http.Request) {
 		// disconnect is not a failed password attempt, so it must not burn
 		// the account's failure budget, and the rejection delay buys
 		// nothing for a response nobody reads.
+		if authDisconnectHook != nil {
+			authDisconnectHook()
+		}
 		if r.Context().Err() != nil {
 			// Refund the per-IP admission AND the reserved per-username
 			// attempt only when the KDF never ran: kdfRan is the explicit
 			// acquire-site signal (see VerifyUser); an elapsed-time floor
-			// would misread fast-CPU paid KDFs and long queue waits.
+			// would misread fast-CPU paid KDFs and long queue waits. When the
+			// KDF DID run (a wrong password that finished before the client
+			// vanished) the budgets stay charged — and the known-good
+			// revocation counter is charged too: skipping it let a
+			// mid-KDF-disconnecting attacker on a knownGood-exempt pair spray
+			// forever without revoking the 30-day exemption (M5).
 			if !kdfRan {
 				s.auth.refundAttempt(key)
 				if userReserved {
 					s.auth.refundUserAttempt(userKey)
 				}
+			} else {
+				s.auth.recordUserFail(userKey, key)
 			}
 			return
 		}
@@ -498,12 +515,19 @@ func (s *Server) reauthCurrentPassword(w http.ResponseWriter, r *http.Request, c
 		// failed attempt — skip budget and delay; refund the per-IP
 		// admission AND the reserved per-username attempt only when the
 		// KDF never ran (kdfRan — see VerifyUser).
+		if authDisconnectHook != nil {
+			authDisconnectHook()
+		}
 		if r.Context().Err() != nil {
+			// Mirror of the login path: refund only when the KDF never ran;
+			// when it did, charge the known-good revocation counter (M5).
 			if !kdfRan {
 				s.auth.refundAttempt(key)
 				if userReserved {
 					s.auth.refundUserAttempt(caller)
 				}
+			} else {
+				s.auth.recordUserFail(caller, key)
 			}
 			return false
 		}

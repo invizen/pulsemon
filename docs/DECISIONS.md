@@ -4515,3 +4515,30 @@ matching pin).
   case-insensitive), TestCookieSecureAppendProxy,
   TestRequestSchemeChainedProxy (both fail under the old Header.Get code).
   Contrast: TestOriginGate* (CSRF) unchanged and green.
+
+## mid-kdf-disconnect-charges-throttle (M5)
+- On a client disconnect the login/reauth handlers took the
+  `!ok && r.Context().Err() != nil` path and, when `kdfRan == false`,
+  refunded the per-IP attempt and returned — but when `kdfRan == true`
+  (the client disconnected AFTER bcrypt ran to completion against a wrong
+  password) they recorded NOTHING: no `recordUserFail`, so no per-username
+  budget charge and no knownGood revocation increment.
+- Why it matters: (1) a rotating-IP disconnect spray burned unlimited bcrypt
+  CPU against one username without ever tripping userLock/userHour; (2) a
+  knownGood-exempt pair could be sprayed with a disconnect after each KDF
+  and never revoke the 30-day exemption; (3) a correct guess still cleared
+  lockout state on disconnect while a wrong guess skipped recordUserFail,
+  leaking lockout state as a password oracle.
+- Fix: in both the login and reauth disconnect paths, when `kdfRan == true`
+  call `s.auth.recordUserFail(userKey, key)` (charges the per-username
+  budget and the knownGood revocation counter); when `kdfRan == false`
+  keep the existing refund. `kdfRan` is the explicit acquire-site signal
+  from VerifyUser (an elapsed-time floor would misread fast-CPU KDFs and
+  long queue waits).
+- Pins: TestLoginMidKDFDisconnectChargesKnownGoodFail (a single mid-KDF
+  disconnect charges knownGoodFails exactly once),
+  TestLoginMidKDFDisconnectRevokesKnownGoodExemption (knownGoodRevokeFails
+  mid-KDF disconnects revoke the exemption). A queued-cancel (kdfRan=false)
+  control was dropped: bcrypt runs to completion regardless of ctx, so a
+  pre-handler cancel is racy and the kdfRan=false refund path is
+  pre-existing/unchanged.
