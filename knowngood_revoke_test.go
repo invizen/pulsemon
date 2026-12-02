@@ -12,11 +12,12 @@ import "time"
 
 // lockAccountFromBurns the account's hourly budget from a NON-exempt
 // bucket so the difference between "exempt" and "not exempt" is observable
-// through checkUserLock.
+// through checkUserLock. beginUserAttempt reserves each attempt BEFORE the
+// KDF (C3); the 30th crosses the hourly budget and locks the account.
 func lockAccountFromBurns(t *testing.T, a *AuthState, user, bucket string) {
 	t.Helper()
 	for i := 0; i < loginHourFailMax; i++ {
-		a.recordUserFail(user, bucket)
+		a.beginUserAttempt(user, bucket)
 	}
 	a.loginThrottle.Lock()
 	_, locked := a.loginThrottle.userLock[user]

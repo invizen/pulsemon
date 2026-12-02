@@ -121,10 +121,10 @@ func (s *Server) handleAuthStatus(w http.ResponseWriter, r *http.Request) {
 //   - Body decoded first, then username/password length-checked
 //     (maxUsernameLen / 72) BEFORE anything else — a 1 MiB credential must
 //     not reach the throttle maps or a bcrypt KDF.
-//   - beginAttempt (per-IP) and checkUserLock (per-username, known-good
-//     exempt) run BEFORE the KDF, count inside the admission lock, and
-//     answer 429 + Retry-After, never 401; non-KDF rejections refund the
-//     admission.
+//   - beginAttempt (per-IP) and beginUserAttempt (per-username,
+//     known-good exempt) run BEFORE the KDF, reserve inside the admission
+//     lock, and answer 429 + Retry-After, never 401; non-KDF rejections
+//     refund the admission.
 //   - Every rejected 401 sleeps loginSlowDown (the timing equalizer);
 //     bcrypt runs under bcryptSem; setup mode is single-shot via the in-tx
 //     user_count check (see AddUser). Residual multi-IP botnet: OUT of
@@ -181,12 +181,16 @@ func (s *Server) handleAuthLogin(w http.ResponseWriter, r *http.Request) {
 
 	// Per-username lockout: the per-IP throttle above can't see a multi-IP
 	// attacker hammering one account, so this second gate checks the
-	// account's own failure budget — AFTER the per-IP gate. The KDF is
-	// skipped, so the rejection does not increment the account counter.
+	// account's own failure budget — AFTER the per-IP gate.
+	// beginUserAttempt RESERVES the attempt before the KDF (C3: the
+	// read-only check let N concurrent requests all pass before any of
+	// them recorded); a refused admission skips the KDF. reserved=false
+	// for a known-good exempt pair — its budget is the per-IP layer's.
 	userKey := strings.ToLower(req.Username)
-	if ok, wait := s.auth.checkUserLock(userKey, key); !ok {
+	admitted, wait, userReserved := s.auth.beginUserAttempt(userKey, key)
+	if !admitted {
 		// Refund the per-IP admission beginAttempt appended: the account
-		// lockout rejects BEFORE the KDF, so no cost was paid — the same
+		// gate rejects BEFORE the KDF, so no cost was paid — the same
 		// refund contract the setup-bootstrap path honors ("throttling is
 		// for KDF cost"). Without it, an attacker who locks the account
 		// from IP A also locks out every fresh-IP client (no known-good
@@ -203,22 +207,26 @@ func (s *Server) handleAuthLogin(w http.ResponseWriter, r *http.Request) {
 		// the account's failure budget, and the rejection delay buys
 		// nothing for a response nobody reads.
 		if r.Context().Err() != nil {
-			// Refund the per-IP admission only when the KDF never ran:
-			// kdfRan is the explicit acquire-site signal (see VerifyUser);
-			// an elapsed-time floor would misread fast-CPU paid KDFs and
-			// long queue waits.
+			// Refund the per-IP admission AND the reserved per-username
+			// attempt only when the KDF never ran: kdfRan is the explicit
+			// acquire-site signal (see VerifyUser); an elapsed-time floor
+			// would misread fast-CPU paid KDFs and long queue waits.
 			if !kdfRan {
 				s.auth.refundAttempt(key)
+				if userReserved {
+					s.auth.refundUserAttempt(userKey)
+				}
 			}
 			return
 		}
-		// Count the failure against the NAME (across all IPs) — the
-		// per-username layer the per-IP budget can't see. Unknown names
-		// count TOO: a userExists gate would leak an enumeration
-		// oracle (a multi-IP spray of an existing name → fast 429, the
-		// same spray of a phantom name → slow 401). The maps are
-		// bounded by sweep + hard cap, not account count. Cold path:
-		// no timing oracle.
+		// The account's budget was reserved by beginUserAttempt BEFORE
+		// the KDF (C3) — no counting here; this charges the known-good
+		// exemption's revocation counter (no-op for a non-exempt pair).
+		// Unknown names count TOO (the reservation is name-keyed): a
+		// userExists gate would leak an enumeration oracle (a multi-IP
+		// spray of an existing name → fast 429, the same spray of a
+		// phantom name → slow 401). The maps are bounded by sweep + hard
+		// cap, not account count. Cold path: no timing oracle.
 		s.auth.recordUserFail(userKey, key)
 		// Constant-time-ish delay on rejection: equalizes the unknown-user /
 		// wrong-password paths (closes the timing oracle), ~5 guesses/s/IP.
@@ -475,8 +483,10 @@ func (s *Server) reauthCurrentPassword(w http.ResponseWriter, r *http.Request, c
 	// Per-username lockout (mirror of /api/auth/login): the per-IP gate
 	// can't see a multi-IP holder of a valid session (a bearer token)
 	// spraying current_password, so the shared failure budget applies —
-	// AFTER the per-IP gate; the KDF is skipped on the 429.
-	if ok, wait := s.auth.checkUserLock(caller, key); !ok {
+	// AFTER the per-IP gate. beginUserAttempt reserves BEFORE the KDF
+	// (C3); the KDF is skipped on the 429.
+	admitted, wait, userReserved := s.auth.beginUserAttempt(caller, key)
+	if !admitted {
 		// Refund the per-IP admission: no KDF ran (mirror of the login
 		// path) — 429-only requests must not burn the per-IP budget.
 		s.auth.refundAttempt(key)
@@ -485,16 +495,23 @@ func (s *Server) reauthCurrentPassword(w http.ResponseWriter, r *http.Request, c
 	}
 	if _, ok, kdfRan := s.auth.VerifyUser(r.Context(), caller, current); !ok {
 		// Client gone while queued on bcryptSem: a disconnect is not a
-		// failed attempt — skip budget and delay; refund only when the KDF never ran (kdfRan — see VerifyUser).
+		// failed attempt — skip budget and delay; refund the per-IP
+		// admission AND the reserved per-username attempt only when the
+		// KDF never ran (kdfRan — see VerifyUser).
 		if r.Context().Err() != nil {
 			if !kdfRan {
 				s.auth.refundAttempt(key)
+				if userReserved {
+					s.auth.refundUserAttempt(caller)
+				}
 			}
 			return false
 		}
-		// Count the failure against the account — the same shared budget
-		// login uses. The caller holds a live session, so the account
-		// exists by construction (no userExists gate, unlike login).
+		// The budget was reserved by beginUserAttempt pre-KDF (C3) — no
+		// counting here; this charges the known-good exemption's
+		// revocation counter (no-op for a non-exempt pair). The caller
+		// holds a live session, so the account exists by construction
+		// (no userExists gate, unlike login).
 		s.auth.recordUserFail(caller, key)
 		// Constant-time-ish delay on rejection, same as a rejected login:
 		// caps an online attacker at ~5 guesses/second per IP.

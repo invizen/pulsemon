@@ -1487,14 +1487,17 @@ func TestLoginKnownGoodIPExemptFromAccountLockout(t *testing.T) {
 	}
 
 	// 2. A LAN host (a fresh IP, not known-good) hammers the account to the
-	//    per-username lockout: loginFailMax failures across fresh IPs.
-	//    Private IPs are bucketed per host (/32), so no single IP trips the
-	//    per-IP lockout — only the per-username counter does.
-	for i := 0; i < loginFailMax; i++ {
+	//    per-username lockout: loginFailMax failures across fresh IPs + the
+	//    locking (loginFailMax+1)-th. Private IPs are bucketed per host
+	//    (/32), so no single IP trips the per-IP lockout — only the
+	//    per-username counter does. beginUserAttempt reserves BEFORE the
+	//    KDF (C3): the first 7 each run the KDF (401); the 8th finds the
+	//    window full and sets the lockout (429).
+	for i := 0; i < loginFailMax+1; i++ {
 		r := loginPost(t, httpSrv.URL, `{"username":"admin","password":"wrongpw"}`, fmt.Sprintf("10.2.2.%d", i+1))
 		r.Body.Close()
-		if r.StatusCode != 401 {
-			t.Fatalf("LAN-host failure %d: got %d, want 401", i, r.StatusCode)
+		if r.StatusCode != 401 && r.StatusCode != 429 {
+			t.Fatalf("LAN-host failure %d: got %d, want 401 (429 on the locking attempt)", i, r.StatusCode)
 		}
 	}
 

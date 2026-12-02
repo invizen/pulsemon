@@ -4322,3 +4322,39 @@ no-userinfo probes prime the state; the userinfo probe must lose with
 the credentials rule and the server must see zero Authorization
 headers). Sabotage-verified: removing the `hasUserinfo → req.Close`
 line makes the pin fail with the pooled-conn success message.
+
+## auth-user-attempt-reservation (auth_throttle.go, auth_handlers.go, auth_user_concurrency_test.go, 2026-12-02)
+
+**Decision:** The per-username login gate is now `beginUserAttempt` — a
+pre-KDF reservation mirroring the per-IP `beginAttempt`: at most
+`loginFailMax` attempts per 60s window reach the KDF (the
+loginFailMax-th in-window attempt is the last to run it; the next finds
+the window full and gets a fast 429 + 5-min lockout, uncounted — a
+zero-cost refusal consumes no budget), and the hourly budget is counted
+BEFORE the KDF (the 30th in the hour gets the 1-hour lockout and stays
+counted — the pre-C3 contract: the 30th fail was the one that locked).
+Known-good (username, bucket) pairs stay exempt from the reservation
+(their budget is the per-IP layer's; their failures charge the
+exemption's revocation counter). `recordUserFail` no longer counts — it
+only charges the knownGoodFails revocation post-KDF. `refundUserAttempt`
+releases a reservation when the KDF never ran (!kdfRan) and lifts the
+lockout only when BOTH budgets are back under threshold. `checkUserLock`
+survives as a read-only state query (tests/observability); production
+gates must use beginUserAttempt.
+
+**Why:** The pre-C3 shape (read-only `checkUserLock` + post-KDF
+`recordUserFail`) was a check-then-KDF-then-record race: N concurrent
+logins for one account from N fresh IPs (each under the per-IP cap) all
+passed the read-only check before the first bcrypt (~60 ms) finished, so
+a multi-IP burst ran the KDF N times against one account in one wave
+instead of the intended 7/60s + 30/hr cadence — the documented threat
+model (an attacker rotating IPv6 /64s, or 5-10 IPs each staying <=
+loginFailMax) is exactly the one that hits it. The per-IP layer already
+had the atomic reservation (`beginAttempt`); the per-username layer was
+the only gate without one.
+
+**Pinned by:** TestLoginConcurrentBurstCapsKDF (30 concurrent logins
+from 30 fresh IPs: exactly loginFailMax 401s, the rest 429) and
+TestBeginUserAttemptCapsConcurrentAdmissions (50 concurrent gate calls:
+exactly 7 admissions). Sabotage-verified: reverting beginUserAttempt to
+the read-only pre-C3 shape makes both fail (50 admissions; 30 KDF runs).

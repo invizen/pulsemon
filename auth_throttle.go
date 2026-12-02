@@ -389,11 +389,14 @@ func (a *AuthState) loginSuccess(username, ip string) {
 	delete(a.loginThrottle.knownGoodFails, knownGoodKey(username, ip))
 }
 
-// checkUserLock reports whether username is locked out by the per-username
-// fail counter — a multi-IP attacker that has exhausted the account's
-// budget. Returns (false, how-long-until-the-lockout-lifts) when locked;
-// the caller answers 429 + Retry-After. An elapsed lockout is cleared here
-// so the next attempt starts fresh.
+// checkUserLock is the READ-ONLY state query for the per-username lockout:
+// it reports whether username is locked out (a multi-IP attacker that has
+// exhausted the account's budget) without reserving anything. Returns
+// (false, how-long-until-the-lockout-lifts) when locked. An elapsed lockout
+// is cleared here so the next attempt starts fresh. Tests and observability
+// use it; PRODUCTION GATES MUST USE beginUserAttempt — a read-only
+// check-then-KDF-then-record shape let N concurrent requests all pass
+// before any of them recorded (C3).
 //
 // ipBucket is the request's throttle bucket (throttleKey of the client IP);
 // a known-good (username, bucket) pair is exempt (see knownGoodKey).
@@ -418,6 +421,97 @@ func (a *AuthState) checkUserLock(username, ipBucket string) (bool, time.Duratio
 	return true, 0
 }
 
+// beginUserAttempt is the per-username admission gate: it decides whether
+// username may run a credential check NOW and, when admitted, reserves the
+// attempt in the SAME critical section — before the caller runs bcrypt.
+// The per-username mirror of beginAttempt (per-IP): counting first is what
+// closes the concurrency bypass — the read-only check-then-KDF-then-record
+// shape (checkUserLock + recordUserFail) let N parallel requests (N =
+// source IPs × the per-IP cap) all pass before any of them recorded a
+// failure, so a multi-IP burst ran the KDF N times against one account in
+// one wave instead of the intended 7/60s + 30/hr cadence (C3).
+//
+// Returns (admitted, wait, reserved):
+//   - (false, until-the-lockout-lifts, false) when locked out, or when the
+//     rolling window is full (a 5-min lockout is set, the attempt is NOT
+//     counted — mirrors beginAttempt's per-IP crossing).
+//   - (false, loginHourLockout, true) when this attempt crosses the hourly
+//     budget: a 1-hour lockout is set and the crossing attempt IS counted
+//     (the pre-C3 contract: the 30th fail in the hour was the one that
+//     locked).
+//   - (true, 0, false) for a known-good (username, bucket) pair: the
+//     exemption skips the reservation (the operator's own device
+//     double-clicking is not an attack; its failures charge the
+//     exemption's revocation counter via recordUserFail, and the per-IP
+//     layer still bounds it to 7/60s per bucket).
+//   - (true, 0, true) when admitted: the timestamp IS the attempt.
+//
+// A reserved attempt that never reaches the KDF (client disconnected while
+// queued on bcryptSem, !kdfRan) is released by refundUserAttempt; a
+// success clears the account's budget via clearUserFail. A FAILED attempt
+// is not re-counted — the reservation IS the count; recordUserFail now
+// only charges the known-good exemption.
+func (a *AuthState) beginUserAttempt(username, ipBucket string) (bool, time.Duration, bool) {
+	a.loginThrottle.Lock()
+	defer a.loginThrottle.Unlock()
+	a.ensureThrottleMaps()
+	now := time.Now()
+	// Known-good (username, IP bucket) pair: exempt from the reservation
+	// and the lockout (see knownGoodKey).
+	if t, ok := a.loginThrottle.knownGood[knownGoodKey(username, ipBucket)]; ok && now.Sub(t) < knownGoodTTL {
+		return true, 0, false
+	}
+	if until, ok := a.loginThrottle.userLock[username]; ok {
+		if now.Before(until) {
+			return false, until.Sub(now), false
+		}
+		// Lockout elapsed: clear it and the stale failures.
+		delete(a.loginThrottle.userLock, username)
+		delete(a.loginThrottle.userFails, username)
+	}
+	// Rolling 60s window: prune the stale entries.
+	cutoff := now.Add(-loginFailWindow)
+	fails := a.loginThrottle.userFails[username]
+	kept := fails[:0]
+	for _, t := range fails {
+		if t.After(cutoff) {
+			kept = append(kept, t)
+		}
+	}
+	if len(kept) >= loginFailMax {
+		// Window full: the 5-min lockout engages and this attempt is
+		// refused WITHOUT counting (mirrors beginAttempt's per-IP
+		// crossing) — the KDF never runs, so no budget is consumed.
+		// Checked BEFORE the hourly increment for that reason.
+		a.loginThrottle.userLock[username] = now.Add(loginLockout)
+		a.loginThrottle.userFails[username] = kept
+		return false, loginLockout, false
+	}
+	// Hourly budget: re-anchor by wall clock (>= so the budget is already
+	// reset the instant a 1h lockout lifts) and count this attempt BEFORE
+	// the KDF. It PERSISTS across rolling lockouts, so a 7-fails/60s →
+	// 5-min burst repeated every 6 min (~70/hr) can't outrun the 30/hr
+	// cap. The crossing attempt stays counted — it is the 30th in the
+	// hour (the pre-C3 contract: the 30th fail was the one that locked).
+	b := a.loginThrottle.userHour[username]
+	if b == nil {
+		b = &userHourBudget{}
+		a.loginThrottle.userHour[username] = b
+	}
+	if now.Sub(b.start) >= loginHourWindow {
+		b.start, b.count = now, 0
+	}
+	b.count++
+	if b.count >= loginHourFailMax {
+		a.loginThrottle.userLock[username] = now.Add(loginHourLockout)
+		a.loginThrottle.userFails[username] = append(kept, now)
+		return false, loginHourLockout, true
+	}
+	// Admitted: the timestamp IS the attempt (reserved before the KDF).
+	a.loginThrottle.userFails[username] = append(kept, now)
+	return true, 0, true
+}
+
 // clearIPThrottle drops one bucket's per-IP failure accounting (fails +
 // lockout) without touching the per-username maps. The setup-success path
 // uses it to close out the dedicated "setup|ip" bucket: loginSuccess
@@ -431,61 +525,24 @@ func (a *AuthState) clearIPThrottle(ip string) {
 	delete(a.loginThrottle.lockout, ip)
 }
 
-// recordUserFail counts ONE failed credential check against username (across
-// all source IPs — the per-username layer the per-IP throttle can't see) and
-// locks the account out when the in-window count reaches loginFailMax. Called
-// ONLY on a failed check, after the KDF ran; a success clears it via
-// clearUserFail, so typos that eventually succeed don't accumulate.
+// recordUserFail runs AFTER a failed credential check (post-KDF). The
+// account's budget was already reserved by beginUserAttempt BEFORE the KDF
+// (C3: the read-only check-then-KDF-then-record gate let N concurrent
+// requests all pass before any of them recorded), so this hook no longer
+// counts — it only charges the known-good exemption's revocation counter:
+// a fail from a KNOWN-GOOD (username, bucket) pair is charged to the
+// exemption itself, and knownGoodRevokeFails such fails revoke it — without
+// the revocation a bucket-sharer (NAT / bridge / VPN collapse) keeps the
+// 30-day exemption forever (the per-IP 7/60s layer only forces a 5-minute
+// pause per burst).
 //
-// ipBucket is the request's throttle bucket: a fail from a KNOWN-GOOD
-// (username, bucket) pair is charged to the exemption itself, and
-// knownGoodRevokeFails such fails revoke it — the account budget above keeps
-// counting under the exemption, so without the revocation a bucket-sharer
-// paces the 30-day exemption past the hourly cap (the per-IP 7/60s layer
-// only forces a 5-minute pause per burst).
+// ipBucket is the request's throttle bucket. Only pairs WITH an active
+// exemption accumulate (no entry is minted for non-exempt users — the map
+// stays bounded by knownGood's keys).
 func (a *AuthState) recordUserFail(username, ipBucket string) {
 	a.loginThrottle.Lock()
 	defer a.loginThrottle.Unlock()
 	a.ensureThrottleMaps()
-	now := time.Now()
-	// Fast layer: the rolling 60s window (unchanged).
-	cutoff := now.Add(-loginFailWindow)
-	fails := a.loginThrottle.userFails[username]
-	kept := fails[:0]
-	for _, t := range fails {
-		if t.After(cutoff) {
-			kept = append(kept, t)
-		}
-	}
-	kept = append(kept, now)
-	a.loginThrottle.userFails[username] = kept
-	// Slow layer: the hourly budget. It PERSISTS across rolling lockouts —
-	// checkUserLock's expiry wipes userFails (the rolling window) but NOT
-	// userHour, so a 7-fails/60s → 5-min burst repeated every 6 min (~70/hr)
-	// can't outrun the 30/hr cap. The window re-anchors by wall clock; >=
-	// (not >) so the budget is already reset the instant a 1h lockout lifts,
-	// never re-locking the account on the very next fail.
-	b := a.loginThrottle.userHour[username]
-	if b == nil {
-		b = &userHourBudget{}
-		a.loginThrottle.userHour[username] = b
-	}
-	if now.Sub(b.start) >= loginHourWindow {
-		b.start, b.count = now, 0
-	}
-	b.count++
-	// The hourly budget is the binding cap, so it outranks the rolling
-	// threshold: a paced attack that never trips 7/60s still locks at 30/hr.
-	// A rolling trip while UNDER the hourly cap takes the shorter 5-min
-	// lockout (the hourly counter keeps climbing in the background).
-	if b.count >= loginHourFailMax {
-		a.loginThrottle.userLock[username] = now.Add(loginHourLockout)
-	} else if len(kept) >= loginFailMax {
-		a.loginThrottle.userLock[username] = now.Add(loginLockout)
-	}
-	// Known-good revocation: charge the fail to the pair's exemption.
-	// Only pairs WITH an active exemption accumulate (no entry is minted
-	// for non-exempt users — the map stays bounded by knownGood's keys).
 	k := knownGoodKey(username, ipBucket)
 	if _, ok := a.loginThrottle.knownGood[k]; ok {
 		a.loginThrottle.knownGoodFails[k]++
@@ -541,6 +598,39 @@ func (a *AuthState) refundAttempt(ip string) {
 	}
 }
 
+// refundUserAttempt releases ONE reserved per-username attempt that never
+// reached the KDF (client disconnected while queued on bcryptSem, !kdfRan)
+// — the per-username mirror of refundAttempt. It drops the newest rolling
+// timestamp, decrements the hourly budget, and releases the lockout only
+// when BOTH budgets are back under threshold (a refund that left the
+// account over budget must not open the gate). Call it only when
+// beginUserAttempt returned reserved=true.
+func (a *AuthState) refundUserAttempt(username string) {
+	a.loginThrottle.Lock()
+	defer a.loginThrottle.Unlock()
+	f := a.loginThrottle.userFails[username]
+	if len(f) > 0 {
+		f = f[:len(f)-1]
+		if len(f) > 0 {
+			a.loginThrottle.userFails[username] = f
+		} else {
+			delete(a.loginThrottle.userFails, username)
+		}
+	}
+	b := a.loginThrottle.userHour[username]
+	if b != nil && b.count > 0 {
+		b.count--
+		if b.count == 0 {
+			delete(a.loginThrottle.userHour, username)
+			b = nil
+		}
+	}
+	if len(a.loginThrottle.userFails[username]) < loginFailMax &&
+		(b == nil || b.count < loginHourFailMax) {
+		delete(a.loginThrottle.userLock, username)
+	}
+}
+
 // sweepThrottle drops throttle entries that can no longer affect a decision:
 // no unexpired lockout and no failure within the rolling window. It is called
 // opportunistically from beginAttempt once the maps grow past a threshold,
@@ -586,7 +676,7 @@ func (a *AuthState) sweepThrottle(now time.Time) {
 		delete(a.loginThrottle.userLock, u)
 	}
 	// The hourly budget: evict ONLY once its OWN 1-hour window has fully
-	// elapsed — at that instant recordUserFail's re-anchor rule has
+	// elapsed — at that instant beginUserAttempt's re-anchor rule has
 	// already zeroed the count, so the entry is spent and the drop is a
 	// semantic no-op. The old rule (no in-window userFails + no active
 	// lockout) let a 1025-bogus-name spray every 61s sweep a paced

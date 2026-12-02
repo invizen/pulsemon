@@ -27,8 +27,8 @@ func TestRecordUserFailHourlyBudgetLocks(t *testing.T) {
 		count: 29,
 	}
 
-	// One more fail: rolling stays at 1 (no 7/60s trip), hourly hits 30.
-	a.recordUserFail("admin", "")
+	// One more attempt: rolling stays at 1 (no 7/60s trip), hourly hits 30.
+	a.beginUserAttempt("admin", "")
 
 	a.loginThrottle.Lock()
 	until, locked := a.loginThrottle.userLock["admin"]
@@ -50,10 +50,11 @@ func TestHourlyBudgetPersistsAcrossRollingLockout(t *testing.T) {
 	a := NewAuthState(newTestDB(t))
 	a.ensureThrottleMaps()
 
-	// Burst 1: 7 fails in the window → the 5-min ROLLING lockout (hourly is
-	// only at 7, under the cap).
-	for i := 0; i < 7; i++ {
-		a.recordUserFail("admin", "")
+	// Burst 1: 7 reserved fails in the window (the KDF ran for each) + the
+	// 8th, which finds the window full and sets the 5-min ROLLING lockout
+	// (hourly is only at 7, under the cap).
+	for i := 0; i < 8; i++ {
+		a.beginUserAttempt("admin", "")
 	}
 	a.loginThrottle.Lock()
 	firstUntil := a.loginThrottle.userLock["admin"]
@@ -81,13 +82,13 @@ func TestHourlyBudgetPersistsAcrossRollingLockout(t *testing.T) {
 		t.Fatalf("hourly budget after rolling-lockout expiry = %+v, want count 7 (must persist)", b)
 	}
 
-	// 23 more fails, each in a FRESH 60s window (rolling never re-trips) →
-	// the hourly budget climbs 8..30 and the account locks for an hour.
+	// 23 more attempts, each in a FRESH 60s window (rolling never re-trips)
+	// → the hourly budget climbs 8..30 and the account locks for an hour.
 	for i := 0; i < 23; i++ {
 		a.loginThrottle.Lock()
 		delete(a.loginThrottle.userFails, "admin") // fresh 60s window
 		a.loginThrottle.Unlock()
-		a.recordUserFail("admin", "")
+		a.beginUserAttempt("admin", "")
 	}
 	a.loginThrottle.Lock()
 	until, locked := a.loginThrottle.userLock["admin"]
@@ -116,7 +117,7 @@ func TestHourlyBudgetSelfResetsAfterWindow(t *testing.T) {
 		start: time.Now().Add(-70 * time.Minute),
 		count: 30,
 	}
-	a.recordUserFail("admin", "")
+	a.beginUserAttempt("admin", "")
 
 	a.loginThrottle.Lock()
 	b := a.loginThrottle.userHour["admin"]
@@ -136,7 +137,7 @@ func TestClearUserFailClearsHourlyBudget(t *testing.T) {
 	a := NewAuthState(newTestDB(t))
 	a.ensureThrottleMaps()
 
-	a.recordUserFail("admin", "")
+	a.beginUserAttempt("admin", "")
 	a.loginThrottle.Lock()
 	_, had := a.loginThrottle.userHour["admin"]
 	a.loginThrottle.Unlock()
