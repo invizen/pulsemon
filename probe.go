@@ -1517,12 +1517,14 @@ func (pw *ProbeWorker) doProbe(ctx context.Context, c sensorConfig) {
 				return
 			}
 			// Every provider failed (or the FIFO dropped the job): give
-			// BOTH directions a second chance. The error direction is
-			// rewound so the re-alert path fires in ~1m; recovery has no
-			// re-alert path (state is already stamped), so it gets a
-			// dedicated delayed re-offer.
+			// BOTH directions a second chance via a dedicated delayed
+			// re-offer (M13). The error direction used to route through
+			// scheduleAlertRetry, which no-ops when realert_min==0
+			// ("alert once only") and silently lost the outage alert;
+			// scheduleErrorRetry retries once, independent of realert_min,
+			// symmetric with the recovery direction.
 			if newStatus == "error" {
-				pw.scheduleAlertRetry(c.id, newStatus)
+				pw.scheduleErrorRetry(c.id, c.name, c.target, oldStatus, newStatus, rttMs)
 			} else {
 				pw.scheduleRecoveryRetry(c.id, c.name, c.target, oldStatus, newStatus, rttMs)
 			}

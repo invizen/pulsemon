@@ -4748,3 +4748,29 @@ hidden.
 **Verification:** `node --check web/app.js` passes (syntax); all three changes
 confirmed in place. The repo has no JS test harness, so this is verified by
 syntax check + code inspection (no behavioral pin).
+
+## error-alert-retry (M13)
+
+**Problem:** external review M13 — with `realert_min == 0` ("alert once only"),
+a failed INITIAL `up -> error` outage alert was permanently lost with zero
+retry. `doProbe` routed the failed transition through `scheduleAlertRetry`,
+which immediately returns when `realertMin() == 0`. Recoveries (`error -> up`)
+use `scheduleRecoveryRetry`, which retries regardless of `realert_min` — so the
+operator got a confusing recovery alert for an outage that was never announced.
+
+**Decision:** a dedicated `scheduleErrorRetry(id, name, target, oldStatus,
+newStatus, rttMs)` in `alerts_state.go`, symmetric with `scheduleRecoveryRetry`:
+a jittered one-shot (`retryJitter(recoveryRetryDelay)`) that is independent of
+`realert_min` and `alert_state`. At fire time it re-checks
+`currentStatus(id) == newStatus` (a sensor that flapped back to up does not get
+a stale "down" line) and `alertsEnabled()` (maintenance begun during the delay
+stays silenced). `doProbe` (probe.go) now calls `scheduleErrorRetry` for failed
+initial `-> error` transitions instead of `scheduleAlertRetry`.
+
+**Pinned by:** `alerts_error_retry_m13_test.go` — `TestDroppedErrorAlertIsRetriedAtZeroRealertMin`
+(with `realert_min==0` and a full FIFO, a dropped outage alert is delivered
+exactly once after the queue drains — no loop), `TestErrorRetrySkippedWhenSensorReflapped`
+(a sensor that recovered to up during the delay gets no stale "down" line).
+Sabotage-verified: re-adding the old `realertMin()==0` no-op gate to
+`scheduleErrorRetry` turns the dropped-alert pin red ("error deliveries after
+retry = 0, want 1"); restore passes.

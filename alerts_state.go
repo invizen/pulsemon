@@ -282,6 +282,35 @@ func (pw *ProbeWorker) scheduleRecoveryRetry(id, name, target, oldStatus, newSta
 	})
 }
 
+// scheduleErrorRetry gives a failed INITIAL up->error transition a
+// dedicated jittered one-shot retry, independent of realert_min (M13).
+// The recovery direction has scheduleRecoveryRetry; the error
+// direction routed through scheduleAlertRetry, which returns
+// immediately when realert_min==0 ("alert once only"), silently
+// losing the outage alert on any brief egress failure. Symmetric with
+// scheduleRecoveryRetry: check currentStatus == newStatus and
+// alertsEnabled at fire time, so a flap-back or a maintenance window
+// suppresses the stale line.
+func (pw *ProbeWorker) scheduleErrorRetry(id, name, target, oldStatus, newStatus string, rttMs float64) {
+	delay := retryJitter(recoveryRetryDelay)
+	pw.launchAlert(func() {
+		select {
+		case <-time.After(delay):
+		case <-pw.stopCtx.Done():
+			return
+		}
+		if cur, err := pw.currentStatus(id, pw.stopCtx); err != nil || cur != newStatus {
+			return // flapped back (or deleted): the newer transition owns the chat
+		}
+		if !pw.alertsEnabled() {
+			return // maintenance began during the delay: stay silenced
+		}
+		if !pw.sendAlert(id, name, target, oldStatus, newStatus, rttMs) {
+			log.Printf("alert: error retry for sensor %s failed again; notification dropped (state rows are correct)", id)
+		}
+	})
+}
+
 // realertMin returns the re-alert interval in minutes from the SNAPSHOT.
 // 0 means alert once only (no re-alerts). Default 30. Lock-free: a DB
 // hiccup can no longer read realert_min as "" and reset the interval to the
