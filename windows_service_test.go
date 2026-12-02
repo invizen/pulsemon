@@ -270,7 +270,9 @@ func TestWindowsStopToleratesAlreadyStopped(t *testing.T) {
 // stop the service first.
 func TestWindowsRollbackStopsServiceFirst(t *testing.T) {
 	src := stripGoComments(readSource(t, "update_rollback_windows.go"))
-	stop := strings.Index(src, "stopWindowsServiceFn()")
+	// The bus argument is the systemd concept (empty on Windows); the pin
+	// is the ORDERING: stop before rename.
+	stop := strings.Index(src, "stopWindowsServiceFn(")
 	rename := strings.Index(src, "os.Rename")
 	if stop < 0 || rename < 0 || stop > rename {
 		t.Errorf("Windows rollback must call stopWindowsServiceFn (idx %d) BEFORE os.Rename (idx %d)", stop, rename)

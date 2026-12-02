@@ -202,7 +202,7 @@ func performRestartWindows(string) error {
 // "pending" (start/stop in flight); "" + err when it cannot be determined
 // (the shared restore code treats "cannot determine" as "don't touch the
 // data").
-func windowsServiceState() (string, error) {
+func windowsServiceState(_ string) (string, error) {
 	sc, err := openSCM()
 	if err != nil {
 		return "", err
@@ -234,7 +234,7 @@ func windowsServiceState() (string, error) {
 // shutdown (probe/alert/HTTP drain) to reach the stopped state. A Start on
 // a StopPending service is refused, so the wait is not optional. Var so the
 // windows test can stub it.
-var stopWindowsServiceFn = func() error {
+var stopWindowsServiceFn = func(_ string) error {
 	sc, err := openSCM()
 	if err != nil {
 		return err
@@ -301,7 +301,8 @@ var startWindowsServiceFn = func() error {
 // the restart and can block on it.
 // Var so the windows test can stub it.
 var restartWindowsServiceFn = func() error {
-	if err := stopWindowsServiceFn(); err != nil {
+	// The bus parameter is the systemd concept; the SCM has no bus.
+	if err := stopWindowsServiceFn(""); err != nil {
 		return err
 	}
 	return startWindowsServiceFn()

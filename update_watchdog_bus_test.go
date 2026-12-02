@@ -247,8 +247,8 @@ func TestVerifySensorsRestartsWithSpawnBus(t *testing.T) {
 	oldWait, oldState, oldStop := restartSensorWait, serviceStateFn, stopForRestoreFn
 	oldPerf, oldDetect := performRestart, detectRestart
 	restartSensorWait = func(*store.Store, time.Duration) (int, bool, string) { return 1, true, "test" }
-	serviceStateFn = func() (string, error) { return "stopped", nil }
-	stopForRestoreFn = func() error { return nil }
+	serviceStateFn = func(string) (string, error) { return "stopped", nil }
+	stopForRestoreFn = func(string) error { return nil }
 	performRestart = func(bus string) error {
 		restarted = append(restarted, bus)
 		return nil

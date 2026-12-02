@@ -18,7 +18,7 @@ import (
 // broken-binary case (the service is not running). Only the rename's
 // own failure is fatal.
 func rollbackBinaryFile(prev, dst string) error {
-	if err := stopWindowsServiceFn(); err != nil {
+	if err := stopWindowsServiceFn(""); err != nil {
 		uWarn("watchdog: stop before rollback denied (expected from the VSA; proceeding — the rename is the real check): " + err.Error())
 	}
 	if err := os.Rename(prev, dst); err != nil {

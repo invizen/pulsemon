@@ -104,12 +104,15 @@ func runWatchdog(prev, dst, bus string, timeout time.Duration, oldPid int) int {
 // the pre-update DB and rolls the binary back: a live process must not have
 // the DB open (the restore removes -wal/-shm and rewrites the file) nor be
 // holding the binary image. Platform default (Linux): systemctl stop on the
-// detected bus. Windows overrides this in update_windows.go (SCM stop —
-// best-effort for the VSA). Tests stub it.
-var stopForRestoreFn = func() error {
-	bus := detectRestartSystemd()
+// SPAWN-TIME bus (the bus the watchdog was launched with — C4: re-detecting
+// via detectRestartSystemd() reports "" for every transitional state, so a
+// mid-activating/deactivating service was undetectable and the stop
+// refused; the spawn-time bus is the one the service actually runs on).
+// Windows overrides this in update_windows.go (SCM stop — best-effort for
+// the VSA). Tests stub it.
+var stopForRestoreFn = func(bus string) error {
 	if bus == "" {
-		return fmt.Errorf("no active pulsemon systemd service detected")
+		return fmt.Errorf("no service bus known — refusing to stop a service we cannot address")
 	}
 	args := []string{"stop", "pulsemon"}
 	if bus == "user" {
@@ -130,14 +133,29 @@ var stopForRestoreFn = func() error {
 // "pending", or "" with an error. The watchdog's data-restore path must
 // know whether a live process is holding the DB open BEFORE it rewrites
 // the file (a restore under a live writer corrupts the data). Platform
-// default (Linux): systemctl is-active. Windows overrides in
-// update_windows.go (SCM QueryServiceStatus with the VSA's proven query
-// right — its START/STOP are integrity-denied, so the state is the only
-// reliable signal of who holds the DB). Tests stub it.
-var serviceStateFn = func() (string, error) {
-	bus := detectRestartSystemd()
+// default (Linux): systemctl is-active on the SPAWN-TIME bus (the bus the
+// watchdog was launched with). C4: the pre-fix version re-detected the bus
+// via detectRestartSystemd(), which exits non-zero for EVERY non-active
+// state — so a service mid-activating/deactivating (both holding the DB:
+// InitSchema, WAL flush) detected as "no bus" and was reported "stopped",
+// letting the restore overwrite a live DB; a wedged/timeout bus did the
+// same. Windows overrides in update_windows.go (SCM QueryServiceStatus
+// with the VSA's proven query right — its START/STOP are integrity-denied,
+// so the state is the only reliable signal of who holds the DB). Tests
+// stub it.
+//
+// The contract is FAIL CLOSED: only a confirmed "inactive"/"failed" reads
+// as "stopped". Transitional states read as "pending" (stop-first, then a
+// confirmed-stopped re-check is required), and an unknown bus, empty
+// output, timeout, or unrecognized state is "" + err — never "stopped".
+var serviceStateFn = func(bus string) (string, error) {
 	if bus == "" {
-		return "stopped", nil // not active on either bus
+		// No spawn-time bus: we cannot address the service, so we cannot
+		// confirm the DB is unheld. The watchdog's parent (the running
+		// server) holds the DB open in every environment where the bus
+		// is undetectable (non-systemd/Docker, a wedged bus, a service
+		// mid-transition) — refuse, don't guess.
+		return "", fmt.Errorf("no service bus known — cannot confirm the DB is unheld")
 	}
 	args := []string{"is-active", "pulsemon"}
 	if bus == "user" {
@@ -149,20 +167,24 @@ var serviceStateFn = func() (string, error) {
 	cmd.WaitDelay = 2 * time.Second
 	out, err := cmd.CombinedOutput()
 	state := strings.TrimSpace(string(out))
-	if err != nil {
-		// is-active exits non-zero for every non-active state but still
-		// prints it: trust the printed state over the exit code.
-		switch state {
-		case "inactive", "failed", "deactivating", "activating", "":
-			return "stopped", nil
-		default:
-			return "", fmt.Errorf("systemctl is-active: %v: %s", err, state)
-		}
-	}
-	if state == "active" {
+	// is-active exits non-zero for every non-active state but still
+	// prints it: trust the printed state over the exit code.
+	switch state {
+	case "active":
 		return "running", nil
+	case "inactive", "failed":
+		return "stopped", nil
+	case "activating", "deactivating", "reloading":
+		// Transitional: the process is (de)initializing and may hold the
+		// DB open. "pending" makes the restore path stop-first and then
+		// require a CONFIRMED stopped before the file is touched.
+		return "pending", nil
+	case "":
+		// Empty output = timeout / wedged bus: no state at all.
+		return "", fmt.Errorf("systemctl is-active (%s bus): no state (timeout?)", bus)
+	default:
+		return "", fmt.Errorf("systemctl is-active (%s bus): %v: %q", bus, err, state)
 	}
-	return state, nil
 }
 
 // restartSensorWaitTimeout bounds the post-restart healthz sensor-count
@@ -343,17 +365,31 @@ func verifySensorsIntactWatchdog(db *store.Store, prevBin, dstBin, bus string) {
 	}
 	logLine("DATA LOSS after update: %s — restoring the pre-update DB and the previous binary", reason)
 
-	state, sErr := serviceStateFn()
-	if (state == "running" || state == "pending") && sErr == nil {
-		if err := stopForRestoreFn(); err != nil {
-			logLine("cannot stop the running service to restore the database (%v) — MANUAL ACTION REQUIRED: stop the pulsemon service, replace the data DB with the backup at %s, replace the service binary with %s, then start the service", err, backup, prevBin)
+	// The restore is safe ONLY against a confirmed-stopped service: a
+	// live (or transitional) process holds the DB open, and
+	// restoreDatabaseFile removes -wal/-shm and renames over the file.
+	state, sErr := serviceStateFn(bus)
+	if state != "stopped" {
+		if state == "running" || state == "pending" {
+			// A live (or in-transition) process may hold the DB: stop
+			// it first.
+			if err := stopForRestoreFn(bus); err != nil {
+				logLine("cannot stop the running service to restore the database (%v) — MANUAL ACTION REQUIRED: stop the pulsemon service, replace the data DB with the backup at %s, replace the service binary with %s, then start the service", err, backup, prevBin)
+				return
+			}
+		}
+		// After a stop (or on any non-stopped state, undeterminable
+		// ones included) the state must be CONFIRMED stopped before the
+		// file is touched: systemctl stop returns only once the unit is
+		// fully down, so a clean stop re-reads as "inactive" — anything
+		// else means a writer may still be alive (C4).
+		state, sErr = serviceStateFn(bus)
+		if sErr != nil || state != "stopped" {
+			logLine("refusing DB restore: service state=%q err=%v — a live service would hold the DB open, so nothing was restored; check the pulsemon service, then restore the DB from %s and the binary from %s if needed", state, sErr, backup, prevBin)
 			return
 		}
-	} else if sErr != nil && state != "stopped" {
-		logLine("cannot determine the service state (%v) — a running service would hold the DB open, so nothing was restored; check the pulsemon service, then restore the DB from %s and the binary from %s if needed", sErr, backup, prevBin)
-		return
 	}
-	// state == "stopped": no live writer; safe to restore.
+	// state == "stopped" (confirmed): no live writer; safe to restore.
 	if err := restoreDatabaseFile(backup, dbPath); err != nil {
 		logLine("DATABASE RESTORE FAILED: %v — restore %s over the data DB manually", err, backup)
 		return

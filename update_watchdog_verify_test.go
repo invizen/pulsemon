@@ -39,8 +39,16 @@ func withVerifyHarness(t *testing.T, h *verifyHarness) {
 	restartSensorWait = func(*store.Store, time.Duration) (int, bool, string) {
 		return h.liveCount, h.liveOK, "test"
 	}
-	serviceStateFn = func() (string, error) { return h.serviceState, h.stateErr }
-	stopForRestoreFn = func() error { h.stopped = true; return h.stopErr }
+	serviceStateFn = func(string) (string, error) { return h.serviceState, h.stateErr }
+	stopForRestoreFn = func(string) error {
+		h.stopped = true
+		if h.stopErr == nil {
+			// systemctl stop returns only once the unit is fully down:
+			// a clean stop re-reads as "stopped" (the gate re-checks).
+			h.serviceState = "stopped"
+		}
+		return h.stopErr
+	}
 	performRestart = func(string) error { h.restarted = true; return nil }
 	detectRestart = func() string { return "test-bus" }
 	t.Cleanup(func() {

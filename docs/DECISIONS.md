@@ -4358,3 +4358,44 @@ from 30 fresh IPs: exactly loginFailMax 401s, the rest 429) and
 TestBeginUserAttemptCapsConcurrentAdmissions (50 concurrent gate calls:
 exactly 7 admissions). Sabotage-verified: reverting beginUserAttempt to
 the read-only pre-C3 shape makes both fail (50 admissions; 30 KDF runs).
+
+## watchdog-restore-fail-closed (update_watchdog.go, update_windows.go, update_watchdog_state_test.go, 2026-12-02)
+
+**Decision:** The watchdog's data-restore path only touches the DB when
+the service is CONFIRMED stopped. `serviceStateFn` and `stopForRestoreFn`
+now take the SPAWN-TIME bus (the `bus` already passed into
+`verifySensorsIntactWatchdog`) instead of re-detecting via
+`detectRestartSystemd()`. The Linux `serviceStateFn` maps
+`is-active` output fail-closed: `active` → "running"; `inactive`/`failed`
+→ "stopped"; `activating`/`deactivating`/`reloading` → "pending";
+empty output (timeout/wedged bus), an unrecognized state, or a missing
+bus → "" + err. The gate is: state != "stopped" → stop-first (only for
+"running"/"pending"), then RE-CHECK and require a confirmed "stopped"
+before `restoreDatabaseFile`; anything else logs a refusal and leaves
+every file untouched (manual action). `stopForRestoreFn("")` is an
+error — it will not stop a service it cannot address.
+
+**Why:** The pre-C4 shape re-detected the bus from scratch, and
+`detectRestartSystemd()` returns "" for EVERY non-active state
+(`is-active` exits non-zero for activating/deactivating/reloading/
+failed/inactive). So a service mid-`activating` (InitSchema holding the
+DB) or mid-`deactivating` (WAL flush in progress) detected as "no bus"
+and was reported "stopped", letting the restore delete -wal/-shm and
+rename the backup over a DB a live writer still holds — immediate
+corruption. A wedged/timeout bus (empty output) did the same, and a
+non-systemd install (Docker) ALWAYS did. The fix's confirmed-stopped
+re-check also closes the second gap: a stop that "succeeds" must be
+re-read as "inactive" before the file is touched, because
+`systemctl stop` returning is the only guarantee the unit is fully down.
+Windows was already contract-correct (SCM state query, "pending" for
+in-flight, ""+err when undeterminable); only its signatures changed.
+
+**Pinned by:** TestServiceStateLinuxMapping (fake-systemctl mapping table
+incl. no-bus-fails-closed with a zero-invocation check),
+TestVerifySensorsRefusesRestoreWhenStopNotConfirmed (stop "succeeds"
+but state stays pending → refusal, DB + binary untouched), and
+TestVerifySensorsActivatingServiceNoRestore (end-to-end: real
+serviceStateFn, service reports "activating" and refuses the stop →
+data loss detected, NOTHING restored). Sabotage-verified: reverting the
+mapping to the pre-C4 fail-open shape makes all six subtests fail
+(including the end-to-end restore-under-live-writer).
