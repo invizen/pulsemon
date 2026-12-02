@@ -197,7 +197,9 @@ func fetchChecksumSidecar(client *http.Client, url string) (string, error) {
 	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 4096))
 	if err != nil {
-		return "", err
+		// A mid-body reset is a fetch failure (transport detail —
+		// redacted from the 502 body), not a verification verdict.
+		return "", fmt.Errorf("%w: read body: %v", errReleaseFetch, err)
 	}
 	fields := strings.Fields(strings.TrimSpace(string(body)))
 	if len(fields) == 0 {
@@ -360,7 +362,10 @@ func verifyDownloadedAsset(client *http.Client, sel releaseSelection, tmp string
 		}
 		sidecar, err := fetchChecksumSidecar(client, sel.sidecarURL)
 		if err != nil {
-			return "", fmt.Errorf("no trusted SHA-256 available (sidecar fetch failed: %v)", err)
+			// %w: preserve the errReleaseFetch chain — handleUpdate keys
+			// off it to redact upstream URL/DNS/proxy detail from the 502
+			// body (%v broke the chain and leaked it, M3).
+			return "", fmt.Errorf("no trusted SHA-256 available (sidecar fetch failed: %w)", err)
 		}
 		verifySHA = sidecar
 	}
@@ -416,7 +421,9 @@ func fetchReleaseSignature(client *http.Client, url string) ([]byte, error) {
 	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 1024))
 	if err != nil {
-		return nil, err
+		// A mid-body reset is a fetch failure (transport detail —
+		// redacted from the 502 body), not a verification verdict.
+		return nil, fmt.Errorf("%w: read body: %v", errReleaseFetch, err)
 	}
 	sig, err := hex.DecodeString(strings.TrimSpace(string(body)))
 	if err != nil {

@@ -4455,3 +4455,41 @@ no probe-worker change is needed.
 sensors, mark one `deleting`, leave: the survivor resumes to `active`, the
 deleting sensor stays `deleting`, mode is off. Sabotage-verified (dropping the
 constraint fails the assertion).
+
+## update-verify-fetch-error-chain (M3)
+
+`handleUpdate` keys off `errors.Is(err, errReleaseFetch)` to decide between a
+generic redacted 502 (fetch failure — the error text embeds upstream asset
+URLs / DNS / proxy detail) and the verbatim "refusing to update: …" body
+(verification verdicts — operator-actionable, no upstream detail). Three
+sites broke that contract:
+
+1. `verifyDownloadedAsset` formatted the sidecar fetch failure with `%v`,
+   destroying the `errReleaseFetch` chain `fetchChecksumSidecar` had built.
+2. `fetchChecksumSidecar`'s `io.ReadAll` (mid-body reset) returned the raw
+   transport error unwrapped.
+3. `fetchReleaseSignature`'s `io.ReadAll` (mid-body reset) — same.
+
+All three leaked upstream `127.0.0.1:PORT` / DNS / proxy detail into the 502
+response body.
+
+**Fix**: `%w` at the sidecar wrap; both `io.ReadAll` failures now wrap
+`errReleaseFetch` (`%w: read body: %v`). A mid-body reset is a fetch failure
+(transport detail, redacted), not a verification verdict — the
+`malformed .sig` / `SHA-256 MISMATCH` verdicts remain unwrapped and surfaced.
+
+**Pins** (`update_fetch_redaction_m3_test.go`):
+- `TestFetchChecksumSidecarMidBodyResetWrapsReleaseFetch` /
+  `TestFetchReleaseSignatureMidBodyResetWrapsReleaseFetch` — hijack+close
+  mid-body servers force a deterministic read error; both must wrap
+  `errReleaseFetch`.
+- `TestVerifyDownloadedAssetSidecarFetchFailureKeepsChain` — gate 1 (valid
+  sig) passes, gate 2 (dead sidecar) fails; the returned error must still
+  carry `errReleaseFetch` (the `%v` broke it).
+- `TestUpdateAPISidecarFetchFailureRedacted` — the finding's exact leak path
+  end-to-end: 502 body must not contain `127.0.0.1`. (Binary asset carries no
+  Digest so gate 2 takes the sidecar path; the `.sig` is served hex-encoded —
+  `fetchReleaseSignature` hex-decodes the body.)
+
+All four sabotage-verified (reverting any of the three fixes fails the
+matching pin).
