@@ -209,3 +209,41 @@ test('recovery with auth off: no gate, no banner, sensors land', async () => {
     'the fail-closed state must not outlive the outage when auth is off');
   assert.equal(app.get('SENSORS').length, 1, 'sensors must land after recovery');
 });
+
+// M12: a 401 from /api/sensors (session expired after a service restart) is
+// NOT a server outage — the auth gate owns it. Pre-fix, the 401 fell through
+// to the generic fetch-error arm: connFails++ / serverDown=true / the waiting
+// banner showed, hiding a perfectly working login form behind "waiting for the
+// server" (the auth trap). The 401 is tagged e.auth in api(), and refresh()
+// returns early on it, so connFails/serverDown/banner are all untouched and
+// checkAuth() (called from api() on the 401) surfaces the gate.
+test('session expiry (401): the login gate appears, NOT the waiting banner', async () => {
+  // Boot authed: gate hidden, banner hidden, sensors loaded.
+  const app = await makeAppWithFetch(async (url) => {
+    if (url === '/api/auth/status') return resp({ enabled: true, authed: true });
+    if (url === '/api/sensors') return resp([{ id: 'a', name: 'a', target: '127.0.0.1', type: 'icmp', state: 'active' }]);
+    if (url.startsWith('/api/events')) return resp([]);
+    if (url === '/api/healthz') return resp({ version: '0.0.0-test', sensors: 1 });
+    return resp({});
+  });
+  assert.ok(app.doc.getElementById('conn-banner').classList.contains('hidden'),
+    'precondition: banner hidden while authed');
+  assert.ok(app.doc.getElementById('auth-gate').classList.contains('hidden'),
+    'precondition: gate hidden while authed');
+  // The session expires: /api/sensors and /api/events now 401, and the
+  // status reports enabled + unauthed (the restart wiped the session).
+  app.setFetch(async (url) => {
+    if (url === '/api/auth/status') return resp({ enabled: true, authed: false });
+    if (url === '/api/sensors') return resp({}, 401);
+    if (url.startsWith('/api/events')) return resp({}, 401);
+    if (url === '/api/healthz') return resp({ version: '0.0.0-test', sensors: 1 });
+    return resp({});
+  });
+  await app.call('refresh');
+  await ticks();
+  assert.ok(app.doc.getElementById('conn-banner').classList.contains('hidden'),
+    'a 401 (session expiry) must NOT show the waiting banner — the auth gate owns it');
+  assert.equal(app.get('connFails'), 0, 'a 401 must not count as a connection failure');
+  assert.ok(!app.doc.getElementById('auth-gate').classList.contains('hidden'),
+    'session expiry: the (working) login gate must appear');
+});

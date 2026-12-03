@@ -5315,3 +5315,72 @@ visibility. (9) skipped (not a bug — the 405 is already JSON).
 `mkKey` to a zero `netip.Addr` turns the pin red; restore passes. (The
 remaining sub-items are covered by the full `-race` gate + existing tests; the
 JS changes are verified by `node --check`.)
+
+## gemini-14-scenario-adjudication (web/test/conn_banner.test.mjs, 2026-12-02) — 13/14 REJECTED stale, 1 pinned
+
+**Context:** an external reviewer proposed 14 concrete "untested scenarios"
+to catch the C/M findings above. Each was adjudicated against the live tree
+(post C1–C4, M1–M13, m1–m18, n1–n10). The list was generated from a
+pre-batch state: 13 of the 14 already have the exact pin the reviewer asked
+for; only one is a genuine gap.
+
+**REJECTED (stale) — already pinned, with the pin:**
+1. C1 backup-restore + sensor-create sk-reuse —
+   `TestSensorSKSeqNoReuseAfterDelete` (live delete+create, stale-probe FK) +
+   `TestSensorSKSeqVacuumRestore` + `TestStoreBackupToSnapshotIsConsistent`
+   (store_backup_test.go: the snapshot is self-contained and does not drift
+   from post-backup writes). The "open the BackupTo snapshot and INSERT"
+   variant is NON-DISCRIMINATING: a probe shows VACUUM INTO preserves rowids
+   (s3 keeps rowid 3) but DROPS the freelist, so the next INSERT gets rowid 4
+   (max+1), not the freed rowid 2 — a fresh monotonic sk under BOTH the
+   high-water mark and a rowid-based trigger. No rowid reuse occurs across a
+   VACUUM INTO, so the variant cannot catch C1.
+2. C2 userinfo pool — `TestProbeHTTPSUserinfoNeverRidesPooledConn`.
+3. C3 per-username lockout — `TestLoginConcurrentBurstCapsKDF` +
+   `TestBeginUserAttemptCapsConcurrentAdmissions` +
+   `TestChangePasswordPerUsernameLockout`.
+4. M5 mid-KDF disconnect — `TestLoginMidKDFDisconnectChargesKnownGoodFail` +
+   `TestLoginMidKDFDisconnectRevokesKnownGoodExemption` (auth_midkdf_disconnect_test.go):
+   paid KDF + cancelled ctx → `knownGoodFails` increments / revokes.
+5. m1 Set-Cookie — already asserts `del.MaxAge == -1` (Max-Age=0 present), not
+   `== 0` (the reviewer's premise was a misread).
+6. M4 X-Forwarded-Proto — `auth_forwarded_proto_test.go` (multi-line,
+   comma-separated, trust-gate).
+7. M6 mint race — `TestCreateSessionAbortsOnConcurrentPasswordChange`
+   (credGen) + `TestDisableBumpsGenAndEvictsCache` (Disable) +
+   `TestCreateSessionRemoveDuringQueryRejected` (removeGen).
+8. M1/M2/m7 — `TestSyncSensorsSkipsSensorRemovedInGap` +
+   `TestLeaveMaintenanceFromSnapshot` + `TestPingNowRejectsDeletingSensor`.
+9. C4/M10 — `update_watchdog_state_test.go` (activating/deactivating/reloading/
+   unknown/timeout) + `update_preupdate_m10_test.go` (stale backup on failure).
+10. M3/m4 — m4 `TestDowngradeGuardFailsClosedOnReadError`; M3 mid-body
+    `io.ReadAll` routes to the SAME hardcoded 502 already pinned by
+    `TestUpdateAPIBadGatewayBodiesRedacted` (not a distinct redaction path).
+11. M13/M8 — M13 `TestDroppedErrorAlertIsRetriedAtZeroRealertMin`; M8
+    `TestSMTPBudgetPrecedesSemaphore` (source-shape ordering pin; a behavioral
+    fan-out is a marginal strengthening, DEFERRED — the contract is pinned).
+12. m12 raw DER — `tls_validate_test.go` "raw base64 DER (no headers)" case.
+13. m6/M11 — m6 `TestSharedEngineCancelAndPublishOrder` +
+    `TestEngineModeDeadBeforeSharedEngine`; M11
+    `TestScheduleTLSRestartDeduplicates` (3 rapid scheduleTLSRestart → 1).
+14. m8 shorter-lived cert — `TestProbeHTTPCertEvictAnyChangeOutsideLock`
+    (asserts `evict := havePrev && !na.Equal(prevNA)`, "any change, not
+    later-only").
+
+**Pinned (genuine gap) — M12 frontend 401:** no web test mocked
+`/api/sensors` → 401 (session expired after a service restart). Added
+`session expiry (401): the login gate appears, NOT the waiting banner` to
+conn_banner.test.mjs: boot authed, then 401 → assert the conn-banner stays
+hidden, `connFails` stays 0, and the auth-gate appears. Pre-fix the 401 fell
+to the generic fetch-error arm (connFails++ / serverDown / banner) — the auth
+trap (a working login form hidden behind "waiting for the server").
+
+**Why:** the reviewer's list predated the C/M/m/n batches; re-adding its 13
+already-pinned scenarios would be cargo-cult tests (the C1 variant is provably
+non-discriminating, the rest duplicate existing pins). Only the frontend 401
+path was genuinely unexercised.
+
+**Pinned by:** `conn_banner.test.mjs → session expiry (401): the login gate
+appears, NOT the waiting banner`. Sabotage-verified: removing the
+`if (err && err.auth) return;` early-return in `refresh()` turns the pin red
+(the banner shows, `connFails` = 1); restore passes.
