@@ -136,7 +136,10 @@ func TestStormFlushSilencedInMaintenance(t *testing.T) {
 		if pw.alertsEnabled() {
 			t.Fatal("test setup: alerts must be silenced in maintenance")
 		}
-		pw.flushStorm(false)
+		pw.stormMu.Lock()
+		armedAt := pw.stormWindowStart
+		pw.stormMu.Unlock()
+		pw.flushStorm(false, armedAt)
 		time.Sleep(100 * time.Millisecond) // settle any (bogus) async delivery
 		if bodies := getBodies(); len(bodies) != 0 {
 			t.Errorf("maintenance: storm summary delivered (%d bodies), want 0", len(bodies))
@@ -210,7 +213,10 @@ func TestStormFlushDropsMovedOnSensors(t *testing.T) {
 			stormEntry{id: "k0", name: "k0", target: "127.0.0.1", oldState: "up", state: "error"},
 		)
 		pw.stormMu.Unlock()
-		pw.flushStorm(false)
+		pw.stormMu.Lock()
+		armedAt := pw.stormWindowStart
+		pw.stormMu.Unlock()
+		pw.flushStorm(false, armedAt)
 		// k0 is kept, so a summary is delivered; poll for it (same reason
 		// as TestStormCoalescing: the flush lands after alertWG drains).
 		var bodies []string

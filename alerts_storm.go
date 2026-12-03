@@ -96,6 +96,11 @@ func (pw *ProbeWorker) armStormFlushLocked(recovery bool, now time.Time) {
 		return
 	}
 	*armed = true
+	// m11: capture the window this flush is armed FOR. If a new window opens
+	// before the flush runs, the flush must not reset the NEW window's budget
+	// (that doubled the burst: the old flush zeroed the new window's count,
+	// permitting a second full budget <1ms later).
+	armedAt := *windowStart
 	due := time.Until(windowStart.Add(window))
 	if due < 0 {
 		due = 0
@@ -113,7 +118,7 @@ func (pw *ProbeWorker) armStormFlushLocked(recovery bool, now time.Time) {
 		defer alertPanicRecovered("storm-flush")
 		select {
 		case <-time.After(due):
-			pw.flushStorm(recovery)
+			pw.flushStorm(recovery, armedAt)
 		case <-pw.stopCtx.Done():
 		}
 	}()
@@ -122,7 +127,7 @@ func (pw *ProbeWorker) armStormFlushLocked(recovery bool, now time.Time) {
 // flushStorm delivers the coalesced storm summary of ONE direction (when
 // its queue is non-empty) and resets that direction's budget for the next
 // window.
-func (pw *ProbeWorker) flushStorm(recovery bool) {
+func (pw *ProbeWorker) flushStorm(recovery bool, armedAt time.Time) {
 	pw.stormMu.Lock()
 	var (
 		q           []stormEntry
@@ -139,8 +144,16 @@ func (pw *ProbeWorker) flushStorm(recovery bool) {
 		pw.stormQueue = nil
 		windowStart, count, armed = &pw.stormWindowStart, &pw.stormCount, &pw.stormFlushArmed
 	}
-	*windowStart = time.Time{}
-	*count = 0
+	// m11: reset the window budget ONLY if we are flushing the window that
+	// was armed (no new window opened since the arm). A new window that
+	// opened after the arm has its own budget that must survive this flush;
+	// zeroing it unconditionally permitted a second full budget immediately.
+	// The armed flag is cleared unconditionally so the surviving new window
+	// can re-arm its own flush on the next overflow.
+	if windowStart.Equal(armedAt) {
+		*windowStart = time.Time{}
+		*count = 0
+	}
 	*armed = false
 	pw.stormMu.Unlock()
 	if len(q) == 0 {

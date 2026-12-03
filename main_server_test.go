@@ -14,7 +14,7 @@ import (
 // server default does not cut them off.
 func TestNewHTTPServerTimeouts(t *testing.T) {
 	h := http.NewServeMux()
-	srv, _ := newHTTPServer(h)
+	srv, _, _ := newHTTPServer(h)
 
 	if srv.Handler != h {
 		t.Fatalf("Handler = %v, want the given handler", h)

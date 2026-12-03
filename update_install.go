@@ -270,7 +270,11 @@ func healthzHostPort() (string, string) {
 		if err != nil {
 			return "localhost", "9299"
 		}
-		if host == "" {
+		if host == "" || host == "0.0.0.0" || host == "::" {
+			// m16: a wildcard bind (0.0.0.0 / ::) is not a pollable address —
+			// dialing it fails with WSAEADDRNOTAVAIL on Windows, which made
+			// `pulsemon update --restart` roll back a healthy update. Poll the
+			// loopback instead (the listener bound to the wildcard answers there).
 			host = "localhost"
 		}
 		return host, port

@@ -223,7 +223,7 @@ func tlsKeyPairOK(cert, key string) error {
 // deferred db.Close() instead of running into a closed DB.
 //
 // Factored out of runServer so a test can pin the exact values.
-func newHTTPServer(handler http.Handler) (*http.Server, context.CancelFunc) {
+func newHTTPServer(handler http.Handler) (*http.Server, context.Context, context.CancelFunc) {
 	baseCtx, baseCancel := context.WithCancel(context.Background())
 	return &http.Server{
 		Handler:           handler,
@@ -236,7 +236,7 @@ func newHTTPServer(handler http.Handler) (*http.Server, context.CancelFunc) {
 		// every in-flight handler (their r.Context() cancels) — the
 		// shutdown's last word on a handler that outlived the drain.
 		BaseContext: func(net.Listener) context.Context { return baseCtx },
-	}, baseCancel
+	}, baseCtx, baseCancel
 }
 
 // reexecBindDeadline bounds a re-exec child's bind retries. The parent's
@@ -835,7 +835,11 @@ func runServer(stop <-chan struct{}, onReady func()) {
 	// authGate re-checks the enabled state (user count) per request: a
 	// host `pulsemon auth-user add/remove` must take effect on the very
 	// next request without a restart.
-	srv, baseCancel := newHTTPServer(server.authGate())
+	srv, baseCtx, baseCancel := newHTTPServer(server.authGate())
+	// m13: hand the server-lifetime context to the Server so the DELETE
+	// cascade runs on it — survives a client disconnect, but baseCancel
+	// (shutdown) aborts it before the deferred db.Close().
+	server.shutdownCtx = baseCtx
 	startListener(srv, db, stop)
 	if onReady != nil {
 		onReady() // the service handler reports Running only from here

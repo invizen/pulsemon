@@ -230,7 +230,7 @@ func (s *Server) authGate() http.Handler {
 		// script/style source to run from. object-src/base-uri/form-action are
 		// locked down; frame-ancestors 'none' keeps the clickjacking guard.
 		w.Header().Set("Content-Security-Policy",
-			"default-src 'self'; script-src 'self'; style-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'")
+			"default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'")
 		// Sensitive JSON payloads (/api/settings, /api/auth/status, sensor
 		// data) must not be cached by browsers or intermediate proxies:
 		// no-store on every /api/ response. Static assets set their own

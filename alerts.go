@@ -202,6 +202,11 @@ func (pw *ProbeWorker) reloadAlertSettings() {
 	if pw.db == nil {
 		return
 	}
+	// m10: serialize the load+store so concurrent settings PUTs cannot store
+	// snapshots out of commit order (a stale S1 over a fresher S2). The
+	// reader (alertSettings) stays lock-free on the atomic pointer.
+	pw.alertCfgReloadMu.Lock()
+	defer pw.alertCfgReloadMu.Unlock()
 	s, err := loadAlertSettings(pw.db)
 	if err != nil {
 		log.Printf("alert: settings snapshot reload failed (keeping last good): %v", err)

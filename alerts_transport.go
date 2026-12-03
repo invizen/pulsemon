@@ -302,6 +302,14 @@ func (pw *ProbeWorker) providerStatuses() ([]providerStatus, error) {
 	if err != nil {
 		return nil, err
 	}
+	return providerStatusesFrom(m)
+}
+
+// providerStatusesFrom is the read-free core of providerStatuses: it reads
+// every provider's fields from an ALREADY-FETCHED settings map so a
+// settings GET can reuse its single GetAllSettings snapshot instead of
+// issuing a second bulk read (m14).
+func providerStatusesFrom(m map[string]string) ([]providerStatus, error) {
 	get := func(k string) (string, error) { return m[k], nil }
 	out := []providerStatus{}
 	for _, p := range providerList {

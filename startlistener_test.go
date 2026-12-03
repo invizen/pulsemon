@@ -148,7 +148,7 @@ func TestFix_m2_UnreadableTLSPairIsFatal(t *testing.T) {
 	// The cert check (and its fatal) is SYNCHRONOUS in startListener, so
 	// the blocking certFatal stub parks startListener's own
 	// goroutine — run it detached and watch the channel from here.
-	detachedSrv, _ := newHTTPServer(http.NewServeMux())
+	detachedSrv, _, _ := newHTTPServer(http.NewServeMux())
 	go startListener(detachedSrv, db, make(chan struct{}))
 
 	select {
@@ -189,7 +189,7 @@ func TestFix_m2_PlaintextFallbackEnv(t *testing.T) {
 	}
 	defer db.Close()
 
-	boundSrv, _ := newHTTPServer(http.NewServeMux())
+	boundSrv, _, _ := newHTTPServer(http.NewServeMux())
 	// startListener now BLOCKS until the first bind (or stop) — the
 	// m6 onReady gate — so run it detached like the unreadable-pair
 	// test above and watch the fatal channel.
@@ -333,7 +333,7 @@ func TestTLSServeAdvertisesHTTP2(t *testing.T) {
 	t.Setenv("PULSEMON_CERT", certPath)
 	t.Setenv("PULSEMON_KEY", keyPath)
 
-	srv, _ := newHTTPServer(http.NewServeMux())
+	srv, _, _ := newHTTPServer(http.NewServeMux())
 	stop := make(chan struct{})
 	defer close(stop)
 	startListener(srv, db, stop)
@@ -391,7 +391,7 @@ func TestStartListenerWaitsForFirstBind(t *testing.T) {
 	}
 	defer db.Close()
 
-	srv, _ := newHTTPServer(http.NewServeMux())
+	srv, _, _ := newHTTPServer(http.NewServeMux())
 	stop := make(chan struct{})
 	defer close(stop)
 

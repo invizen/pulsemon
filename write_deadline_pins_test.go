@@ -16,7 +16,7 @@ import (
 // sensor ping mid-probe) aborts its request context before the deferred
 // db.Close() instead of running into a closed DB.
 func TestNewHTTPServerBaseContextCancellable(t *testing.T) {
-	srv, cancel := newHTTPServer(http.NewServeMux())
+	srv, _, cancel := newHTTPServer(http.NewServeMux())
 	ctx := srv.BaseContext(nil)
 	if ctx == nil {
 		t.Fatal("BaseContext returned nil")

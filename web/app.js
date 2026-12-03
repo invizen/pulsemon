@@ -418,13 +418,18 @@ function jitterOf(s) {
 // Favicon status dot (2026-11-26 QA QOL#2): re-rasterize the shipped favicon
 // with a red dot while any active sensor is in error. Re-draws only when the
 // error COUNT changes (render() calls this on every 5s poll).
-let _favBase = null, _favState = -1;
+let _favBase = null, _favSvgBase = null, _favState = -1;
 function updateFavicon(errCount) {
   if (errCount === _favState) return;
   _favState = errCount;
   const link = document.querySelector('link[rel="icon"][type="image/png"][sizes="32x32"]');
   if (!link) return;
+  // m15: the SVG <link> is listed first in index.html and browsers prefer
+  // it over the PNG, so mutating only the PNG left the visible icon
+  // unchanged. Rewrite the SVG link too (to the same data: URI).
+  const svgLink = document.querySelector('link[rel="icon"][type="image/svg+xml"]');
   if (!_favBase) _favBase = link.href;
+  if (svgLink && !_favSvgBase) _favSvgBase = svgLink.href;
   const img = new Image();
   img.onload = () => {
     if (_favState !== errCount) return; // stale draw; a newer count won
@@ -438,7 +443,9 @@ function updateFavicon(errCount) {
       ctx.arc(24, 8, 7, 0, Math.PI * 2);
       ctx.fill();
     }
-    link.href = c.toDataURL('image/png');
+    const uri = c.toDataURL('image/png');
+    link.href = uri;
+    if (svgLink) svgLink.href = uri; // m15: keep the preferred SVG icon in sync
   };
   img.src = _favBase;
 }

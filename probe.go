@@ -516,6 +516,13 @@ type ProbeWorker struct {
 	// hiccup between reloads read maintenance as off / scope as all; the
 	// snapshot keeps the hot path at zero settings queries.
 	alertCfg atomic.Pointer[alertSettings]
+	// m10: alertCfgReloadMu serializes the load+store in reloadAlertSettings.
+	// Two concurrent PUT /api/settings commits can otherwise load S1, load
+	// S2, and store S1 last — permanently installing the STALE snapshot
+	// (e.g. reverting a just-enabled maintenance mode or a just-removed
+	// webhook) until the next settings PUT. The reader (alertSettings)
+	// stays lock-free via the atomic pointer; only the writer is serialized.
+	alertCfgReloadMu sync.Mutex
 
 	// reloadObs / pausedObs are test-observation hooks (nil in
 	// production, zero cost): they record the ORDER of the alert-snapshot
@@ -1663,62 +1670,71 @@ func (pw *ProbeWorker) purgeOld(ctx context.Context) {
 	cutoffTime := time.Now().Add(-24 * time.Hour)
 	cutoffMS := cutoffTime.UnixMilli()
 	cutoffTS := store.FormatTS(cutoffTime)
-	keys, err := pw.db.SensorKeys()
+	keys, err := pw.db.SensorKeys(ctx)
 	if err != nil {
 		log.Printf("retention: failed to list sensors: %v", err)
 		return
 	}
-	for _, table := range []string{"probes", "events"} {
-		total := int64(0)
-		for _, k := range keys {
-			for {
-				select {
-				case <-ctx.Done():
-					if total > 0 {
-						log.Printf("retention: purge of %s stopped by shutdown after %d rows", table, total)
-					}
-					return
-				default:
+	// probes: per-sensor (the tail exemption needs the (sk, ts_ms) index).
+	total := int64(0)
+	for _, k := range keys {
+		for {
+			select {
+			case <-ctx.Done():
+				if total > 0 {
+					log.Printf("retention: purge of probes stopped by shutdown after %d rows", total)
 				}
-				// probes: 24h retention EXEMPTS each sensor's newest
-				// seriesTailProbes rows (the raw-tier tail the live
-				// series keeps) — without the exemption the startup
-				// purge deletes the tail warmStats phase 2 promises to
-				// rebuild, so a slow sensor's inspector window would
-				// shrink across every restart. The subquery reads the
-				// tail off idx_probes_cov (sk, ts_ms prefix) — ~60
-				// index probes per batch. events need no exemption
-				// (transitions are sparse; nothing mirrors a tail).
-				var res sql.Result
-				var err error
-				// Literal table name per branch (no string concat): the two
-				// queries differ only in the probes tail-exemption, and a
-				// `switch` on literals is what static analyzers expect when
-				// a table name appears inside a statement.
-				switch table {
-				case "probes":
-					res, err = pw.db.ExecContext(ctx, `DELETE FROM probes WHERE id IN (
-					SELECT id FROM probes WHERE sk = ? AND ts_ms < ?
-					AND id NOT IN (SELECT id FROM probes WHERE sk = ? ORDER BY ts_ms DESC LIMIT ?)
-					LIMIT ?)`, k.Sk, cutoffMS, k.Sk, seriesTailProbes, purgeBatchSize)
-				case "events":
-					res, err = pw.db.ExecContext(ctx, `DELETE FROM events WHERE id IN (
-					SELECT id FROM events WHERE sensor_id = ? AND ts < ? LIMIT ?)`, k.ID, cutoffTS, purgeBatchSize)
-				}
-				if err != nil {
-					log.Printf("retention: failed to purge %s for sensor %s: %v", table, k.ID, err)
-					break
-				}
-				n, _ := res.RowsAffected()
-				total += n
-				if n < purgeBatchSize {
-					break
-				}
+				return
+			default:
+			}
+			// 24h retention EXEMPTS each sensor's newest seriesTailProbes
+			// rows (the raw-tier tail the live series keeps) — the
+			// subquery reads the tail off idx_probes_cov (sk, ts_ms prefix).
+			res, err := pw.db.ExecContext(ctx, `DELETE FROM probes WHERE id IN (
+			SELECT id FROM probes WHERE sk = ? AND ts_ms < ?
+			AND id NOT IN (SELECT id FROM probes WHERE sk = ? ORDER BY ts_ms DESC LIMIT ?)
+			LIMIT ?)`, k.Sk, cutoffMS, k.Sk, seriesTailProbes, purgeBatchSize)
+			if err != nil {
+				log.Printf("retention: failed to purge probes for sensor %s: %v", k.ID, err)
+				break
+			}
+			n, _ := res.RowsAffected()
+			total += n
+			if n < purgeBatchSize {
+				break
 			}
 		}
-		if total > 0 {
-			log.Printf("retention: purged %d rows from %s", total, table)
+	}
+	if total > 0 {
+		log.Printf("retention: purged %d rows from probes", total)
+	}
+	// m18: events has idx_events_ts and no tail exemption, so a single
+	// batched delete (no per-sensor loop) avoids N WAL write locks per
+	// hour at N sensors even when 0 rows match.
+	total = int64(0)
+	for {
+		select {
+		case <-ctx.Done():
+			if total > 0 {
+				log.Printf("retention: purge of events stopped by shutdown after %d rows", total)
+			}
+			return
+		default:
 		}
+		res, err := pw.db.ExecContext(ctx, `DELETE FROM events WHERE id IN (
+		SELECT id FROM events WHERE ts < ? LIMIT ?)`, cutoffTS, purgeBatchSize)
+		if err != nil {
+			log.Printf("retention: failed to purge events: %v", err)
+			break
+		}
+		n, _ := res.RowsAffected()
+		total += n
+		if n < purgeBatchSize {
+			break
+		}
+	}
+	if total > 0 {
+		log.Printf("retention: purged %d rows from events", total)
 	}
 }
 

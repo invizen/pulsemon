@@ -14,7 +14,7 @@ import (
 // must match the Content-Security-Policy set in api.go (authGate). Kept as an
 // exact literal on purpose: the whole point of the strict policy is that it is
 // a fixed, auditable string with no 'unsafe-inline' and no hashes.
-const wantCSP = "default-src 'self'; script-src 'self'; style-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
+const wantCSP = "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
 
 func TestFix_g1_SecurityHeaders(t *testing.T) {
 	d := newTestDB(t)

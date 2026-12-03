@@ -83,7 +83,11 @@ func (s *Server) settingsPayload() (map[string]any, error) {
 	// embeds every provider's enabled/has_url/url/extra reads, and a
 	// swallowed DB error there answered 200 with silent "false" provider
 	// states inside an otherwise fail-loud payload.
-	providers, err := s.probeWorker.providerStatuses()
+	// m14: reuse the single GetAllSettings snapshot for the provider and
+	// TLS reads (the old shape issued a second bulk read + a third
+	// GetSetting, so a concurrent PUT could land between reads and mix
+	// pre-/post-update values in one payload).
+	providers, err := providerStatusesFrom(settings)
 	if err != nil {
 		return nil, fmt.Errorf("read provider statuses: %w", err)
 	}
@@ -97,7 +101,7 @@ func (s *Server) settingsPayload() (map[string]any, error) {
 		"realert_min":         realert,
 		"maintenance_mode":    maint == "1",
 		"allow_unauth_update": unauth == "1",
-		"tls":                 s.tlsPayload(),
+		"tls":                 s.tlsPayloadFrom(loadListenerCfgFrom(settings["listener_https_port"])),
 	}, nil
 }
 
@@ -447,6 +451,13 @@ func (s *Server) applyMaintenanceTransition(w http.ResponseWriter, r *http.Reque
 				// paused without the mode flag (or vice versa).
 				ids, err := enterMaintenance(s.db, r.Context())
 				if err != nil {
+					// m14: the authoritative in-tx snapshot was 0 sensors (the
+					// pre-tx read was stale) — the same 400 the pre-check raises,
+					// not a 500.
+					if errors.Is(err, store.ErrNoActiveSensors) {
+						respondWithError(w, http.StatusBadRequest, "no active sensors to pause")
+						return false
+					}
 					respondInternal(w, "enter maintenance mode", err)
 					return false
 				}

@@ -50,12 +50,20 @@ type listenerCfg struct {
 // loadListenerCfg resolves the listener configuration from env + settings.
 // db may be nil (pre-DB contexts); env is always read first.
 func loadListenerCfg(db *store.Store) listenerCfg {
-	c := listenerCfg{httpsPort: defaultHTTPSPort}
 	if db == nil {
-		return c
+		return loadListenerCfgFrom("")
 	}
-	if p := db.GetSetting("listener_https_port"); p != "" {
-		if n, err := parsePort(p); err == nil {
+	return loadListenerCfgFrom(db.GetSetting("listener_https_port"))
+}
+
+// loadListenerCfgFrom is the db-read-free core of loadListenerCfg: it takes
+// the already-fetched listener_https_port so a settings GET can reuse its
+// single snapshot (m14). tlsDir ignores its arg (env-derived), so nil is
+// fine here.
+func loadListenerCfgFrom(port string) listenerCfg {
+	c := listenerCfg{httpsPort: defaultHTTPSPort}
+	if port != "" {
+		if n, err := parsePort(port); err == nil {
 			c.httpsPort = n
 		}
 	}
@@ -63,7 +71,7 @@ func loadListenerCfg(db *store.Store) listenerCfg {
 		c.certPath, c.keyPath, c.source = envCert, envKey, "env"
 		return c
 	}
-	dir := tlsDir(db)
+	dir := tlsDir(nil)
 	cert, key := filepath.Join(dir, "cert.pem"), filepath.Join(dir, "key.pem")
 	if fileExists(cert) && fileExists(key) {
 		c.certPath, c.keyPath, c.source = cert, key, "dashboard"

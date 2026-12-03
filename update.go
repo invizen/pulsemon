@@ -440,6 +440,15 @@ func runUpdate(args []string) int {
 		uWarn("new version available: " + rel.TagName + " (running " + Version + "). Run 'pulsemon update' to install.")
 		return 2
 	}
+	// m16: refuse a container install UP FRONT. The binary in a running image
+	// is unchanged, so downloading and running installBinary would only mutate
+	// the container layer before handleRestart warns and no-ops. Detecting it
+	// here (exe == "/pulsemon", the image's fixed path) skips the download and
+	// install entirely.
+	if exe == "/pulsemon" {
+		uWarn("container detected — the binary inside the image is unchanged; rebuild with `docker compose up -d --build` (pulling the new release) to update.")
+		return 0
+	}
 
 	// Anti-downgrade floor: a release tag below the highest
 	// version this install has ever run is refused — a replayed old build

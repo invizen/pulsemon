@@ -297,42 +297,45 @@ func (a *AuthState) beginAttempt(ip string) (bool, time.Duration) {
 		len(a.loginThrottle.knownGood) > throttleSweepThreshold) && !now.Before(a.loginThrottle.nextSweep) {
 		a.sweepThrottle(now)
 		a.loginThrottle.nextSweep = now.Add(throttleSweepInterval)
-		// Spray-proof memory bound: if a sweep still leaves a map huge
-		// (every entry fresh — a wide one-shot spray), drop ONLY that
-		// layer's throttle state. Each layer fails open on its own cap: a
-		// per-IP spray resets the per-IP maps, a username-rotation spray
-		// resets the per-username maps, a successful-login spray resets
-		// knownGood. The per-username maps are no longer bounded by
-		// account count (unknown names are counted — userfails-unknown-
-		// names), so a wide name-rotation spray can reach this cap and
-		// wipe an ACTIVE account lockout mid-attack; that trade is
-		// accepted: reaching it needs ~18k distinct IP buckets in 30s
-		// (the per-IP 7/60s cap), which is the out-of-model botnet the
-		// reverse proxy is for. userHour is wiped WITH its layer: it
-		// shares the per-username key space and its persist-across-
-		// lockouts contract is meaningless once the lockout is gone.
-		// Chosen bound: 131072 entries ≈ tens of MB worst case per
-		// map.
-		if len(a.loginThrottle.fails) > throttleHardCap {
-			a.loginThrottle.fails = map[string][]time.Time{}
-			a.loginThrottle.lockout = map[string]time.Time{}
-		}
-		if len(a.loginThrottle.userFails) > throttleHardCap {
-			a.loginThrottle.userFails = map[string][]time.Time{}
-			a.loginThrottle.userLock = map[string]time.Time{}
-			a.loginThrottle.userHour = map[string]*userHourBudget{}
-		}
-		// userHour is ALSO capped on its own: its entries survive up to
-		// a full hour (the sweep's window rule), so a name-spray
-		// outlives the userFails layer — capping it through userFails
-		// alone left the map unbounded.
-		if len(a.loginThrottle.userHour) > throttleHardCap {
-			a.loginThrottle.userHour = map[string]*userHourBudget{}
-		}
-		if len(a.loginThrottle.knownGood) > throttleHardCap {
-			a.loginThrottle.knownGood = map[string]time.Time{}
-			a.loginThrottle.knownGoodFails = map[string]int{}
-		}
+	}
+	// m17: the hard-cap memory wipes run OUTSIDE the nextSweep gate so a
+	// distributed flood during the 30s sweep cooldown can't grow a layer
+	// unbounded (each layer still fails open on its own cap).
+	// Spray-proof memory bound: if a sweep still leaves a map huge
+	// (every entry fresh — a wide one-shot spray), drop ONLY that
+	// layer's throttle state. Each layer fails open on its own cap: a
+	// per-IP spray resets the per-IP maps, a username-rotation spray
+	// resets the per-username maps, a successful-login spray resets
+	// knownGood. The per-username maps are no longer bounded by
+	// account count (unknown names are counted — userfails-unknown-
+	// names), so a wide name-rotation spray can reach this cap and
+	// wipe an ACTIVE account lockout mid-attack; that trade is
+	// accepted: reaching it needs ~18k distinct IP buckets in 30s
+	// (the per-IP 7/60s cap), which is the out-of-model botnet the
+	// reverse proxy is for. userHour is wiped WITH its layer: it
+	// shares the per-username key space and its persist-across-
+	// lockouts contract is meaningless once the lockout is gone.
+	// Chosen bound: 131072 entries ≈ tens of MB worst case per
+	// map.
+	if len(a.loginThrottle.fails) > throttleHardCap {
+		a.loginThrottle.fails = map[string][]time.Time{}
+		a.loginThrottle.lockout = map[string]time.Time{}
+	}
+	if len(a.loginThrottle.userFails) > throttleHardCap {
+		a.loginThrottle.userFails = map[string][]time.Time{}
+		a.loginThrottle.userLock = map[string]time.Time{}
+		a.loginThrottle.userHour = map[string]*userHourBudget{}
+	}
+	// userHour is ALSO capped on its own: its entries survive up to
+	// a full hour (the sweep's window rule), so a name-spray
+	// outlives the userFails layer — capping it through userFails
+	// alone left the map unbounded.
+	if len(a.loginThrottle.userHour) > throttleHardCap {
+		a.loginThrottle.userHour = map[string]*userHourBudget{}
+	}
+	if len(a.loginThrottle.knownGood) > throttleHardCap {
+		a.loginThrottle.knownGood = map[string]time.Time{}
+		a.loginThrottle.knownGoodFails = map[string]int{}
 	}
 	if until, ok := a.loginThrottle.lockout[ip]; ok {
 		if now.Before(until) {
@@ -591,7 +594,13 @@ func (a *AuthState) refundAttempt(ip string) {
 	f := a.loginThrottle.fails[ip]
 	if len(f) > 0 {
 		f = f[:len(f)-1]
-		a.loginThrottle.fails[ip] = f
+		if len(f) == 0 {
+			// m17: don't leave an empty slice in the map — delete the key
+			// (a long tail of refunds otherwise leaks one entry per IP).
+			delete(a.loginThrottle.fails, ip)
+		} else {
+			a.loginThrottle.fails[ip] = f
+		}
 		if len(f) < loginFailMax {
 			delete(a.loginThrottle.lockout, ip)
 		}

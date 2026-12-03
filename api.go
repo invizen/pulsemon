@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"embed"
 	"log"
 	"net/http"
@@ -29,6 +30,13 @@ type Server struct {
 	probeWorker *ProbeWorker
 	mux         *http.ServeMux
 	auth        *AuthState
+	// shutdownCtx is the server-lifetime context (the http.Server's
+	// BaseContext): it survives a client disconnect (not derived from
+	// r.Context()) but is cancelled by baseCancel on shutdown, so a slow
+	// DELETE cascade aborts before the deferred db.Close() (m13).
+	// NewServer defaults it to Background; runServer replaces it with the
+	// real baseCtx.
+	shutdownCtx context.Context
 	// allowedHosts is the parsed PULSEMON_ALLOWED_HOSTS list (lower-cased
 	// host or host:port entries). Empty = no Host check (LAN-trust default).
 	// Enforced only on the setup-mode bootstrap POST — see authGate.
@@ -50,6 +58,7 @@ func NewServer(db *store.Store, pw *ProbeWorker) *Server {
 		mux:          http.NewServeMux(),
 		auth:         NewAuthState(db),
 		allowedHosts: parseAllowedHosts(os.Getenv("PULSEMON_ALLOWED_HOSTS")),
+		shutdownCtx:  context.Background(),
 	}
 	s.routes()
 	return s

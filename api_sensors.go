@@ -715,6 +715,12 @@ func (s *Server) handleSensorByID(w http.ResponseWriter, r *http.Request) {
 		respondWithJSON(w, http.StatusOK, map[string]string{"status": "updated"})
 
 	case http.MethodDelete:
+		// m13: a large cascade/wipe on slow storage can exceed the 30s server
+		// WriteTimeout; extend this connection's write deadline (the
+		// handleUpdate pattern) so the response isn't dropped mid-work.
+		if rc := http.NewResponseController(w); rc != nil {
+			_ = rc.SetWriteDeadline(time.Now().Add(120 * time.Second))
+		}
 		// The cascade and its compensating restore run on a context that OUTLIVES
 		// the client: a client that leaves mid-delete (tab closed, navigation)
 		// cancels r.Context(), and both the batched deletes and the rollback on top
@@ -725,7 +731,11 @@ func (s *Server) handleSensorByID(w http.ResponseWriter, r *http.Request) {
 		// milliseconds of write lock each), so it needs no deadline of its own. The
 		// pre-commit existence check below keeps r.Context(): a client that is
 		// already gone should not start a delete at all.
-		ctx := context.WithoutCancel(r.Context())
+		// m13: run the cascade on the server-lifetime context — it survives a
+		// client disconnect (the old WithoutCancel did too) but is cancelled by
+		// baseCancel on shutdown, so a slow cascade aborts before the deferred
+		// db.Close() (WithoutCancel also stripped baseCancel — the bug).
+		ctx := s.shutdownCtx
 		// Existence check up front drives the 404 (and skips the batched
 		// no-op deletes) — the sensor row's PK lookup is cheap. Scan yields
 		// sql.ErrNoRows (not a zero value) when the id is absent, so that
@@ -775,7 +785,9 @@ func (s *Server) handleSensorByID(w http.ResponseWriter, r *http.Request) {
 		// guard rolls back only what THIS delete marked: a state written while the
 		// cascade ran is left as-is, and a row that finished deleting is untouched.
 		restoreState := func() {
-			rctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			// m13: derive from the server-lifetime context so a compensating
+			// restore also aborts on shutdown (not into a closed DB).
+			rctx, cancel := context.WithTimeout(s.shutdownCtx, 5*time.Second)
 			defer cancel()
 			if _, err := s.db.ExecContext(rctx, "UPDATE sensors SET state = ? WHERE id = ? AND state = 'deleting'", curState, id); err != nil {
 				log.Printf("delete sensor %s: restore state failed: %v", logSafe(id), err)
@@ -990,6 +1002,12 @@ func (s *Server) handleSensorClearHistory(w http.ResponseWriter, r *http.Request
 		respondWithError(w, http.StatusMethodNotAllowed, "method not allowed")
 		return
 	}
+	// m13: a large cascade/wipe on slow storage can exceed the 30s server
+	// WriteTimeout; extend this connection's write deadline (the
+	// handleUpdate pattern) so the response isn't dropped mid-work.
+	if rc := http.NewResponseController(w); rc != nil {
+		_ = rc.SetWriteDeadline(time.Now().Add(120 * time.Second))
+	}
 	id := r.PathValue("id")
 
 	var name string
@@ -1110,6 +1128,12 @@ func (s *Server) handleClearAllHistory(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodDelete {
 		respondWithError(w, http.StatusMethodNotAllowed, "method not allowed")
 		return
+	}
+	// m13: a large cascade/wipe on slow storage can exceed the 30s server
+	// WriteTimeout; extend this connection's write deadline (the
+	// handleUpdate pattern) so the response isn't dropped mid-work.
+	if rc := http.NewResponseController(w); rc != nil {
+		_ = rc.SetWriteDeadline(time.Now().Add(120 * time.Second))
 	}
 	var probes, events int64
 	// Batched large deletes + atomic small steps: see
@@ -1515,6 +1539,11 @@ type EventView struct {
 
 func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 	if r.Method == http.MethodDelete {
+		// m13: fleet-wide event wipe can exceed the 30s WriteTimeout on slow
+		// storage; extend this connection's write deadline.
+		if rc := http.NewResponseController(w); rc != nil {
+			_ = rc.SetWriteDeadline(time.Now().Add(120 * time.Second))
+		}
 		// Fleet-wide data wipe — admin-only, exactly like DELETE
 		// /api/history (requireAdmin). A regular (lower-trust) account
 		// must not be able to erase the audit/event log.

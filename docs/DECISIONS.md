@@ -4961,3 +4961,172 @@ check + `ps.gen++`), and `TestResetStatsForBumpsGen` (behavioral: the reset
 bumps the generation). Sabotage-verified: reverting the warmStats carry-over and
 removing the doProbe gen check each turn the corresponding pin red; restore
 passes.
+
+## reload-alert-settings-writer-mutex (m10)
+
+**Problem:** external review m10 — two concurrent `PUT /api/settings` requests
+could run `loadAlertSettings` and `pw.alertCfg.Store(s)` out of commit order:
+if PUT A loaded S1, PUT B committed and stored S2 (e.g. enabling maintenance
+mode or revoking a webhook), and PUT A then stored S1, the stale S1 stayed live
+until the next settings PUT.
+
+**Decision:** `reloadAlertSettings` now runs under a dedicated
+`alertCfgReloadMu sync.Mutex` on `ProbeWorker` (probe.go) while
+`alertSettings()` stays lock-free via `pw.alertCfg.Load()` (atomic.Pointer).
+The reload reads the committed settings and stores them under the mutex, so the
+last commit is the last store.
+
+**Pinned by:** `TestReloadAlertSettingsSerialized` (source shape: the reload
+body is wrapped in `pw.alertCfgReloadMu.Lock()`/`defer Unlock()` and the field
+is `sync.Mutex`). Sabotage-verified: removing the lock turns the pin red;
+restore passes.
+
+## flush-storm-armed-window-reset (m11)
+
+**Problem:** external review m11 — `flushStorm` unconditionally zeroed
+`*windowStart`/`*count` after a new window opened: an alert arriving in
+`stormAdmitLocked` after `window` elapsed but before the timer goroutine's
+`flushStorm` acquired `stormMu` started a new window and admitted up to
+`budget` alerts, then the stale `flushStorm` zeroed the new window's state,
+permitting a second full burst (2x stormBudget in <1ms).
+
+**Decision:** `flushStorm` now takes the armed window as
+`flushStorm(recovery, armedAt)` and only resets `*windowStart`/`*count` when
+`windowStart.Equal(armedAt)` — a new window that opened while the timer was
+waiting is left intact.
+
+**Pinned by:** `TestFlushStormResetsOwnWindow` (behavioral: a flush for the
+armed window zeroes it) and `TestFlushStormPreservesNewWindowBudget`
+(behavioral: a flush that fires after a new window opened does not zero the new
+window). Sabotage-verified: removing the `armedAt` gate turns both pins red;
+restore passes.
+
+## pem-block-raw-der-floor (m12)
+
+**Problem:** external review m12 — `pemBlockFromUpload` required `len(der) >
+100`, rejecting valid raw base64 DER Ed25519 (48 B, RFC 8410) and compact
+PKCS#8 P-256 keys (~67 B) that the feature explicitly supports.
+
+**Decision:** lowered the sanity floor to `len(der) >= 32`; structural
+validation remains in `parsePrivateKey`/`x509`.
+
+**Pinned by:** `TestPEMBlockFromUploadRawDERSmallKeys` (behavioral: a 48-byte
+Ed25519 DER and a compact P-256 DER are accepted). Sabotage-verified: restoring
+the `> 100` floor turns the pin red; restore passes.
+
+## csp-img-src-data-and-svg-favicon (m15)
+
+**Problem:** external review m15 — the CSP `img-src` lacked `data:` (blocking
+data-URI favicon images) and `updateFavicon` only rewrote the PNG `<link>`, so
+an SVG favicon was shadowed by the stale PNG link after a theme change.
+
+**Decision:** the CSP now includes `img-src 'self' data:` (api_middleware.go)
+and `updateFavicon` (web/app.js) rewrites both the SVG and PNG
+`<link rel="icon">` elements.
+
+**Pinned by:** `TestCSPIconAndFaviconSVG` (source shape: `img-src 'self'
+data:` present, and `updateFavicon` handles both icon link types).
+Sabotage-verified: removing `data:` and the SVG rewrite each turn the pin red;
+restore passes.
+
+## healthz-wildcard-and-container-upfront (m16)
+
+**Problem:** external review m16 — `healthzHostPort` used the raw bind host,
+so a `0.0.0.0`/`::` bind produced an unreachable `http://0.0.0.0:port/api/healthz`
+self-check, and `runUpdate` only detected a container install late in the flow.
+
+**Decision:** `healthzHostPort` maps wildcard bind hosts to `localhost`
+(update_install.go) and `runUpdate` detects the container install up front when
+not `--check` (update.go), failing fast.
+
+**Pinned by:** `TestHealthzHostPortWildcard` (behavioral: `0.0.0.0`/`::` bind
+hosts map to `localhost` in the healthz URL). Sabotage-verified: using the raw
+bind host turns the pin red; restore passes.
+
+## delete-cascade-shutdown-ctx-and-write-deadline (m13)
+
+**Problem:** external review m13 — (1) `handleSensorByID` DELETE used
+`context.WithoutCancel(r.Context())`, which strips `baseCancel` on SIGTERM, so
+a slow cascade kept writing (and ran `restoreState` on `Background()`) after
+`srv.Shutdown(5s)` finished and `defer db.Close()` ran. (2) None of the four
+batched-delete endpoints extended the 30s `WriteTimeout`, so a ~1.7M-row wipe
+on an SD card dropped the HTTP response.
+
+**Decision:** the DELETE cascade now runs on `s.shutdownCtx` (a server-lifetime
+context wired from `baseCtx` in main.go via the 3-value `newHTTPServer`), which
+survives client disconnects but is cancelled by `baseCancel` on shutdown; and
+the four batched-delete endpoints extend `SetWriteDeadline(120s)`.
+
+**Pinned by:** `TestDeleteCascadeUsesShutdownCtx` (source shape:
+`ctx := s.shutdownCtx`, no `WithoutCancel` in the cascade) and
+`TestDeleteEndpointsExtendWriteDeadline` (source shape: ≥4
+`SetWriteDeadline(120 * time.Second)`). Sabotage-verified: reverting to
+`WithoutCancel` and removing a deadline each turn the corresponding pin red;
+restore passes.
+
+## settings-payload-single-snapshot-and-0-sensor (m14)
+
+**Problem:** external review m14 — `settingsPayload()` called
+`s.probeWorker.providerStatuses()`, `s.tlsPayload()`, and a third settings read
+independently, so a concurrent settings PUT could yield a torn payload
+(providers from S1, TLS from S2); and `EnterMaintenanceWithFreshSnapshot`
+marshaled `null` and committed when the in-tx snapshot was 0 sensors (the last
+active sensor paused/deleted after the pre-tx read), stranding the whole fleet
+on resume.
+
+**Decision:** `providerStatusesFrom`, `loadListenerCfgFrom`, and
+`tlsPayloadFrom` now all derive from a single `GetAllSettings` snapshot
+(`settingsPayload` reuses it); and `EnterMaintenanceWithFreshSnapshot` returns
+a typed `store.ErrNoActiveSensors` sentinel when the in-tx snapshot is 0
+sensors (tx rolls back), which the handler maps to 400.
+
+**Pinned by:** `TestSettingsPayloadReusesSnapshot` (source shape:
+`providerStatusesFrom(settings)`) and
+`TestEnterMaintenanceNoActiveSensorsSentinel` (behavioral: a 0-sensor in-tx
+snapshot returns the sentinel). Sabotage-verified: reverting to the independent
+reads and removing the 0-sensor check each turn the corresponding pin red;
+restore passes.
+
+## auth-enabled-clock-guard-and-throttle-caps (m17)
+
+**Problem:** external review m17 — (1) `Enabled()`'s fast path used
+`time.Now().UnixNano()-at < TTL` unguarded, so a backward NTP step (negative
+diff) pinned the cached state for delta+TTL, hiding CLI `auth-user` changes on
+RTC-less SBCs. (2) The hard-cap memory wipes ran inside the `nextSweep` gate,
+so a distributed flood during the 30s sweep cooldown could grow a throttle
+layer unbounded. (3) `refundAttempt` left an empty slice in `fails[ip]`,
+leaking one entry per IP on a long refund tail.
+
+**Decision:** (1) `Enabled()` now guards `diff >= 0` before the TTL compare.
+(2) The hard-cap wipes run outside the `nextSweep` gate (each layer still fails
+open on its own cap). (3) `refundAttempt` deletes the key when the slice drains.
+
+**Pinned by:** `TestEnabledFastPathClockJumpGuard` (source shape: `diff >= 0`),
+`TestBeginAttemptHardCapWipesOutsideSweepGate` (behavioral: the wipes run with
+the sweep gate closed), and `TestRefundAttemptDeletesDrainedKey` (behavioral:
+the drained key is deleted). Sabotage-verified: reverting each of the three
+turns the corresponding pin red; restore passes.
+
+## purge-events-single-batch-and-ro-dsn (m18)
+
+**Problem:** external review m18 — (1) `purgeOld` deleted events in a
+per-sensor loop (N WAL write locks/hour at N sensors even when 0 rows match)
+despite `events` having `idx_events_ts` and no tail exemption. (2) `SensorKeys`
+ignored its `ctx` (used `db.Query`), so a shutdown during the scan was not
+honored. (3) `NewStoreReadOnly` built the DSN as
+`filepath.ToSlash(url.PathEscape(path))`, escaping before the slash conversion
+(a path component containing `%` would be mangled).
+
+**Decision:** (1) `purgeOld` now deletes events in a single batched
+`DELETE ... WHERE id IN (SELECT id FROM events WHERE ts < ? LIMIT ?)` loop (no
+per-sensor loop); probes stay per-sensor (they need the tail exemption).
+(2) `SensorKeys` takes a `ctx` and uses `db.QueryContext`. (3)
+`NewStoreReadOnly` builds the DSN as `url.PathEscape(filepath.ToSlash(path))`
+(slash first, then escape).
+
+**Pinned by:** `TestPurgeOldEventsSingleBatched` (source shape: a single events
+query with no `sensor_id`), `TestSensorKeysTakesContext` (source shape:
+`SensorKeys(ctx context.Context)` + `QueryContext`), and
+`TestNewStoreReadOnlySlashBeforeEscape` (source shape:
+`url.PathEscape(filepath.ToSlash(path))`). Sabotage-verified: reverting each of
+the three turns the corresponding pin red; restore passes.

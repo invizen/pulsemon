@@ -920,6 +920,12 @@ func (db *Store) SetSensorTags(id string, tags []string) error {
 // into wait-then-succeed.
 const settingsTxLockKey = "\x00pulsemon-txlock"
 
+// ErrNoActiveSensors is returned by EnterMaintenanceWithFreshSnapshot when
+// the authoritative in-tx snapshot is 0 sensors (the pre-tx handler read was
+// stale — the last active sensor was paused/deleted in between). The handler
+// maps it to 400 (the same response the pre-check raises) instead of a 500.
+var ErrNoActiveSensors = errors.New("no active sensors to pause")
+
 // EnterMaintenanceWithFreshSnapshot enters maintenance mode with the
 // active-sensor snapshot computed INSIDE the pause transaction itself: a
 // sensor activated (or created) between a pre-tx read and the pause would
@@ -980,6 +986,13 @@ func (db *Store) EnterMaintenanceWithFreshSnapshot(ctx context.Context) ([]strin
 		return nil, err
 	}
 	rows.Close()
+	// m14: the authoritative in-tx snapshot is 0 sensors — the pre-tx handler
+	// read was stale (the last active sensor was paused/deleted in between).
+	// Fail closed with a typed sentinel the handler maps to 400, instead of
+	// marshaling "null" and stranding the whole fleet on resume.
+	if len(ids) == 0 {
+		return nil, ErrNoActiveSensors
+	}
 	snap, err := json.Marshal(ids)
 	if err != nil {
 		return nil, err
@@ -1564,8 +1577,8 @@ type SensorKey struct {
 // SensorKeys lists every sensor's (id, sk) pair, in name order. The
 // retention purge walks this set: its probes branch keys on sk, its
 // events branch on the TEXT id (events keep the TEXT layout).
-func (db *Store) SensorKeys() ([]SensorKey, error) {
-	rows, err := db.Query("SELECT id, sk FROM sensors ORDER BY name")
+func (db *Store) SensorKeys(ctx context.Context) ([]SensorKey, error) {
+	rows, err := db.QueryContext(ctx, "SELECT id, sk FROM sensors ORDER BY name")
 	if err != nil {
 		return nil, err
 	}
@@ -1707,7 +1720,10 @@ func NewStoreReadOnly(path string) (*Store, error) {
 	// (%3F) fails loudly instead of opening a phantom. The RW constructor
 	// refuses '?' paths outright (NewStore guard) because its bare-DSN
 	// query split would truncate the filename.
-	dsn := "file:" + filepath.ToSlash(url.PathEscape(path)) + "?mode=ro"
+	// m18: ToSlash FIRST (converts Windows \ to /), THEN PathEscape —
+	// the old order escaped \ to %5C before ToSlash ran, making ToSlash
+	// dead code on Windows (a backslash path would open as %5C).
+	dsn := "file:" + url.PathEscape(filepath.ToSlash(path)) + "?mode=ro"
 	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, err

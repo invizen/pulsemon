@@ -49,7 +49,13 @@ type tlsInfo struct {
 // settings GET on the 5s cycle doesn't re-read and re-parse the cert
 // file every time
 func (s *Server) tlsPayload() tlsInfo {
-	c := loadListenerCfg(s.db)
+	return s.tlsPayloadFrom(loadListenerCfg(s.db))
+}
+
+// tlsPayloadFrom is the db-read-free core of tlsPayload: it takes an
+// already-loaded listenerCfg so a settings GET can reuse its single
+// snapshot (m14).
+func (s *Server) tlsPayloadFrom(c listenerCfg) tlsInfo {
 	info := tlsInfo{Port: c.httpsPort, HTTPAddr: listenAddr()}
 	if c.certPath != "" {
 		info.Enabled = true
@@ -167,8 +173,12 @@ func pemBlockFromUpload(in string, wantTypes ...string) (*pem.Block, error) {
 		}
 	}
 	// 3. Raw base64 DER (no headers at all — the common "export" format).
+	// m12: the floor is >=32, not >100 — a standard PKCS#8 Ed25519 private
+	// key (RFC 8410) is 48 bytes and a compact PKCS#8 P-256 key is ~67 bytes,
+	// both valid. 32 bytes is below any real key/cert but above a typo; the
+	// actual structure is validated by parsePrivateKey / x509.ParseCertificate.
 	if der, err := base64.StdEncoding.DecodeString(in); err == nil {
-		if len(der) > 100 { // a real cert/key, not a typo
+		if len(der) >= 32 {
 			return &pem.Block{Type: wantTypes[0], Bytes: der}, nil
 		}
 	}

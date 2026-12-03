@@ -346,7 +346,10 @@ func TestStormFlushDedupesPerSensor(t *testing.T) {
 				stormEntry{id: "f0", name: "f0", target: "127.0.0.1", oldState: "warning", state: "error"},
 			)
 			pw.stormMu.Unlock()
-			pw.flushStorm(false)
+			pw.stormMu.Lock()
+			armedAt := pw.stormWindowStart
+			pw.stormMu.Unlock()
+			pw.flushStorm(false, armedAt)
 			var bodies []string
 			deadline := time.Now().Add(2 * time.Second)
 			for {
@@ -411,7 +414,10 @@ func TestStormFlushUsesInMemoryStatus(t *testing.T) {
 				stormEntry{id: "a1", name: "a1", target: "127.0.0.1", oldState: "up", state: "error"},
 			)
 			pw.stormMu.Unlock()
-			pw.flushStorm(false)
+			pw.stormMu.Lock()
+			armedAt := pw.stormWindowStart
+			pw.stormMu.Unlock()
+			pw.flushStorm(false, armedAt)
 			// a1 is kept, so a summary is delivered; poll for it.
 			var bodies []string
 			deadline := time.Now().Add(2 * time.Second)

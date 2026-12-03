@@ -369,9 +369,14 @@ var userExistsQuery = func(a *AuthState, username string) bool { return a.userEx
 // live in refreshEnabledLocked; the atomic mirror is the lock-free fast
 // path, and the mutex path is double-checked (a queued waiter refreshed).
 func (a *AuthState) Enabled() bool {
-	if at := a.enabledAtFast.Load(); at != 0 &&
-		time.Now().UnixNano()-at < enabledTTL.Nanoseconds() {
-		return a.enabledFast.Load()
+	if at := a.enabledAtFast.Load(); at != 0 {
+		// m17: guard the wall-clock diff against a backward NTP step — a
+		// negative diff would pin the cached state for delta+TTL and hide
+		// CLI auth-user changes on RTC-less SBCs.
+		diff := time.Now().UnixNano() - at
+		if diff >= 0 && diff < enabledTTL.Nanoseconds() {
+			return a.enabledFast.Load()
+		}
 	}
 	a.enabledMu.Lock()
 	defer a.enabledMu.Unlock()
