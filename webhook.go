@@ -244,7 +244,7 @@ func validateWebhookURLNoDNS(raw string) (string, string, error) {
 	if host == "" {
 		return "", "", errors.New("must include a host")
 	}
-	// Zone identifiers (P1): a '%' in the host is a percent-encoded IPv6
+	// Zone identifiers: a '%' in the host is a percent-encoded IPv6
 	// zone id ([fe80::1%eth0] → host "fe80::1%eth0"). It is never a valid
 	// webhook target (no link scope in a webhook dial), and letting it fall
 	// through to DNS would die with a misleading "cannot resolve" — refuse
@@ -311,7 +311,7 @@ func validateWebhookURL(raw string) error {
 		}
 		return fmt.Errorf("cannot resolve host %q: %v", host, err)
 	}
-	// n9: a resolver that returns no answers (no error) must be refused,
+	// a resolver that returns no answers (no error) must be refused,
 	// matching dial-time — an empty answer set would save clean but never
 	// deliver.
 	if len(ips) == 0 {
@@ -462,7 +462,7 @@ func checkWebhookIP(ip net.IP, host string) error {
 			return fmt.Errorf("host %q resolves to a reserved or carrier-NAT address (%s)", host, ip)
 		}
 	}
-	// P1: IPv4-embedded IPv6 forms. net.ParseIP
+	// IPv4-embedded IPv6 forms. net.ParseIP
 	// normalizes the dotted-quad notation (::a.b.c.d, ::ffff:0:a.b.c.d)
 	// into 16-byte addresses whose IPv6 range checks (above) see only the
 	// zero/ffff prefix and never the real IPv4 destination in the trailing
@@ -480,7 +480,7 @@ func checkWebhookIP(ip net.IP, host string) error {
 // embeddedIPv4 returns the trailing 32 bits as an IPv4 address when the
 // 16-byte address is one of the IPv4-embedded forms the dotted-quad
 // notation produces, and nil for a genuine IPv6 address. The two recognized
-// layouts (P1):
+// layouts:
 //
 //   - ::a.b.c.d            — leading 12 bytes zero (deprecated
 //     IPv4-compatible form).
@@ -571,7 +571,7 @@ func validateSMTPHost(host string) error {
 	if err != nil {
 		return fmt.Errorf("cannot resolve smtp host %q: %v", host, err)
 	}
-	// n9: a resolver that returns no answers (no error) must be refused,
+	// a resolver that returns no answers (no error) must be refused,
 	// matching dial-time.
 	if len(ips) == 0 {
 		return fmt.Errorf("cannot resolve smtp host %q: no IP addresses", host)

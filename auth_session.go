@@ -35,12 +35,12 @@ var maxSessionsPerUser = 32
 // createSessionPostVerifyHook is a test seam, called in CreateSession right
 // after VerifyUser succeeds (after the generation capture, before the mint
 // gate). Production: nil. It lets a test simulate a concurrent password
-// change / user removal landing in the capture->mint window (M6).
+// change / user removal landing in the capture->mint window.
 var createSessionPostVerifyHook func(user string)
 
 func (a *AuthState) CreateSession(ctx context.Context, username, password string, cookieSecure bool) (string, bool, bool) {
 	// Capture the removal generation AND this user's credential generation
-	// BEFORE the KDF (M6): a dropUserSessions / dropUserSessionsExcept /
+	// BEFORE the KDF: a dropUserSessions / dropUserSessionsExcept /
 	// Disable landing at any point during this login bumps removeGen, and a
 	// password change bumps credGen[user]. The post-KDF gate below
 	// invalidates a mint that raced either. Capturing after the KDF left a
@@ -72,7 +72,7 @@ func (a *AuthState) CreateSession(ctx context.Context, username, password string
 	if !userExistsQuery(a, user) {
 		return "", false, true
 	}
-	// Generation gate (M6): loop while removeGen changed since the capture,
+	// Generation gate: loop while removeGen changed since the capture,
 	// re-verifying existence each time (a concurrent removal lands in the
 	// query gap; a SINGLE re-check left a window for a second removal). A
 	// credential-generation change (password change) aborts IMMEDIATELY —
@@ -230,7 +230,7 @@ func (a *AuthState) SessionUserAndRenewal(tok string, renew bool) (user string, 
 		// Re-validate: the session may have been dropped while the query ran.
 		s, live = a.sessions[tok]
 		if !live || !time.Now().Before(s.expiry) || !a.sessionWithinMaxAge(s) {
-			// n4: an entry that EXPIRED (not dropped) during the out-of-lock
+			// an entry that EXPIRED (not dropped) during the out-of-lock
 			// query would otherwise leak in a.sessions — delete it here.
 			delete(a.sessions, tok)
 			a.mu.Unlock()
@@ -248,7 +248,7 @@ func (a *AuthState) SessionUserAndRenewal(tok string, renew bool) (user string, 
 			maxAge = rem
 		}
 		if maxAge > 0 && time.Since(s.cookieIssued) >= authSessionTTL/2 {
-			// m8: report due WITHOUT stamping s.cookieIssued — the gate
+			// report due WITHOUT stamping s.cookieIssued — the gate
 			// may skip the emit (noRenew: logout/disable/self-delete),
 			// and a stamped-without-emit check on a FAILED disable
 			// delayed the next real renewal by half a TTL. The stamp
@@ -303,7 +303,7 @@ func (a *AuthState) CookieRenewalDue(tok string) (due bool, pinSecure bool, maxA
 	return true, s.cookieSecure, maxAge
 }
 
-// stampCookieIssued records that the browser cookie was re-issued (m8:
+// stampCookieIssued records that the browser cookie was re-issued (
 // the stamp belongs to the EMIT, not the check — SessionUserAndRenewal
 // reports due without stamping, so a noRenew request never advances the
 // renewal timer).
@@ -324,7 +324,7 @@ func (a *AuthState) DropSession(tok string) {
 }
 
 // dropUserSessions drops every live session for username and bumps
-// removeGen (M6: CreateSession's out-of-lock existence check re-verifies
+// removeGen (CreateSession's out-of-lock existence check re-verifies
 // when it changes).
 func (a *AuthState) dropUserSessions(username string) {
 	a.mu.Lock()
@@ -334,7 +334,7 @@ func (a *AuthState) dropUserSessions(username string) {
 		}
 	}
 	a.removeGen++
-	// M6: evict the existence cache and the credential generation so a
+	// evict the existence cache and the credential generation so a
 	// zombie session can't ride the cache and a re-created name starts
 	// clean.
 	delete(a.userOKCache, username)
@@ -349,7 +349,7 @@ func (a *AuthState) dropUserSessionsExcept(username, keepTok string) {
 			delete(a.sessions, tok)
 		}
 	}
-	// M6: a password change invalidates any in-flight login that verified
+	// a password change invalidates any in-flight login that verified
 	// the OLD hash. Bump the global removal generation AND this user's
 	// credential generation (CreateSession's post-KDF gate aborts a mint
 	// that raced the change), and evict the existence cache so a zombie
@@ -391,12 +391,12 @@ func (s *Server) setAuthCookie(w http.ResponseWriter, r *http.Request, value str
 // for a session about to die.
 func (s *Server) setAuthCookieLifetime(w http.ResponseWriter, r *http.Request, value string, pinSecure bool, lifetime time.Duration) {
 	expires := time.Now().Add(lifetime)
-	// m1: max(1, ...) so a sub-second renewal lifetime does not truncate
+	// max(1, ...) so a sub-second renewal lifetime does not truncate
 	// to 0, which in Go's http.Cookie OMITS Max-Age entirely.
 	maxAge := max(1, int(lifetime.Seconds()))
 	if value == "" {
 		expires = time.Unix(0, 0) // past: delete the cookie
-		// m1: MaxAge < 0 makes Go emit "Max-Age=0" (delete NOW). MaxAge == 0
+		// MaxAge < 0 makes Go emit "Max-Age=0" (delete NOW). MaxAge == 0
 		// OMITS the attribute, leaving only the 1970 Expires and defeating
 		// the client-clock-skew resilience below.
 		maxAge = -1
@@ -433,7 +433,7 @@ func (s *Server) setAuthCookieLifetime(w http.ResponseWriter, r *http.Request, v
 // the same append semantics ClientIP relies on for X-Forwarded-For.
 // r.Header.Get (first line only) reads the CLIENT'S value behind an
 // appending proxy, which downgraded the Secure cookie flag and broke the
-// CSRF scheme gate (M4).
+// CSRF scheme gate.
 func forwardedProto(r *http.Request) string {
 	vals := r.Header.Values("X-Forwarded-Proto")
 	for i := len(vals) - 1; i >= 0; i-- {

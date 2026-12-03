@@ -83,7 +83,7 @@ func (s *Server) settingsPayload() (map[string]any, error) {
 	// embeds every provider's enabled/has_url/url/extra reads, and a
 	// swallowed DB error there answered 200 with silent "false" provider
 	// states inside an otherwise fail-loud payload.
-	// m14: reuse the single GetAllSettings snapshot for the provider and
+	// reuse the single GetAllSettings snapshot for the provider and
 	// TLS reads (the old shape issued a second bulk read + a third
 	// GetSetting, so a concurrent PUT could land between reads and mix
 	// pre-/post-update values in one payload).
@@ -270,7 +270,7 @@ func (s *Server) validateSettingsPut(w http.ResponseWriter, r *http.Request, req
 	// the rest of this handler has; the in-tx SMTP guard is the backstop
 	// for the one rule where stored state is security-relevant.)
 	storedExtras = make([]map[string]string, len(req.Providers))
-	// M9: cap the providers array AND reject duplicate kinds. Each
+	// cap the providers array AND reject duplicate kinds. Each
 	// provider triggers a 5s context.Background() DNS lookup in
 	// validateWebhookURL/validateSMTPHost, so an unbounded array pins
 	// the request goroutine for minutes (a LAN DoS). A homelab monitor
@@ -451,7 +451,7 @@ func (s *Server) applyMaintenanceTransition(w http.ResponseWriter, r *http.Reque
 				// paused without the mode flag (or vice versa).
 				ids, err := enterMaintenance(s.db, r.Context())
 				if err != nil {
-					// m14: the authoritative in-tx snapshot was 0 sensors (the
+					// the authoritative in-tx snapshot was 0 sensors (the
 					// pre-tx read was stale) — the same 400 the pre-check raises,
 					// not a 500.
 					if errors.Is(err, store.ErrNoActiveSensors) {
@@ -721,7 +721,7 @@ func validateProviderUpdateInternal(kind string, url *string, enabled *bool, ext
 			}
 			return strings.TrimSpace(storedExtra[k])
 		}
-		// Credential PRESENCE is judged on the RAW value (F10):
+		// Credential PRESENCE is judged on the RAW value:
 		// credentials are stored untrimmed, so a spaces-only password is
 		// still a credential and must block tls_mode=none. (eff stays
 		// trimmed — it also reads tls_mode, which is format-validated in
@@ -1070,7 +1070,7 @@ func (s *Server) handleSettingsTest(w http.ResponseWriter, r *http.Request) {
 	if rc := http.NewResponseController(w); rc != nil {
 		_ = rc.SetWriteDeadline(time.Now().Add(45 * time.Second))
 	}
-	// n9: pass the TRIMMED kind (the lookup above trims; a raw padded
+	// pass the TRIMMED kind (the lookup above trims; a raw padded
 	// kind would not match the provider inside TestWebhook).
 	ok, detail := s.probeWorker.TestWebhook(r.Context(), strings.TrimSpace(req.Kind))
 	respondWithJSON(w, http.StatusOK, map[string]any{

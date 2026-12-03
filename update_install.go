@@ -22,7 +22,7 @@ import (
 // installBinary swaps the running binary. On Linux the running process keeps
 // the old inode alive, so writing a temp file in the same directory and
 // renaming it over the original is atomic and safe — no "text file busy".
-// Before the swap the current binary is kept at <dst>.prev (M4 rollback
+// Before the swap the current binary is kept at <dst>.prev (rollback
 // artifact): the rename atomically replaces any stale .prev and preserves
 // the original's mode and ownership.
 func installBinary(src, dst, wantSHA string) error {
@@ -228,7 +228,7 @@ func downgradeGuard(db *store.Store, tag string, allow bool) error {
 	}
 	stored, err := db.GetSettingErr(maxVersionSeenSetting)
 	if err != nil {
-		// m4: fail CLOSED on the anti-downgrade control. GetSetting swallows
+		// fail CLOSED on the anti-downgrade control. GetSetting swallows
 		// a transient SQLite read error to "", which the old code read as
 		// "no recorded floor" and let a downgrade slip through on a flaky DB.
 		return fmt.Errorf("downgrade guard: reading %s: %w", maxVersionSeenSetting, err)
@@ -271,7 +271,7 @@ func healthzHostPort() (string, string) {
 			return "localhost", "9299"
 		}
 		if host == "" || host == "0.0.0.0" || host == "::" {
-			// m16: a wildcard bind (0.0.0.0 / ::) is not a pollable address —
+			// a wildcard bind (0.0.0.0 / ::) is not a pollable address —
 			// dialing it fails with WSAEADDRNOTAVAIL on Windows, which made
 			// `pulsemon update --restart` roll back a healthy update. Poll the
 			// loopback instead (the listener bound to the wildcard answers there).
@@ -356,7 +356,7 @@ func healthzPayloadOK(body string) bool {
 }
 
 // healthzDBPath is the DB path the post-restart health check opens: the
-// shell's PULSEMON_DB, else the unit's (F16), else the default. Deliberately
+// shell's PULSEMON_DB, else the unit's, else the default. Deliberately
 // NOT dbPathFromEnv: the server's own startup must not be redirected by a
 // unit file it is not running under.
 func healthzDBPath() string {
@@ -445,7 +445,7 @@ func waitHealthyWithTimeout(db *store.Store, timeout time.Duration) (bool, strin
 // has no in-process store and passes nil (one short-lived pool).
 // Best effort at the CALL SITE: a failed backup must never block an
 // update; it degrades to "no verification". The error is returned so
-// the watchdog branch can drop a stale copy on failure (M10).
+// the watchdog branch can drop a stale copy on failure.
 func backupDatabasePreUpdate(live *store.Store) error {
 	dbPath := healthzDBPath()
 	backup := preUpdateBackupPath()
@@ -474,13 +474,13 @@ func backupDatabasePreUpdate(live *store.Store) error {
 // safety copy (next to the data DB). ONLY the in-process watchdog
 // (the API auto-restart branch) consumes and deletes it — a path
 // with no consumer (CLI / Windows install-and-hint) must not leave
-// one behind (M10: residual secrets + stale-baseline wipe trap).
+// one behind (residual secrets + stale-baseline wipe trap).
 func preUpdateBackupPath() string {
 	return filepath.Join(filepath.Dir(healthzDBPath()), "pulsemon.db.preupdate")
 }
 
 // removeStalePreUpdateBackup drops any pre-existing .preupdate so the
-// watchdog never validates the live DB against an old baseline (M10).
+// watchdog never validates the live DB against an old baseline.
 // Idempotent: a missing file is not an error.
 func removeStalePreUpdateBackup() {
 	if err := os.Remove(preUpdateBackupPath()); err != nil && !errors.Is(err, os.ErrNotExist) {
@@ -491,7 +491,7 @@ func removeStalePreUpdateBackup() {
 // backupPreUpdateForWatchdog writes the pre-update safety copy for the
 // watchdog to consume. On failure it removes any stale copy so the
 // verifier skips the check instead of restoring a months-old baseline
-// over a legitimately smaller live DB (M10).
+// over a legitimately smaller live DB.
 func backupPreUpdateForWatchdog(live *store.Store) {
 	if err := backupDatabasePreUpdate(live); err != nil {
 		removeStalePreUpdateBackup()

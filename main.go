@@ -130,7 +130,7 @@ func dispatch(args []string) dispatchKind {
 		}
 		return dExit1
 	}
-	// n10: an unknown NON-flag positional (e.g. "help", "status") must not
+	// an unknown NON-flag positional (e.g. "help", "status") must not
 	// silently boot the server — surface usage and exit, matching the flag
 	// path above.
 	fmt.Fprintf(os.Stderr, "pulsemon: unknown command %q\n\n", args[1])
@@ -282,7 +282,7 @@ func bindServeWithRetry(retry bool, stop <-chan struct{}, label string, bind fun
 			return
 		}
 		if !retry || time.Now().After(deadline) {
-			// n10: if shutdown was requested while the bind is failing, return
+			// if shutdown was requested while the bind is failing, return
 			// gracefully instead of fatal-ing (the process is going away).
 			select {
 			case <-stop:
@@ -291,7 +291,7 @@ func bindServeWithRetry(retry bool, stop <-chan struct{}, label string, bind fun
 			default:
 			}
 			bindFatal("Listen (" + label + "): " + err.Error())
-			// n10: bindFatal exits in production (log.Fatal); tests override it
+			// bindFatal exits in production (log.Fatal); tests override it
 			// to not-exit — return so we never fall through to the retry select.
 			return
 		}
@@ -358,7 +358,7 @@ func startListener(srv *http.Server, db *store.Store, stop <-chan struct{}) {
 			// Serve left NextProtos empty, forcing the dashboard's
 			// 5s polls onto multiple HTTP/1.1 connections.
 			// GetCertificate re-reads the pair when its (mtime, size)
-			// fingerprint changes (m10), so a renewal takes effect at
+			// fingerprint changes, so a renewal takes effect at
 			// the next handshake without a restart.
 			srv.TLSConfig = &tls.Config{
 				MinVersion:     tls.VersionTLS12,
@@ -789,7 +789,7 @@ func main() {
 // runtime crash after the SCM has already marked the service Running.
 func runServer(stop <-chan struct{}, onReady func()) {
 	// Ensure the platform data dir exists before the DB opens. On Linux this
-	// also refuses a RELATIVE PULSEMON_DB (F15) — a hard startup error,
+	// also refuses a RELATIVE PULSEMON_DB — a hard startup error,
 	// because a relative path would put the DB (and its secrets) in the
 	// process's working directory. This lives here (not in main) so the
 	// -version/update/healthz CLI dispatch works on hosts where the default
@@ -843,21 +843,19 @@ func runServer(stop <-chan struct{}, onReady func()) {
 
 	server := NewServer(db, pw)
 	// Auth off (set up, then all accounts deleted) with no
-	// PULSEMON_ALLOWED_HOSTS means the dashboard is open to any
-	// LAN-shaped Host (IP literal, localhost, single-label, reserved-
-	// suffix name) — remote public-zone DNS-rebinding reads are
-	// refused (421), but a LAN host can still read /api/sensors
-	// (targets + creds) and /api/settings (SMTP user, Telegram chat
-	// ID). Warn loudly so the operator can set the allowlist for an
-	// exact list.
+	// PULSEMON_ALLOWED_HOSTS means the dashboard is fully open to any
+	// reachable host — including a DNS-rebinding page reading
+	// /api/sensors (targets + creds) and /api/settings (SMTP user,
+	// Telegram chat ID). Warn loudly so the operator knows the exposure
+	// and can set the allowlist.
 	if server.auth.Bootstrapped() && !server.auth.Enabled() && len(server.allowedHosts) == 0 {
-		log.Println("WARNING: auth is off (all accounts deleted) and PULSEMON_ALLOWED_HOSTS is unset — the dashboard is open to any LAN-shaped Host (IP, localhost, single-label, *.local); requests from public-DNS-name hosts are refused (421). Set PULSEMON_ALLOWED_HOSTS to restrict it to an exact list.")
+		log.Println("WARNING: auth is off (all accounts deleted) and PULSEMON_ALLOWED_HOSTS is unset — the dashboard is fully open to any reachable host, including DNS-rebinding reads of sensor targets and settings. Set PULSEMON_ALLOWED_HOSTS to restrict it.")
 	}
 	// authGate re-checks the enabled state (user count) per request: a
 	// host `pulsemon auth-user add/remove` must take effect on the very
 	// next request without a restart.
 	srv, baseCtx, baseCancel := newHTTPServer(server.authGate())
-	// m13: hand the server-lifetime context to the Server so the DELETE
+	// hand the server-lifetime context to the Server so the DELETE
 	// cascade runs on it — survives a client disconnect, but baseCancel
 	// (shutdown) aborts it before the deferred db.Close().
 	server.shutdownCtx = baseCtx

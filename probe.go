@@ -49,7 +49,7 @@ type ProbeState struct {
 	// the card shows an expiry note when it is near, but it never feeds
 	// status. Kept alongside lastHTTPStatus for the same reason.
 	lastCertExpiry *time.Time
-	// m9: gen is bumped by ResetStatsFor/ResetStatsAll (a history clear).
+	// gen is bumped by ResetStatsFor/ResetStatsAll (a history clear).
 	// An in-flight doProbe captures gen before its probe (up to 30s) and
 	// discards its stale status write if gen changed mid-probe — writing
 	// ps.lastStatus / ps.fastRetry / the alert back would resurrect
@@ -387,7 +387,7 @@ type ProbeWorker struct {
 	// interval later (before the cap, an
 	// hourly sensor resumed after a >5s pause, or after ANY maintenance
 	// mode ended, waited up to an hour for its first probe, because
-	// SetPaused's F28 kick is a no-op once the sync pass has dropped the
+	// SetPaused's kick is a no-op once the sync pass has dropped the
 	// paused loop). Ids are UUIDs, never reused, so the map only grows
 	// with distinct sensors ever monitored (negligible); Remove deletes
 	// its entry anyway.
@@ -516,7 +516,7 @@ type ProbeWorker struct {
 	// hiccup between reloads read maintenance as off / scope as all; the
 	// snapshot keeps the hot path at zero settings queries.
 	alertCfg atomic.Pointer[alertSettings]
-	// m10: alertCfgReloadMu serializes the load+store in reloadAlertSettings.
+	// alertCfgReloadMu serializes the load+store in reloadAlertSettings.
 	// Two concurrent PUT /api/settings commits can otherwise load S1, load
 	// S2, and store S1 last — permanently installing the STALE snapshot
 	// (e.g. reverting a just-enabled maintenance mode or a just-removed
@@ -671,7 +671,7 @@ func (pw *ProbeWorker) Run(ctx context.Context) {
 // syncSensorsGapHook is a test seam, called in the read→apply gap (after
 // the sensor rows are read, before the under-lock reconcile, with no lock
 // held). Production: nil. It exists to pin the gap deterministically — a
-// Remove() landing between read and reconcile (M1: a gap-deleted sensor
+// Remove() landing between read and reconcile (a gap-deleted sensor
 // must not be respawned as a zombie loop).
 var syncSensorsGapHook func(pw *ProbeWorker)
 
@@ -780,7 +780,7 @@ func (pw *ProbeWorker) syncSensors(ctx context.Context) {
 				continue
 			}
 		} else if _, hadGen := genAtRead[c.id]; hadGen {
-			// M1: the gen existed at read time but is gone now — Remove() ran in
+			// the gen existed at read time but is gone now — Remove() ran in
 			// the read→apply gap (a DELETE marked 'deleting' and dropped the
 			// state). Spawning here would resurrect a zombie loop for the
 			// deleting sensor: fresh probes/events, alerts, statsCache
@@ -1286,7 +1286,7 @@ func (pw *ProbeWorker) PingNow(ctx context.Context, id string) (probeOutcome, er
 		dnsErrVal = o.dnsErr
 	}
 	// Same INTEGER layout as doProbe (migration 14): sk + epoch-ms.
-	// m7: the INSERT is guarded by the sensor's LIVE state (SELECT ... FROM
+	// the INSERT is guarded by the sensor's LIVE state (SELECT ... FROM
 	// sensors WHERE id = ? AND state <> 'deleting'). runProbe runs up to the
 	// sensor's timeout (~30s) with no cancellation on DELETE, so a DELETE can
 	// mark the row 'deleting' and call Remove(id) AFTER the state check at
@@ -1418,7 +1418,7 @@ func realProbeTarget(ctx context.Context, probeType, target string, timeout time
 }
 
 func (pw *ProbeWorker) doProbe(ctx context.Context, c sensorConfig) {
-	// m9: capture the sensor's generation BEFORE the probe (up to 30s). A
+	// capture the sensor's generation BEFORE the probe (up to 30s). A
 	// history clear (ResetStatsFor/All) bumps it; if it changes while we're
 	// in flight, we discard our stale status write below.
 	pw.mu.Lock()
@@ -1501,7 +1501,7 @@ func (pw *ProbeWorker) doProbe(ctx context.Context, c sensorConfig) {
 	pw.mu.Lock()
 	if ps, ok := pw.sensors[c.id]; ok {
 		if ps.gen != gen {
-			// m9: a history clear ran while this probe was in flight. Discard
+			// a history clear ran while this probe was in flight. Discard
 			// the stale status write — writing ps.fastRetry / lastStatus / the
 			// alert back would resurrect pre-clear state and emit a spurious
 			// recovery alert on the next good tick.
@@ -1567,7 +1567,7 @@ func (pw *ProbeWorker) doProbe(ctx context.Context, c sensorConfig) {
 			}
 			// Every provider failed (or the FIFO dropped the job): give
 			// BOTH directions a second chance via a dedicated delayed
-			// re-offer (M13). The error direction used to route through
+			// re-offer. The error direction used to route through
 			// scheduleAlertRetry, which no-ops when realert_min==0
 			// ("alert once only") and silently lost the outage alert;
 			// scheduleErrorRetry retries once, independent of realert_min,
@@ -1708,7 +1708,7 @@ func (pw *ProbeWorker) purgeOld(ctx context.Context) {
 	if total > 0 {
 		log.Printf("retention: purged %d rows from probes", total)
 	}
-	// m18: events has idx_events_ts and no tail exemption, so a single
+	// events has idx_events_ts and no tail exemption, so a single
 	// batched delete (no per-sensor loop) avoids N WAL write locks per
 	// hour at N sensors even when 0 rows match.
 	total = int64(0)

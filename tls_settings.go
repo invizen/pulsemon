@@ -54,14 +54,14 @@ func (s *Server) tlsPayload() tlsInfo {
 
 // tlsPayloadFrom is the db-read-free core of tlsPayload: it takes an
 // already-loaded listenerCfg so a settings GET can reuse its single
-// snapshot (m14).
+// snapshot.
 func (s *Server) tlsPayloadFrom(c listenerCfg) tlsInfo {
 	info := tlsInfo{Port: c.httpsPort, HTTPAddr: listenAddr()}
 	if c.certPath != "" {
 		info.Enabled = true
 		info.Source = c.source
 		if cert, ok := s.tlsCertCached(c.certPath); ok {
-			// n10: SAN-only certs have no CN — fall back to the first SAN
+			// SAN-only certs have no CN — fall back to the first SAN
 			// (DNS name, then IP) so the dashboard shows a subject.
 			subj := cert.Subject.CommonName
 			if subj == "" && len(cert.DNSNames) > 0 {
@@ -182,7 +182,7 @@ func pemBlockFromUpload(in string, wantTypes ...string) (*pem.Block, error) {
 		}
 	}
 	// 3. Raw base64 DER (no headers at all — the common "export" format).
-	// m12: the floor is >=32, not >100 — a standard PKCS#8 Ed25519 private
+	// the floor is >=32, not >100 — a standard PKCS#8 Ed25519 private
 	// key (RFC 8410) is 48 bytes and a compact PKCS#8 P-256 key is ~67 bytes,
 	// both valid. 32 bytes is below any real key/cert but above a typo; the
 	// actual structure is validated by parsePrivateKey / x509.ParseCertificate.
@@ -314,7 +314,7 @@ var tlsTestBind = func(network, addr string) error {
 // critical section only.
 var tlsSettingsMu sync.Mutex
 
-// M11: tlsRestartPending deduplicates rapid PUT/DELETE restart
+// tlsRestartPending deduplicates rapid PUT/DELETE restart
 // scheduling — only the first schedules a restart, so two fast TLS
 // changes can't schedule two independent restarts whose first
 // SIGTERM/re-exec fires mid-rename of the second install (booting onto
@@ -323,7 +323,7 @@ var tlsSettingsMu sync.Mutex
 var tlsRestartPending int32
 var tlsRestartFn = requestRestart
 
-// scheduleTLSRestart schedules a single delayed restart (M11). The
+// scheduleTLSRestart schedules a single delayed restart. The
 // atomic guard deduplicates (only the first call schedules); the 200ms
 // delay gives net/http time to flush the response; and the
 // tlsSettingsMu acquisition before tlsRestartFn() ensures the restart
@@ -532,7 +532,7 @@ func (s *Server) handleTLSSettingsPut(w http.ResponseWriter, r *http.Request) {
 				return err
 			}
 			// Make the two renames durable (best effort — some
-			// filesystems do not support directory fsync). M11: skip on
+			// filesystems do not support directory fsync). Skip on
 			// Windows, where FlushFileBuffers on a directory handle fails
 			// with Access Denied (a spurious error log on every install).
 			if runtime.GOOS != "windows" {
@@ -583,7 +583,7 @@ func (s *Server) handleTLSSettingsPut(w http.ResponseWriter, r *http.Request) {
 	if f, ok := w.(http.Flusher); ok {
 		f.Flush()
 	}
-	// M11: a plain-HTTP port-only change (no dashboard cert installed
+	// a plain-HTTP port-only change (no dashboard cert installed
 	// and no pair in this request) does not touch the active listener —
 	// the HTTPS port is unused — so a restart would only kick out
 	// in-memory sessions for no effect. Restart only when a TLS pair is
@@ -614,7 +614,7 @@ func (s *Server) handleTLSSettingsDelete(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	dir := tlsDir(s.db)
-	// M11: remove key.pem FIRST. If cert.pem were removed first and the
+	// remove key.pem FIRST. If cert.pem were removed first and the
 	// key removal then failed, loadListenerCfg would see cert.pem missing
 	// (source == "") and a subsequent DELETE would 409 — orphaning the
 	// private key on disk, unremovable via the API. Key-first means a
@@ -710,7 +710,7 @@ func fullchainPEM(in string) (string, error) {
 }
 
 // countPEMBlocks counts the PEM blocks in text (log line: lets an operator
-// see at a glance whether the stored cert kept its intermediates, F5).
+// see at a glance whether the stored cert kept its intermediates).
 func countPEMBlocks(text string) int {
 	n := 0
 	rest := []byte(text)

@@ -126,7 +126,7 @@ type pingKey struct {
 // 4-byte destination stored at send time. IPv6 (To4() nil) falls back to the
 // full string, which never collides with a 4-byte key.
 func mkKey(seq uint16, ip net.IP) pingKey {
-	// n10: netip.Addr is a comparable value type — keying on it eliminates
+	// netip.Addr is a comparable value type — keying on it eliminates
 	// the per-ping string allocation the old v4.String() / ip.String() made.
 	if v4 := ip.To4(); v4 != nil {
 		a, _ := netip.AddrFromSlice(v4)
@@ -201,7 +201,7 @@ func (t *rawTransport) send(dst net.IP, seq uint16) error {
 	msg := icmp.Message{
 		Type: ipv4.ICMPTypeEcho,
 		Code: 0,
-		// Per-process random ID (F32) — the raw reader matches this exact
+		// Per-process random ID — the raw reader matches this exact
 		// value, so a second raw instance in the netns is filtered out.
 		Body: &icmp.Echo{ID: int(rawEchoID), Seq: int(seq), Data: probePayload},
 	}
@@ -435,7 +435,7 @@ func (e *Engine) run() {
 				return
 			default:
 			}
-			// n10: a readRaw that returns almost immediately means the socket is
+			// a readRaw that returns almost immediately means the socket is
 			// broken; the old fixed 2x/sec restart loop would spin forever (and
 			// spam the log). Back off on a streak of immediate returns and stop
 			// after 5 — the engine is dead, no point hot-spinning.
@@ -498,7 +498,7 @@ func (e *Engine) readRaw() {
 			continue
 		}
 		em, isEcho := rm.Body.(*icmp.Echo)
-		// rawEchoID, not probeID (F32): the raw reader must match the ID
+		// rawEchoID, not probeID: the raw reader must match the ID
 		// the raw transport SENTS, which is the per-process random value.
 		if !isEcho || em.ID != int(rawEchoID) {
 			continue // not ours
@@ -645,7 +645,7 @@ func SharedEngine(ctx context.Context) (*Engine, error) {
 	// loop sleeps up to 22.5s, and a healthz read must not wait on it.
 	e, err := NewEngine(ctx)
 	if err != nil {
-		// m6: a CANCELLED caller ctx (a short-timeout sensor's PingNow at
+		// a CANCELLED caller ctx (a short-timeout sensor's PingNow at
 		// boot, racing the Windows up-to-22.5s retryOpenDgram loop) is not a
 		// real engine failure. Caching it would mark ICMP dead for the
 		// process lifetime; only a genuine open failure is cached.
@@ -658,7 +658,7 @@ func SharedEngine(ctx context.Context) (*Engine, error) {
 		}
 		return nil, err
 	}
-	// m6: start the reader goroutine BEFORE publishing the engine, so a
+	// start the reader goroutine BEFORE publishing the engine, so a
 	// concurrent reader that sees sharedEngineInst != nil never gets an
 	// engine whose reader has not started.
 	e.run()
@@ -821,7 +821,7 @@ func (d *dnsResolver) lookup(ctx context.Context, target string) (*net.IPAddr, e
 }
 
 // resolveICMP resolves target to an IPv4 address through the
-// short-TTL cache (F24), with bounded staleness: when re-resolution FAILS,
+// short-TTL cache, with bounded staleness: when re-resolution FAILS,
 // the last good IP is served for up to dnsStaleMaxAge past the last
 // successful resolution (see dnsStaleMaxAge for the why). Literal IPs
 // short-circuit (no cache, no DNS). Only successful IPv4 resolutions are
@@ -846,7 +846,7 @@ func (d *dnsResolver) resolveICMP(ctx context.Context, target string) (net.IP, e
 
 	// When a fresh stale IP exists, cap the re-resolution to a sub-budget:
 	// a blackholing resolver must not burn the whole probe timeout before
-	// we fall back to the stale IP (M2).
+	// we fall back to the stale IP.
 	var ip *net.IPAddr
 	var err error
 	staleFresh := stale.ip != nil && time.Since(stale.expires) < d.staleMax

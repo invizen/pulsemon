@@ -134,7 +134,7 @@ func (s *Server) handleAuthStatus(w http.ResponseWriter, r *http.Request) {
 // authDisconnectHook is a test seam, called on the login/reauth failure
 // path right before the client-disconnect check — after the KDF has run
 // (kdfRan=true) — so a test can cancel the request ctx at exactly that
-// moment and pin the M5 path deterministically. Production: nil.
+// moment and pin the disconnect path deterministically. Production: nil.
 var authDisconnectHook func()
 
 func (s *Server) handleAuthLogin(w http.ResponseWriter, r *http.Request) {
@@ -226,7 +226,7 @@ func (s *Server) handleAuthLogin(w http.ResponseWriter, r *http.Request) {
 			// vanished) the budgets stay charged — and the known-good
 			// revocation counter is charged too: skipping it let a
 			// mid-KDF-disconnecting attacker on a knownGood-exempt pair spray
-			// forever without revoking the 30-day exemption (M5).
+			// forever without revoking the 30-day exemption.
 			if !kdfRan {
 				s.auth.refundAttempt(key)
 				if userReserved {
@@ -266,7 +266,7 @@ func (s *Server) handleAuthLogout(w http.ResponseWriter, r *http.Request) {
 	// Drop every LIVE session token the request carries: a shadowing
 	// first cookie (sessionCookieValues) must not make a first-cookie
 	// read skip the operator's real token.
-	// n3: drop directly — SessionUser validates (DB check) and slides the
+	// drop directly — SessionUser validates (DB check) and slides the
 	// expiry of a session we're about to delete, and a transient DB error
 	// would skip the drop and leave the session alive.
 	for _, tok := range sessionCookieValues(r) {
@@ -522,7 +522,7 @@ func (s *Server) reauthCurrentPassword(w http.ResponseWriter, r *http.Request, c
 		}
 		if r.Context().Err() != nil {
 			// Mirror of the login path: refund only when the KDF never ran;
-			// when it did, charge the known-good revocation counter (M5).
+			// when it did, charge the known-good revocation counter.
 			if !kdfRan {
 				s.auth.refundAttempt(key)
 				if userReserved {
@@ -606,7 +606,7 @@ func (s *Server) handleAuthUserPassword(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	if len(req.Password) > 72 {
-		// n2: the O(1) length cap runs BEFORE isCommonPassword (which
+		// the O(1) length cap runs BEFORE isCommonPassword (which
 		// allocates via strings.ToLower) — a 1 MiB password must not
 		// allocate before the bcrypt 72-byte limit rejects it. bcrypt
 		// rejects inputs over 72 bytes: a longer new password can

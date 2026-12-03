@@ -187,7 +187,7 @@ type AuthState struct {
 	sessions map[string]authSession // session token → owner + expiry
 
 	// removeGen: monotonic counter bumped in dropUserSessions under mu
-	// (M6) — CreateSession runs its live userExists query OUTSIDE mu and
+	// — CreateSession runs its live userExists query OUTSIDE mu and
 	// re-verifies when this changes mid-query (catches a concurrent
 	// RemoveUser). Guarded by mu.
 	removeGen uint64
@@ -207,7 +207,7 @@ type AuthState struct {
 	// validation therefore re-checks the users table at most once per
 	// userOKTTL per user. Populated only by
 	// validation, never by CreateSession: a freshly minted session gets a
-	// LIVE existence check on first use (the login/remove race, F2).
+	// LIVE existence check on first use (the login/remove race).
 	userOKCache map[string]time.Time
 
 	// adminCache: username → last IsAdmin answer + when it was read
@@ -371,7 +371,7 @@ var userExistsQuery = func(a *AuthState, username string) bool { return a.userEx
 // path, and the mutex path is double-checked (a queued waiter refreshed).
 func (a *AuthState) Enabled() bool {
 	if at := a.enabledAtFast.Load(); at != 0 {
-		// m17: guard the wall-clock diff against a backward NTP step — a
+		// guard the wall-clock diff against a backward NTP step — a
 		// negative diff would pin the cached state for delta+TTL and hide
 		// CLI auth-user changes on RTC-less SBCs.
 		diff := time.Now().UnixNano() - at
@@ -406,7 +406,7 @@ func (a *AuthState) refreshEnabledLocked() {
 		if a.enabledAt.IsZero() {
 			a.setEnabledLocked(true, time.Now()) // never read: fail closed
 		} else {
-			// n5: refresh the TTL on a sustained error so the re-query is
+			// refresh the TTL on a sustained error so the re-query is
 			// rate-limited to once per enabledTTL instead of every call. The
 			// last-known value is kept (a DB hiccup must not open the dashboard).
 			a.setEnabledLocked(a.enabled, time.Now())
@@ -491,7 +491,7 @@ var (
 )
 
 // setupNoKDF reports whether a setup-mode rejection paid NO bcrypt KDF cost
-// — the cheap validation sentinels, the early bootstrap pre-check, and a
+// the cheap validation sentinels, the early bootstrap pre-check, and a
 // client that left while QUEUED on bcryptSem. In-tx race loss and db
 // failures DID pay the KDF (bcrypt runs to completion and ignores ctx) and
 // are NOT refunded: a disconnect mid-KDF must not buy a free retry (it would
@@ -532,7 +532,7 @@ func (a *AuthState) AddUserMode(ctx context.Context, username, password string, 
 	if !validUsername(username) {
 		return errUsernameInvalid
 	}
-	// n2: count runes, not UTF-8 bytes — a 7-rune multibyte password is
+	// count runes, not UTF-8 bytes — a 7-rune multibyte password is
 	// weak even though it's > 7 bytes.
 	if utf8.RuneCountInString(password) < minPasswordLen {
 		return errPasswordWeak
@@ -592,7 +592,7 @@ func (a *AuthState) AddUserMode(ctx context.Context, username, password string, 
 			return errBootstrapped
 		}
 		if setupMode {
-			// M7: Bootstrapped() reads the flag via GetSetting, which
+			// Bootstrapped() reads the flag via GetSetting, which
 			// swallows transient DB errors and returns "" — so a flaky
 			// read opens the setup gate on an intentionally-disabled
 			// install (0 users, auth_bootstrapped='1'). Re-check the flag
@@ -717,7 +717,7 @@ func (a *AuthState) IsAdmin(username string) bool {
 // the install is never left without an admin.
 func (a *AuthState) RemoveUser(ctx context.Context, username string) error {
 	username = strings.ToLower(username)
-	// n1: the atomic conditional DELETE in db.RemoveUser is the authoritative
+	// the atomic conditional DELETE in db.RemoveUser is the authoritative
 	// last-user / not-found guard — it returns the raw DB error on a transient
 	// failure (500), not ErrLastUser. The old non-atomic userExists pre-check
 	// failed OPEN (true on a DB error), masking a 500 as a 400 ErrLastUser.
@@ -736,12 +736,12 @@ func (a *AuthState) RemoveUser(ctx context.Context, username string) error {
 // password" does not log the operator out mid-panel).
 func (a *AuthState) SetUserPassword(ctx context.Context, username, password, keepSession string) error {
 	username = strings.ToLower(username)
-	// n2: rune count, not bytes — a multi-byte password with <8 runes must
+	// rune count, not bytes — a multi-byte password with <8 runes must
 	// still be rejected as weak (len() counts UTF-8 bytes).
 	if utf8.RuneCountInString(password) < minPasswordLen {
 		return errPasswordWeak
 	}
-	// n2: the O(1) length cap runs BEFORE isCommonPassword (which allocates
+	// the O(1) length cap runs BEFORE isCommonPassword (which allocates
 	// via strings.ToLower) — a 1 MiB password must not allocate before the
 	// bcrypt 72-byte limit rejects it.
 	if len(password) > 72 { // bcrypt input limit
@@ -821,7 +821,7 @@ func (a *AuthState) Disable() error {
 	}
 	a.mu.Lock()
 	a.sessions = map[string]authSession{}
-	// M6: disable invalidates any in-flight login. Bump the removal
+	// disable invalidates any in-flight login. Bump the removal
 	// generation and evict every existence-cache + credential-generation
 	// entry so a zombie session can't be minted (or ride the cache) after
 	// auth is disabled.

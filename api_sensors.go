@@ -86,7 +86,7 @@ type optF float64
 
 func (v optF) MarshalJSON() ([]byte, error) {
 	f := float64(v)
-	// n7: NaN and +/-Inf both produce invalid JSON (strconv.AppendFloat emits
+	// NaN and +/-Inf both produce invalid JSON (strconv.AppendFloat emits
 	// "NaN"/"+Inf"); a corrupt REAL in the DB must never reach the client as
 	// a malformed payload — both map to null (lost).
 	if math.IsNaN(f) || math.IsInf(f, 0) {
@@ -427,7 +427,7 @@ func (s *Server) handleSensorByID(w http.ResponseWriter, r *http.Request) {
 	switch r.Method {
 	case http.MethodGet:
 		var sn Sensor
-		// n6: match GET /api/sensors — a sensor mid-delete (state='deleting')
+		// match GET /api/sensors — a sensor mid-delete (state='deleting')
 		// is hidden, so an open inspector polling by-id mid-delete gets 404
 		// instead of a "deleting" row it would render as UP.
 		err := scanSensorRow(s.db.QueryRowContext(r.Context(), "SELECT "+sensorCols+" FROM sensors WHERE id = ? AND state <> 'deleting'", id), &sn)
@@ -721,7 +721,7 @@ func (s *Server) handleSensorByID(w http.ResponseWriter, r *http.Request) {
 		respondWithJSON(w, http.StatusOK, map[string]string{"status": "updated"})
 
 	case http.MethodDelete:
-		// m13: a large cascade/wipe on slow storage can exceed the 30s server
+		// a large cascade/wipe on slow storage can exceed the 30s server
 		// WriteTimeout; extend this connection's write deadline (the
 		// handleUpdate pattern) so the response isn't dropped mid-work.
 		if rc := http.NewResponseController(w); rc != nil {
@@ -737,7 +737,7 @@ func (s *Server) handleSensorByID(w http.ResponseWriter, r *http.Request) {
 		// milliseconds of write lock each), so it needs no deadline of its own. The
 		// pre-commit existence check below keeps r.Context(): a client that is
 		// already gone should not start a delete at all.
-		// m13: run the cascade on the server-lifetime context — it survives a
+		// run the cascade on the server-lifetime context — it survives a
 		// client disconnect (the old WithoutCancel did too) but is cancelled by
 		// baseCancel on shutdown, so a slow cascade aborts before the deferred
 		// db.Close() (WithoutCancel also stripped baseCancel — the bug).
@@ -791,7 +791,7 @@ func (s *Server) handleSensorByID(w http.ResponseWriter, r *http.Request) {
 		// guard rolls back only what THIS delete marked: a state written while the
 		// cascade ran is left as-is, and a row that finished deleting is untouched.
 		restoreState := func() {
-			// m13: derive from the server-lifetime context so a compensating
+			// derive from the server-lifetime context so a compensating
 			// restore also aborts on shutdown (not into a closed DB).
 			rctx, cancel := context.WithTimeout(s.shutdownCtx, 5*time.Second)
 			defer cancel()
@@ -1008,7 +1008,7 @@ func (s *Server) handleSensorClearHistory(w http.ResponseWriter, r *http.Request
 		respondWithError(w, http.StatusMethodNotAllowed, "method not allowed")
 		return
 	}
-	// m13: a large cascade/wipe on slow storage can exceed the 30s server
+	// a large cascade/wipe on slow storage can exceed the 30s server
 	// WriteTimeout; extend this connection's write deadline (the
 	// handleUpdate pattern) so the response isn't dropped mid-work.
 	if rc := http.NewResponseController(w); rc != nil {
@@ -1135,7 +1135,7 @@ func (s *Server) handleClearAllHistory(w http.ResponseWriter, r *http.Request) {
 		respondWithError(w, http.StatusMethodNotAllowed, "method not allowed")
 		return
 	}
-	// m13: a large cascade/wipe on slow storage can exceed the 30s server
+	// a large cascade/wipe on slow storage can exceed the 30s server
 	// WriteTimeout; extend this connection's write deadline (the
 	// handleUpdate pattern) so the response isn't dropped mid-work.
 	if rc := http.NewResponseController(w); rc != nil {
@@ -1545,7 +1545,7 @@ type EventView struct {
 
 func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 	if r.Method == http.MethodDelete {
-		// m13: fleet-wide event wipe can exceed the 30s WriteTimeout on slow
+		// fleet-wide event wipe can exceed the 30s WriteTimeout on slow
 		// storage; extend this connection's write deadline.
 		if rc := http.NewResponseController(w); rc != nil {
 			_ = rc.SetWriteDeadline(time.Now().Add(120 * time.Second))
