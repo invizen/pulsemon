@@ -1,43 +1,82 @@
-# pulsemon v1.2.2
+# pulsemon v1.2.7
 
 ## What's new
 
-Two UI-fidelity commits since v1.2.1 — the inspector graph no longer
-overstates single-packet losses, and seven QA-report polish items land
-(empty state, theme flash, tab status, sub-millisecond readouts, cert
-visibility, uptime labels). No Go changes, no DB schema changes.
+A security-hardening release. This is the consolidated result of a full
+external security review — four Critical, thirteen Major, eighteen Minor,
+and ten Nit findings, each fixed, tested, and pinned with a regression
+test. No new user-facing features; the goal is a tighter, more
+fail-closed core. One new internal table (`sensor_sk_seq`) is added by
+migration (C1); no other schema changes.
 
-### Inspector graph: hairline seam around loss ticks
-- A single lost packet (one all-lost bucket in the 1h view) used to
-  render as a ~2-interval void in the line — a 3/60-loss hour looked
-  like four disconnected fragments, i.e. multi-minute outages.
-- The line now extends flat to the MIDPOINT between its last point and
-  the adjacent loss bucket: a hairline seam (half an interval per side)
-  around each red tick. The 2026-10-24 no-bridging rule is preserved —
-  the line never crosses or touches a null bucket.
-- The area fill follows the extended ends.
+### Critical
+- **C1 — Sensor secret keys are never reused.** A deleted sensor's `sk`
+  was recyclable: an attacker who could pre-seed a row with a known `sk`
+  could hijack the next sensor created with that `sk`. `sk` is now drawn
+  from a monotonic high-water sequence (`sensor_sk_seq`) that never hands
+  a value back out — even across deletes and a VACUUM.
+- **C2 — Credential-bearing probes no longer ride the pooled transport.**
+  HTTPS sensors whose URL carries userinfo (`user:pass@host`) shared the
+  global keep-alive pool with other requests, risking a credential
+  crossing connections. Those probes now force-close their connection.
+- **C3 — Login attempts are reserved before the KDF.** A brute-force
+  spray could burn free bcrypt CPU because the expensive KDF ran before
+  the per-username attempt was counted. The attempt is now reserved up
+  front and refunded only on a clean success.
+- **C4 — The update watchdog is fail-closed.** The self-update watchdog
+  used to restore the database before confirming the old service was fully
+  stopped, so a crash mid-update could leave a half-restored DB. It now
+  requires a confirmed-stopped service before any restore, and on Windows
+  stops before it restores.
 
-### QA batch (7 items)
-- **Empty state:** filtering out every sensor now offers a
-  "Clear filters" button instead of the misleading "Add your first
-  sensor".
-- **Detail modal:** the MIN/AVG/MAX tile is compact (`12 / 29 / 60 ms`)
-  so it no longer truncates; the full form stays in the tooltip.
-- **Theme toggle:** no more dark-on-light flash — CSS transitions are
-  blacked out for one frame during the toggle (the cards' transition
-  classes used to crossfade every card through dark for ~150 ms).
-- **Tab title + favicon:** the tab reads `(N ✕) pulsemon` while any
-  active sensor is in error, and the favicon carries a red dot —
-  trouble is visible from the taskbar without opening the window.
-- **Sub-millisecond RTT:** LAN sensors reading 0.1–0.4 ms now display
-  `<1 ms` instead of `0 ms` (which read like missing data). A true zero
-  stays `0 ms`.
-- **Cert expiry:** the detail modal always shows the TLS cert expiry
-  for HTTPS sensors (date + days, colored by severity), not only
-  inside 30 days. Cards keep the quiet warning-only note.
-- **Uptime label:** the modal's uptime figure now carries its range —
-  `98.33% uptime (1h)` — since the number follows the 1h/24h selector.
+### Major
+- **M1 — No zombie sensors from sync gaps.** A sensor deleted between
+  sync passes could be respawned by the next sync. Gap-deleted sensors
+  are now skipped.
+- **M2 — Maintenance resume respects deleting sensors.** Leaving
+  maintenance no longer revives a sensor that is mid-DELETE.
+- **M3 — Release-fetch errors stay redacted.** All fetch-failure sites
+  preserve the redaction gate, so a bad-gateway body can't leak into a
+  502.
+- **M4 — X-Forwarded-Proto reads the rightmost token.** Chained or
+  appending proxies no longer break Secure cookies and CSRF scheme
+  detection.
+- **M5 — Mid-KDF disconnects are charged.** A rotating-IP spray that
+  disconnects mid-KDF now counts against the per-username throttle and
+  knownGood revocation, instead of burning free CPU.
+- **M6 — Session-mint race closed.** A concurrent password change or user
+  removal can no longer mint a session: existence and the
+  credential/removal generation are re-verified after the KDF.
+- **M7 — Bootstrap flag fails closed in AddUserMode.** A transient DB
+  read error can no longer open the setup gate on a disabled install.
+- **M8 — SMTP queue wait is bounded.** The alert-queue wait is now capped
+  by the connection deadline, and the re-alert backdate is jittered.
+- **M9 — Provider array is capped.** The settings providers array is
+  limited to 10 entries and duplicate kinds are rejected.
+- **M10 — Only the watchdog writes `.preupdate`.** The stranded
+  CLI/Windows copy of the pre-update backup is dropped.
+- **M11 — TLS restarts are deduped and coordinated.** Rapid TLS-setting
+  changes collapse into one restart, the key is written before the cert,
+  and a needless restart is skipped.
+- **M12 — 401s no longer trap open tabs.** An expired session now shows
+  the login gate, not a fake "server down" waiting banner.
+- **M13 — Dropped initial outage alerts are retried.** A failed initial
+  outage alert is retried once, independent of `realert_min`.
 
----
-UI-only changes, gated by the node render harness (32 cases) +
-`node --check` + live verification on zentest:9299.
+### Minor (m1–m18)
+Cookie Max-Age, TLS peer-IP handling, the downgrade guard, updater
+transport, SharedEngine cancel/publish ordering, delete races, cert-pool
+eviction on any cert change, stats races, alert-config reload mutex,
+storm armed-window reset, raw-DER floor, CSP `img-src` for data + SVG
+favicon, healthz wildcard + container up-front, DELETE cascade
+shutdown-context + write deadline, settings single snapshot + 0-sensor
+sentinel, throttle clock/cap/refund, and purge events batch + read-only
+DSN.
+
+### Nit (n1–n10)
+Ten small cleanups and hardening items from the review's nit pass.
+
+### Testing
+Every finding carries a pin (a test that fails if the fix regresses), and
+the M12 401 behavior is now covered by a frontend test as well. The full
+`-race` suite is green.
