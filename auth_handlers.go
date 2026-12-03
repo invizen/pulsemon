@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"pulsemon/internal/store"
 )
@@ -265,10 +266,11 @@ func (s *Server) handleAuthLogout(w http.ResponseWriter, r *http.Request) {
 	// Drop every LIVE session token the request carries: a shadowing
 	// first cookie (sessionCookieValues) must not make a first-cookie
 	// read skip the operator's real token.
+	// n3: drop directly — SessionUser validates (DB check) and slides the
+	// expiry of a session we're about to delete, and a transient DB error
+	// would skip the drop and leave the session alive.
 	for _, tok := range sessionCookieValues(r) {
-		if _, ok := s.auth.SessionUser(tok); ok {
-			s.auth.DropSession(tok)
-		}
+		s.auth.DropSession(tok)
 	}
 	s.setAuthCookie(w, r, "", false)
 	respondWithJSON(w, http.StatusOK, authStatusPayload{Enabled: s.auth.Enabled(), Authed: false, Bootstrapped: s.auth.Bootstrapped()})
@@ -593,7 +595,7 @@ func (s *Server) handleAuthUserPassword(w http.ResponseWriter, r *http.Request) 
 		respondWithError(w, http.StatusBadRequest, "current password and new password required")
 		return
 	}
-	if len(req.Password) < minPasswordLen {
+	if utf8.RuneCountInString(req.Password) < minPasswordLen {
 		// Structurally doomed (parity with the login
 		// gate's empty-credential reject): SetUserPassword enforces the
 		// same floor, so this request can never succeed — reject in the
@@ -601,6 +603,17 @@ func (s *Server) handleAuthUserPassword(w http.ResponseWriter, r *http.Request) 
 		// and before the KDF on req.Current.
 		// Same sentinel text as the SetUserPassword 400 it replaces.
 		respondWithError(w, http.StatusBadRequest, errPasswordWeak.Error())
+		return
+	}
+	if len(req.Password) > 72 {
+		// n2: the O(1) length cap runs BEFORE isCommonPassword (which
+		// allocates via strings.ToLower) — a 1 MiB password must not
+		// allocate before the bcrypt 72-byte limit rejects it. bcrypt
+		// rejects inputs over 72 bytes: a longer new password can
+		// never be stored. Same category, same text as the login gate.
+		// (The current-password half of this check lives in
+		// reauthCurrentPassword below.)
+		respondWithError(w, http.StatusBadRequest, errPasswordTooLong.Error())
 		return
 	}
 	if isCommonPassword(req.Password) {
@@ -611,14 +624,6 @@ func (s *Server) handleAuthUserPassword(w http.ResponseWriter, r *http.Request) 
 		// and before the KDF on req.Current. Same sentinel text as the
 		// SetUserPassword 400 it replaces.
 		respondWithError(w, http.StatusBadRequest, errPasswordCommon.Error())
-		return
-	}
-	if len(req.Password) > 72 {
-		// bcrypt rejects inputs over 72 bytes: a longer new password can
-		// never be stored. Same category, same text as the login gate.
-		// (The current-password half of this check lives in
-		// reauthCurrentPassword below.)
-		respondWithError(w, http.StatusBadRequest, errPasswordTooLong.Error())
 		return
 	}
 

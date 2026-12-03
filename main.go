@@ -130,7 +130,15 @@ func dispatch(args []string) dispatchKind {
 		}
 		return dExit1
 	}
-	return dRunServer
+	// n10: an unknown NON-flag positional (e.g. "help", "status") must not
+	// silently boot the server — surface usage and exit, matching the flag
+	// path above.
+	fmt.Fprintf(os.Stderr, "pulsemon: unknown command %q\n\n", args[1])
+	fmt.Fprint(os.Stderr, "Usage:\n  pulsemon            start the monitor + dashboard\n  pulsemon update [check|rollback|watchdog|VERSION] [--restart]  self-update (check only, roll back the last update, or pin a version); --restart also restarts the service\n  pulsemon auth-user add <user> [<password>]   create a dashboard account (first account enables auth); no <password> (or --password-stdin) reads it from stdin\n  pulsemon auth-user remove <user>       delete a dashboard account\n  pulsemon auth-user list                list dashboard accounts\n  pulsemon -healthz        verify the store is usable\n  pulsemon -healthz-http   verify the RUNNING server answers /api/healthz (container healthcheck)\n  pulsemon -version        print the build version and exit\n")
+	if os.Getenv("PULSEMON_TEST_NOFATAL") == "" {
+		os.Exit(1)
+	}
+	return dExit1
 }
 
 // runHealthcheck opens the store via store.NewStore so the pragmas (busy_timeout,
@@ -274,7 +282,18 @@ func bindServeWithRetry(retry bool, stop <-chan struct{}, label string, bind fun
 			return
 		}
 		if !retry || time.Now().After(deadline) {
+			// n10: if shutdown was requested while the bind is failing, return
+			// gracefully instead of fatal-ing (the process is going away).
+			select {
+			case <-stop:
+				log.Printf("bind (%s) interrupted by shutdown", label)
+				return
+			default:
+			}
 			bindFatal("Listen (" + label + "): " + err.Error())
+			// n10: bindFatal exits in production (log.Fatal); tests override it
+			// to not-exit — return so we never fall through to the retry select.
+			return
 		}
 		select {
 		case <-stop:

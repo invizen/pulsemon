@@ -177,6 +177,9 @@ var statusIcons = map[string]string{"up": "✅", "warning": "⚠️", "error": "
 // '@' left a password fragment in the card).
 // parse-failure redaction, target-query-redaction.
 func alertTarget(target string) string {
+	// n9: trim leading whitespace so a legacy whitespace-prefixed URL still
+	// strips its credentials (authorityStart expects the scheme at offset 0).
+	target = strings.TrimLeft(target, " \t")
 	prefix := authorityStart(target)
 	if prefix < 0 {
 		return target

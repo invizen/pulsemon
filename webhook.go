@@ -311,6 +311,12 @@ func validateWebhookURL(raw string) error {
 		}
 		return fmt.Errorf("cannot resolve host %q: %v", host, err)
 	}
+	// n9: a resolver that returns no answers (no error) must be refused,
+	// matching dial-time — an empty answer set would save clean but never
+	// deliver.
+	if len(ips) == 0 {
+		return fmt.Errorf("cannot resolve host %q: no IP addresses", host)
+	}
 	if scheme == "http" {
 		// ALL answers must be private — the SAME rule
 		// dialCheckedCleartext enforces at dial time. The old any-private
@@ -564,6 +570,11 @@ func validateSMTPHost(host string) error {
 	ips, err := webhookResolver.LookupIP(ctx, "ip", host)
 	if err != nil {
 		return fmt.Errorf("cannot resolve smtp host %q: %v", host, err)
+	}
+	// n9: a resolver that returns no answers (no error) must be refused,
+	// matching dial-time.
+	if len(ips) == 0 {
+		return fmt.Errorf("cannot resolve smtp host %q: no IP addresses", host)
 	}
 	for _, ip := range ips {
 		if err := checkWebhookIP(ip, host); err != nil {

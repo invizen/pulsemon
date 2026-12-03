@@ -1070,7 +1070,9 @@ func (s *Server) handleSettingsTest(w http.ResponseWriter, r *http.Request) {
 	if rc := http.NewResponseController(w); rc != nil {
 		_ = rc.SetWriteDeadline(time.Now().Add(45 * time.Second))
 	}
-	ok, detail := s.probeWorker.TestWebhook(r.Context(), req.Kind)
+	// n9: pass the TRIMMED kind (the lookup above trims; a raw padded
+	// kind would not match the provider inside TestWebhook).
+	ok, detail := s.probeWorker.TestWebhook(r.Context(), strings.TrimSpace(req.Kind))
 	respondWithJSON(w, http.StatusOK, map[string]any{
 		"ok":     ok,
 		"detail": detail,

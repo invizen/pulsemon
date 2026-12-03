@@ -542,7 +542,7 @@ func (pw *ProbeWorker) sendSMTPWithRetry(cfg smtpConfig, url, subject, body stri
 		return err != nil, 0, err
 	})
 	if err != nil {
-		log.Printf("smtp alert to %s: %v", url, err)
+		log.Printf("smtp alert to %s: %v", url, logSafe(err.Error())) // n9: log-forging guard
 		return false
 	}
 	return true
@@ -619,6 +619,11 @@ func (pw *ProbeWorker) TestWebhook(ctx context.Context, kind string) (bool, stri
 		chatID, err := getSettingErr(pw.db, "telegram_chat_id")
 		if err != nil {
 			return false, "database error reading provider settings"
+		}
+		// n9: an empty chat_id would POST to Telegram and 400 — surface it
+		// as "not configured" instead of a cryptic provider error.
+		if strings.TrimSpace(chatID) == "" {
+			return false, "telegram chat_id not configured"
 		}
 		body = map[string]any{
 			"chat_id":    chatID,
@@ -787,6 +792,12 @@ func (pw *ProbeWorker) postJSON(url string, payload map[string]any) error {
 			retryAfter := parseRetryAfter(header.Get("Retry-After"), time.Now())
 			if retryAfter == 0 {
 				if secs, _ := webhookBodyDiag(respBody); secs > 0 {
+					// n9: cap the provider-supplied flood-wait before the
+					// Duration multiply — a huge retry_after (e.g. 3e10) would
+					// overflow int64 nanoseconds and yield a negative/absurd delay.
+					if secs > 3600 {
+						secs = 3600
+					}
 					retryAfter = time.Duration(secs) * time.Second
 				}
 			}
@@ -799,7 +810,7 @@ func (pw *ProbeWorker) postJSON(url string, payload map[string]any) error {
 		return false, 0, nil
 	})
 	if err != nil {
-		log.Printf("webhook: send failed: %v", err)
+		log.Printf("webhook: send failed: %v", logSafe(err.Error())) // n9: log-forging guard
 	}
 	return err
 }

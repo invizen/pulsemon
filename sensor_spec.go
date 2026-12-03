@@ -46,19 +46,22 @@ func (s *sensorSpec) applyDefaults() {
 	if s.Type == "" {
 		s.Type = "icmp"
 	}
-	if s.IntervalS <= 0 {
+	// n7: default ONLY the zero value — an explicit negative is a client
+	// error that validate() rejects with the proper range 400 (matching
+	// PATCH), not something to silently coerce to a default.
+	if s.IntervalS == 0 {
 		s.IntervalS = 60
 	}
-	if s.TimeoutMS <= 0 {
+	if s.TimeoutMS == 0 {
 		s.TimeoutMS = 1000
 	}
-	if s.LossWarn <= 0 {
+	if s.LossWarn == 0 {
 		s.LossWarn = 25
 	}
-	if s.DownAfter <= 0 {
+	if s.DownAfter == 0 {
 		s.DownAfter = 2
 	}
-	if s.SpikeMult <= 0 {
+	if s.SpikeMult == 0 {
 		s.SpikeMult = 5
 	}
 }

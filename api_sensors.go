@@ -86,7 +86,10 @@ type optF float64
 
 func (v optF) MarshalJSON() ([]byte, error) {
 	f := float64(v)
-	if f != f { // NaN -> null (lost)
+	// n7: NaN and +/-Inf both produce invalid JSON (strconv.AppendFloat emits
+	// "NaN"/"+Inf"); a corrupt REAL in the DB must never reach the client as
+	// a malformed payload — both map to null (lost).
+	if math.IsNaN(f) || math.IsInf(f, 0) {
 		return []byte("null"), nil
 	}
 	abs := math.Abs(f)
@@ -424,7 +427,10 @@ func (s *Server) handleSensorByID(w http.ResponseWriter, r *http.Request) {
 	switch r.Method {
 	case http.MethodGet:
 		var sn Sensor
-		err := scanSensorRow(s.db.QueryRowContext(r.Context(), "SELECT "+sensorCols+" FROM sensors WHERE id = ?", id), &sn)
+		// n6: match GET /api/sensors — a sensor mid-delete (state='deleting')
+		// is hidden, so an open inspector polling by-id mid-delete gets 404
+		// instead of a "deleting" row it would render as UP.
+		err := scanSensorRow(s.db.QueryRowContext(r.Context(), "SELECT "+sensorCols+" FROM sensors WHERE id = ? AND state <> 'deleting'", id), &sn)
 		if err != nil {
 			if err == sql.ErrNoRows {
 				respondWithError(w, http.StatusNotFound, "sensor not found")

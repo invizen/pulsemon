@@ -150,7 +150,11 @@ func (pw *ProbeWorker) deriveStatus(c sensorConfig, lastStatus string, ctx conte
 			break
 		}
 	}
-	if consec >= c.downAfter {
+	// n8: require at least one consecutive failure — a hand-edited
+	// down_after = 0 row must not mark succeeding probes (consec = 0) as
+	// "error" via 0 >= 0. Normal down_after >= 1 is unchanged (consec >= 1
+	// implies consec > 0).
+	if consec > 0 && consec >= c.downAfter {
 		return "error"
 	}
 

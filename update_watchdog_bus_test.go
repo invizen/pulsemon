@@ -128,10 +128,12 @@ func TestRunRestartResetsFailedBeforeRestart(t *testing.T) {
 				t.Fatalf("read calls.log: %v", err)
 			}
 			lines := strings.Split(strings.TrimSpace(string(b)), "\n")
-			wantReset, wantRestart := "reset-failed pulsemon", "restart pulsemon"
+			// n10: --no-block makes systemctl return as soon as the restart
+			// job is queued (an in-dashboard update must not deadlock on it).
+			wantReset, wantRestart := "reset-failed pulsemon", "restart --no-block pulsemon"
 			if bus == "user" {
 				wantReset = "--user reset-failed pulsemon"
-				wantRestart = "--user restart pulsemon"
+				wantRestart = "--user restart --no-block pulsemon"
 			}
 			if len(lines) != 2 || lines[0] != wantReset || lines[1] != wantRestart {
 				t.Fatalf("systemctl calls = %v, want [%q, %q] (reset-failed before restart, on the same bus)", lines, wantReset, wantRestart)
@@ -154,7 +156,7 @@ func TestRunRestartResetFailedFailureIsBestEffort(t *testing.T) {
 		t.Fatalf("read calls.log: %v", err)
 	}
 	lines := strings.Split(strings.TrimSpace(string(b)), "\n")
-	if len(lines) != 2 || lines[1] != "restart pulsemon" {
+	if len(lines) != 2 || lines[1] != "restart --no-block pulsemon" {
 		t.Fatalf("systemctl calls = %v, want the restart to have run after the failed reset", lines)
 	}
 }

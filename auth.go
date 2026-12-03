@@ -14,6 +14,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"pulsemon/internal/store"
 
@@ -404,6 +405,11 @@ func (a *AuthState) refreshEnabledLocked() {
 		log.Printf("auth: user count failed (keeping previous state): %v", err)
 		if a.enabledAt.IsZero() {
 			a.setEnabledLocked(true, time.Now()) // never read: fail closed
+		} else {
+			// n5: refresh the TTL on a sustained error so the re-query is
+			// rate-limited to once per enabledTTL instead of every call. The
+			// last-known value is kept (a DB hiccup must not open the dashboard).
+			a.setEnabledLocked(a.enabled, time.Now())
 		}
 		return
 	}
@@ -526,7 +532,9 @@ func (a *AuthState) AddUserMode(ctx context.Context, username, password string, 
 	if !validUsername(username) {
 		return errUsernameInvalid
 	}
-	if len(password) < minPasswordLen {
+	// n2: count runes, not UTF-8 bytes — a 7-rune multibyte password is
+	// weak even though it's > 7 bytes.
+	if utf8.RuneCountInString(password) < minPasswordLen {
 		return errPasswordWeak
 	}
 	if len(password) > 72 { // bcrypt input limit
@@ -709,19 +717,10 @@ func (a *AuthState) IsAdmin(username string) bool {
 // the install is never left without an admin.
 func (a *AuthState) RemoveUser(ctx context.Context, username string) error {
 	username = strings.ToLower(username)
-	n, err := a.db.UserCount()
-	if err != nil {
-		return err
-	}
-	if n <= 1 {
-		// A mistyped name in a single-user install is "no such user",
-		// not "cannot remove the last user" — check existence before
-		// blaming the guard.
-		if !a.userExists(username) {
-			return fmt.Errorf("%w: %s", store.ErrUserNotFound, username)
-		}
-		return store.ErrLastUser
-	}
+	// n1: the atomic conditional DELETE in db.RemoveUser is the authoritative
+	// last-user / not-found guard — it returns the raw DB error on a transient
+	// failure (500), not ErrLastUser. The old non-atomic userExists pre-check
+	// failed OPEN (true on a DB error), masking a 500 as a 400 ErrLastUser.
 	if err := a.db.RemoveUser(ctx, username); err != nil {
 		return err
 	}
@@ -737,8 +736,16 @@ func (a *AuthState) RemoveUser(ctx context.Context, username string) error {
 // password" does not log the operator out mid-panel).
 func (a *AuthState) SetUserPassword(ctx context.Context, username, password, keepSession string) error {
 	username = strings.ToLower(username)
-	if len(password) < minPasswordLen {
+	// n2: rune count, not bytes — a multi-byte password with <8 runes must
+	// still be rejected as weak (len() counts UTF-8 bytes).
+	if utf8.RuneCountInString(password) < minPasswordLen {
 		return errPasswordWeak
+	}
+	// n2: the O(1) length cap runs BEFORE isCommonPassword (which allocates
+	// via strings.ToLower) — a 1 MiB password must not allocate before the
+	// bcrypt 72-byte limit rejects it.
+	if len(password) > 72 { // bcrypt input limit
+		return errPasswordTooLong
 	}
 	// Same blocklist as AddUser: a password created under the
 	// hardening rule must not be changeable back onto the list —
@@ -746,9 +753,6 @@ func (a *AuthState) SetUserPassword(ctx context.Context, username, password, kee
 	// strong password, change to "password" in the next request).
 	if isCommonPassword(password) {
 		return errPasswordCommon
-	}
-	if len(password) > 72 { // bcrypt input limit
-		return errPasswordTooLong
 	}
 	// Same bcrypt semaphore as VerifyUser: this is
 	// a KDF too — a session holder (or a throttled spray) must not drive

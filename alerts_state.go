@@ -184,6 +184,11 @@ var alertRetryAfter = time.Minute
 // same status guard): maybeRealert reads alertMem first, so a DB-only
 // backdate would be invisible and the ~1-minute retry would never fire.
 func (pw *ProbeWorker) scheduleAlertRetry(id, status string) {
+	// n9: on shutdown, don't backdate alert_state right before db.Close() —
+	// the process is going away, and the write would race the close.
+	if pw.stopCtx.Err() != nil {
+		return
+	}
 	m := pw.realertMin()
 	if m == 0 {
 		return
@@ -275,6 +280,13 @@ func (pw *ProbeWorker) scheduleRecoveryRetry(id, name, target, oldStatus, newSta
 		}
 		if !pw.alertsEnabled() {
 			return // maintenance began during the delay: stay silenced
+		}
+		// n9: re-check the routing rule at fire time with the sensor's CURRENT
+		// tags — tags (or the alert scope) may have changed during the delay,
+		// and a now-excluded sensor must not fire a stale recovery. On a DB
+		// error fail open (a missed recovery is worse than a spurious one).
+		if tags, err := pw.db.SensorTags(pw.stopCtx, id); err == nil && !pw.shouldAlert(id, tags) {
+			return
 		}
 		if !pw.sendAlert(id, name, target, oldStatus, newStatus, rttMs) {
 			log.Printf("alert: recovery retry for sensor %s failed again; notification dropped (state rows are correct)", id)

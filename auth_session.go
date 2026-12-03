@@ -230,6 +230,9 @@ func (a *AuthState) SessionUserAndRenewal(tok string, renew bool) (user string, 
 		// Re-validate: the session may have been dropped while the query ran.
 		s, live = a.sessions[tok]
 		if !live || !time.Now().Before(s.expiry) || !a.sessionWithinMaxAge(s) {
+			// n4: an entry that EXPIRED (not dropped) during the out-of-lock
+			// query would otherwise leak in a.sessions — delete it here.
+			delete(a.sessions, tok)
 			a.mu.Unlock()
 			return "", false, false, false, 0
 		}

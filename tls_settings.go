@@ -61,7 +61,16 @@ func (s *Server) tlsPayloadFrom(c listenerCfg) tlsInfo {
 		info.Enabled = true
 		info.Source = c.source
 		if cert, ok := s.tlsCertCached(c.certPath); ok {
-			info.Subject = cert.Subject.CommonName
+			// n10: SAN-only certs have no CN — fall back to the first SAN
+			// (DNS name, then IP) so the dashboard shows a subject.
+			subj := cert.Subject.CommonName
+			if subj == "" && len(cert.DNSNames) > 0 {
+				subj = cert.DNSNames[0]
+			}
+			if subj == "" && len(cert.IPAddresses) > 0 {
+				subj = cert.IPAddresses[0].String()
+			}
+			info.Subject = subj
 			info.Expiry = cert.NotAfter.Format("2006-01-02")
 		}
 	}

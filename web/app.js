@@ -540,7 +540,8 @@ function render() {
     grid.innerHTML = ''; tableWrap.classList.add('hidden'); empty.classList.remove('hidden');
     $('empty-title').textContent = 'No sensors yet';
     $('empty-sub').textContent = 'Add your first sensor to start monitoring.';
-    $('empty-add-btn').classList.remove('hidden');
+    // n10: only admins can add sensors — don't show the button to viewers.
+    if (meIsAdmin) $('empty-add-btn').classList.remove('hidden');
     $('empty-clear-btn').classList.add('hidden');
   } else if (list.length === 0) {
     grid.innerHTML = ''; tableWrap.classList.add('hidden'); empty.classList.remove('hidden');
@@ -1181,6 +1182,10 @@ function closeAlerts() { $('alerts-backdrop').classList.add('hidden'); }
 
 // ---------- Update check ----------
 async function checkUpdate(force) {
+  // n10: skip while auth is blocking (not logged in) — /api/update-check is
+  // requireAuth and would 401 spuriously before login. Also skip on a hidden
+  // tab (no viewer; the poll re-fires on visibilitychange).
+  if (authBlocking() || document.visibilityState !== 'visible') return;
   try {
     const r = await api('/api/update-check' + (force ? '?refresh=1' : ''));
     renderUpdateUI(r);

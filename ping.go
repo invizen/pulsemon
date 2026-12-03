@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"log"
 	"net"
+	"net/netip"
 	"os"
 	"sync"
 	"sync/atomic"
@@ -117,7 +118,7 @@ type pendingPing struct {
 // probe that actually sent to that destination.
 type pingKey struct {
 	seq uint16
-	dst string // normalized 4-byte IP string (see mkKey)
+	dst netip.Addr // normalized (v4 as 4-byte, v6 as 16-byte); comparable, no per-ping alloc (n10)
 }
 
 // mkKey builds the map key, normalizing the IP to its 4-byte form so a
@@ -125,10 +126,14 @@ type pingKey struct {
 // 4-byte destination stored at send time. IPv6 (To4() nil) falls back to the
 // full string, which never collides with a 4-byte key.
 func mkKey(seq uint16, ip net.IP) pingKey {
+	// n10: netip.Addr is a comparable value type — keying on it eliminates
+	// the per-ping string allocation the old v4.String() / ip.String() made.
 	if v4 := ip.To4(); v4 != nil {
-		return pingKey{seq: seq, dst: v4.String()}
+		a, _ := netip.AddrFromSlice(v4)
+		return pingKey{seq: seq, dst: a}
 	}
-	return pingKey{seq: seq, dst: ip.String()}
+	a, _ := netip.AddrFromSlice(ip)
+	return pingKey{seq: seq, dst: a}
 }
 
 var (
@@ -421,9 +426,34 @@ func (e *Engine) run() {
 	delay := readerRestartDelay
 	go func() {
 		defer e.wg.Done()
+		immStreak := 0
 		for {
+			start := time.Now()
 			e.readRaw()
-			select { // readRaw returns on done (clean) or an unexpected error: supervise it
+			select { // readRaw returns on done (clean) or an unexpected error
+			case <-e.done:
+				return
+			default:
+			}
+			// n10: a readRaw that returns almost immediately means the socket is
+			// broken; the old fixed 2x/sec restart loop would spin forever (and
+			// spam the log). Back off on a streak of immediate returns and stop
+			// after 5 — the engine is dead, no point hot-spinning.
+			if time.Since(start) < 100*time.Millisecond {
+				immStreak++
+				if immStreak >= 5 {
+					log.Printf("pulsemon: icmp reader (raw) gave up after %d immediate failures (socket broken)", immStreak)
+					return
+				}
+				select {
+				case <-e.done:
+					return
+				case <-time.After(time.Duration(immStreak) * delay):
+				}
+				continue
+			}
+			immStreak = 0
+			select {
 			case <-e.done:
 				return
 			case <-time.After(delay):

@@ -44,10 +44,14 @@ func TestDispatch(t *testing.T) {
 			t.Fatalf("dispatch(--bogus) = %v, want dExit1", k)
 		}
 	})
-	t.Run("non-flag positional falls through to server", func(t *testing.T) {
-		// A bare word isn't a flag; per the fix, only dash args are rejected.
-		if k := dispatch([]string{"pulsemon", "somedir"}); k != dRunServer {
-			t.Fatalf("dispatch(somedir) = %v, want dRunServer", k)
+	t.Run("non-flag positional rejected (n10)", func(t *testing.T) {
+		// n10: an unknown non-flag positional (e.g. "help", "status") must NOT
+		// silently boot the server — surface usage and exit, matching the flag path.
+		if k := dispatch([]string{"pulsemon", "somedir"}); k != dExit1 {
+			t.Fatalf("dispatch(somedir) = %v, want dExit1", k)
+		}
+		if k := dispatch([]string{"pulsemon", "help"}); k != dExit1 {
+			t.Fatalf("dispatch(help) = %v, want dExit1", k)
 		}
 	})
 }

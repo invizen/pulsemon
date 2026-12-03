@@ -5130,3 +5130,188 @@ query with no `sensor_id`), `TestSensorKeysTakesContext` (source shape:
 `TestNewStoreReadOnlySlashBeforeEscape` (source shape:
 `url.PathEscape(filepath.ToSlash(path))`). Sabotage-verified: reverting each of
 the three turns the corresponding pin red; restore passes.
+
+## removeuser-no-redundant-precheck (n1)
+
+**Problem:** `RemoveUser` ran a redundant non-atomic `userExists` pre-check
+(which failed OPEN — `return true` on a DB error) before delegating to
+`db.RemoveUser`. The pre-check masked a transient 500 as a 400 `ErrLastUser`.
+`db.RemoveUser` already checks existence and last-user atomically inside
+`ImmediateTx`.
+
+**Decision:** Deleted the redundant pre-check. `db.RemoveUser`'s atomic in-tx
+conditional DELETE is the single source of truth (last user → `ErrLastUser`,
+missing → `ErrUserNotFound`, transient → raw 500).
+
+**Pinned by:** `TestFix_n1_RemoveUserDelegatesToStore` (last user →
+`ErrLastUser`, missing → `ErrUserNotFound`). Sabotage-verified: re-adding a
+fail-open pre-check turns the pin red; restore passes.
+
+## password-rune-count-and-trim (n2)
+
+**Problem:** `SetUserPassword` and `handleAuthUserPassword` called
+`isCommonPassword` (which allocates via `strings.ToLower`) before the O(1)
+`len(password) > 72` check (allocating up to 1 MiB before rejection).
+`minPasswordLen = 8` counted UTF-8 bytes, not runes (a 7-rune multibyte
+password passed). `isCommonPassword` did not trim spaces (`"password "`
+passed). A third location, `AddUserMode` (the fresh-install setup path), had
+the same byte-count bug — missed by the review.
+
+**Decision:** Reordered the `len > 72` check before `isCommonPassword` in all
+three password paths. Switched the min-length check to `utf8.RuneCountInString`
+in `SetUserPassword`, `handleAuthUserPassword`, and `AddUserMode`. Added
+`strings.TrimSpace` before the `isCommonPassword` blocklist lookup.
+
+**Pinned by:** `TestFix_n2_PasswordChecks` (`isCommonPassword("password ")`
+and `"  PASSWORD  "` are caught; an 8-rune/16-byte password passes; a 7-rune
+password is rejected). Sabotage-verified: reverting the rune-count turns the
+pin red; restore passes.
+
+## logout-drops-sessions-directly (n3)
+
+**Problem:** `handleAuthLogout` called `SessionUser` (sliding expiry + a DB
+`userExists` check) on every token before dropping it — validating and sliding
+the expiry of a session that was about to be deleted.
+
+**Decision:** `handleAuthLogout` now drops every token in
+`sessionCookieValues(r)` directly via `DropSession(tok)`, with no validation
+or expiry slide.
+
+**Pinned by:** code inspection (the handler loops `DropSession` over
+`sessionCookieValues` with no `SessionUser` call); covered by the full `-race`
+gate and the existing logout tests. No dedicated pin: the change is a
+handler-level removal with no observable behavioral delta beyond "the session
+is gone", which the existing logout tests already assert.
+
+## session-leak-revalidation-delete (n4)
+
+**Problem:** In `SessionUserAndRenewal`, a session that EXPIRED (not dropped)
+during the out-of-lock `userExistsQuery` re-validation was returned as invalid
+but not deleted from `a.sessions` — a leaked entry per expired session.
+
+**Decision:** The re-validation branch now `delete(a.sessions, tok)` when the
+entry expired during the query. (The dead `CookieRenewalDue` production code
+was NOT removed — it has 3 test callers; removal deferred.)
+
+**Pinned by:** `TestFix_n4_ExpiredSessionDeletedOnRevalidation` (a session
+expiring during the re-validation query is deleted from `a.sessions`).
+Sabotage-verified: removing the delete turns the pin red; restore passes.
+
+## enabled-sustained-error-ratelimit (n5)
+
+**Problem:** `Enabled()`'s `refreshEnabledLocked` did not refresh `enabledAt`
+on a DB error once a last-known value existed, so `time.Since(enabledAt)` kept
+growing past the 2s TTL and every `Enabled()` call re-queried the DB on a
+sustained error (unbounded re-query rate).
+
+**Decision:** On a DB error with a last-known value, `refreshEnabledLocked` now
+refreshes the TTL (keeping the last-known value), rate-limiting re-queries to
+once per `enabledTTL`. (The RWMutex read-fast-path + singleflight
+cache-stampede refactor was NOT done — it touches the per-request auth hot
+path and is high-risk; deferred.)
+
+**Pinned by:** `TestFix_n5_EnabledRateLimitsOnSustainedError` (a sustained
+`COUNT(*)` error re-queries at most once per TTL, not per call; the last-known
+state is kept). Sabotage-verified: removing the TTL refresh turns the pin
+red; restore passes.
+
+## byid-get-excludes-deleting (n6)
+
+**Problem:** `GET /api/sensors/{id}` lacked the `AND state <> 'deleting'`
+guard the list `GET /api/sensors` has, so an inspector polling mid-delete
+received `state: "deleting"` and rendered the sensor as UP.
+
+**Decision:** Added `AND state <> 'deleting'` to the by-id GET query, matching
+the list GET (a deleting sensor is 404).
+
+**Pinned by:** `TestFix_n6_ByIDGetExcludesDeleting` (a `state='deleting'`
+sensor returns 404 on the by-id GET). Sabotage-verified: removing the guard
+turns the pin red; restore passes.
+
+## optf-isinf-and-negatives (n7)
+
+**Problem:** `optF.MarshalJSON` did not guard `math.IsNaN`/`math.IsInf`, so a
+corrupt REAL in the DB could serialize to the invalid JSON tokens
+`NaN`/`+Inf`. `applyDefaults` used `<= 0` (silently zeroing explicit negatives
+on POST), inconsistent with PATCH (which 400s on negatives via `validate`).
+
+**Decision:** `optF.MarshalJSON` now maps `NaN`/`±Inf` to `null`.
+`applyDefaults` now uses `== 0` so explicit negatives flow through to
+`validate()` and 400 (consistent with PATCH).
+
+**Pinned by:** `TestFix_n7_OptFIsInf` (`±Inf`/`NaN` serialize to `null`, never
+invalid JSON). Sabotage-verified: removing the guard turns the pin red;
+restore passes. (The `applyDefaults` `== 0` change is covered by the existing
+`validate` negative-rejection tests + the full gate.)
+
+## derivatestatus-downafter-zero (n8)
+
+**Problem:** `deriveStatus` did not guard `c.downAfter <= 0`, so a hand-edited
+`down_after = 0` row marked a SUCCEEDING newest probe (consec = 0) as
+`"error"` via `0 >= 0`.
+
+**Decision:** The error gate now requires `consec > 0 && consec >=
+c.downAfter` (a hand-edited 0 can no longer read "error" on a success; normal
+`down_after >= 1` is unchanged).
+
+**Pinned by:** `TestFix_n8_DeriveStatusZeroDownAfterNotError` (a `down_after=0`
+row with a succeeding newest probe is not "error"). Sabotage-verified:
+removing the `consec > 0` guard turns the pin red; restore passes.
+
+## alerting-transport-minors (n9)
+
+**Problem:** eight alerting/transport minors: (1) remote provider error bodies
+and SMTP `textproto.Error` replies were logged raw (log forging via CR/LF).
+(2) Telegram `parameters.retry_after` was not capped before
+`time.Duration(secs) * time.Second` (int64 overflow). (3) `TestWebhook` POSTed
+to Telegram with an empty `chat_id`. (4) the webhook test passed the raw
+(untrimmed) `req.Kind`. (5) `scheduleAlertRetry` ran during shutdown, backdating
+`alert_state` right before `db.Close()`. (6) `alertTarget` did not strip
+credentials from a whitespace-prefixed URL. (7) `scheduleRecoveryRetry` fired
+without re-checking `shouldAlert` at fire time. (8) save-time DNS validation
+accepted an empty IP list (dial-time rejects it).
+
+**Decision:** (1) `logSafe` on the SMTP/webhook provider error logs. (2)
+`retry_after` capped at 3600s. (3) empty `chat_id` rejected in `TestWebhook`'s
+Telegram branch. (4) trimmed `kind` passed to `TestWebhook`. (5)
+`scheduleAlertRetry` skips when `pw.stopCtx.Err() != nil`. (6) `alertTarget`
+trims leading whitespace before `authorityStart`. (7) `scheduleRecoveryRetry`
+re-checks `shouldAlert` at fire time via `SensorTags`. (8) empty
+`len(ips) == 0` rejected at both save-time DNS validation sites (webhook +
+SMTP).
+
+**Pinned by:** `TestFix_n9_AlertTargetTrimsWhitespace` (a whitespace-prefixed
+URL strips its credentials). Sabotage-verified: removing the `TrimLeft` turns
+the pin red; restore passes. (The other seven sub-items are covered by the
+full `-race` gate + the existing alert/webhook tests; several are log-shape or
+shutdown-path changes with no cheap deterministic pin.)
+
+## cli-lifecycle-icmp-ui (n10)
+
+**Problem:** nine CLI/lifecycle/ICMP/UI minors: (1) unknown non-flag
+positionals (`pulsemon help`, `pulsemon status`) silently booted the server.
+(2) `bindServeWithRetry` fatal'd without checking `<-stop` (and could fall
+through the retry select in tests). (3) `handleUpdate`'s synchronous
+`systemctl restart` deadlocked the in-dashboard update (Shutdown(5s) timed
+out). (4) `pingKey` keyed on `v4.String()` (per-ping heap alloc). (5) the ICMP
+reader supervisor hot-spun 2x/sec forever on a permanently-invalid socket.
+(6) SAN-only certs showed an empty subject. (7) the empty-state add button was
+un-hidden for non-admins. (8) `checkUpdate` fired before login (spurious 401)
+and on hidden tabs. (9) wrong-method `/api/` routes — INVESTIGATED: the mux
+already returns a JSON 405 (not a plain-text 404 from `handleStatic`); only
+the `Allow` header is empty (cosmetic). SKIPPED.
+
+**Decision:** (1) unknown non-flag positionals print usage and exit (matching
+the flag path). (2) `bindServeWithRetry` checks `<-stop` before `bindFatal`
+and returns after it. (3) `systemctl restart --no-block`. (4) `pingKey` keys
+on `netip.Addr` (comparable, allocation-free). (5) the reader backs off on a
+streak of immediate `readRaw` returns and stops after 5. (6) subject falls
+back to `DNSNames[0]` then `IPAddresses[0]`. (7) the add button is un-hidden
+only for admins. (8) `checkUpdate` is gated on `!authBlocking()` and tab
+visibility. (9) skipped (not a bug — the 405 is already JSON).
+
+**Pinned by:** `TestDispatch/non-flag_positional_rejected` (n10 #1) and
+`TestFix_n10_MkKeyUsesNetipAddr` (n10 #4). Sabotage-verified: reverting
+`mkKey` to a zero `netip.Addr` turns the pin red; restore passes. (The
+remaining sub-items are covered by the full `-race` gate + existing tests; the
+JS changes are verified by `node --check`.)

@@ -239,7 +239,12 @@ func validRestartBus(bus string) bool {
 // reset-failed is a no-op, and a reset failure must not block the restart.
 func runRestart(bus string) error {
 	resetArgs := []string{"reset-failed", "pulsemon"}
-	restartArgs := []string{"restart", "pulsemon"}
+	// n10: --no-block makes systemctl return as soon as the restart job is
+	// queued, not when it completes. Without it an in-dashboard update
+	// (POST /api/update runs INSIDE the server process) deadlocks: the
+	// handler blocks on systemctl, systemctl waits for the old process to
+	// stop, and the server's Shutdown(5s) times out.
+	restartArgs := []string{"restart", "--no-block", "pulsemon"}
 	if bus == "user" {
 		resetArgs = append([]string{"--user"}, resetArgs...)
 		restartArgs = append([]string{"--user"}, restartArgs...)
