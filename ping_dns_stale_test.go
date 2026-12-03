@@ -325,6 +325,12 @@ func TestDoProbeRecordsDNSLossOnRow(t *testing.T) {
 		t.Fatalf("insert sensor: %v", err)
 	}
 	pw := NewProbeWorker(db)
+	// Live state: doProbe's pre-write liveness re-check requires the sensor
+	// to be in pw.sensors (a warm probe implies a live sensor).
+	pw.mu.Lock()
+	pw.sensors["dnsr"] = &ProbeState{id: "dnsr"}
+	pw.sensors["pktr"] = &ProbeState{id: "pktr"}
+	pw.mu.Unlock()
 
 	orig := pw.probe
 	pw.probe = func(ctx context.Context, probeType, target string, timeout time.Duration) probeOutcome {

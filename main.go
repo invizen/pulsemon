@@ -851,6 +851,16 @@ func runServer(stop <-chan struct{}, onReady func()) {
 	if server.auth.Bootstrapped() && !server.auth.Enabled() && len(server.allowedHosts) == 0 {
 		log.Println("WARNING: auth is off (all accounts deleted) and PULSEMON_ALLOWED_HOSTS is unset — the dashboard is fully open to any reachable host, including DNS-rebinding reads of sensor targets and settings. Set PULSEMON_ALLOWED_HOSTS to restrict it.")
 	}
+	// Setup mode (no account ever created): the first-account endpoint is
+	// open to LAN-shaped Hosts on EVERY interface this process listens on.
+	// The host-shape gate stops rebinding pages (public-zone Hosts), not
+	// direct-IP access — on a VPS or port-forwarded host, anyone who can
+	// reach the IP can win the admin account. The operator closes the
+	// window by creating the account (or binding a specific interface
+	// with PULSEMON_ADDR).
+	if !server.auth.Bootstrapped() {
+		log.Println("WARNING: setup mode — no dashboard account exists yet; the first-account endpoint is open on every interface this process listens on. Create the account now (pulsemon auth-user add) to close it.")
+	}
 	// authGate re-checks the enabled state (user count) per request: a
 	// host `pulsemon auth-user add/remove` must take effect on the very
 	// next request without a restart.

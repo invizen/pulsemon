@@ -376,6 +376,20 @@ func (pw *ProbeWorker) warmStats(ctx context.Context) {
 // keeps recordProbe's append and statsFor's snapshot mutually exclusive on
 // the SAME series; distinct series proceed in parallel.
 func (pw *ProbeWorker) recordProbe(id string, e probeEntry) {
+	// Refuse to create a series for a sensor that no longer exists: an
+	// in-flight probe (doProbe/PingNow) can complete after Remove deleted
+	// the state, and creating here would pin a ~57 KB ghost series the
+	// vanished pass never sweeps (it iterates pw.loops). The check takes
+	// pw.mu SEPARATELY — never nested under statsMu (the documented lock
+	// order is pw.mu → statsMu); the gap between the two acquisitions is
+	// the residual window, nanoseconds versus the DB-INSERT duration it
+	// replaces.
+	pw.mu.Lock()
+	_, live := pw.sensors[id]
+	pw.mu.Unlock()
+	if !live {
+		return
+	}
 	pw.statsMu.Lock()
 	if pw.statsCache == nil {
 		pw.statsCache = make(map[string]*probeSeries)

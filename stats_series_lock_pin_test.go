@@ -12,6 +12,10 @@ import (
 func TestStatsMuNotHeldForDistinctSeriesReads(t *testing.T) {
 	db := newTestDB(t)
 	pw := NewProbeWorker(db)
+	pw.mu.Lock()
+	pw.sensors["a"] = &ProbeState{id: "a"} // live state: recordProbe requires it
+	pw.sensors["b"] = &ProbeState{id: "b"}
+	pw.mu.Unlock()
 	now := time.Now().Unix()
 	for i := 0; i < 20; i++ {
 		pw.recordProbe("a", probeEntry{ts: now - int64(i), rtt: 50})

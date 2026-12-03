@@ -185,6 +185,9 @@ func TestDoProbeZeroTimeoutUsesFallback(t *testing.T) {
 
 func TestRecordProbeMonotonicTs(t *testing.T) {
 	pw := NewProbeWorker(newTestDB(t))
+	pw.mu.Lock()
+	pw.sensors["s"] = &ProbeState{id: "s"} // live state: recordProbe requires it
+	pw.mu.Unlock()
 	pw.recordProbe("s", probeEntry{ts: 100, rtt: 1})
 	pw.recordProbe("s", probeEntry{ts: 90, rtt: 2}) // racing append landed out of order
 	pw.recordProbe("s", probeEntry{ts: 95, rtt: 2})

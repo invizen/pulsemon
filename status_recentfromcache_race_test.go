@@ -26,6 +26,9 @@ func TestRecentFromCacheConcurrentWithRecordProbe(t *testing.T) {
 	const iters = 2000
 	const seed = 60
 
+	pw.mu.Lock()
+	pw.sensors[id] = &ProbeState{id: id} // live state: recordProbe requires it
+	pw.mu.Unlock()
 	for i := 0; i < seed; i++ {
 		pw.recordProbe(id, probeEntry{ts: int64(i), rtt: 1.0})
 	}

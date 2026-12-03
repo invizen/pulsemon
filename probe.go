@@ -877,17 +877,29 @@ func (pw *ProbeWorker) SetPaused(id string, paused bool) {
 		pw.pausedObs(id, paused)
 	}
 	pw.mu.Lock()
-	defer pw.mu.Unlock()
 	ps, ok := pw.sensors[id]
-	if !ok {
-		return
+	if ok {
+		ps.isPaused = paused
+		pw.bumpGen(id) // invalidate an in-flight syncSensors pass's stale read
 	}
-	ps.isPaused = paused
-	pw.bumpGen(id) // invalidate an in-flight syncSensors pass's stale read
-	if !paused && ps.kick != nil {
+	pw.mu.Unlock()
+	if !ok && !paused {
+		// Resume with no live state: the sync pass dropped the loop while
+		// the sensor was paused (the drop lands on the next pass after a
+		// >5s pause). Without a signal the respawn would wait out the next
+		// 5s tick; request an immediate pass, the way Restart does after a
+		// config edit. Non-blocking: a request already queued is enough.
+		select {
+		case pw.syncReq <- struct{}{}:
+		default:
+		}
+	}
+	if !paused && ok && ps.kick != nil {
 		// Non-blocking: the buffer absorbs one pending kick; a second
 		// resume while the first is still queued is a no-op (the loop is
-		// already woken).
+		// already woken). The send is outside the lock: the kick channel
+		// is only deleted, never closed, so a send racing a state drop is
+		// harmless.
 		select {
 		case ps.kick <- struct{}{}:
 		default:
@@ -1468,6 +1480,19 @@ func (pw *ProbeWorker) doProbe(ctx context.Context, c sensorConfig) {
 	if o.dnsErr != "" {
 		dnsErrVal = o.dnsErr
 	}
+	// Re-check liveness + generation before recording (against the gen
+	// captured at probe start): a history clear (gen bump) or a delete
+	// (state gone) can land between probe completion and this write.
+	// Recording through it would insert a pre-clear sample into the wiped
+	// table + fresh series, or re-create the deleted sensor's stats entry
+	// (recordProbe's liveness guard is the second line; without this the
+	// DB row would still land).
+	pw.mu.Lock()
+	if ps, live := pw.sensors[c.id]; !live || ps.gen != gen {
+		pw.mu.Unlock()
+		return
+	}
+	pw.mu.Unlock()
 	// probes' INTEGER layout (migration 14): sk is the FK key, ts_ms is
 	// epoch milliseconds — exact ordering, no string compare. The
 	// in-memory entry below keeps epoch SECONDS (the series layer's

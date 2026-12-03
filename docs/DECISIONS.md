@@ -5428,3 +5428,24 @@ Sabotage-verified: restoring the `len(s.allowedHosts) > 0 &&` condition at
 either gate site makes `TestSetupModeDefaultShapeGate` and
 `TestAuthOffDefaultShapeGate` fail (public-zone Host returns 200 where 421
 is expected).
+
+## viewer-path-redaction (2026-12-03)
+
+**Decision:** non-admin (viewer) sessions see sensor targets as
+`scheme://host[:port]` only — the PATH is elided in addition to the
+userinfo. Admins and auth-off installs see the raw target unchanged.
+
+**Why:** the admin/viewer boundary exists to keep stored secrets away
+from viewers, and the path is a first-class secret carrier (token-in-path
+health URLs, `/api/<uuid>/health`, push-style endpoints). The old
+contract elided only userinfo + query, so a viewer could read a
+token-style path verbatim. Viewers have no use for the path: only admins
+can open the edit modal, and the value is view-only (never written
+back). Schemeless targets (bare IP, host:port) have no authority to
+anchor on and keep the userinfo-strip-only behavior.
+
+**Pinned by:** `TestViewerTargetRedaction`
+(target_redaction_test.go) — includes a token-in-path sensor: the viewer
+gets `https://192.0.2.12` on both read paths, the admin gets the raw
+target with the path intact, and the stored DB row is byte-identical
+after the viewer reads.

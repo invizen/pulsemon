@@ -13,6 +13,12 @@ func TestFix_M10a_DeriveStatusReadsMemoryWhenWarm(t *testing.T) {
 	db := fcDB(t)
 	fcSensor(t, db, "a", "a", "active")
 	pw := NewProbeWorker(db)
+	// Live state: recordProbe refuses to create a series for an id that is
+	// not in pw.sensors (the deleted-sensor guard); a warm cache implies a
+	// live sensor.
+	pw.mu.Lock()
+	pw.sensors["a"] = &ProbeState{id: "a"}
+	pw.mu.Unlock()
 	// DB says healthy history; memory (the authority once warm) says 8 straight losses.
 	now := time.Now()
 	for i := 0; i < 8; i++ {
@@ -31,6 +37,9 @@ func TestFix_M10a_DeriveStatusFallsBackToDBWhenCacheCold(t *testing.T) {
 	db := fcDB(t)
 	fcSensor(t, db, "a", "a", "active")
 	pw := NewProbeWorker(db)
+	pw.mu.Lock()
+	pw.sensors["a"] = &ProbeState{id: "a"} // live state: recordProbe requires it
+	pw.mu.Unlock()
 	now := time.Now()
 	for i := 0; i < 4; i++ {
 		fcProbe(t, db, "a", now.Add(time.Duration(i-10)*time.Second), nil)
@@ -107,6 +116,9 @@ func TestFix_M10a_StatusStaysConsistentWhenUpdateFails(t *testing.T) {
 
 func TestFix_M10a_StatsForDoesNotCopyAndMatches(t *testing.T) {
 	pw := NewProbeWorker(nil)
+	pw.mu.Lock()
+	pw.sensors["a"] = &ProbeState{id: "a"} // live state: recordProbe requires it
+	pw.mu.Unlock()
 	now := time.Now().Unix()
 	for i := 0; i < 500; i++ {
 		pw.recordProbe("a", probeEntry{ts: now - int64(500-i), rtt: float32(i%7 + 1)})

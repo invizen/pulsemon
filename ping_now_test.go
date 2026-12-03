@@ -261,6 +261,9 @@ func TestPingNowCacheUsesPostProbeTimestamp(t *testing.T) {
 		t.Fatalf("insert sensor: %v", err)
 	}
 	pw := NewProbeWorker(db)
+	pw.mu.Lock()
+	pw.sensors["echots"] = &ProbeState{id: "echots"} // live state: recordProbe requires it
+	pw.mu.Unlock()
 
 	orig := pw.probe
 	pw.probe = func(ctx context.Context, probeType, target string, timeout time.Duration) probeOutcome {

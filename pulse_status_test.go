@@ -102,6 +102,10 @@ func TestPulseNowNeverAffectsStatus(t *testing.T) {
 	// (6) recentFromCache skips manual entries and NEVER returns a partial
 	// window (a diluted tail falls back to the DB instead).
 	pw2 := NewProbeWorker(db)
+	pw2.mu.Lock()
+	pw2.sensors["c1"] = &ProbeState{id: "c1"} // live state: recordProbe requires it
+	pw2.sensors["c2"] = &ProbeState{id: "c2"}
+	pw2.mu.Unlock()
 	rtt := float32(5)
 	// "c1": 8 scheduled UP + a NEWER manual LOST → the window is the 8
 	// scheduled rows (all non-nil), the manual loss excluded.

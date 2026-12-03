@@ -40,14 +40,40 @@ History: docs/DECISIONS.md → open-mode-host-shape
 
 ### Sensor targets with embedded credentials: admin-visible, viewer-redacted
 `GET /api/sensors` returns `target` raw to ADMINS and auth-off installs
-(the UI needs it for editing), but NON-ADMIN sessions get the
-userinfo-stripped form (`viewerTarget`, api_sensors.go — reuses
-`alertTarget`'s last-'@' cut, parse-failure safe): a viewer account can
-never read the credentials an operator stored in an http target
-(`https://user:pass@host/health`). Webhook URLs are masked for everyone
-(`webhookMasked`).
+(the UI needs it for editing), but NON-ADMIN sessions get
+`scheme://host[:port]` only (`viewerTarget` → `viewerRedact`,
+api_sensors.go): userinfo AND path are elided — the path can carry
+token-style secrets (push-style health URLs, `/api/<uuid>/health`), and
+viewers have no use for it (the edit modal is admin-only). Schemeless
+targets (bare IP, host:port) fall back to `alertTarget`'s userinfo
+strip. Webhook URLs are masked for everyone (`webhookMasked`).
 **Mitigation:** don't store credentials in sensor targets; if you must,
 keep authentication enabled (the redaction stands with it).
+History: docs/DECISIONS.md → viewer-path-redaction
+
+### Cert-change pool eviction is fleet-wide (parked 2026-12-03)
+`probeHTTP` evicts the shared transport's idle connections
+(`CloseIdleConnections`) when a host's served cert NotAfter changes — Go
+can only close ALL idle connections, so a load balancer/CDN whose
+backends serve certs with different NotAfters flips the evict on every
+forced freshness handshake (10 min per host) and drains every pooled
+keep-alive in the fleet (TCP+TLS reconnect storm, invisible in RTT —
+handshakes are excluded). Not present in the current fleet (stable LAN
+certs); the known remediation is a per-host `req.Close` for one
+freshness window so that host's old connections age out. Revisit if a
+multi-cert LB/CDN target ever appears.
+
+### DNS resolution on the probe path (parked 2026-12-03)
+`resolveICMP`'s cache TTL (30 s) is shorter than the default probe
+interval (60 s), so hostname targets re-resolve on nearly every probe.
+The stale path is capped at min(500 ms, half the probe's remaining
+budget) with a bounded-staleness fallback (up to 10 min), but a COLD
+miss shares the probe's full timeout context — a slow upstream resolver
+(e.g. Pi-hole forwarding) can turn a healthy host into a loss row for
+one tick (self-heals on the next, warm cache). The known remediation is
+stale-while-revalidate (serve the not-past-staleMax entry immediately,
+refresh in the background via the existing singleflight). Parked while
+the LAN resolver answers in milliseconds.
 
 ### Telegram alert cards do not neutralize @username mentions (2026-10-30)
 The Discord card path neutralizes `@everyone`/`@here`

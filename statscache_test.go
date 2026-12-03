@@ -421,6 +421,9 @@ func TestGetStatsRoundTrip(t *testing.T) {
 		db:         db,
 		statsCache: make(map[string]*probeSeries),
 	}
+	// Live state: recordProbe refuses to create a series for an id that is
+	// not in pw.sensors (the deleted-sensor guard).
+	pw.sensors["rt"] = &ProbeState{id: "rt"}
 	for _, e := range readSeries(t, db, "rt") {
 		pw.recordProbe("rt", e)
 	}
@@ -443,6 +446,7 @@ func TestManualPulseExcludedFromAggregates(t *testing.T) {
 		loops:      make(map[string]context.CancelFunc),
 		statsCache: make(map[string]*probeSeries),
 	}
+	pw.sensors["m1"] = &ProbeState{id: "m1"} // live state: recordProbe requires it
 	// 30 good scheduled probes ending 90s before the anchor, 5s apart.
 	for i := 0; i < 30; i++ {
 		pw.recordProbe("m1", probeEntry{ts: testNowUnix - 90 - int64(29-i)*5, rtt: 10})
@@ -504,6 +508,7 @@ func TestStatusWindowMirrorsDeriveStatusWithManualPulse(t *testing.T) {
 		loops:      make(map[string]context.CancelFunc),
 		statsCache: make(map[string]*probeSeries),
 	}
+	pw.sensors["sw"] = &ProbeState{id: "sw"} // live state: recordProbe requires it
 	// 10 scheduled probes, 5s apart, newest at now-60. i=0 is the newest
 	// scheduled (S1); i=6 is S7 — the loss.
 	for i := 0; i < 10; i++ {
@@ -579,6 +584,10 @@ func TestClearHistoryInvalidatesCache(t *testing.T) {
 		db:         db,
 		statsCache: make(map[string]*probeSeries),
 	}
+	// Live state: recordProbe refuses to create a series for an id that is
+	// not in pw.sensors (the deleted-sensor guard).
+	pw.sensors["a"] = &ProbeState{id: "a"}
+	pw.sensors["b"] = &ProbeState{id: "b"}
 	for _, e := range readSeries(t, db, "a") {
 		pw.recordProbe("a", e)
 	}
@@ -612,6 +621,7 @@ func TestRecordProbeConcurrent(t *testing.T) {
 		db:         nil,
 		statsCache: make(map[string]*probeSeries),
 	}
+	pw.sensors["hot"] = &ProbeState{id: "hot"} // live state: recordProbe requires it
 	const writers, readsPerWriter = 16, 500
 	var wg sync.WaitGroup
 	for w := 0; w < writers; w++ {

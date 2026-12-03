@@ -12,6 +12,9 @@ import (
 // is a guard for future callers, not a live bug.
 func TestGraphPointsGuardsNonPositiveBucket(t *testing.T) {
 	pw := NewProbeWorker(nil)
+	pw.mu.Lock()
+	pw.sensors["g"] = &ProbeState{id: "g"} // live state: recordProbe requires it
+	pw.mu.Unlock()
 	now := time.Now().Unix()
 	for i := 0; i < 10; i++ {
 		pw.recordProbe("g", probeEntry{ts: now - int64(10-i)*60, rtt: 2.0})

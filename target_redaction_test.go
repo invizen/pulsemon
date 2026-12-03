@@ -12,8 +12,10 @@ import (
 // are open to EVERY session and returned the stored target verbatim — so a
 // viewer account could read the credentials an operator stored in an http
 // target (https://user:pass@host/). The fix runs the target through
-// alertTarget (the alert cards' last-'@' userinfo strip) for non-admin
-// sessions only, on both read paths.
+// viewerRedact for non-admin sessions only, on both read paths:
+// scheme://host[:port] only — userinfo AND path elided (the path can carry
+// token-style secrets, /api/<uuid>/health, and viewers have no use for it —
+// the edit modal is admin-only).
 func TestViewerTargetRedaction(t *testing.T) {
 	db, httpSrv, _, _ := adminFlagServer(t)
 
@@ -41,9 +43,10 @@ func TestViewerTargetRedaction(t *testing.T) {
 		t.Fatalf("viewer login: %d", code)
 	}
 
-	// Admin creates the two sensors the redaction asserts on: an http
-	// target WITH credentials, and a tcp target (no authority — it must
-	// come back unchanged for everyone).
+	// Admin creates the three sensors the redaction asserts on: an http
+	// target WITH credentials, a token-in-path health URL (the path itself
+	// is the secret), and a tcp target (no authority — it must come back
+	// unchanged for everyone).
 	mk := func(body string) string {
 		t.Helper()
 		req, _ := http.NewRequest(http.MethodPost, httpSrv.URL+"/api/sensors", strings.NewReader(body))
@@ -65,6 +68,7 @@ func TestViewerTargetRedaction(t *testing.T) {
 		return id
 	}
 	credID := mk(`{"name":"cred-sensor","target":"https://user:pass@192.0.2.10/health","type":"http"}`)
+	tokenID := mk(`{"name":"token-sensor","target":"https://192.0.2.12/api/9f8e7d6c-5b4a-3c2d-1e0f-abcdef123456/health?token=xyz","type":"http"}`)
 	plainID := mk(`{"name":"tcp-sensor","target":"192.0.2.11:5432","type":"tcp"}`)
 
 	// The two read paths, keyed by sensor id.
@@ -106,12 +110,19 @@ func TestViewerTargetRedaction(t *testing.T) {
 		return v.Target
 	}
 
-	// Viewer: both GET paths carry the userinfo STRIPPED.
-	if got := listTargets(viewer)[credID]; got != "https://192.0.2.10/health" {
-		t.Errorf("viewer GET /api/sensors target: %q, want %q (userinfo stripped)", got, "https://192.0.2.10/health")
+	// Viewer: both GET paths carry scheme://host[:port] ONLY — userinfo
+	// AND path elided (a token-in-path URL must not leak the path).
+	if got := listTargets(viewer)[credID]; got != "https://192.0.2.10" {
+		t.Errorf("viewer GET /api/sensors target: %q, want %q (userinfo + path elided)", got, "https://192.0.2.10")
 	}
-	if got := byIDTarget(viewer, credID); got != "https://192.0.2.10/health" {
-		t.Errorf("viewer GET /api/sensors/{id} target: %q, want %q (userinfo stripped)", got, "https://192.0.2.10/health")
+	if got := byIDTarget(viewer, credID); got != "https://192.0.2.10" {
+		t.Errorf("viewer GET /api/sensors/{id} target: %q, want %q (userinfo + path elided)", got, "https://192.0.2.10")
+	}
+	if got := listTargets(viewer)[tokenID]; got != "https://192.0.2.12" {
+		t.Errorf("viewer token-in-path target: %q, want %q (path is the secret — elide it)", got, "https://192.0.2.12")
+	}
+	if got := byIDTarget(viewer, tokenID); got != "https://192.0.2.12" {
+		t.Errorf("viewer GET /api/sensors/{id} token-in-path target: %q, want %q", got, "https://192.0.2.12")
 	}
 	// Non-URL targets have no authority: unchanged for viewers.
 	if got := listTargets(viewer)[plainID]; got != "192.0.2.11:5432" {
@@ -119,12 +130,15 @@ func TestViewerTargetRedaction(t *testing.T) {
 	}
 
 	// Admin: the raw target on both paths — the operator must see what
-	// they stored (the edit modal depends on it).
+	// they stored (the edit modal depends on it), including the path.
 	if got := listTargets(admin)[credID]; got != "https://user:pass@192.0.2.10/health" {
 		t.Errorf("admin GET /api/sensors target: %q, want the raw target", got)
 	}
 	if got := byIDTarget(admin, credID); got != "https://user:pass@192.0.2.10/health" {
 		t.Errorf("admin GET /api/sensors/{id} target: %q, want the raw target", got)
+	}
+	if got := listTargets(admin)[tokenID]; got != "https://192.0.2.12/api/9f8e7d6c-5b4a-3c2d-1e0f-abcdef123456/health?token=xyz" {
+		t.Errorf("admin token-in-path target: %q, want the raw target (path intact)", got)
 	}
 
 	// View-only: the DB row is byte-identical after the viewer reads —

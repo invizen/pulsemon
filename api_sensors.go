@@ -220,20 +220,44 @@ func (s *Server) fillHTTPView(v *SensorView) {
 	v.HTTPStatus, v.CertExpiry = s.probeWorker.LastHTTPStatus(v.ID)
 }
 
+// viewerRedact returns scheme://host[:port] for a URL-shaped target: the
+// PATH can carry secrets (token-in-path health URLs, /api/<uuid>/health)
+// and viewers have no use for it — only admins can open the edit modal.
+// Schemeless targets (bare IP, host:port) have no authority to anchor on
+// and fall back to alertTarget's userinfo strip.
+func viewerRedact(target string) string {
+	target = strings.TrimLeft(target, " 	")
+	prefix := authorityStart(target)
+	if prefix < 0 {
+		return alertTarget(target)
+	}
+	rest := target[prefix:]
+	end := strings.IndexAny(rest, "/?#")
+	if end < 0 {
+		end = len(rest)
+	}
+	auth := rest[:end]
+	// Cut the userinfo (to and including the LAST '@' in the authority) —
+	// the same rule alertTarget applies.
+	if at := strings.LastIndexByte(auth, '@'); at >= 0 {
+		auth = auth[at+1:]
+	}
+	return target[:prefix] + auth
+}
+
 // viewerTarget returns the target for the CALLER: the raw stored target for
 // admins (and auth-off installs — the trusted-LAN single-operator mode,
-// where requireAdmin stands down), and the userinfo-stripped form for
-// non-admin sessions. The redaction reuses alertTarget (the alert cards'
-// raw-string last-'@' cut, parse-failure safe), so a viewer account can
-// never read the credentials an operator stored in an http target
-// (https://user:pass@host/). Non-URL targets (bare IP, host:port) have no
-// authority and come back unchanged.
+// where requireAdmin stands down), and the redacted form for non-admin
+// sessions: scheme://host[:port] only — userinfo AND path elided, because
+// the path can carry token-style secrets the admin/viewer boundary exists
+// to keep away from viewers. Non-URL targets (bare IP, host:port) have no
+// authority and come back with at most the userinfo strip.
 //
 // View-only: the DB row is untouched, and the edit modal is admin-only, so
 // a masked value can never be saved back.
 func (s *Server) viewerTarget(r *http.Request, target string) string {
 	if s.auth.Enabled() && !s.auth.IsAdmin(s.sessionFrom(r)) {
-		return alertTarget(target)
+		return viewerRedact(target)
 	}
 	return target
 }
@@ -246,18 +270,20 @@ func (s *Server) handleSensors(w http.ResponseWriter, r *http.Request) {
 			respondWithError(w, http.StatusInternalServerError, "failed to read sensors")
 			return
 		}
-		// Viewers (non-admin sessions) get every target with any userinfo
-		// stripped — the stored target can carry operator credentials
-		// (https://user:pass@host/), which the admin-only settings gate
-		// exists to keep from them. The decision is per REQUEST, not per
-		// sensor: sessionFrom / IsAdmin are invariant across the loop, so
-		// compute it once instead of once per sensor.
+		// Viewers (non-admin sessions) get every target as
+		// scheme://host[:port] only — userinfo AND path elided (the path
+		// can carry token-style secrets). The stored target can carry
+		// operator credentials (https://user:pass@host/), which the
+		// admin-only settings gate exists to keep from them. The decision
+		// is per REQUEST, not per sensor: sessionFrom / IsAdmin are
+		// invariant across the loop, so compute it once instead of once
+		// per sensor.
 		redact := s.auth.Enabled() && !s.auth.IsAdmin(s.sessionFrom(r))
 		views := make([]SensorView, 0, len(sensors))
 		for _, sn := range sensors {
 			v := SensorView{Sensor: sn}
 			if redact {
-				v.Target = alertTarget(v.Target)
+				v.Target = viewerRedact(v.Target)
 			}
 			if sn.State == "active" {
 				// In-memory stats (v0.1.18): one map lookup, no per-sensor
