@@ -5384,3 +5384,47 @@ path was genuinely unexercised.
 appears, NOT the waiting banner`. Sabotage-verified: removing the
 `if (err && err.auth) return;` early-return in `refresh()` turns the pin red
 (the banner shows, `connFails` = 1); restore passes.
+
+## open-mode-host-shape (api_middleware.go, main.go, README.md, docs/DEFERRED.md, 2026-12-03)
+
+**Decision:** with `PULSEMON_ALLOWED_HOSTS` UNSET, the unauthenticated open
+surfaces are now host-gated by shape instead of fully open: the
+first-account bootstrap POST (`POST /api/auth/users` in setup mode) and
+EVERY `/api/` request in the auth-off state are refused with 421 when the
+request's `Host` header is not LAN-shaped. `setupHostSafe`
+(api_middleware.go) accepts IP literals, `localhost`, single-label names,
+and names under the reserved suffixes `.local`/`.lan`/`.home.arpa`/
+`.internal`/`.localdomain` (trailing-dot and case-insensitive, via
+`splitHostPortLenient`); `openModeHostOK` applies the exact allowlist when
+the env var is set (unchanged) and the shape check when it is unset.
+Authenticated traffic is deliberately never host-gated. The startup warning
+(main.go) and the README/DEFERRED.md contract text now describe the shape
+default; a reverse proxy presenting a public hostname MUST set
+`PULSEMON_ALLOWED_HOSTS` (its Host is public-shaped and would 421).
+
+**Why:** a DNS-rebinding page always presents its own public zone in `Host`
+(the browser sends the page origin's hostname), and the only names an
+attacker can serve a page from are public multi-label DNS names — they
+cannot produce an IP literal, a single-label name, or a reserved-suffix
+name without LAN presence, which is already inside the trusted-LAN model.
+Before this, both unauthenticated surfaces were open to ANY Host when the
+env var was unset (documented as "LAN-trust" in DEFERRED.md), so a remote
+rebinding page — no operator action needed — could win the first-account
+bootstrap race (admin takeover, SSRF/port-scan sensors, alert redirection)
+and read an auth-off dashboard's sensor targets (`user:pass@` creds) and
+settings (SMTP user, chat IDs). The shape default closes the remote vector
+in the DEFAULT configuration without a setup token or loopback-only
+bootstrap (both rejected as worse UX), and keeps direct LAN access by IP /
+single-label / mDNS name working. Residual (accepted): a rogue host ON the
+LAN can still win the bootstrap race — bounded to LAN presence.
+
+**Pinned by:** `TestSetupHostSafeTable`, `TestSetupModeDefaultShapeGate`,
+`TestAuthOffDefaultShapeGate`, `TestAuthOnNotHostGated`
+(open_mode_host_shape_test.go). The old-contract pins were re-anchored to
+the LAN-shape-served default: `TestAuthOffRebindingUnsetStaysOpen` →
+`TestAuthOffRebindingUnsetLanShapeServed`,
+`TestSetupModeAllowedHostsUnset` → `TestSetupModeUnsetLanShapeBootstraps`.
+Sabotage-verified: restoring the `len(s.allowedHosts) > 0 &&` condition at
+either gate site makes `TestSetupModeDefaultShapeGate` and
+`TestAuthOffDefaultShapeGate` fail (public-zone Host returns 200 where 421
+is expected).

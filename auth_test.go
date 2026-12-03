@@ -2185,6 +2185,10 @@ func TestPasswordOver72Bytes(t *testing.T) {
 	req := httptest.NewRequest(http.MethodPost, "/api/auth/users",
 		strings.NewReader(`{"username":"admin","password":"`+long+`"}`))
 	req.Header.Set("Content-Type", "application/json")
+	// httptest.NewRequest defaults req.Host to "example.com" — a public-zone
+	// name the default open-mode shape gate refuses (421). This test pins
+	// the password cap, so use a LAN-shaped Host to reach the handler.
+	req.Host = "192.168.1.50:9299"
 	rr := httptest.NewRecorder()
 	srv.authGate().ServeHTTP(rr, req)
 	if rr.Code != http.StatusBadRequest || !strings.Contains(rr.Body.String(), "exceeds 72 bytes") {

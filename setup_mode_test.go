@@ -202,14 +202,16 @@ func TestSetupModeAllowedHostsAccepts(t *testing.T) {
 	}
 }
 
-// TestSetupModeAllowedHostsUnset: no allowlist = the documented LAN-trust
-// default — any Host bootstraps.
-func TestSetupModeAllowedHostsUnset(t *testing.T) {
+// TestSetupModeUnsetLanShapeBootstraps: no allowlist = the documented
+// LAN-trust default — a LAN-shaped Host (IP literal) bootstraps normally.
+// Public-zone Hosts are refused by the default shape check (see
+// TestSetupModeDefaultShapeGate).
+func TestSetupModeUnsetLanShapeBootstraps(t *testing.T) {
 	t.Setenv("PULSEMON_ALLOWED_HOSTS", "")
 	db := newTestDB(t)
 	srv := NewServer(db, NewProbeWorker(db))
-	if c := setupBootstrapPost(t, srv, "rebind.example:9299"); c != http.StatusOK {
-		t.Fatalf("bootstrap with no allowlist: %d, want 200", c)
+	if c := setupBootstrapPost(t, srv, "10.99.99.5:9299"); c != http.StatusOK {
+		t.Fatalf("LAN-shaped bootstrap with no allowlist: %d, want 200", c)
 	}
 }
 

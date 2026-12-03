@@ -177,14 +177,23 @@ When pulsemon sits behind Caddy, Traefik, nginx, or similar:
   ignored). Unset behind a proxy, every client shares the proxy's throttle
   budget — **7 bad logins from anyone lock everyone out for 5 minutes**
   (per /24 IPv4, /64 IPv6).
-- **`PULSEMON_ALLOWED_HOSTS`** — optional setup-mode hardening. A
-  comma-separated list of `host` or `host:port` names the dashboard is reached
-  by (case-insensitive; an entry without a port matches any port). When set,
-  creating the **first** account (fresh install, no users yet) is refused with
-  `421` unless the request's `Host` header is listed — which closes the
-  DNS-rebinding route by which a malicious web page could claim the first
-  account through a LAN browser. Unset = any Host (the LAN-trust default).
-  Has no effect once an account exists.
+- **`PULSEMON_ALLOWED_HOSTS`** — host hardening for the
+  unauthenticated surfaces: creating the **first** account (fresh install,
+  no users yet) and, with auth off, every `/api/` read. A comma-separated
+  list of `host` or `host:port` names the dashboard is reached by
+  (case-insensitive; an entry without a port matches any port). When set,
+  those surfaces are refused with `421` unless the request's `Host` header
+  is listed. **Unset:** a default shape check applies — LAN-shaped Hosts
+  (IP literal, `localhost`, single-label names, and `*.local` / `*.lan` /
+  `*.home.arpa` / `*.internal` / `*.localdomain`) are served, while a
+  public-DNS-name Host is refused with `421`. A DNS-rebinding page always
+  presents its own public zone in `Host`, so the rebinding route — a
+  malicious web page claiming the first account through a LAN browser, or
+  reading an auth-off dashboard's sensor targets and settings — is closed
+  without configuration; setting the var narrows the allowed set to an
+  exact list (and is REQUIRED for a reverse proxy presenting a public
+  hostname). Has no effect once an account exists (authenticated traffic
+  is session-gated, not host-gated).
 - **`PULSEMON_ALLOW_CGNAT`** — optional opt-out of the CGNAT
   (`100.64.0.0/10`) entry in the webhook/SMTP/redirect blocklist. Tailscale
   and Headscale assign every tailnet node an address in that range, so a

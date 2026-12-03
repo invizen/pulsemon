@@ -63,15 +63,17 @@ func TestAuthOffRebindingReadBlocked(t *testing.T) {
 	}
 }
 
-// TestAuthOffRebindingUnsetStaysOpen pins the LAN-trust default: with auth off
-// and NO PULSEMON_ALLOWED_HOSTS, reads stay open (the documented "auth off =
-// fully open" behavior). The gate must not silently lock a trusted-LAN install
-// that chose the default — the startup warning names that exposure instead.
-func TestAuthOffRebindingUnsetStaysOpen(t *testing.T) {
+// TestAuthOffRebindingUnsetLanShapeServed pins the LAN-trust default: with
+// auth off and NO PULSEMON_ALLOWED_HOSTS, a LAN-shaped Host (IP literal)
+// reads normally — the shape gate must not lock a trusted-LAN install that
+// uses the default. Public-zone Hosts are refused by default (see
+// TestAuthOffDefaultShapeGate); the startup warning names the residual
+// exposure.
+func TestAuthOffRebindingUnsetLanShapeServed(t *testing.T) {
 	t.Setenv("PULSEMON_ALLOWED_HOSTS", "")
 	srv := newAuthOffServer(t)
-	if c := authOffGet(t, srv, "/api/sensors", "rebind.example:9299"); c != http.StatusOK {
-		t.Fatalf("read with no allowlist: %d, want 200 (LAN-trust default)", c)
+	if c := authOffGet(t, srv, "/api/sensors", "10.99.99.5:9299"); c != http.StatusOK {
+		t.Fatalf("LAN-shaped read with no allowlist: %d, want 200", c)
 	}
 }
 

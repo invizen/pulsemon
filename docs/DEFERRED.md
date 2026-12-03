@@ -7,27 +7,36 @@ code wins and this file is stale.
 
 ## Accepted limitations
 
-### Bootstrap (first-user) POST is open to the LAN
+### Bootstrap (first-user) POST is open to LAN-shaped Hosts
 On a fresh install (no account has ever existed), `POST /api/auth/users`
-is reachable by any LAN host — whoever wins the race owns the first
-account, and a DNS-rebinding page can win it remotely. Everything else is
-403 until an account exists (the bootstrap surface is locked down in
-`Server.authGate`, api_middleware.go).
+is reachable by any host whose `Host` header has a LAN shape (IP literal,
+`localhost`, single-label name, reserved-suffix name — `setupHostSafe` in
+api_middleware.go, the default when `PULSEMON_ALLOWED_HOSTS` is unset).
+A DNS-rebinding page can only present its own public zone in `Host`, so a
+REMOTE page is refused (421) without configuration; a rogue host ON the
+LAN can still win the race, and whoever wins it owns the first account.
+Everything else is 403 until an account exists (the bootstrap surface is
+locked down in `Server.authGate`, api_middleware.go).
 **Mitigation:** set `PULSEMON_ALLOWED_HOSTS` — the bootstrap POST is then
-refused unless the request's Host header is allowlisted.
-**Why accepted:** a setup token or loopback-only bootstrap is worse UX
-than the risk on a trusted homelab LAN.
+refused unless the request's Host header is on the exact list.
+**Why accepted:** the residual is bounded to LAN presence (the trusted-LAN
+threat model), and a setup token or loopback-only bootstrap is worse UX
+than that risk justifies on a trusted homelab LAN.
+History: docs/DECISIONS.md → open-mode-host-shape
 
-### "Auth off = fully open" (except self-update)
+### "Auth off = fully open" to LAN-shaped Hosts (except self-update)
 If the operator deletes all accounts, authentication is disabled and the
 whole dashboard (sensor CRUD, settings, TLS upload, history wipes, user
-management) is open to any LAN host.
+management) is open to any host whose `Host` header has a LAN shape
+(`setupHostSafe` default; `PULSEMON_ALLOWED_HOSTS` unset) — a remote
+public-zone DNS-rebinding page is refused (421) on every `/api/` read.
 **Mitigation:** `PULSEMON_ALLOWED_HOSTS` gates every /api/ request (reads
-and writes — the route-level requireHost, not just the sessionless
-mutating surface).
+and writes) to an exact host list — required for reverse proxies
+presenting a public hostname.
 **Why accepted:** the operator deliberately removed every account; the
-documented contract is an open dashboard. The one surface EXCLUDED from
-this contract is `POST /api/update` — see "Lifted" below.
+documented contract is an open dashboard to the LAN. The one surface
+EXCLUDED from this contract is `POST /api/update` — see "Lifted" below.
+History: docs/DECISIONS.md → open-mode-host-shape
 
 ### Sensor targets with embedded credentials: admin-visible, viewer-redacted
 `GET /api/sensors` returns `target` raw to ADMINS and auth-off installs

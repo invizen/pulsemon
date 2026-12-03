@@ -181,6 +181,45 @@ func (s *Server) hostAllowed(host string) bool {
 	return false
 }
 
+// setupHostSafe reports whether a Host header can't be an attacker's
+// DNS-rebinding name, and so may serve the unauthenticated open surfaces
+// (the first-account bootstrap POST; the auth-off /api/ reads) when
+// PULSEMON_ALLOWED_HOSTS is UNSET. A rebinding page always presents its
+// own zone in Host — a public, multi-label DNS name — because the browser
+// sends the page origin's hostname; the attacker cannot make Host an IP
+// literal, "localhost", a single-label name, or a name under a reserved
+// suffix (none of which is registrable on the public Internet). Those LAN
+// shapes stay open by default; anything else is 421 with a message naming
+// PULSEMON_ALLOWED_HOSTS. A reverse proxy presenting a public hostname
+// must set PULSEMON_ALLOWED_HOSTS (the exact list is the proxy case's
+// contract). History: docs/DECISIONS.md → open-mode-host-shape
+func setupHostSafe(hostport string) bool {
+	h, _, _ := splitHostPortLenient(hostport)
+	h = strings.TrimSuffix(h, ".")
+	if h == "localhost" || net.ParseIP(h) != nil || !strings.Contains(h, ".") {
+		return true // IP literal, localhost, or a single-label LAN name
+	}
+	for _, suf := range []string{".local", ".lan", ".home.arpa", ".internal", ".localdomain"} {
+		if strings.HasSuffix(h, suf) {
+			return true
+		}
+	}
+	return false
+}
+
+// openModeHostOK is the unauthenticated-surface Host gate: the exact
+// allowlist when PULSEMON_ALLOWED_HOSTS is set, the setupHostSafe shape
+// check when it is unset. Authenticated traffic is deliberately never
+// host-gated (the session cookie is the credential; r.Host is
+// client-controlled, so a gate there would lock out direct-IP use while
+// protecting no one).
+func (s *Server) openModeHostOK(r *http.Request) bool {
+	if len(s.allowedHosts) > 0 {
+		return s.hostAllowed(r.Host)
+	}
+	return setupHostSafe(r.Host)
+}
+
 // unauthMutateAllowed reports whether a state-changing request arriving
 // WITHOUT a session from r.Host is permitted. With
 // PULSEMON_ALLOWED_HOSTS unset the LAN-trust default stands (allowed); with
@@ -361,20 +400,21 @@ func (s *Server) authGate() http.Handler {
 				if !s.auth.EnabledNow() {
 					// Auth was disabled by the operator (all accounts
 					// deleted): the documented "auth off = fully open"
-					// behavior applies.
-					// With PULSEMON_ALLOWED_HOSTS set, EVERY /api/ request from a
-					// non-allowlisted Host is refused — reads included. A DNS-
-					// rebinding page's whole attack is a same-origin GET: it reads
-					// /api/sensors (targets with user:pass@ creds) and
-					// /api/settings (SMTP user, Telegram chat ID), so gating only
-					// the mutations left the data wide open. healthz is served
-					// above (the container healthcheck must reach it in every
-					// state), and the static UI carries no data. With the
-					// allowlist unset the LAN-trust default stands (fully open);
-					// the startup warning names that exposure.
-					if strings.HasPrefix(r.URL.Path, "/api/") &&
-						len(s.allowedHosts) > 0 && !s.hostAllowed(r.Host) {
-						respondWithError(w, http.StatusMisdirectedRequest, "host not in PULSEMON_ALLOWED_HOSTS")
+					// behavior applies, with the rebinding carve-out: a
+					// DNS-rebinding page's whole attack is a same-origin
+					// GET (it reads /api/sensors — targets with user:pass@
+					// creds — and /api/settings — SMTP user, Telegram chat
+					// ID), and it always presents its own public zone in
+					// Host. So EVERY /api/ request whose Host fails
+					// openModeHostOK is refused — reads included. With
+					// PULSEMON_ALLOWED_HOSTS set that is the exact
+					// allowlist; unset it is the setupHostSafe LAN-shape
+					// default. healthz is served above (the container
+					// healthcheck must reach it in every state), and the
+					// static UI carries no data.
+					if strings.HasPrefix(r.URL.Path, "/api/") && !s.openModeHostOK(r) {
+						respondWithError(w, http.StatusMisdirectedRequest,
+							"this hostname is not permitted while auth is off; set PULSEMON_ALLOWED_HOSTS to allow it")
 						return
 					}
 					s.mux.ServeHTTP(w, r)
@@ -391,20 +431,20 @@ func (s *Server) authGate() http.Handler {
 				// until an account exists, so an unauthenticated LAN host can't
 				// use the fresh-install window for SSRF or internal port scanning.
 				//
-				// ACCEPTED LIMITATION: the first-user bootstrap itself is open to
-				// any LAN host — whoever POSTs /api/auth/users first wins it, and
-				// a rogue host that wins leaves the operator to create an account
-				// via `pulsemon auth-user add` (CLI). Closing that fully would
-				// need a setup token or loopback-only bootstrap, both worse UX
-				// than the risk justifies on a trusted homelab LAN. DNS
-				// rebinding also passes the Origin==Host gate above (both are
-				// attacker-controlled), so a remote page could win the bootstrap;
-				// operators who set PULSEMON_ALLOWED_HOSTS close that hole — the
-				// bootstrap POST is then refused unless r.Host is allowlisted
-				// Unset = the LAN-trust default above.
+				// RESIDUAL LIMITATION: the first-user bootstrap is open to
+				// any host whose Host header has a LAN shape (IP literal,
+				// localhost, single-label, reserved-suffix name) — the
+				// setupHostSafe default when PULSEMON_ALLOWED_HOSTS is
+				// unset. A remote DNS-rebinding page can only present its
+				// own public zone in Host, so it is refused (421); a rogue
+				// host ON the LAN can still win the race, which is the
+				// trusted-LAN acceptance (a setup token or loopback-only
+				// bootstrap is worse UX than that risk justifies). Setting
+				// PULSEMON_ALLOWED_HOSTS narrows it to an exact list.
 				if r.Method == http.MethodPost && r.URL.Path == "/api/auth/users" &&
-					len(s.allowedHosts) > 0 && !s.hostAllowed(r.Host) {
-					respondWithError(w, http.StatusMisdirectedRequest, "host not in PULSEMON_ALLOWED_HOSTS")
+					!s.openModeHostOK(r) {
+					respondWithError(w, http.StatusMisdirectedRequest,
+						"first-account setup via this hostname requires PULSEMON_ALLOWED_HOSTS")
 					return
 				}
 				if r.URL.Path == "/api/auth/status" ||

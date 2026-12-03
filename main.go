@@ -843,13 +843,15 @@ func runServer(stop <-chan struct{}, onReady func()) {
 
 	server := NewServer(db, pw)
 	// Auth off (set up, then all accounts deleted) with no
-	// PULSEMON_ALLOWED_HOSTS means the dashboard is fully open to any
-	// reachable host — including a DNS-rebinding page reading
-	// /api/sensors (targets + creds) and /api/settings (SMTP user,
-	// Telegram chat ID). Warn loudly so the operator knows the exposure
-	// and can set the allowlist.
+	// PULSEMON_ALLOWED_HOSTS means the dashboard is open to any
+	// LAN-shaped Host (IP literal, localhost, single-label, reserved-
+	// suffix name) — remote public-zone DNS-rebinding reads are
+	// refused (421), but a LAN host can still read /api/sensors
+	// (targets + creds) and /api/settings (SMTP user, Telegram chat
+	// ID). Warn loudly so the operator can set the allowlist for an
+	// exact list.
 	if server.auth.Bootstrapped() && !server.auth.Enabled() && len(server.allowedHosts) == 0 {
-		log.Println("WARNING: auth is off (all accounts deleted) and PULSEMON_ALLOWED_HOSTS is unset — the dashboard is fully open to any reachable host, including DNS-rebinding reads of sensor targets and settings. Set PULSEMON_ALLOWED_HOSTS to restrict it.")
+		log.Println("WARNING: auth is off (all accounts deleted) and PULSEMON_ALLOWED_HOSTS is unset — the dashboard is open to any LAN-shaped Host (IP, localhost, single-label, *.local); requests from public-DNS-name hosts are refused (421). Set PULSEMON_ALLOWED_HOSTS to restrict it to an exact list.")
 	}
 	// authGate re-checks the enabled state (user count) per request: a
 	// host `pulsemon auth-user add/remove` must take effect on the very
