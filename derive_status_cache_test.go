@@ -28,7 +28,7 @@ func TestFix_M10a_DeriveStatusReadsMemoryWhenWarm(t *testing.T) {
 		pw.recordProbe("a", probeEntry{ts: now.Unix() + int64(i), rtt: float32(math.NaN())})
 	}
 	c := sensorConfig{id: "a", downAfter: 2, lossWarn: 25}
-	if got := pw.deriveStatus(c, "up", context.Background()); got != "error" {
+	if got := pw.deriveStatus(context.Background(), c, "up"); got != "error" {
 		t.Fatalf("derived %q; warm cache (8 losses) should win over the DB", got)
 	}
 }
@@ -46,7 +46,7 @@ func TestFix_M10a_DeriveStatusFallsBackToDBWhenCacheCold(t *testing.T) {
 	}
 	pw.recordProbe("a", probeEntry{ts: now.Unix(), rtt: float32(math.NaN())}) // 1 cached entry < limit => DB path
 	c := sensorConfig{id: "a", sk: sensorSK(t, db, "a"), downAfter: 2, lossWarn: 25}
-	if got := pw.deriveStatus(c, "up", context.Background()); got != "error" {
+	if got := pw.deriveStatus(context.Background(), c, "up"); got != "error" {
 		t.Fatalf("derived %q via cold cache fallback, want error", got)
 	}
 }

@@ -193,3 +193,182 @@ func codeBeforeComment(line string) bool {
 	}
 	return strings.TrimSpace(line[:i]) != ""
 }
+
+// TestDocCommentNamesMatchDeclarations pins the NIT-1 naming rule: a
+// top-level doc comment whose FIRST WORD is a top-level declaration name in
+// its package must be the doc of THAT declaration. The blank-line test above
+// cannot see this shape — a doc for symbol X stacked directly above symbol
+// Y's doc attaches to Y per the Go parser (Decl.Doc takes only the nearest
+// group), and X's doc is silently ignored by go doc / gopls. It also catches
+// orphaned docs: a doc at EOF (or before any declaration) with nothing to
+// attach to.
+//
+// The first-word-is-a-declaration-name gate is what keeps this false-
+// positive-free: docs that begin with English words ("The …", "Both …") are
+// not identifiers of any declaration and are left alone.
+func TestDocCommentNamesMatchDeclarations(t *testing.T) {
+	type pkgFile struct {
+		path string
+		data []byte
+	}
+	// Group non-test .go files by package directory.
+	pkgs := map[string][]pkgFile{}
+	var order []string
+	filepath.WalkDir(".", func(path string, d os.DirEntry, err error) error {
+		if err != nil {
+			return nil
+		}
+		if d.IsDir() {
+			if d.Name() == ".git" {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if !strings.HasSuffix(path, ".go") || strings.HasSuffix(path, "_test.go") {
+			return nil
+		}
+		data, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatalf("%s: read: %v", path, err)
+		}
+		dir := filepath.Dir(path)
+		if _, ok := pkgs[dir]; !ok {
+			order = append(order, dir)
+		}
+		pkgs[dir] = append(pkgs[dir], pkgFile{path, data})
+		return nil
+	})
+
+	identRe := regexp.MustCompile(`^[a-zA-Z_][a-zA-Z0-9_]*`)
+	for _, dir := range order {
+		// Pass 1: every top-level declaration name in this package.
+		names := map[string]bool{}
+		type parsed struct {
+			path string
+			fset *token.FileSet
+			f    *ast.File
+			data []byte
+		}
+		var files []parsed
+		for _, pf := range pkgs[dir] {
+			fset := token.NewFileSet()
+			f, err := parser.ParseFile(fset, pf.path, pf.data, parser.ParseComments)
+			if err != nil {
+				t.Fatalf("%s: parse: %v", pf.path, err)
+			}
+			files = append(files, parsed{pf.path, fset, f, pf.data})
+			for _, d := range f.Decls {
+				switch v := d.(type) {
+				case *ast.FuncDecl:
+					names[v.Name.Name] = true
+				case *ast.GenDecl:
+					for _, s := range v.Specs {
+						switch sp := s.(type) {
+						case *ast.ValueSpec:
+							for _, n := range sp.Names {
+								names[n.Name] = true
+							}
+						case *ast.TypeSpec:
+							names[sp.Name.Name] = true
+						}
+					}
+				}
+			}
+		}
+
+		// Pass 2: per file, per top-level comment group.
+		for _, pf := range files {
+			lines := strings.Split(string(pf.data), "\n")
+			// 1-based decl start line -> the set of names the decl carries.
+			declNames := map[int]map[string]bool{}
+			for _, d := range pf.f.Decls {
+				switch v := d.(type) {
+				case *ast.FuncDecl:
+					declNames[pf.fset.Position(v.Type.Pos()).Line] = map[string]bool{v.Name.Name: true}
+				case *ast.GenDecl:
+					m := map[string]bool{}
+					for _, s := range v.Specs {
+						switch sp := s.(type) {
+						case *ast.ValueSpec:
+							for _, n := range sp.Names {
+								m[n.Name] = true
+							}
+						case *ast.TypeSpec:
+							m[sp.Name.Name] = true
+						}
+					}
+					declNames[pf.fset.Position(v.Pos()).Line] = m
+				}
+			}
+			// Func bodies: function-local comments are not docs.
+			type span struct{ lo, hi int }
+			var bodies []span
+			for _, d := range pf.f.Decls {
+				if fd, ok := d.(*ast.FuncDecl); ok && fd.Body != nil {
+					bodies = append(bodies, span{pf.fset.Position(fd.Body.Lbrace).Line, pf.fset.Position(fd.Body.Rbrace).Line})
+				}
+			}
+			inBody := func(l int) bool {
+				for _, b := range bodies {
+					if l >= b.lo && l <= b.hi {
+						return true
+					}
+				}
+				return false
+			}
+
+			for _, cg := range pf.f.Comments {
+				startLine, endLine := pf.fset.Position(cg.Pos()).Line, pf.fset.Position(cg.End()).Line
+				if inBody(startLine) || inBody(endLine) || endLine >= len(lines) {
+					continue
+				}
+				if codeBeforeComment(lines[startLine-1]) {
+					continue // trailing comment on a code line
+				}
+				group := commentLines(cg)
+				if exempt(group) {
+					continue
+				}
+				first := ""
+				if len(group) > 0 {
+					// commentLines keeps the "//" prefix — strip it before
+					// the identifier match.
+					first = identRe.FindString(strings.TrimLeft(group[0], "/ 	"))
+				}
+				if first == "" || !names[first] {
+					continue // does not begin with a declaration name
+				}
+				// Next top-level thing after the group, skipping blanks and
+				// the rest of a comment stack (only the nearest group
+				// attaches). If it is not a top-level declaration start, the
+				// group is an in-block doc (var-block spec, struct field,
+				// interface method) — the parser attaches those to the
+				// spec/field, so the naming rule does not apply.
+				j := endLine
+				for j < len(lines) && (strings.TrimSpace(lines[j]) == "" ||
+					strings.HasPrefix(strings.TrimSpace(lines[j]), "//") ||
+					strings.HasPrefix(strings.TrimSpace(lines[j]), "/*")) {
+					j++
+				}
+				if j >= len(lines) {
+					t.Errorf("orphaned doc for %s: nothing follows it @ %s:%d — a doc at EOF attaches to nothing, so go doc / gopls ignore it",
+						first, pf.path, startLine)
+					continue
+				}
+				blockNames, isDecl := declNames[j+1]
+				if !isDecl {
+					continue // in-block doc (spec / field / method)
+				}
+				if !blockNames[first] {
+					var attached []string
+					for n := range blockNames {
+						attached = append(attached, n)
+					}
+					sort.Strings(attached)
+					t.Errorf("doc for %s is attached to %s @ %s:%d — the parser gives a declaration only its NEAREST comment group, so this doc is invisible to go doc / gopls",
+						first, strings.Join(attached, "/"), pf.path, startLine)
+				}
+			}
+		}
+	}
+}

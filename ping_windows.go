@@ -136,6 +136,16 @@ func (t *winDgram) readDgram(e *Engine) {
 	}
 }
 
+// dgramBootAttempts and dgramBootRetryBase cap the boot-retry loop in
+// retryOpenDgram (ping.go): at boot a Windows service can start before the
+// network stack is ready, and the first ICMP datagram socket open then fails
+// transiently. Linear backoff (500ms * attempt) across 10 attempts tops out
+// at 22.5s — long enough for the stack, short enough to stay out of healthz.
+const (
+	dgramBootAttempts  = 10
+	dgramBootRetryBase = 500 * time.Millisecond
+)
+
 // openDgram is the Windows implementation of the shared datagram opener (see
 // ping.go). closeFn is a no-op: the handle is closed by stop() (before the
 // reader wait), so the post-wait close in Engine.Close must not run again.
@@ -147,16 +157,6 @@ func (t *winDgram) readDgram(e *Engine) {
 // account that CANNOT open the raw fallback (SOCK_RAW needs elevation), so
 // this retry is the effective last line for ICMP — a socket that never opens
 // means no probes at all, not a degraded transport.
-// dgramBootAttempts and dgramBootRetryBase cap the boot-retry loop in
-// retryOpenDgram (ping.go): at boot a Windows service can start before the
-// network stack is ready, and the first ICMP datagram socket open then fails
-// transiently. Linear backoff (500ms * attempt) across 10 attempts tops out
-// at 22.5s — long enough for the stack, short enough to stay out of healthz.
-const (
-	dgramBootAttempts  = 10
-	dgramBootRetryBase = 500 * time.Millisecond
-)
-
 func openDgram(ctx context.Context) (dgramState, sendFunc, closeFunc, error) {
 	return retryOpenDgram(ctx, func() (dgramState, sendFunc, closeFunc, error) {
 		t, err := newWinDgram()

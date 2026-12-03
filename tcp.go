@@ -52,9 +52,9 @@ func validTCPTarget(t string) bool {
 	if !strictPort(portStr) {
 		return false
 	}
-	// validTarget is IPv4-only (net.ParseIP + To4 check), matching the
-	// rest of the product: an IPv6 literal like "[::1]:80" is rejected
-	// at save time, same as an IPv6 ICMP/HTTP target.
+	// validTarget is IPv4-only (net.ParseIP + To4 check), like the ICMP
+	// target rule: an IPv6 literal like "[::1]:80" is rejected at save
+	// time. HTTP is the exception — validURL accepts bracketed IPv6.
 	return validTarget(host)
 }
 

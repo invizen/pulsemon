@@ -114,6 +114,12 @@ func (s *Server) handleAuthStatus(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+// authDisconnectHook is a test seam, called on the login/reauth failure
+// path right before the client-disconnect check — after the KDF has run
+// (kdfRan=true) — so a test can cancel the request ctx at exactly that
+// moment and pin the disconnect path deterministically. Production: nil.
+var authDisconnectHook func()
+
 // handleAuthLogin validates credentials and issues a session cookie — the
 // only unauthenticated credential-checking endpoint, so its DoS surface is
 // the per-IP throttle PLUS the per-username account budget, not a global
@@ -130,13 +136,6 @@ func (s *Server) handleAuthStatus(w http.ResponseWriter, r *http.Request) {
 //     bcrypt runs under bcryptSem; setup mode is single-shot via the in-tx
 //     user_count check (see AddUser). Residual multi-IP botnet: OUT of
 //     this tool's threat model — cap it at the reverse proxy.
-//
-// authDisconnectHook is a test seam, called on the login/reauth failure
-// path right before the client-disconnect check — after the KDF has run
-// (kdfRan=true) — so a test can cancel the request ctx at exactly that
-// moment and pin the disconnect path deterministically. Production: nil.
-var authDisconnectHook func()
-
 func (s *Server) handleAuthLogin(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		respondWithError(w, http.StatusMethodNotAllowed, "method not allowed")

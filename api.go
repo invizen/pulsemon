@@ -266,8 +266,3 @@ func (s *Server) handleStatic(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Write(data)
 }
-
-// normalizeProbeType maps any incoming probe type to the canonical set:
-// "http", "tcp" (both case-insensitive), or "icmp" (the default for
-// empty/unknown values, so old dashboards that omit the field keep
-// creating ICMP sensors).

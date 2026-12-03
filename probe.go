@@ -1513,12 +1513,12 @@ func (pw *ProbeWorker) doProbe(ctx context.Context, c sensorConfig) {
 	// recovering from ERROR flips to up on one good probe). Memory is
 	// authoritative once the sensor has ticked in this process; the DB (which
 	// survives restarts) is read only on the first tick or after a history clear.
-	oldStatus, err := pw.currentStatus(c.id, ctx)
+	oldStatus, err := pw.currentStatus(ctx, c.id)
 	if err != nil {
 		return
 	}
 
-	newStatus := pw.deriveStatus(c, oldStatus, ctx)
+	newStatus := pw.deriveStatus(ctx, c, oldStatus)
 
 	// Keep the fast-retry flag and, for HTTP sensors, the status code + cert
 	// expiry in lockstep so sensorLoop picks the next-tick cadence and the card
@@ -1609,7 +1609,7 @@ func (pw *ProbeWorker) doProbe(ctx context.Context, c sensorConfig) {
 // currentStatus returns the sensor's last known derived status: the in-memory
 // value when the sensor has already been derived in this process, else the
 // durable one from the sensors table.
-func (pw *ProbeWorker) currentStatus(id string, ctx context.Context) (string, error) {
+func (pw *ProbeWorker) currentStatus(ctx context.Context, id string) (string, error) {
 	pw.mu.Lock()
 	if ps, ok := pw.sensors[id]; ok && ps.lastStatus != "" {
 		s := ps.lastStatus
@@ -1634,14 +1634,15 @@ func (pw *ProbeWorker) rememberStatus(id, status string) {
 	pw.mu.Unlock()
 }
 
-// errorRetryInterval is the probe cadence for a sensor while its status is
-// ERROR: re-check every 30s until a probe brings it back to up, then revert
-// to the sensor's configured interval. It is capped at the configured
-// interval, so the fast path is never faster than the user's pace and a
-// total outage adds no load beyond the normal probe rate for sub-30s
-// sensors (longer-interval sensors re-check at 30s — the only increase).
-// Atomic (not a plain var) because a test may shorten it while sensorLoop
-// goroutines are running; production only ever reads it after init.
+// errorRetryIntervalNano is the probe cadence for a sensor while its status
+// is ERROR: re-check every 30s until a probe brings it back to up, then
+// revert to the sensor's configured interval. It is capped at the
+// configured interval, so the fast path is never faster than the user's
+// pace and a total outage adds no load beyond the normal probe rate for
+// sub-30s sensors (longer-interval sensors re-check at 30s — the only
+// increase). Atomic (not a plain var) because a test may shorten it while
+// sensorLoop goroutines are running; production only ever reads it after
+// init.
 var errorRetryIntervalNano = int64(30 * time.Second)
 
 // errorRetryInterval returns the current fast-retry cadence.
@@ -1763,27 +1764,6 @@ func (pw *ProbeWorker) purgeOld(ctx context.Context) {
 	}
 }
 
-// validTarget accepts only well-formed probe targets (all SQL is parameterized; this is input hygiene).
-//
-// A target is one of:
-// - an IPv4 address (range-checked via net.ParseIP), or
-// - a dotted hostname: one or more RFC 1123 labels ending in an
-// alphabetic TLD (targetRe), or
-// - a BARE single-label hostname (validSingleLabel): "nas", "pve",
-// "router". These resolve on most home LANs via the resolver's
-// search domain (resolv.conf "search") — the same names HTTP
-// targets have always used. A label made purely of digits is
-// rejected: net.ParseIP has already taken real IPv4s, so a bare
-// numeric label is a truncated-IP typo, not a hostname.
-//
-// Save-time validation is FORMAT hygiene, not a resolvability promise:
-// a target that doesn't resolve on this box simply probes down with a
-// clear DNS error. That is safe because the probe's resolver is
-// deadline-bounded (resolveIPAddr) — a hung lookup becomes a
-// loss row, never a wedged tick. (The earlier stance rejected
-// bare single labels for fear of per-tick DNS hangs; the bounded
-// resolver closed that hole, and the rejection was asymmetric with
-// validURL, which already let http://nas:8080 through.)
 var targetRe = regexp.MustCompile(`^([a-zA-Z0-9]([a-zA-Z0-9\-]{0,61}[a-zA-Z0-9])?\.)+[a-zA-Z]{2,}$`)
 
 // singleLabelRe is one RFC 1123 label with no dot: length 1-63,
@@ -1806,11 +1786,29 @@ func validSingleLabel(t string) bool {
 	return singleLabelRe.MatchString(t) && letterRe.MatchString(t)
 }
 
-// validTarget reports whether t is a usable probe target: a range-checked
-// IPv4 address, a dotted hostname, or a bare single-label hostname. IPv4
-// is checked with net.ParseIP so out-of-range octets like
-// "999.999.999.999" are rejected up front instead of passing validation
-// and then failing DNS every tick.
+// validTarget accepts only well-formed probe targets (all SQL is
+// parameterized; this is input hygiene). A target is one of:
+//
+//   - an IPv4 address (range-checked via net.ParseIP, so out-of-range
+//     octets like "999.999.999.999" are rejected up front instead of
+//     passing validation and then failing DNS every tick), or
+//   - a dotted hostname: one or more RFC 1123 labels ending in an
+//     alphabetic TLD (targetRe), or
+//   - a BARE single-label hostname (validSingleLabel): "nas", "pve",
+//     "router". These resolve on most home LANs via the resolver's
+//     search domain (resolv.conf "search") — the same names HTTP
+//     targets have always used. A label made purely of digits is
+//     rejected: net.ParseIP has already taken real IPv4s, so a bare
+//     numeric label is a truncated-IP typo, not a hostname.
+//
+// Save-time validation is FORMAT hygiene, not a resolvability promise:
+// a target that doesn't resolve on this box simply probes down with a
+// clear DNS error. That is safe because the probe's resolver is
+// deadline-bounded (resolveIPAddr) — a hung lookup becomes a
+// loss row, never a wedged tick. (The earlier stance rejected
+// bare single labels for fear of per-tick DNS hangs; the bounded
+// resolver closed that hole, and the rejection was asymmetric with
+// validURL, which already let http://nas:8080 through.)
 func validTarget(t string) bool {
 	if t == "" {
 		return false

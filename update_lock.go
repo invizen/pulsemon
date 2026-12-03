@@ -13,6 +13,8 @@ import (
 // right now".
 var errUpdateLockHeld = errors.New("update already in progress (another process holds the update lock)")
 
+var lockFallbackOnce sync.Once
+
 // updateLockPath is the cross-process update lock file:
 // <binary dir>/.update.lock (F19).
 //
@@ -33,8 +35,6 @@ var errUpdateLockHeld = errors.New("update already in progress (another process 
 // process is running) we fall back to os.TempDir(), which is always
 // writable, so a resolution hiccup degrades to a weaker-but-present lock
 // rather than a hard update failure.
-var lockFallbackOnce sync.Once
-
 func updateLockPath() string {
 	exe, err := runningExecutable()
 	if err != nil || exe == "" {

@@ -28,16 +28,16 @@ import (
 // it without minting 32 sessions.
 var maxSessionsPerUser = 32
 
-// CreateSession validates the credentials and returns a new opaque session
-// token tied to the user. The third return, kdfRan, is VerifyUser's
-// explicit KDF-cost signal (see VerifyUser) propagated to the login
-// disconnect arm's throttle-refund decision.
 // createSessionPostVerifyHook is a test seam, called in CreateSession right
 // after VerifyUser succeeds (after the generation capture, before the mint
 // gate). Production: nil. It lets a test simulate a concurrent password
 // change / user removal landing in the capture->mint window.
 var createSessionPostVerifyHook func(user string)
 
+// CreateSession validates the credentials and returns a new opaque session
+// token tied to the user. The third return, kdfRan, is VerifyUser's
+// explicit KDF-cost signal (see VerifyUser) propagated to the login
+// disconnect arm's throttle-refund decision.
 func (a *AuthState) CreateSession(ctx context.Context, username, password string, cookieSecure bool) (string, bool, bool) {
 	// Capture the removal generation AND this user's credential generation
 	// BEFORE the KDF: a dropUserSessions / dropUserSessionsExcept /
@@ -420,12 +420,6 @@ func (s *Server) setAuthCookieLifetime(w http.ResponseWriter, r *http.Request, v
 	})
 }
 
-// cookieSecure reports whether the session cookie should carry the Secure
-// flag: always over TLS, and — for a TLS-terminating reverse proxy — when
-// the immediate TCP peer is in PULSEMON_TRUSTED_PROXIES and reports the
-// original scheme as https. The header is only trusted from a peer we've
-// explicitly whitelisted (the same rule ClientIP uses for X-Forwarded-For),
-// so a direct attacker cannot spoof it into a Secure cookie (or dodge one).
 // forwardedProto returns the rightmost non-empty scheme token across ALL
 // X-Forwarded-Proto header lines. HAProxy-style proxies APPEND a new header
 // line (or a comma to a shared one) instead of overwriting, so the
@@ -447,6 +441,12 @@ func forwardedProto(r *http.Request) string {
 	return ""
 }
 
+// cookieSecure reports whether the session cookie should carry the Secure
+// flag: always over TLS, and — for a TLS-terminating reverse proxy — when
+// the immediate TCP peer is in PULSEMON_TRUSTED_PROXIES and reports the
+// original scheme as https. The header is only trusted from a peer we've
+// explicitly whitelisted (the same rule ClientIP uses for X-Forwarded-For),
+// so a direct attacker cannot spoof it into a Secure cookie (or dodge one).
 func (s *Server) cookieSecure(r *http.Request) bool {
 	if r.TLS != nil {
 		return true

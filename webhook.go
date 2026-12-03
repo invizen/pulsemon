@@ -24,16 +24,6 @@ import (
 // cancelled-context dial stayed green.
 var webhookDialer tcpDialer = &net.Dialer{KeepAlive: 30 * time.Second}
 
-// dialChecked resolves host (or parses a literal IP), enforces the webhook
-// blocklist on every resolved address, and then dials one of the CHECKED
-// IPs directly. Checking and then letting the dialer re-resolve the
-// hostname would leave a (tiny) window for a rebinding domain to return a
-// different, forbidden IP; pinning the dial to the checked address closes
-// it. For TLS the transport still performs the handshake with the original
-// host as SNI/ServerName, so certificates and HSTS behave normally.
-// webhookResolver is the DNS seam for the webhook SSRF checks (tests
-// inject a fake resolver to exercise mixed-record and rebind shapes
-// deterministically). Production value is the system resolver.
 type ipResolver interface {
 	LookupIP(ctx context.Context, network, host string) ([]net.IP, error)
 }
@@ -47,6 +37,9 @@ func (systemIPResolver) LookupIP(ctx context.Context, network, host string) ([]n
 	return net.DefaultResolver.LookupIP(ctx, network, host)
 }
 
+// webhookResolver is the DNS seam for the webhook SSRF checks (tests
+// inject a fake resolver to exercise mixed-record and rebind shapes
+// deterministically). Production value is the system resolver.
 var webhookResolver ipResolver = systemIPResolver{}
 
 // dialCheckedCleartext is the http-scheme dialer. On top of dialChecked it
@@ -92,6 +85,13 @@ func dialCheckedCleartext(ctx context.Context, network, addr string) (net.Conn, 
 	return nil, lastErr
 }
 
+// dialChecked resolves host (or parses a literal IP), enforces the webhook
+// blocklist on every resolved address, and then dials one of the CHECKED
+// IPs directly. Checking and then letting the dialer re-resolve the
+// hostname would leave a (tiny) window for a rebinding domain to return a
+// different, forbidden IP; pinning the dial to the checked address closes
+// it. For TLS the transport still performs the handshake with the original
+// host as SNI/ServerName, so certificates and HSTS behave normally.
 func dialChecked(ctx context.Context, network, addr string) (net.Conn, error) {
 	host, port, err := net.SplitHostPort(addr)
 	if err != nil {
@@ -206,27 +206,6 @@ func webhookClientFor(u *url.URL) *http.Client {
 	return webhookClient
 }
 
-// validateWebhookURL rejects webhook destinations that cannot be legitimate
-// alert endpoints. Blocklist: loopback, link-local (covers the 169.254.0.0/16
-// cloud-metadata range), unspecified, multicast. RFC1918 (10/8, 172.16/12,
-// 192.168/16) and ULA (fc00::/7) are deliberately ALLOWED — a homelab may
-// legitimately point at an internal relay (self-hosted ntfy, chat bridge),
-// and an attacker on the same LAN can already reach those hosts directly, so
-// blocking them buys nothing.
-//
-// Scheme: https:// anywhere; http:// ONLY when the host itself is (or
-// resolves to) such a private address — internal relays commonly run plain
-// HTTP with no local TLS certs. Public destinations must use https, because
-// an attacker on the LAN who could see a public IP's cleartext can already
-// intercept the alert anyway.
-//
-// Host forms: u.Hostname() already strips brackets and the port, so a
-// bracketed IPv6 host ([::1], [fe80::1], [::ffff:127.0.0.1]) lands here as a
-// bare address that net.ParseIP understands directly — no separate bracket
-// handling is needed. Zone identifiers ([fe80::1%eth0], percent-encoded as
-// %25eth0 in the URL) SURVIVE url.Parse and net.ParseIP rejects them, so
-// they are refused explicitly (a webhook dial has no link scope; a zone'd
-// literal is never a valid alert destination).
 // validateWebhookURLNoDNS runs validateWebhookURL's checks WITHOUT the DNS
 // resolution pass: URL shape, scheme, IP-literal
 // blocklist, mDNS-suffix rejection. It returns the host and scheme so the
@@ -286,6 +265,27 @@ func validateWebhookURLNoDNS(raw string) (string, string, error) {
 	return host, u.Scheme, nil
 }
 
+// validateWebhookURL rejects webhook destinations that cannot be legitimate
+// alert endpoints. Blocklist: loopback, link-local (covers the 169.254.0.0/16
+// cloud-metadata range), unspecified, multicast. RFC1918 (10/8, 172.16/12,
+// 192.168/16) and ULA (fc00::/7) are deliberately ALLOWED — a homelab may
+// legitimately point at an internal relay (self-hosted ntfy, chat bridge),
+// and an attacker on the same LAN can already reach those hosts directly, so
+// blocking them buys nothing.
+//
+// Scheme: https:// anywhere; http:// ONLY when the host itself is (or
+// resolves to) such a private address — internal relays commonly run plain
+// HTTP with no local TLS certs. Public destinations must use https, because
+// an attacker on the LAN who could see a public IP's cleartext can already
+// intercept the alert anyway.
+//
+// Host forms: u.Hostname() already strips brackets and the port, so a
+// bracketed IPv6 host ([::1], [fe80::1], [::ffff:127.0.0.1]) lands here as a
+// bare address that net.ParseIP understands directly — no separate bracket
+// handling is needed. Zone identifiers ([fe80::1%eth0], percent-encoded as
+// %25eth0 in the URL) SURVIVE url.Parse and net.ParseIP rejects them, so
+// they are refused explicitly (a webhook dial has no link scope; a zone'd
+// literal is never a valid alert destination).
 func validateWebhookURL(raw string) error {
 	host, scheme, err := validateWebhookURLNoDNS(raw)
 	if err != nil {
@@ -343,6 +343,13 @@ func validateWebhookURL(raw string) error {
 // pass). validateWebhookURL now resolves once and judges the same answers;
 // the helper is gone.
 
+// blockedRange is one entry of the list. cgnat marks 100.64.0.0/10, the
+// one entry an operator can opt out of (allowCGNAT / PULSEMON_ALLOW_CGNAT).
+type blockedRange struct {
+	cidr  *net.IPNet
+	cgnat bool
+}
+
 // blockedSubnets are address ranges a webhook must NEVER target. None are
 // covered by net.IP.IsPrivate() (RFC1918 + ULA only), so each needs an
 // explicit check:
@@ -371,14 +378,6 @@ func validateWebhookURL(raw string) error {
 //
 // RFC1918 (10/8, 172.16/12, 192.168/16) and ULA (fc00::/7) are
 // deliberately NOT here: the design allows them so a LAN relay works.
-//
-// blockedRange is one entry of the list. cgnat marks 100.64.0.0/10, the
-// one entry an operator can opt out of (allowCGNAT / PULSEMON_ALLOW_CGNAT).
-type blockedRange struct {
-	cidr  *net.IPNet
-	cgnat bool
-}
-
 var blockedSubnets = []blockedRange{
 	{cidr: mustCIDR("0.0.0.0/8")},
 	{cidr: mustCIDR("198.18.0.0/15")},
@@ -519,19 +518,6 @@ func allZero(b []byte) bool {
 	return true
 }
 
-// validateSMTPHost validates the SMTP mail-server host with the same
-// reserved-range rules the webhook path applies: a well-formed hostname or IP
-// literal that does not land in a reserved range (loopback, link-local —
-// including the 169.254.169.254 cloud-metadata address —, unspecified,
-// multicast, or blockedSubnets). RFC1918/ULA are allowed, because a homelab
-// mail server on the LAN is the point.
-//
-// Unlike validateWebhookURL there is no scheme gate (SMTP has no scheme) and
-// no .local/.localhost suffix rejection: an mDNS-named LAN relay (mail.local)
-// is a legitimate SMTP target, and the reserved-range check on the resolved
-// answers is what keeps loopback/metadata out. Hostnames are resolved and
-// every answer is checked, closing the save-time DNS-rebinding hole the
-// webhook path closes.
 // validateSMTPHostNoDNS is validateSMTPHost without the resolution pass
 // see validateWebhookURLNoDNS for why the
 // in-transaction save path must not run DNS under the write lock.
@@ -549,6 +535,19 @@ func validateSMTPHostNoDNS(host string) error {
 	return nil
 }
 
+// validateSMTPHost validates the SMTP mail-server host with the same
+// reserved-range rules the webhook path applies: a well-formed hostname or IP
+// literal that does not land in a reserved range (loopback, link-local —
+// including the 169.254.169.254 cloud-metadata address —, unspecified,
+// multicast, or blockedSubnets). RFC1918/ULA are allowed, because a homelab
+// mail server on the LAN is the point.
+//
+// Unlike validateWebhookURL there is no scheme gate (SMTP has no scheme) and
+// no .local/.localhost suffix rejection: an mDNS-named LAN relay (mail.local)
+// is a legitimate SMTP target, and the reserved-range check on the resolved
+// answers is what keeps loopback/metadata out. Hostnames are resolved and
+// every answer is checked, closing the save-time DNS-rebinding hole the
+// webhook path closes.
 func validateSMTPHost(host string) error {
 	// Trim ONCE up front: the NoDNS pass once trimmed
 	// its own copy, so a row stored as " mail.lan " passed the shape

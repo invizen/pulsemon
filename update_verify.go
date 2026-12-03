@@ -16,15 +16,6 @@ import (
 	"time"
 )
 
-// releaseCheckRedirect is the updater client's redirect policy. The bare
-// http.DefaultTransport follows up to 10 redirects of ANY scheme and ANY
-// host, so a compromised GitHub asset (or a MITM that wins the initial
-// TLS handshake) could 302 the release download to http:// (cleartext) or
-// to an internal host — and the swap would proceed to install those bytes
-// before the signature check ever ran. Every redirect is re-validated:
-// it must stay on HTTPS and land on a GitHub release host. The initial
-// request is already pinned to api.github.com by the callers, so only the
-// hops after it reach here.
 // permittedReleaseHosts is the https+GitHub-host allowlist shared by the
 // redirect guard and the initial-asset-URL validation (CheckRedirect does
 // NOT run on the first request, so the initial URL must be checked by hand).
@@ -35,11 +26,6 @@ var permittedReleaseHosts = map[string]bool{
 	"codeload.github.com":           true,
 }
 
-// releaseURLAllowed reports whether u is a https URL on a permitted
-// GitHub host — the exact rule redirects must pass. It is a package var
-// (not a plain func) so tests that exercise the full runUpdate/handleUpdate
-// flow over plain http httptest servers can stub it; production keeps the
-// real implementation.
 // releaseHostAllowed is the single host allowlist for every updater
 // path: the exact permittedReleaseHosts map plus the GitHub-owned
 // githubusercontent.com CDN zone (dotted-suffix match, so the lookalike
@@ -55,6 +41,11 @@ func releaseHostAllowed(host string) bool {
 	return host == "githubusercontent.com" || strings.HasSuffix(host, ".githubusercontent.com")
 }
 
+// releaseURLAllowed reports whether u is a https URL on a permitted
+// GitHub host — the exact rule redirects must pass. It is a package var
+// (not a plain func) so tests that exercise the full runUpdate/handleUpdate
+// flow over plain http httptest servers can stub it; production keeps the
+// real implementation.
 var releaseURLAllowed = func(u string) bool {
 	p, err := url.Parse(u)
 	if err != nil || p.Scheme != "https" {

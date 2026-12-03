@@ -28,7 +28,7 @@ func TestDeriveStatusHonoursCancelledContext(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel() // pre-cancelled: the query must fail fast, not block or succeed
-	got := pw.deriveStatus(c, "error", ctx)
+	got := pw.deriveStatus(ctx, c, "error")
 	if got != "error" {
 		t.Errorf("deriveStatus with a cancelled ctx = %q, want lastStatus %q retained", got, "error")
 	}

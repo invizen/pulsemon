@@ -1130,11 +1130,11 @@ var deleteRowsBatched = func(ctx context.Context, db *store.Store, table, where 
 		w = " WHERE " + where
 	}
 	q := "DELETE FROM " + table + " WHERE id IN (SELECT id FROM " + table + w + " LIMIT ?)"
-	// The argument slice is built ONCE per call, not per batch iteration
-	//: a full-table wipe loops 1.7M/purgeBatchSize
-	// times, so a per-iteration allocation would mean 100k+ fresh slices.
-	// ExecContext only reads the args, so the hoisted slice is safe to
-	// reuse.
+	// The argument slice is built ONCE per call, not per batch iteration:
+	// a full-table wipe loops 1.7M/purgeBatchSize times (~340 iterations at
+	// the 1.7M-row scale), so a per-iteration allocation would mean
+	// hundreds of fresh slices. ExecContext only reads the args, so the
+	// hoisted slice is safe to reuse.
 	qArgs := append(append([]any{}, args...), purgeBatchSize)
 	var total int64
 	for {
@@ -1639,6 +1639,10 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 	respondWithJSON(w, http.StatusOK, events)
 }
 
+// normalizeProbeType maps any incoming probe type to the canonical set:
+// "http", "tcp" (both case-insensitive), or "icmp" (the default for
+// empty/unknown values, so old dashboards that omit the field keep
+// creating ICMP sensors).
 func normalizeProbeType(t string) string {
 	switch strings.ToLower(strings.TrimSpace(t)) {
 	case "http":

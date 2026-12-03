@@ -195,7 +195,7 @@ func (pw *ProbeWorker) flushStorm(recovery bool, armedAt time.Time) {
 	// per queued entry.
 	still := q[:0]
 	for _, id := range order {
-		if s, err := pw.currentStatus(id, pw.stopCtx); err == nil && s != latest[id].state {
+		if s, err := pw.currentStatus(pw.stopCtx, id); err == nil && s != latest[id].state {
 			continue
 		}
 		still = append(still, latest[id])
@@ -228,7 +228,7 @@ func (pw *ProbeWorker) deliverStormSummary(entries []stormEntry, recovery bool, 
 	// in-memory for an actively-probed sensor, so this is cheap.
 	still := make([]stormEntry, 0, len(entries))
 	for _, e := range entries {
-		if s, err := pw.currentStatus(e.id, pw.stopCtx); err == nil && s != e.state {
+		if s, err := pw.currentStatus(pw.stopCtx, e.id); err == nil && s != e.state {
 			continue
 		}
 		still = append(still, e)

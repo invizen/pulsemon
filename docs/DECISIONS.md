@@ -5449,3 +5449,49 @@ anchor on and keep the userinfo-strip-only behavior.
 gets `https://192.0.2.12` on both read paths, the admin gets the raw
 target with the path intact, and the stored DB row is byte-identical
 after the viewer reads.
+
+## nit-batch-docs-ctx (2026-12-03)
+
+**Decision:** NIT-1/2/3/4 of the 2026-12-03 external review, all valid
+against the tree and fixed:
+
+- NIT-1: doc comments attached to the WRONG declaration (the Go parser
+  gives a decl only its NEAREST comment group, so the real target's doc
+  was silently ignored by go doc / gopls). The review named six
+  (dialChecked, validateWebhookURL, cookieSecure, CreateSession,
+  shutdownAlerts, normalizeProbeType); the new pin found THIRTEEN MORE of
+  the same shape (handleAuthLogin, httpClient, validURL, certPaths,
+  openDgram, errorRetryIntervalNano [reworded], validTarget [merged with
+  its short doc], updateLockPath, releaseCheckRedirect [stale duplicate
+  deleted — the func kept its fuller doc], releaseURLAllowed,
+  blockedSubnets, validateSMTPHost, webhookResolver). All 19 re-homed
+  onto their declarations; comment-only.
+- NIT-2: two comments were factually wrong: deleteRowsBatched claimed a
+  full-table wipe means "100k+ fresh slices" (1.7M / 5000 = ~340
+  iterations); validTCPTarget claimed IPv6 is rejected "same as an IPv6
+  ICMP/HTTP target" (validURL ACCEPTS bracketed IPv6 — TCP is the odd one
+  out).
+- NIT-3: six stale README claims corrected: installer/updater now verify
+  the detached ed25519 signature in addition to SHA-256; DELETE
+  /api/auth/users/{u}, POST /api/auth/disable and all /api/settings
+  routes are admin-only, not (session); the session cookie is 7d sliding
+  with a 30d absolute cap, not "(30d)"; the scratch image ships the
+  distro CA bundle from the builder stage (PULSEMON_CA_FILE supersedes
+  it); project layout now names status.go / alerts*.go / auth_session.go
+  / auth_throttle.go; the Settings row lists all four alert providers.
+- NIT-4: `ctx` is now the first parameter of `currentStatus`,
+  `deriveStatus`, `recentFromDB` (idiomatic Go; contextcheck linters
+  expect it). 3 signatures + 35 call sites, mechanical,
+  behavior-preserving.
+
+**Why the pin is shaped this way:** the existing
+`TestDocCommentsAttachedToDeclarations` only catches blank-line
+separation — it is blind to the merged-doc shape NIT-1 describes. The new
+`TestDocCommentNamesMatchDeclarations` (doc_comment_pin_test.go) enforces:
+a top-level doc whose first word is a top-level declaration name in its
+package must be the doc of THAT declaration (or it is orphaned at EOF →
+fail). The first-word-is-a-declaration-name gate keeps it false-
+positive-free for docs beginning with English words.
+
+**Pinned by:** `TestDocCommentNamesMatchDeclarations` (fails on the
+pre-fix tree for all 19 NIT-1 shapes), full suite for NIT-4.

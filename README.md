@@ -76,8 +76,9 @@ curl -sfL https://raw.githubusercontent.com/invizen/pulsemon/main/install.sh -o 
 bash /tmp/pulsemon-install.sh              # latest release, or: bash /tmp/pulsemon-install.sh v0.1.7
 ```
 
-The installer (no sudo required) downloads and **SHA-256-verifies** the
-release binary, installs it to `~/pulsemon/`, writes a user-level
+The installer (no sudo required) downloads the release binary and
+**SHA-256-verifies it, then verifies the detached ed25519 release signature**
+(exact parity with the in-app updater), installs it to `~/pulsemon/`, writes a user-level
 `pulsemon.service` (pointing at `~/pulsemon/data/pulsemon.db` via `PULSEMON_DB`),
 adds `~/pulsemon` to `PATH` in `~/.bashrc` (guarded — re-running never
 duplicates the line), and enables + starts the service. It tries
@@ -92,7 +93,8 @@ pulsemon update v0.1.7     # pin or roll back to a specific version
 ```
 
 `pulsemon update` finds the running binary itself (`os.Executable`), verifies
-the published SHA-256, and swaps it atomically — then prints the restart
+the published SHA-256 and the detached ed25519 release signature, and swaps it
+atomically — then prints the restart
 command. After it runs: `systemctl --user restart pulsemon`.
 `--restart` does that for you: it auto-restarts only when a live systemd
 `pulsemon` service is confidently detected (user bus, or system bus when
@@ -141,8 +143,8 @@ Which one you're on is reported by `GET /api/healthz` as `"icmp_mode"`
 | env | `PULSEMON_TRUSTED_PROXIES` — comma-separated list of CIDRs (or bare IPs) of **immediate TCP peers** whose `X-Forwarded-For` / `X-Forwarded-Proto` headers are trusted. **Required when the proxy terminates TLS** (v1.1.16+): without it the dashboard's `/api/` calls 403 `cross-origin request blocked` behind a TLS-terminating reverse proxy — see "Behind a reverse proxy". Also drives login rate-limiting: by default `X-Forwarded-For` is **ignored** (the throttle keys on the direct TCP peer), so a spoofed/rotated header can't dodge the per-IP lockout; behind a proxy, set it to the proxy's IP(s) (e.g. `127.0.0.1` or `192.168.1.0/24`) so attempts are attributed to the real client. The headers are only ever read when the connection's source address is in this list. |
 | env | `PULSEMON_ALLOW_CGNAT` — optional. Set to `1` to allow the CGNAT range (`100.64.0.0/10`) as a webhook, SMTP, or sensor-redirect target. Tailscale and Headscale assign every tailnet node an address in `100.64.0.0/10`, so a self-hosted ntfy/Gotify relay over the tailnet — or an HTTP sensor whose target redirects to a tailnet host — is refused without it. The rest of the SSRF blocklist (loopback, `169.254/16` cloud metadata, …) is unaffected. |
 | env | `PULSEMON_DISABLE_UPDATE_CHECK` — set to `1` to silence the periodic update check entirely: `/api/update-check` answers "no update" with zero network calls, so pulsemon makes no outbound GitHub requests in normal operation. The explicit CLI `pulsemon update` / `pulsemon update-check` commands are operator-initiated and remain unaffected. |
-| env | `PULSEMON_CA_FILE` — PEM bundle of CA certificates trusted by **HTTPS sensor probes** (not pulsemon's dashboard listener). Point it at your private CA root (e.g. a step-ca/Smallstep CA, mounted into the container) and sensors behind that CA verify UP instead of reading lost. The bundle **replaces** the system trust paths for probes, so include every CA you monitor (concatenate public roots with private roots if you need both); a `FROM scratch` container image ships no system bundle at all, so this file is its entire probe trust store. An unreadable file or a bundle with no parseable certificate fails startup loudly. |
-| Dashboard → Settings | Alert destinations (Google Chat, Discord — each with its own URL and toggle), alert routing, re-alert interval, maintenance mode, TLS certificate, **Authentication** (create the first account, add/remove accounts, change password, disable) |
+| env | `PULSEMON_CA_FILE` — PEM bundle of CA certificates trusted by **HTTPS sensor probes** (not pulsemon's dashboard listener). Point it at your private CA root (e.g. a step-ca/Smallstep CA, mounted into the container) and sensors behind that CA verify UP instead of reading lost. The bundle **replaces** the system trust paths for probes, so include every CA you monitor (concatenate public roots with private roots if you need both); the `FROM scratch` image ships the distro bundle (`/etc/ssl/certs/ca-certificates.crt`, copied from the Alpine builder stage) by default, and this file — when set — supersedes it entirely for probes. An unreadable file or a bundle with no parseable certificate fails startup loudly. |
+| Dashboard → Settings | Alert destinations (Google Chat, Discord, Telegram, SMTP — each with its own fields and toggle), alert routing, re-alert interval, maintenance mode, TLS certificate, **Authentication** (create the first account, add/remove accounts, change password, disable) |
 | Per sensor | Interval, timeout, loss %, error-after, tags |
 | CLI | `pulsemon auth-user add <user> <pass>` — create a dashboard account (the FIRST account is what turns authentication on). `pulsemon auth-user remove <user>` — delete an account (the last one is refused; use the dashboard's "Disable Authentication" for that). `pulsemon auth-user list` — list accounts. Auth is opt-in; with no accounts the dashboard is open, as before. |
 
@@ -291,19 +293,19 @@ GET    /api/tags                   tag → sensor-count map
 DELETE /api/tags?tag=X             remove tag from all sensors
 GET    /api/events                 activity feed
 DELETE /api/events                 clear activity feed
-GET    /api/settings               webhook + alert settings
-PUT    /api/settings               update
-POST   /api/settings/test          send a test alert
-POST   /api/settings/tls           install the dashboard TLS certificate (restarts)
-DELETE /api/settings/tls           remove the dashboard TLS certificate (restarts)
+GET    /api/settings               webhook + alert settings (admin)
+PUT    /api/settings               update (admin)
+POST   /api/settings/test          send a test alert (admin)
+POST   /api/settings/tls           install the dashboard TLS certificate (restarts) (admin)
+DELETE /api/settings/tls           remove the dashboard TLS certificate (restarts) (admin)
 GET    /api/auth/status            auth enabled? current session valid? + username
-POST   /api/auth/login             {"username": "...", "password": "..."} → session cookie (30d)
+POST   /api/auth/login             {"username": "...", "password": "..."} → session cookie (7d sliding, 30d absolute cap)
 POST   /api/auth/logout            end the current session
 GET    /api/auth/users             list accounts (session)
 POST   /api/auth/users             {"username","password"} create an account (admin; unauthenticated only on a fresh install with no prior account — bootstrap)
 POST   /api/auth/users/{u}/password  change the CALLER's own password (session)
-DELETE /api/auth/users/{u}         delete an account; the last one is refused (session)
-POST   /api/auth/disable           remove ALL accounts — turns auth off (session)
+DELETE /api/auth/users/{u}         delete an account; the last one is refused (admin)
+POST   /api/auth/disable           remove ALL accounts — turns auth off (admin)
 GET    /api/healthz                liveness (always open, even with auth on)
 ```
 
@@ -328,12 +330,16 @@ api.go             HTTP server: routing, /api/healthz, static dashboard, embed
 api_sensors.go     sensor endpoints: CRUD, stats, history, tags, graph, events, ping
 api_settings.go    settings + alert destinations + maintenance endpoints
 api_middleware.go  auth gate middleware (Host gate, unauth-mutation gate)
-probe.go           probe worker, status derivation, alerting, webhooks
+probe.go           probe worker, webhooks
+status.go          status derivation (up/loss/error/recovery windows, warm cache)
+alerts.go          alert dispatch + shutdown sequence (with alerts_state/storm/transport/format)
 ping.go            ICMP ping (shared socket: unprivileged datagram socket, raw fallback; seq dispatch)
 main.go            entrypoint, -healthz flag, CLI subcommands
 listener.go        HTTP/HTTPS listener + restart orchestration
 tls_settings.go    dashboard TLS certificate install (validate + store + restart)
-auth.go            dashboard authentication (users, sessions, login throttle)
+auth.go            dashboard authentication (users, KDF, login)
+auth_session.go    session lifecycle (sliding TTL, absolute cap, cookie helpers)
+auth_throttle.go   login throttle (per-IP + per-username budgets, known-good exemption)
 web/               single-page dashboard (no build step)
 internal/store/    SQLite store: schema, migrations, seed
 Dockerfile         golang:1.27.4-alpine → FROM scratch

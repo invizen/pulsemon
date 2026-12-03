@@ -351,6 +351,17 @@ func (pw *ProbeWorker) StopAlerts() {
 	pw.stopCancel()
 }
 
+var (
+	// shutdownPreDrain bounds the pre-abort drain: long enough for a fast
+	// final-tick delivery (LAN relay + SMTP round-trip), short enough that
+	// a genuinely hung endpoint costs at most this much shutdown time.
+	shutdownPreDrain = 3 * time.Second
+	// shutdownCleanupDrain is the post-abort backstop: StopAlerts ends
+	// every in-flight delivery at its next read, so a hung endpoint costs
+	// this, not its full client timeout.
+	shutdownCleanupDrain = 2 * time.Second
+)
+
 // shutdownAlerts is main's shutdown sequence for the alert machinery:
 // let the final-tick deliveries LAND, then abort the rest. The order is
 // load-bearing: the last probe tick fires its alerts (a final-tick
@@ -363,17 +374,6 @@ func (pw *ProbeWorker) StopAlerts() {
 // relay answers in milliseconds) their round-trip; StopAlerts then
 // aborts what is genuinely hung at its next read; the short cleanup drain
 // reaps the aborting jobs.
-var (
-	// shutdownPreDrain bounds the pre-abort drain: long enough for a fast
-	// final-tick delivery (LAN relay + SMTP round-trip), short enough that
-	// a genuinely hung endpoint costs at most this much shutdown time.
-	shutdownPreDrain = 3 * time.Second
-	// shutdownCleanupDrain is the post-abort backstop: StopAlerts ends
-	// every in-flight delivery at its next read, so a hung endpoint costs
-	// this, not its full client timeout.
-	shutdownCleanupDrain = 2 * time.Second
-)
-
 func shutdownAlerts(pw *ProbeWorker) {
 	pw.DrainAlerts(shutdownPreDrain)
 	pw.StopAlerts()

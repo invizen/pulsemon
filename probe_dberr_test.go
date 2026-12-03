@@ -45,7 +45,7 @@ func TestDeriveStatusDBErrorNeverFakesUp(t *testing.T) {
 	// c.probeBroken (per probe), never a global counter, so an unset
 	// field simply means "not broken".
 	c := sensorConfig{id: "dberr-down", sk: sensorSK(t, db, "dberr-down"), lossWarn: 25, downAfter: 4}
-	if got := pw.deriveStatus(c, "up", context.Background()); got != "error" {
+	if got := pw.deriveStatus(context.Background(), c, "up"); got != "error" {
 		t.Fatalf("deriveStatus with healthy DB = %q, want error (test precondition)", got)
 	}
 
@@ -57,7 +57,7 @@ func TestDeriveStatusDBErrorNeverFakesUp(t *testing.T) {
 	// does NOT read "up" (the fake-recovery the principle guards against) and
 	// does NOT read "warning" (a "warning" return would manufacture an
 	// error->warning "partial recovery" transition that alerts).
-	if got := pw.deriveStatus(c, "error", context.Background()); got != "error" {
+	if got := pw.deriveStatus(context.Background(), c, "error"); got != "error" {
 		t.Fatalf("deriveStatus on DB read error = %q, want error (retain last state; never fake up)", got)
 	}
 }
@@ -85,7 +85,7 @@ func TestDeriveStatusDBErrorRetainsLastError(t *testing.T) {
 	c := sensorConfig{id: "dberr-last", sk: sensorSK(t, db, "dberr-last"), lossWarn: 25, downAfter: 4}
 
 	// Sanity: healthy DB reads "error" for a downed sensor.
-	if got := pw.deriveStatus(c, "error", context.Background()); got != "error" {
+	if got := pw.deriveStatus(context.Background(), c, "error"); got != "error" {
 		t.Fatalf("deriveStatus with healthy DB = %q, want error (precondition)", got)
 	}
 	// Document WHY a "warning" return would alert: it is an alertable
@@ -98,7 +98,7 @@ func TestDeriveStatusDBErrorRetainsLastError(t *testing.T) {
 	if err := db.Close(); err != nil {
 		t.Fatalf("Close: %v", err)
 	}
-	got := pw.deriveStatus(c, "error", context.Background())
+	got := pw.deriveStatus(context.Background(), c, "error")
 	if got != "error" {
 		t.Fatalf("deriveStatus on DB read error = %q, want error (retain last state \u2014 a 'warning' here would fire a false partial-recovery alert)", got)
 	}

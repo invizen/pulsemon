@@ -222,7 +222,7 @@ func TestFix_n8_DeriveStatusZeroDownAfterNotError(t *testing.T) {
 		t.Fatal(err)
 	}
 	c := sensorConfig{id: id, sk: sk, downAfter: 0, lossWarn: 25}
-	if got := pw.deriveStatus(c, "up", ctx); got == "error" {
+	if got := pw.deriveStatus(ctx, c, "up"); got == "error" {
 		t.Errorf("deriveStatus with down_after=0 and a succeeding newest probe = %q — must not be 'error' (n8: consec>0 guard)", got)
 	}
 }

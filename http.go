@@ -48,25 +48,6 @@ const probeHTTPTimeout = 60 * time.Second
 // the terminal status (a loss), which is the honest outcome for a loop.
 const maxHTTPRedirects = 5
 
-// httpClient is shared by every HTTP sensor: the transport reuses
-// keep-alive connections per host, so N sensors hitting one host pay one
-// TCP handshake. HTTPS probes reuse the pooled connection while the cert
-// is fresh (< cert.freshness, 10 min — the same window as IdleConnTimeout):
-// probeHTTP sets req.Close when the cert is stale, or whenever the target
-// carries userinfo — a credential-bearing first hop never rides the pool
-// (the pool key has no userinfo, so a pooled conn's handshake may have run
-// under a no-userinfo sensor's self-signed allowance). Redirect hops
-// always force a fresh conn — the redirect
-// target's cert is what we capture. Handshake time is EXCLUDED from
-// reported latency (measured from connection-established), so HTTPS
-// numbers stay comparable to HTTP ones. The pool stays bounded (100 conns
-// total / 32 per host / 10 min idle) regardless. Redirects are followed
-// (up to maxHTTPRedirects): a target that 301/302s to its real
-// destination is judged where it ends up. TLS is verified DURING the
-// handshake, before any request byte is written — see probeDialTLS; a
-// cert is accepted when system-trusted OR genuinely self-signed with
-// hostname and validity matching the target.
-//
 // redirectTargetAllowed judges a redirect hop for the probe client. A
 // monitored public host can 302 the probe anywhere — cloud metadata
 // (169.254.169.254), loopback services — the same pivot the webhook
@@ -389,6 +370,24 @@ var probeFreshTransport = func() *http.Transport {
 // the loss Err with the last 3xx response's status + presented cert.
 var errHTTPSDowngrade = errors.New("https target redirected to plain http (TLS endpoint not healthy)")
 
+// httpClient is shared by every HTTP sensor: the transport reuses
+// keep-alive connections per host, so N sensors hitting one host pay one
+// TCP handshake. HTTPS probes reuse the pooled connection while the cert
+// is fresh (< cert.freshness, 10 min — the same window as IdleConnTimeout):
+// probeHTTP sets req.Close when the cert is stale, or whenever the target
+// carries userinfo — a credential-bearing first hop never rides the pool
+// (the pool key has no userinfo, so a pooled conn's handshake may have run
+// under a no-userinfo sensor's self-signed allowance). Redirect hops
+// always force a fresh conn — the redirect
+// target's cert is what we capture. Handshake time is EXCLUDED from
+// reported latency (measured from connection-established), so HTTPS
+// numbers stay comparable to HTTP ones. The pool stays bounded (100 conns
+// total / 32 per host / 10 min idle) regardless. Redirects are followed
+// (up to maxHTTPRedirects): a target that 301/302s to its real
+// destination is judged where it ends up. TLS is verified DURING the
+// handshake, before any request byte is written — see probeDialTLS; a
+// cert is accepted when system-trusted OR genuinely self-signed with
+// hostname and validity matching the target.
 var httpClient = &http.Client{
 	Timeout: probeHTTPTimeout,
 	CheckRedirect: func(req *http.Request, via []*http.Request) error {
@@ -1103,13 +1102,6 @@ func certNotAfterFromErr(err error) *time.Time {
 	return nil
 }
 
-// validURL reports whether t is a usable HTTP/HTTPS target: an absolute URL
-// with an http(s) scheme and a dotted, bracketed, port-carrying, or bare
-// single-label host. The single-label stance matches validTarget for ICMP
-// "nas" resolves on most home LANs via
-// the resolver's search domain, and the probe's deadline-bounded resolver
-// makes an unresolvable name a loss row, not a wedged tick. The port
-// override below predates that change and stays.
 // strictPort validates a port literal: 1-5 ASCII digits, 1..65535, no
 // leading zero ("0080" is rejected even though strconv.Atoi would read it
 // as 80), no sign or other punctuation ("+80" rejected). The same rules
@@ -1135,6 +1127,13 @@ func strictPort(s string) bool {
 	return n >= 1
 }
 
+// validURL reports whether t is a usable HTTP/HTTPS target: an absolute URL
+// with an http(s) scheme and a dotted, bracketed, port-carrying, or bare
+// single-label host. The single-label stance matches validTarget for ICMP
+// "nas" resolves on most home LANs via
+// the resolver's search domain, and the probe's deadline-bounded resolver
+// makes an unresolvable name a loss row, not a wedged tick. The port
+// override below predates that change and stays.
 func validURL(t string) bool {
 	// Length bound (same as validTarget): the URL
 	// target is echoed on every poll and into every alert body. 2048 is

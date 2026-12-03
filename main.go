@@ -39,16 +39,16 @@ func dbPathFromEnv() string {
 	return defaultDBPath()
 }
 
-// certPaths returns the TLS certificate/key pair to serve HTTPS with, or
-// ("", "") for plain HTTP. Both PULSEMON_CERT and PULSEMON_KEY must be set
-// together — a cert without a key (or vice versa) is a misconfiguration
-// worth failing on at startup, not a half-working listener.
 // certFatal is the failure path for a TLS misconfiguration (partial env
 // config, a configured-but-unreadable pair, an in-place-but-unloadable
 // pair); stubbed in tests so log.Fatalf (which exits) does not kill the
 // test process.
 var certFatal = func(msg string) { log.Fatal(msg) }
 
+// certPaths returns the TLS certificate/key pair to serve HTTPS with, or
+// ("", "") for plain HTTP. Both PULSEMON_CERT and PULSEMON_KEY must be set
+// together — a cert without a key (or vice versa) is a misconfiguration
+// worth failing on at startup, not a half-working listener.
 func certPaths() (string, string) {
 	cert := os.Getenv("PULSEMON_CERT")
 	key := os.Getenv("PULSEMON_KEY")

@@ -64,7 +64,7 @@ func TestFix_C3_OtherSensorsErrorsDoNotChangeStatus(t *testing.T) {
 	probeErrCount.Store(7) // another sensor/engine bumped the global counter
 	defer probeErrCount.Store(0)
 	c := sensorConfig{id: "a", sk: sensorSK(t, db, "a"), downAfter: 2, lossWarn: 25}
-	if got := pw.deriveStatus(c, "up", context.Background()); got != "error" {
+	if got := pw.deriveStatus(context.Background(), c, "up"); got != "error" {
 		t.Fatalf("derived %q with an unrelated global counter bump, want error", got)
 	}
 }
@@ -72,10 +72,10 @@ func TestFix_C3_OtherSensorsErrorsDoNotChangeStatus(t *testing.T) {
 func TestFix_C3_BrokenProbeKeepsErrorAndFlagsWarning(t *testing.T) {
 	pw := NewProbeWorker(nil)
 	c := sensorConfig{id: "a", downAfter: 2, lossWarn: 25, probeBroken: true}
-	if got := pw.deriveStatus(c, "error", context.Background()); got != "error" {
+	if got := pw.deriveStatus(context.Background(), c, "error"); got != "error" {
 		t.Errorf("broken probe on an error sensor derived %q, want error (no fake partial recovery)", got)
 	}
-	if got := pw.deriveStatus(c, "up", context.Background()); got != "warning" {
+	if got := pw.deriveStatus(context.Background(), c, "up"); got != "warning" {
 		t.Errorf("broken probe on an up sensor derived %q, want warning", got)
 	}
 }
