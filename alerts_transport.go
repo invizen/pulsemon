@@ -354,12 +354,14 @@ func providerStatusesFrom(m map[string]string) ([]providerStatus, error) {
 // last word must match its current state), and the caller blocks until it
 // finishes (tracked in alertWG, so DrainAlerts sees true completion).
 func (pw *ProbeWorker) sendWebhook(id, name, target, oldState, state string, rttMs float64, reAlert bool) bool {
-	// Storm budget: over-budget transitions coalesce into the storm summary
+	// Storm budget: over-budget alerts coalesce into the storm summary
 	// (reports "delivered" — the summary carries it, the caller schedules no
-	// retry). Re-alerts (oldState == state) never ride the budget: they are
-	// the operator's re-alert cadence, and coalescing them would burn
-	// transition budget and render bogus "svc: error -> error" lines.
-	if !reAlert && !pw.stormAdmit(id, name, target, oldState, state, rttMs) {
+	// retry). Every direction — transition, recovery, re-alert — rides its
+	// OWN budget: the old uncoalesced re-alert fan-out during a sustained
+	// outage outlived the provider concurrency caps (the 10s/15s transport
+	// deadlines start BEFORE acquiring them) and backdated into a retry
+	// herd. History: docs/DECISIONS.md → c5-realert-storm-coalescing.
+	if !pw.stormAdmit(id, name, target, oldState, state, rttMs, reAlert) {
 		return true
 	}
 	done := make(chan bool, 1)

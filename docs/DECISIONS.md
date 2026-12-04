@@ -6043,3 +6043,207 @@ esthero-zentest, 542.9s.
 **Spec:** /home/zen/pulsemon/reviews/gemini-v1.2.8/batch-index.md
 §Author Q&A row Q7 — "**FIX** — normalize `:80`/`:443` before comparing.
 Lives in E4."
+
+## c3-probe-dial-bound (http.go, 2026-12-04)
+
+**Decision:** every probe TCP dial is now bounded, at three layers. (1) The
+production `probeDialer` carries `Timeout: probeDialBound` (30s) +
+`KeepAlive: 30s` instead of `&net.Dialer{}`. (2) `probeHTTP` carries the
+per-probe timeout as a context VALUE (`probeTimeoutKey{}`), and both dial
+hooks (`probeDial`, `probeDialTLS`) go through `dialWithProbeTimeout`,
+which bounds each dial to `min(probeTimeout, 30s)` on a child context.
+(3) `probeTransport` gains `MaxConnsPerHost: 32` (matching
+`MaxIdleConnsPerHost`) as a same-endpoint backstop.
+
+The mechanism that made the old shape wrong, PROBE-VERIFIED on Go 1.27.4
+on the gate box (throwaway probe, not committed): net/http strips the
+request deadline from the dial context — a custom `DialContext` saw
+`hasDeadline=false` even when the request ctx carried a 100ms deadline —
+and request cancellation does NOT fire the detached dial ctx's Done channel
+while the dial is in flight (Done is non-nil, but not tied to the request;
+the dial ran to its cap). Context VALUES survive the strip. So
+`&net.Dialer{}` (Timeout: 0) dialed blackholed targets with no deadline at
+all and blocked for the OS SYN-retry timeout (~127s on Linux); the value
+plumbing is the only way the dial hooks can see the probe's own budget.
+
+MaxConnsPerHost adjudication (the spec said "consider a backstop"): ADDED
+at 32. Probe-verified on Go 1.27.4 that the queue wait honors the request
+ctx — an over-cap request returned `deadlineExceeded` at its OWN deadline
+(300ms) while the held conn ran 2s — so an over-cap probe fails honestly
+at its probe timeout, never an unbounded wait. Note the pool key is
+host:port, so the cap bounds same-endpoint accumulation; the cross-host
+fleet case is bounded by the dial cap itself (stuck dials per sensor ≤
+min(probeTimeout, 30s), down from ~127s).
+
+**Why:** operator-visible failure the old shape caused: one blackholed HTTP
+sensor at `interval_s=5` accumulated ~25 stuck `dialConn` goroutines +
+SYN_SENT sockets; a router/VLAN outage across 100-200 HTTP sensors opened
+2,500-5,000 concurrent sockets, exhausted the default `ulimit -n` (1024,
+EMFILE), and cascaded into SQLite/API/alerting failures. The ~2-min hang
+was already observed in-tree (redirect_rebinding_test.go:185-191 had to
+patch the dialer inside the test only).
+
+**Pinned by:** c3_dial_bound_test.go — `TestC3DialBoundCarriesProbeTimeout`
+(8 subtests: the min(value, ceiling) rule at BOTH dial sites — value below
+ceiling, value above ceiling clamps, no value, non-positive value),
+`TestC3ProbeHTTPBoundsDialToProbeTimeout` (end-to-end: probeHTTP's 2s
+timeout reaches the dial ctx as ~2s, not the 30s ceiling),
+`TestC3BlackholedDialDiesWithTheProbe` (the defect shape: a blackholed dial
+dies with the probe's 1s bound instead of outliving it),
+`TestC3ProductionDialerHasUpperBound` (production dialer carries
+Timeout/KeepAlive), and `TestC3HealthyProbeStillSucceeds` (positive control:
+the bounded dialer + value plumbing do not disturb a healthy probe).
+Sabotage-verified on the gate box (full `-race` suite green, 512.7s):
+5 vectors — drop the value plumbing, revert `probeDial`, revert
+`probeDialTLS`, revert the dialer to `&net.Dialer{}`, drop the ceiling
+clamp — each produced the expected BEHAVIORAL red (the tests' own
+assertion messages, never a build error), tree restored + md5-verified
+after every vector.
+
+**Commit (backfilled):** 63a7eb6
+
+**Spec:** /home/zen/pulsemon/reviews/gemini-v1.2.8/C3.md
+
+## c5-realert-storm-coalescing (alerts_storm.go, alerts_format.go, alerts_transport.go, probe.go, 2026-12-04)
+
+**Decision:** Re-alerts (sustained error → error) now ride their OWN storm
+budget/queue/flush — a third `stormDir` (Outage / Recovery / Realert) next
+to the outage and recovery twins — instead of bypassing coalescing entirely.
+The old `if !reAlert && !pw.stormAdmit(...)` exemption in `sendWebhook` let
+every re-alerting sensor fan out an individual delivery in the same ~30s
+window; over-budget re-alerts now coalesce into ONE "re-alert storm" summary
+with "still error (re-alert)" per-sensor lines. The exemption's two stated
+concerns are each answered by the dedicated direction rather than ignored:
+(1) "coalescing would burn transition budget" — the budget is DEDICATED
+(`realertStormBudget/Window`, 10/30s), so transition and recovery budgets
+are untouched; (2) "bogus error -> error lines" — the re-alert renderers
+emit "still <state> (re-alert)" (matching the per-sensor cardForRe wording),
+never a transition line. Re-alerts are error-only (doProbe calls maybeRealert
+only for sustained error — warning never re-alerts), so the summary header
+noun is "still error". `probe.go` gains the `realertStorm*` field twins —
+an ADD-ONLY edit inside the storm field block (L2 owns probe.go; no overlap
+with its M1/M2/M3 regions) — flagged for the merge card.
+
+**Why:** A mass sustained outage (upstream router dies, N sensors re-alert
+on their 30m cadence within the same window) fanned out N×providers
+individual deliveries; the queued ones outlived the provider concurrency
+caps — the 10s webhook / 15s SMTP deadlines start BEFORE acquiring
+MaxConnsPerHost=8 / smtpSem=8 — failed, and `scheduleAlertRetry` backdated
+alert_state.last_ts into a self-sustaining 60-90s thundering herd against
+already-dead providers.
+
+**Pinned by:** c5_realert_storm_test.go —
+TestC5RealertStormCoalescesOverBudget (5 re-alerts @ budget 2 → exactly 2
+individual cards + 1 summary counting 3 coalesced sensors, every sensor
+exactly once, summary lines re-alert-shaped; fails "want exactly 1" under
+the old bypass), TestC5RealertBudgetIndependentOfOtherDirections (re-alert
+budget 0 coalesces x0 while a fresh transition + recovery still deliver
+individually — fails if re-alerts ride a shared or outage budget),
+TestC5RealertSummaryRendering (all three provider paths carry "re-alert
+storm" + "still error (re-alert)"; outage/recovery directions render exactly
+as before — positive controls). Sabotage-verified: 4 vectors (bypass
+restored / re-alerts ride the outage budget / flush drops the direction /
+the re-alert flush is never armed) — each produced the expected BEHAVIORAL
+red (the tests' own assertion messages, never a build error), tree restored
++ md5-verified after every vector.
+
+**Commit (backfilled):** bfa7852
+
+**Spec:** /home/zen/pulsemon/reviews/gemini-v1.2.8/C5.md
+## m7-cert-first-hop-freshness (http.go, cert_freshness_test.go, batch2_m3_m8_test.go, m7_cert_first_hop_test.go, 2026-12-04)
+
+**Decision:** The certTracker freshness gate now keys STRICTLY on the FIRST hop:
+`GotConn` captures `firstHopSeen`/`firstHopReused`/`firstHopCertNA` on the first
+invocation only (the old `connReused` "last hop wins" capture is gone), and the
+readTimes/notAfter write fires only when the first hop was https AND freshly
+dialed (`firstHopSeen && !firstHopReused && scheme==https &&
+!firstHopCertNA.IsZero()`), recording the FIRST hop's leaf expiry — not the
+redirect target's — so the renewal-eviction comparison tracks the cert hop 0's
+pooled conn handshaked against. The gate's key is the ORIGINAL target
+(`req.URL`, pre-redirect) and `CheckRedirect` forces `req.Close` on every https
+hop, so a redirecting sensor's final hop ALWAYS dials fresh: under last-hop-wins
+the final hop's `Reused == false` refreshed `readTimes[orig]` every tick, the
+stale gate never fired, hop 0's pooled TLS conn was reused indefinitely, and
+hop 0's cert was never re-verified. An `http://`→`https://` redirect no longer
+writes dead `"http://..."` keys either (http first hop → no write; the IsZero
+guard is a second layer — an http hop has no TLS cert to read). Empirically
+verified on the gate box (Go 1.27.4): `info.Conn` for a probeDialTLS hop IS the
+handshaken `*tls.Conn`, so `ConnectionState()` reads the first hop's leaf inside
+GotConn. `TestCertReadKeyIsOriginalTarget` (cert_freshness_test.go) was
+repurposed from the old http-origin/dead-key shape to an https-origin cross-host
+redirect (write still lands under the ORIGINAL target, never the final hop);
+`TestProbeHTTPCertEvictAnyChangeOutsideLock` (batch2_m3_m8_test.go) was
+re-targeted from `na` to `firstHopCertNA` (any-change semantics unchanged).
+
+**Why:** For any redirecting HTTPS target polling faster than the 10-min
+freshness window, hop 0's freshness window never expired: if `app.lan`'s cert
+expired or rotated while the redirect target's cert stayed valid, hop 0 reused
+its stale pooled TLS conn indefinitely and kept reporting UP — an operator's
+expiring cert stayed invisible until the pooled conn happened to recycle.
+
+**Pinned by:** m7_cert_first_hop_test.go —
+TestM7RedirectReusedFirstHopDoesNotRefreshCertGate (cross-host https→https:
+probe 1 records the gate under the original target with the ORIGIN's ~2h
+expiry, not the target's ~48h; probe 3 reuses hop 0's pooled conn — origin saw
+exactly 2 conns, the positive control that reuse really happened — and the
+timestamp must not advance; probe 4's backdated gate forces a fresh hop-0 dial
+that re-records; fails "reused first hop refreshed the cert gate" under
+last-hop-wins), TestM7HTTPToHTTPSRedirectWritesNoDeadKeys (http origin → https
+target: probe reaches the TLS hop (CertExpiry set — positive control the
+redirect ran) yet writes ZERO tracker entries; fails "dead keys" under the old
+shape). Sabotage-verified: 3 vectors (last-hop-wins reuse capture restored /
+BOTH guard layers removed — scheme check + IsZero, since the IsZero guard alone
+already blocks an http first hop / notAfter records the redirect target's cert)
+— each produced the expected BEHAVIORAL red (the tests' own assertion messages,
+never a build error), tree restored + md5-verified after every vector, pristine
+tree re-passed all pins.
+
+**Commit (backfilled):** 401c064
+
+**Spec:** /home/zen/pulsemon/reviews/gemini-v1.2.8/M7.md
+
+## m1-sync-gens-at-birth (probe.go, m1_gap_gen_test.go, 2026-12-04)
+**Decision:** syncSensors now registers a generation the moment it first creates a sensor's ProbeState (`if _, hasGen := pw.gens[c.id]; !hasGen { pw.bumpGen(c.id) }`), not only on the first Restart/SetPaused bump. The read→apply-gap deletion guard keys off the generation fingerprint — "gen present in genAtRead, absent under the lock" means Remove() ran in the gap — and removeSensorState is the only remover of BOTH the pw.sensors and the pw.gens entry, so the fingerprint is a deletion signal for EVERY sensor. The old shape only fingerprinted sensors that had been edited or paused at least once: a boot-active, never-edited sensor had no gens entry, so `else if _, hadGen := genAtRead[c.id]` could never fire and a DELETE landing in the gap fell through to state creation + loop spawn. Per the house-pitfall guidance, no new tombstone map was added — the existing gens map is self-bounding (Remove deletes the entry) and "present in the read-time snapshot, absent under the lock" IS the signal.
+**Why:** For most production sensors (loaded active at boot, never edited, never paused), a DELETE /api/sensors/{id} landing in syncSensors' read→apply gap resurrected a zombie sensorLoop: fresh probes/events for a deleting sensor, alerts fired, statsCache repopulated (~57 KB per ghost), and FK errors once the cascade completed.
+**Pinned by:** m1_gap_gen_test.go — TestSyncSensorsNeverEditedGapDeleteNoZombie (natural boot shape: pass 1 spawns two sensors with NO bumpGen in setup — the very step that masked the defect in TestSyncSensorsSkipsSensorRemovedInGap; a gap hook Removes one; pass 2 must not respawn it; positive control: the surviving sensor keeps its loop, proving gen registration does not swallow normal sensors). Sabotage-verified on esthero-zentest: the gens-at-birth block removed (exact old shape) → the pin fails with its own behavioral red ("got a zombie loop" + "must NOT get a fresh ProbeState"); tree restored + md5sum -c OK; pristine tree re-passes the pin. Full -race gate green (514s, /tmp/pm-gate-l2m1.log).
+**Commit (backfilled):** 34a9ea1
+**Spec:** /home/zen/pulsemon/reviews/gemini-v1.2.8/M1.md
+
+## m2-record-probe-paused-pulses (stats.go, m2_paused_pulse_test.go, 2026-12-04)
+**Decision:** recordProbe's liveness guard now accepts an id present in pw.sensors OR pw.wasPaused. syncSensors empties pw.sensors for every PAUSED sensor (new sensors start paused too) while wasPaused marks them, and PingNow explicitly supports paused sensors — its guarded INSERT writes the manual row to SQLite (state='paused' ≠ 'deleting'), so dropping the cache append for ids absent from pw.sensors broke the DB/cache lockstep. removeSensorState deletes the id from BOTH maps (and every other per-sensor map), so "absent from both" is still exactly "removed or never known" — the ghost-series guard for deleted sensors is unchanged. Per the house-pitfall guidance, no new knownSensors map was added: wasPaused is the existing per-item state map that already encodes paused-and-dropped, and Remove deletes its entry (self-bounding). Accepted residual (documented): a sensor created within ≤5s of its first sync pass is in neither map yet, so a pulse inside that window is still dropped — closing it needs creation-time registration in the API handler, which is outside this lane's files.
+**Why:** A manual "Pulse Now" on a paused sensor wrote the SQLite row (visible in /history) but never reached statsCache / GET /api/sensors / the 60-probe inspector until process restart — the DB/cache lockstep invariant every other probe path maintains, silently broken for the whole paused-sensor population.
+**Pinned by:** m2_paused_pulse_test.go — TestPingNowPausedSensorPulseReachesCache (a REAL sync pass drops the paused sensor from pw.sensors — no manual map insertion like the masking TestPingNowCacheUsesPostProbeTimestamp; asserts the DB manual row and the cache entry agree on instant + manual flag; positive control: a sensor paused then Remove()d must still be REJECTED, proving the widened guard is not "accept anything"). Sabotage-verified on esthero-zentest: V1 old sensors-only guard → main assertion red ("wrote the DB row but recordProbe dropped the stats-cache entry"); V2 accept-anything guard → positive control red (ghost series for a removed sensor); tree restored + md5sum -c OK after EACH vector; pristine tree re-passes. Full -race gate green (517s, /tmp/pm-gate-l2m2.log).
+**Commit (backfilled):** 38a8e7d
+**Spec:** /home/zen/pulsemon/reviews/gemini-v1.2.8/M2.md
+
+## m3-warm-publish-inplace-merge (stats.go, probe.go, m3_warm_publish_test.go, 2026-12-04)
+**Decision:** warmStats' publish now merges the warmed snapshot into the live `*probeSeries` IN PLACE (`old.mu.Lock()` → carry-over → `old.assignData(a.series)` → `old.mu.Unlock()`) instead of swapping `pw.statsCache[sid] = a.series`; `assignData` copies ONLY the data fields (raw, rawStart, raw24Start, buckets, bucketStart, total24, lost24), never the embedded RWMutex, so the pointer identity readers and recordProbe hold never changes. The carry-over compares ms STRICTLY (`e.tsMS > a.series.lastTsMS()`) for ms-stamped entries and falls back to the second-granularity `e.ts >= a.series.lastTs()` only for tsMS==0 entries (tests/legacy rows with no ms clock); probeEntry gains `tsMS int64` (16→24 bytes, still pointer-free) and both production recordProbe call sites (doProbe, PingNow) stamp it from the same `now`/`ts` the SQLite INSERT uses. recordProbe's tail clamp extends to tsMS (monotonic ms tail = correct strict threshold). Publish re-checks sensor existence under statsMu (`SELECT id FROM sensors WHERE id IN (...) AND state IN ('active','paused')`, chunked by InQueryChunk) and skips any sid not alive: removeSensorState's statsCache delete serializes against the publish, so a DELETE claiming before the query excludes the sid and one claiming after leaves Remove blocked until the publish finishes and deletes what it inserted — holding statsMu across the re-check is the only shape that closes both orders (cost: one chunked query under statsMu at STARTUP only; warm runs once, before probe loops start).
+**Why:** three operator-visible failures: (1) a probe appended by recordProbe between the statsMu fetch and the series lock landed on the ORPHANED pointer after the swap — silently lost, the sensor's newest sample missing from the dashboard until the next probe; (2) a live probe whose DB row the warm read already captured was re-appended by the `>=` same-second rule — total24/lost24 skewed after every restart; (3) a DELETE landing between warmStats' sensor-list query and its publish re-inserted the deleted sensor's ~60-85 KB series, which the vanished pass (iterating pw.loops) never reclaims — a permanent memory ghost per startup-race delete.
+**Pinned by:** m3_warm_publish_test.go — TestWarmStatsPublishKeepsPointerIdentity (seam holds recordProbe in the exact fetch→lock window while warmStats publishes on the main goroutine; asserts pointer identity AND the racing probe's presence; positive control: all 3 DB rows survive the merge); TestWarmStatsNoSameSecondDuplication (ms-identical live probe must not double-append; positive control: a strictly-newer T+500ms probe still carries); TestWarmStatsSkipsSensorDeletedInWarmWindow (seam-run claim+Remove inside the list→publish window; ghost must not be published; positive control: surviving sensor published with its rows); TestM3SeamsAreRestored (seam hygiene). Sabotage-verified on esthero-zentest: V1 swap-publish → identity pin red; V2 seconds-only carry → duplication pin red; V3 disabled alive check → delete-leak pin red — each a behavioral red (the tests' own assertion messages, never a build error), tree restored + md5-verified after EVERY vector. Full -race gate green (/tmp/pm-gate-l2m3.log).
+**Commit (backfilled):** 77076f9
+**Spec:** /home/zen/pulsemon/reviews/gemini-v1.2.8/M3.md
+
+## m8-noblock-only-in-process (update_cli.go, update_api.go, update_watchdog.go, update_windows.go, m8_restart_no_block_test.go, 2026-12-04)
+**Decision:** `runRestart` takes an explicit `noBlock bool` (the `performRestart` seam becomes `func(string, bool) error`) and ONLY the in-process POST /api/update handler passes `true` — that handler runs INSIDE the server process, so a blocking restart would deadlock against its own shutdown (systemctl waits for this process to stop; this process waits for systemctl — n10). Every external caller passes `false` and gets the blocking `systemctl restart pulsemon`, which returns only when the job is COMPLETE (old process exited, new process starting): CLI `handleRestart` at both its restart sites, `handleRollbackRestart`, and the watchdog's two restart sites (post-rollback in `runWatchdog`, post-restore in `verifySensorsIntactWatchdog` — the watchdog is an external process in its own scope cgroup and holds the update flock across the call, so a blocking restart also keeps a concurrent CLI update out until the service is truly back). Windows: `performRestartWindows(string, bool)` ignores the flag — the SCM stop→start is synchronous and the in-process path never reaches it (apiAutoRestart = false). The old shape ALWAYS passed `--no-block`: systemctl returned as soon as the job was QUEUED while the old binary still drained (up to ~5s of shutdown grace), so `pulsemon update --restart`'s `waitHealthy` could read the OLD process's healthz 200 as success — exit 0 over a crash-looping new binary, automatic rollback silently skipped.
+**Why:** an operator running `pulsemon update --restart` (or `update rollback --restart`) against a broken release was told "pulsemon is up and healthy after restart" while the service was actually crash-looping or dead: the post-restart healthz poll was answered by the old process still draining, and the rollback branch never fired. The in-dashboard path had the opposite-but-adjacent hazard — without --no-block there it would deadlock — which is why the flag had to become explicit per-caller instead of a shared default.
+**Pinned by:** m8_restart_no_block_test.go — TestM8RunRestartNoBlockFlagDrivesArgv (flag→argv mapping in BOTH directions × user/system bus; positive control: the --no-block shape survives strictly for the API path, so blocking is not hardcoded and the deadlock-avoiding shape is not deleted); TestM8CliRestartWaitsForOldProcess (end-to-end handleRestart → real seam → fake systemctl argv log: exactly `--user reset-failed pulsemon`, `--user restart pulsemon`, no --no-block anywhere); TestM8CliRollbackRestartAlsoBlocking (503-healthz → rollback branch: two restart rounds, both blocking, exit 1, .prev consumed); TestM8ApiUpdateRestartStaysNoBlock (in-process handler records noBlock=true at the seam); TestM8WatchdogRestartIsBlocking (both watchdog sites record noBlock=false). Sabotage-verified on esthero-zentest: V1 always---no-block (the original defect shape) → flag-argv (system+user blocking), CLI end-to-end, and rollback pins red; V2 CLI passes true → both CLI pins red; V3 API passes false → API pin red; V4 watchdog passes true → both watchdog subtests red — each a behavioral red (the tests' own assertions, never a build error); tree restored + md5sum -c OK after EVERY vector; pristine tree re-passes the pins. Full -race gate green (520.6s, /tmp/pm-m8-full.log); GOOS=windows build+vet green.
+**Commit (backfilled):** 18f2623
+**Spec:** /home/zen/pulsemon/reviews/gemini-v1.2.8/M8.md
+
+## m9-deleted-exe-invalid (no code change, 2026-12-04)
+**Adjudication:** INVALID — not a real defect on the repo's pinned toolchain. M9.md claims that after an atomic binary replacement WITHOUT restarting the running server, `os.Executable()` resolves to `"/path/to/pulsemon (deleted)"`, `EvalSymlinks` fails on it, and `runningExecutable()` returns that string verbatim — so a follow-up POST /api/update installs to a literal `pulsemon (deleted)` file, points the watchdog `--dst` there, and breaks rollback. The chain is broken at its FIRST link: Go's `os.Executable()` on Linux strips the kernel's marker before returning.
+**Evidence:**
+1. Go 1.27.4 standard library source, `$GOROOT/src/os/executable_procfs.go` (linux build tag): `path, err := Readlink("/proc/self/exe")` followed by `return stringslite.TrimSuffix(path, " (deleted)"), err` — with the in-source comment "When the executable has been deleted then Readlink returns a path appended with ' (deleted)'." The strip is deliberate, documented stdlib behavior, not an accident of this environment.
+2. Live probes on the gate box (go1.27.4 linux/amd64, kernel 7.0.0-44-generic): (a) a program that calls `os.Executable()` once, unlinks its own binary, and calls again → second call returns the CLEAN path; (b) a program that NEVER calls `os.Executable()` before the unlink (path taken from raw `os.Readlink("/proc/self/exe")`), unlinks, then makes its FIRST-EVER `os.Executable()` call → still the CLEAN path, while the raw readlink in the same process returns `"<path> (deleted)"`. The kernel emits the marker; the stdlib removes it. No cache or first-call-ordering subtlety can reintroduce it.
+3. A defect-shape pin (m9_deleted_exe_test.go, since removed per the no-patch rule) ran under `go test -race` on the gate box and observed the clean post-unlink path — it SKIPped by design rather than passing vacuously, confirming the marker never surfaces through `os.Executable()` under the test harness either.
+4. go.mod pins `go 1.27.0` / `toolchain go1.27.4` — the same toolchain CI (`.github/workflows/ci.yml`, ubuntu-latest) and the gate box run, so the strip is guaranteed in every environment this repo builds for.
+**Why no patch:** the card protocol forbids patching from spec text alone, and a startup-capture "fix" here would ship a pin that can never go red on the supported toolchain — false confidence, plus it would freeze symlink resolution at init (the per-call `EvalSymlinks` correctly follows a re-pointed install symlink). The existing per-call `runningExecutable()` shape is right in every post-replacement state: replaced-in-place → `os.Executable()` yields the canonical clean path, `EvalSymlinks` succeeds against the new binary; unlinked-without-replacement → `EvalSymlinks` fails, the unresolved CLEAN path is kept, and it is still the canonical install target. Neither state can produce a literal `" (deleted)"` file, a poisoned watchdog `--dst`, or a stranded executable.
+**Commit (backfilled):** 1a07c9c
+**Spec:** /home/zen/pulsemon/reviews/gemini-v1.2.8/M9.md
+
+## m10-healthz-db-read-only (update_install.go, internal/store/store.go, m10_healthz_ro_test.go, internal/store/m10_readonly_busy_timeout_test.go, 2026-12-04)
+**Decision:** `openHealthzDB` now opens the live data DB through `store.NewStoreReadOnly(healthzDBPath())` instead of `store.NewStore(...)`. All four call sites (CLI `handleRestart`/`handleRollbackRestart`, `runUpdate`'s downgrade guard, `runWatchdog`) only READ settings (`max_version_seen`, `listener_https_port`), while the old RW-create shape mutated the data dir under the service being updated: `store.NewStore` opens two READ-WRITE-CREATE pools and runs `PRAGMA journal_mode(WAL)` (itself a write). Per the spec, `NewStoreReadOnly`'s DSN also carries `_pragma=busy_timeout(5000)` — a driver-level query parameter modernc.org/sqlite applies as a per-connection PRAGMA after the open (newConn → applyQueryParams), which SQLite's URI parser ignores as an unrecognized parameter. Probe-verified on the gate box (go1.27.4 / modernc v1.29.1, 2026-12-04): opens cleanly alongside `mode=ro` (writes still refused SQLITE_READONLY), `PRAGMA busy_timeout` reads back 5000, and reads against a LIVE WAL DB with an active writer succeed. busy_timeout matters because the fail-CLOSED `downgradeGuard` read must not turn a transient SQLITE_BUSY into a refused update. The backup verifier (the only prior RO consumer, counting sensors in `pulsemon.db.preupdate`) shares this DSN: the pragma is a harmless connection setting on a static snapshot, and every existing RO contract (write refusal, no sidecars, missing-file-is-error, URI escaping) is unchanged and re-verified at the gate. No journal pragma was added: `journal_mode(WAL)` is a write and would fail on a read-only open.
+**Why:** three operator-visible failures from the old shape: (1) `sudo pulsemon update --restart` against a non-root service user could leave root:root-owned `-wal`/`-shm` sidecars during the restart gap → the restarted service fails SQLITE_READONLY/CANTOPEN → `waitHealthy` reports failure → a perfectly good update gets auto-rolled back; (2) `pulsemon update` before the server's first boot creates an empty schema-less `pulsemon.db` with the updater's umask (root:root under sudo) at a path the service never chose; (3) in `runWatchdog`, an RW pool opened right as the new binary boots contends with `InitSchema()` migrations.
+**Pinned by:** m10_healthz_ro_test.go — TestM10OpenHealthzDBSourceIsReadOnlyConstructor (line-anchored source-shape pin at the `var openHealthzDB` declaration: the body must contain `store.NewStoreReadOnly(healthzDBPath())` and must NOT contain `store.NewStore(` — the RW-vs-RO difference is unobservable after the fact because Close() checkpoints and removes sidecars, so the call-site shape is pinned directly; a comment or echo quoting the constructor cannot satisfy the anchor), TestM10OpenHealthzDBNeverCreatesMissingDB (missing DB → nil handle, no file, empty data dir — catches defect #2's create-mutation shape), TestM10OpenHealthzDBReadsSettingsAndRefusesWrites (production-path fixture built through NewStore+InitSchema+SetSetting+Close per the house rule, never a raw byte-copy of a WAL DB: both settings read correctly = positive control against an always-nil regression; `SetSetting` through the handle refused = the observable RW-vs-RO discriminator). internal/store/m10_readonly_busy_timeout_test.go — TestM10StoreReadOnlyBusyTimeoutApplied (`PRAGMA busy_timeout` == 5000 on the RO handle, reads still work, writes still refused — pins the new DSN parameter at the constructor level). Sabotage-verified on esthero-zentest: V1 (call site reverted to `store.NewStore`, the exact original defect shape) → all three main pins red with the tests' own behavioral assertion messages (never a compile error); V2 (`_pragma=busy_timeout(5000)` stripped from the DSN, the old shape) → the busy_timeout pin red (`= 0, want 5000`); the tree was restored to ORIGINAL after EACH vector with `md5sum -c` OK after every restore, and the pristine tree re-passed all pins. Full `-race` gate green for both owned packages (`.` 522.0s + `./internal/store` 6.3s, GATE-EXIT=0, /tmp/pm-gate-m10-full.log); gofmt/vet/build green.
+**Commit (backfilled):** 4f8781c
+**Spec:** /home/zen/pulsemon/reviews/gemini-v1.2.8/M10.md

@@ -49,7 +49,7 @@ func withVerifyHarness(t *testing.T, h *verifyHarness) {
 		}
 		return h.stopErr
 	}
-	performRestart = func(string) error { h.restarted = true; return nil }
+	performRestart = func(string, bool) error { h.restarted = true; return nil }
 	detectRestart = func() string { return "test-bus" }
 	t.Cleanup(func() {
 		restartSensorWait, serviceStateFn, stopForRestoreFn = oldWait, oldState, oldStop

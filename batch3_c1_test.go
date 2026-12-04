@@ -41,7 +41,7 @@ func TestFlushStormPreservesNewWindowBudget(t *testing.T) {
 	pw.stormCount = 5
 	pw.stormFlushArmed = true
 	pw.stormMu.Unlock()
-	pw.flushStorm(false, T1) // armedAt = T1 != now -> must not reset
+	pw.flushStorm(stormDirOutage, T1) // armedAt = T1 != now -> must not reset
 	pw.stormMu.Lock()
 	count, ws, armed := pw.stormCount, pw.stormWindowStart, pw.stormFlushArmed
 	pw.stormMu.Unlock()
@@ -66,7 +66,7 @@ func TestFlushStormResetsOwnWindow(t *testing.T) {
 	pw.stormCount = 5
 	pw.stormFlushArmed = true
 	pw.stormMu.Unlock()
-	pw.flushStorm(false, now) // armedAt == current window -> reset
+	pw.flushStorm(stormDirOutage, now) // armedAt == current window -> reset
 	pw.stormMu.Lock()
 	count, ws := pw.stormCount, pw.stormWindowStart
 	pw.stormMu.Unlock()

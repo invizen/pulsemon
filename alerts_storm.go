@@ -22,13 +22,16 @@ type stormEntry struct {
 // stormBudget / stormWindow bound the global alert rate: at most
 // stormBudget individual non-recovery alerts per stormWindow.
 // recoveryStormBudget / recoveryStormWindow bound the recovery direction
-// symmetrically (see the stormMu field comment in probe.go). Vars so tests
-// can shrink them.
+// symmetrically, and realertStormBudget / realertStormWindow the re-alert
+// direction (sustained error -> error, C5) — see the stormMu field comment
+// in probe.go. Vars so tests can shrink them.
 var (
 	stormBudget         = 10
 	stormWindow         = 30 * time.Second
 	recoveryStormBudget = 10
 	recoveryStormWindow = 30 * time.Second
+	realertStormBudget  = 10
+	realertStormWindow  = 30 * time.Second
 )
 
 // isRecoveryState reports whether a transition is a recovery: full (up) or
@@ -37,19 +40,45 @@ func isRecoveryState(oldState, state string) bool {
 	return state == "up" || (oldState == "error" && state == "warning")
 }
 
+// stormDir is the storm direction one alert rides: transitions, recoveries
+// and re-alerts each have their OWN budget/queue/flush twins. C5 added the
+// third direction (the old bool could only express two).
+type stormDir int
+
+const (
+	stormDirOutage   stormDir = iota // transition INTO a non-up state
+	stormDirRecovery                 // transition OUT of error (up / partial)
+	stormDirRealert                  // sustained error -> error (re-alert cadence)
+)
+
+// stormDirFor picks one alert's direction. Re-alerts (oldState == state,
+// flagged by the caller — doProbe only fires maybeRealert for sustained
+// error) ride their own budget so a mass sustained-outage re-alert
+// fan-out coalesces WITHOUT burning transition budget — the reason the
+// old code exempted re-alerts from coalescing entirely (C5).
+func stormDirFor(reAlert bool, oldState, state string) stormDir {
+	if reAlert {
+		return stormDirRealert
+	}
+	if isRecoveryState(oldState, state) {
+		return stormDirRecovery
+	}
+	return stormDirOutage
+}
+
 // stormAdmit reports whether this alert may be delivered individually,
-// applying the budget of ITS direction (recovery vs non-recovery). See the
-// stormMu field comment for the design.
-func (pw *ProbeWorker) stormAdmit(id, name, target, oldState, state string, rttMs float64) bool {
+// applying the budget of ITS direction (outage / recovery / re-alert). See
+// the stormMu field comment for the design.
+func (pw *ProbeWorker) stormAdmit(id, name, target, oldState, state string, rttMs float64, reAlert bool) bool {
 	pw.stormMu.Lock()
 	defer pw.stormMu.Unlock()
-	return pw.stormAdmitLocked(isRecoveryState(oldState, state), stormEntry{
+	return pw.stormAdmitLocked(stormDirFor(reAlert, oldState, state), stormEntry{
 		id: id, name: name, target: target, oldState: oldState, state: state, rttMs: rttMs,
 	})
 }
 
 // stormAdmitLocked applies ONE direction's budget. Caller holds stormMu.
-func (pw *ProbeWorker) stormAdmitLocked(recovery bool, e stormEntry) bool {
+func (pw *ProbeWorker) stormAdmitLocked(dir stormDir, e stormEntry) bool {
 	var (
 		windowStart *time.Time
 		count       *int
@@ -57,10 +86,14 @@ func (pw *ProbeWorker) stormAdmitLocked(recovery bool, e stormEntry) bool {
 		budget      int
 		window      time.Duration
 	)
-	if recovery {
+	switch dir {
+	case stormDirRecovery:
 		windowStart, count, queue = &pw.recoveryStormWindowStart, &pw.recoveryStormCount, &pw.recoveryStormQueue
 		budget, window = recoveryStormBudget, recoveryStormWindow
-	} else {
+	case stormDirRealert:
+		windowStart, count, queue = &pw.realertStormWindowStart, &pw.realertStormCount, &pw.realertStormQueue
+		budget, window = realertStormBudget, realertStormWindow
+	default:
 		windowStart, count, queue = &pw.stormWindowStart, &pw.stormCount, &pw.stormQueue
 		budget, window = stormBudget, stormWindow
 	}
@@ -74,22 +107,25 @@ func (pw *ProbeWorker) stormAdmitLocked(recovery bool, e stormEntry) bool {
 		return true
 	}
 	*queue = append(*queue, e)
-	pw.armStormFlushLocked(recovery, now)
+	pw.armStormFlushLocked(dir, now)
 	return false
 }
 
 // armStormFlushLocked schedules the one-shot flush of the coalesced queue
 // of ONE direction at the end of its current storm window. Caller holds
 // stormMu.
-func (pw *ProbeWorker) armStormFlushLocked(recovery bool, now time.Time) {
+func (pw *ProbeWorker) armStormFlushLocked(dir stormDir, now time.Time) {
 	var (
 		armed       *bool
 		windowStart *time.Time
 		window      time.Duration
 	)
-	if recovery {
+	switch dir {
+	case stormDirRecovery:
 		armed, windowStart, window = &pw.recoveryStormFlushArmed, &pw.recoveryStormWindowStart, recoveryStormWindow
-	} else {
+	case stormDirRealert:
+		armed, windowStart, window = &pw.realertStormFlushArmed, &pw.realertStormWindowStart, realertStormWindow
+	default:
 		armed, windowStart, window = &pw.stormFlushArmed, &pw.stormWindowStart, stormWindow
 	}
 	if *armed {
@@ -118,7 +154,7 @@ func (pw *ProbeWorker) armStormFlushLocked(recovery bool, now time.Time) {
 		defer alertPanicRecovered("storm-flush")
 		select {
 		case <-time.After(due):
-			pw.flushStorm(recovery, armedAt)
+			pw.flushStorm(dir, armedAt)
 		case <-pw.stopCtx.Done():
 		}
 	}()
@@ -127,7 +163,7 @@ func (pw *ProbeWorker) armStormFlushLocked(recovery bool, now time.Time) {
 // flushStorm delivers the coalesced storm summary of ONE direction (when
 // its queue is non-empty) and resets that direction's budget for the next
 // window.
-func (pw *ProbeWorker) flushStorm(recovery bool, armedAt time.Time) {
+func (pw *ProbeWorker) flushStorm(dir stormDir, armedAt time.Time) {
 	pw.stormMu.Lock()
 	var (
 		q           []stormEntry
@@ -135,11 +171,16 @@ func (pw *ProbeWorker) flushStorm(recovery bool, armedAt time.Time) {
 		count       *int
 		armed       *bool
 	)
-	if recovery {
+	switch dir {
+	case stormDirRecovery:
 		q = pw.recoveryStormQueue
 		pw.recoveryStormQueue = nil
 		windowStart, count, armed = &pw.recoveryStormWindowStart, &pw.recoveryStormCount, &pw.recoveryStormFlushArmed
-	} else {
+	case stormDirRealert:
+		q = pw.realertStormQueue
+		pw.realertStormQueue = nil
+		windowStart, count, armed = &pw.realertStormWindowStart, &pw.realertStormCount, &pw.realertStormFlushArmed
+	default:
 		q = pw.stormQueue
 		pw.stormQueue = nil
 		windowStart, count, armed = &pw.stormWindowStart, &pw.stormCount, &pw.stormFlushArmed
@@ -184,7 +225,7 @@ func (pw *ProbeWorker) flushStorm(recovery bool, armedAt time.Time) {
 	// a summary line for a sensor that recovered (now "up") would contradict
 	// the recovery alert it raced, and one that degraded further (entry
 	// "warning", now "error") is stale — the newer transition alerted
-	// individually. The same filter serves both directions symmetrically: a
+	// individually. The same filter serves all directions: a
 	// queued recovery (entry "up") whose sensor flapped back to "error" is
 	// dropped for the same reason — the newer transition owns its own budget
 	// path and is the operator's last word, not this summary. A vanished
@@ -204,7 +245,7 @@ func (pw *ProbeWorker) flushStorm(recovery bool, armedAt time.Time) {
 		return
 	}
 	pw.launchAlert(func() {
-		pw.deliverStormSummary(still, recovery, false)
+		pw.deliverStormSummary(still, dir, false)
 	})
 }
 
@@ -212,7 +253,7 @@ func (pw *ProbeWorker) flushStorm(recovery bool, armedAt time.Time) {
 // active provider in parallel (same fan-out contract as sendWebhookDeliver).
 // It is a global meta-alert — NOT queued on any sensor's alertGate — so it
 // cannot disturb a sensor's per-sensor ordering guarantee (F4).
-func (pw *ProbeWorker) deliverStormSummary(entries []stormEntry, recovery bool, retried bool) {
+func (pw *ProbeWorker) deliverStormSummary(entries []stormEntry, dir stormDir, retried bool) {
 	// Maintenance can begin between flushStorm's check and this delivery
 	// (launchAlert queues the job, it does not run it inline): re-check so
 	// a summary never lands in a chat silenced in the gap.
@@ -249,13 +290,16 @@ func (pw *ProbeWorker) deliverStormSummary(entries []stormEntry, recovery bool, 
 	// provider receives a body it will accept (see truncateSummaryLines).
 	// SMTP has no practical limit: 0 = uncapped.
 	kind := "alert"
-	if recovery {
+	switch dir {
+	case stormDirRecovery:
 		kind = "recovery"
+	case stormDirRealert:
+		kind = "re-alert"
 	}
-	mdChat := stormSummaryMarkdown(entries, googleChatMax, recovery)
-	mdDiscord := stormSummaryMarkdown(entries, discordContentMax, recovery)
-	subject := fmt.Sprintf("pulsemon: %s storm — %d sensors %s", kind, len(entries), stormSummaryCountNoun(recovery))
-	body := stormSummaryPlain(entries, 0, recovery)
+	mdChat := stormSummaryMarkdown(entries, googleChatMax, dir)
+	mdDiscord := stormSummaryMarkdown(entries, discordContentMax, dir)
+	subject := fmt.Sprintf("pulsemon: %s storm — %d sensors %s", kind, len(entries), stormSummaryCountNoun(dir))
+	body := stormSummaryPlain(entries, 0, dir)
 	var wg sync.WaitGroup
 	var delivered atomic.Bool
 	for _, d := range dests {
@@ -277,7 +321,7 @@ func (pw *ProbeWorker) deliverStormSummary(entries []stormEntry, recovery bool, 
 				// (see dest) — never a live re-read here.
 				ok = pw.postJSON(d.url, map[string]any{
 					"chat_id":    d.chatID,
-					"text":       stormSummaryHTML(entries, telegramTextMax, recovery),
+					"text":       stormSummaryHTML(entries, telegramTextMax, dir),
 					"parse_mode": "HTML",
 				}) == nil
 			case "smtp":
@@ -300,7 +344,7 @@ func (pw *ProbeWorker) deliverStormSummary(entries []stormEntry, recovery bool, 
 		// against a dead provider is worse.
 		log.Printf("alert: storm summary (%d sensors) failed on all %d providers", len(entries), len(dests))
 		if !retried {
-			pw.scheduleStormSummaryRetry(entries, recovery)
+			pw.scheduleStormSummaryRetry(entries, dir)
 		} else {
 			log.Printf("alert: storm summary retry also failed; notification dropped (state rows are correct)")
 		}
@@ -312,7 +356,7 @@ func (pw *ProbeWorker) deliverStormSummary(entries []stormEntry, recovery bool, 
 // scheduleRecoveryRetry: one deferred re-offer, guarded at fire time by
 // alertsEnabled (a silenced chat must not get a late summary). The
 // retried=true downstream guard bounds the whole loop to two attempts.
-func (pw *ProbeWorker) scheduleStormSummaryRetry(entries []stormEntry, recovery bool) {
+func (pw *ProbeWorker) scheduleStormSummaryRetry(entries []stormEntry, dir stormDir) {
 	delay := retryJitter(recoveryRetryDelay)
 	pw.launchAlert(func() {
 		select {
@@ -323,6 +367,6 @@ func (pw *ProbeWorker) scheduleStormSummaryRetry(entries []stormEntry, recovery 
 		if !pw.alertsEnabled() {
 			return
 		}
-		pw.deliverStormSummary(entries, recovery, true)
+		pw.deliverStormSummary(entries, dir, true)
 	})
 }

@@ -65,16 +65,27 @@ func truncateSummaryLines(header string, lines []string, maxRunes int) string {
 // readers. The Markdown path (stormSummaryMarkdown)
 // builds its own line so it can escape the name without escaping the URL
 // target
-func stormSummaryLine(e stormEntry) string {
+func stormSummaryLine(e stormEntry, dir stormDir) string {
+	if dir == stormDirRealert {
+		// A re-alert entry has no transition to show (oldState ==
+		// state): render "still <state> (re-alert)" like the per-sensor
+		// re-alert cards, not a bogus "error → error" line (C5).
+		return fmt.Sprintf("%s: still %s (re-alert) (%s)", e.name, e.state, alertTarget(e.target))
+	}
 	return fmt.Sprintf("%s: %s → %s (%s)", e.name, e.oldState, e.state, alertTarget(e.target))
 }
 
 // stormSummaryCountNoun is the header's verb phrase per direction: a down
 // storm is a batch of state changes, a recovery storm a batch of recovered
-// sensors (a partial recovery's line shows "error → warning" verbatim).
-func stormSummaryCountNoun(recovery bool) string {
-	if recovery {
+// sensors (a partial recovery's line shows "error → warning" verbatim), a
+// re-alert storm a batch of sensors still in error (re-alerts are
+// error-only — doProbe never re-alerts warning).
+func stormSummaryCountNoun(dir stormDir) string {
+	switch dir {
+	case stormDirRecovery:
 		return "recovered"
+	case stormDirRealert:
+		return "still error"
 	}
 	return "changed state"
 }
@@ -82,9 +93,10 @@ func stormSummaryCountNoun(recovery bool) string {
 // stormSummaryMarkdown renders the summary for google_chat / discord.
 // maxRunes is the destination provider's content cap (googleChatMax /
 // discordContentMax); 0 = uncapped (see truncateSummaryLines).
-func stormSummaryMarkdown(entries []stormEntry, maxRunes int, recovery bool) string {
+func stormSummaryMarkdown(entries []stormEntry, maxRunes int, dir stormDir) string {
 	header := stormSummaryHeader("⚠️ *pulsemon: alert storm — %d sensors changed state (coalesced to limit alert noise)*",
-		"✅ *pulsemon: recovery storm — %d sensors recovered (coalesced to limit alert noise)*", recovery, len(entries))
+		"✅ *pulsemon: recovery storm — %d sensors recovered (coalesced to limit alert noise)*",
+		"🔁 *pulsemon: re-alert storm — %d sensors still error (coalesced to limit alert noise)*", dir, len(entries))
 	lines := make([]string, len(entries))
 	for i, e := range entries {
 		// Escape the emphasis chars in the NAME only (free text — a name like
@@ -97,7 +109,11 @@ func stormSummaryMarkdown(entries []stormEntry, maxRunes int, recovery bool) str
 		// one would mass-ping the channel on clients that ignore
 		// allowed_mentions.parse = []. The emphasis markers come from the format
 		// string.
-		lines[i] = "*" + mdEscape(discordMentionSafe(e.name)) + ": " + e.oldState + " → " + e.state + " (" + discordMentionSafe(alertTarget(e.target)) + ")*"
+		if dir == stormDirRealert {
+			lines[i] = "*" + mdEscape(discordMentionSafe(e.name)) + ": still " + e.state + " (re-alert) (" + discordMentionSafe(alertTarget(e.target)) + ")*"
+		} else {
+			lines[i] = "*" + mdEscape(discordMentionSafe(e.name)) + ": " + e.oldState + " → " + e.state + " (" + discordMentionSafe(alertTarget(e.target)) + ")*"
+		}
 	}
 	return truncateSummaryLines(header, lines, maxRunes)
 }
@@ -105,35 +121,40 @@ func stormSummaryMarkdown(entries []stormEntry, maxRunes int, recovery bool) str
 // stormSummaryHTML renders the summary for telegram (html-escaped).
 // maxRunes is the provider cap (telegramTextMax); 0 = uncapped. The cap is
 // measured on the ESCAPED output — that is what Telegram counts.
-func stormSummaryHTML(entries []stormEntry, maxRunes int, recovery bool) string {
+func stormSummaryHTML(entries []stormEntry, maxRunes int, dir stormDir) string {
 	header := html.EscapeString(stormSummaryHeader(
 		"⚠️ pulsemon: alert storm — %d sensors changed state (coalesced to limit alert noise)",
-		"✅ pulsemon: recovery storm — %d sensors recovered (coalesced to limit alert noise)", recovery, len(entries)))
+		"✅ pulsemon: recovery storm — %d sensors recovered (coalesced to limit alert noise)",
+		"🔁 pulsemon: re-alert storm — %d sensors still error (coalesced to limit alert noise)", dir, len(entries)))
 	lines := make([]string, len(entries))
 	for i, e := range entries {
-		lines[i] = html.EscapeString(stormSummaryLine(e))
+		lines[i] = html.EscapeString(stormSummaryLine(e, dir))
 	}
 	return truncateSummaryLines(header, lines, maxRunes)
 }
 
 // stormSummaryPlain renders the summary for SMTP (plain text).
 // maxRunes is 0 in production (email has no practical limit).
-func stormSummaryPlain(entries []stormEntry, maxRunes int, recovery bool) string {
+func stormSummaryPlain(entries []stormEntry, maxRunes int, dir stormDir) string {
 	header := stormSummaryHeader(
 		"pulsemon: alert storm — %d sensors changed state (coalesced to limit alert noise)",
-		"pulsemon: recovery storm — %d sensors recovered (coalesced to limit alert noise)", recovery, len(entries))
+		"pulsemon: recovery storm — %d sensors recovered (coalesced to limit alert noise)",
+		"pulsemon: re-alert storm — %d sensors still error (coalesced to limit alert noise)", dir, len(entries))
 	lines := make([]string, len(entries))
 	for i, e := range entries {
-		lines[i] = stormSummaryLine(e)
+		lines[i] = stormSummaryLine(e, dir)
 	}
 	return truncateSummaryLines(header, lines, maxRunes)
 }
 
 // stormSummaryHeader picks the direction's header format and fills in the
 // sensor count (the per-sensor lines follow in the formatters).
-func stormSummaryHeader(down, recoveryFmt string, recovery bool, n int) string {
-	if recovery {
+func stormSummaryHeader(down, recoveryFmt, realertFmt string, dir stormDir, n int) string {
+	switch dir {
+	case stormDirRecovery:
 		return fmt.Sprintf(recoveryFmt, n)
+	case stormDirRealert:
+		return fmt.Sprintf(realertFmt, n)
 	}
 	return fmt.Sprintf(down, n)
 }

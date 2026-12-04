@@ -955,7 +955,7 @@ func TestWatchdogRestoresPrevOnUnhealthy(t *testing.T) {
 
 	oD, oP := detectRestart, performRestart
 	detectRestart = func() string { return "" } // no live service in the test
-	performRestart = func(string) error { return nil }
+	performRestart = func(string, bool) error { return nil }
 	defer func() { detectRestart, performRestart = oD, oP }()
 
 	code := runWatchdog(prev, dst, "", 2*time.Second, 0)

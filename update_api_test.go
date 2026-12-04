@@ -22,10 +22,13 @@ import (
 // container selects the Docker-image path (isContainerInstall); the fake
 // on-disk binary lives at exePath and starts as "old binary".
 type updateHarness struct {
-	detectBus  string
-	restarted  []string
-	restartErr error
-	exePath    string
+	detectBus string
+	restarted []string
+	// restartNoBlock records the noBlock argument of each performRestart
+	// call, in order (M8: the in-process API path must pass true).
+	restartNoBlock []bool
+	restartErr     error
+	exePath        string
 }
 
 func setupUpdateHarness(t *testing.T, container bool) *updateHarness {
@@ -50,8 +53,9 @@ func setupUpdateHarness(t *testing.T, container bool) *updateHarness {
 	isContainerInstall = func() bool { return container }
 	runningExecutable = func() (string, error) { return h.exePath, nil }
 	detectRestart = func() string { return h.detectBus }
-	performRestart = func(bus string) error {
+	performRestart = func(bus string, noBlock bool) error {
 		h.restarted = append(h.restarted, bus)
+		h.restartNoBlock = append(h.restartNoBlock, noBlock)
 		return h.restartErr
 	}
 	return h

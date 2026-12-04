@@ -70,6 +70,41 @@ func (ps *probeSeries) lastTs() int64 {
 	return ps.raw[len(ps.raw)-1].ts
 }
 
+// lastTsMS is the epoch-millisecond timestamp of the newest appended entry
+// (0 when empty or when the newest entry carries no ms clock). The
+// warm-publish carry-over uses it as the STRICT threshold: a live entry
+// whose tsMS does not exceed it is the same probe the warm read already
+// captured (or older), and re-appending it would duplicate the sample and
+// skew total24/lost24 (M3). Entries without an ms clock (tsMS==0) fall
+// back to lastTs().
+func (ps *probeSeries) lastTsMS() int64 {
+	if ps.len() == 0 {
+		return 0
+	}
+	return ps.raw[len(ps.raw)-1].tsMS
+}
+
+// assignData copies other's DATA fields into ps, preserving ps's identity —
+// including its embedded RWMutex (copying the struct wholesale would carry
+// other's zero-value mutex over a lock readers may hold, and Go forbids
+// copying a mutex even as a field). The caller must hold ps.mu (write);
+// other must not be aliased by ps. warmStats uses it to merge a freshly
+// built snapshot into the live cache entry WITHOUT swapping the
+// *probeSeries pointer (M3: a swap orphaned a recordProbe that had fetched
+// the old pointer between the statsMu fetch and the series lock, silently
+// losing the probe). The slice fields are shared, not deep-copied: other
+// is a warmStats-local series discarded right after the merge, and later
+// appends to ps only ever touch the now-unique backing arrays.
+func (ps *probeSeries) assignData(other *probeSeries) {
+	ps.raw = other.raw
+	ps.rawStart = other.rawStart
+	ps.raw24Start = other.raw24Start
+	ps.buckets = other.buckets
+	ps.bucketStart = other.bucketStart
+	ps.total24 = other.total24
+	ps.lost24 = other.lost24
+}
+
 // rawWindowSecs is the time span the raw tier keeps at full resolution: the
 // per-probe read path (60-probe inspector, status window, 1h loss/avg,
 // sparkline) only ever needs the last hour. The last-60 count rule (below)
@@ -546,7 +581,11 @@ type ProbeWorker struct {
 	// twins): a mass recovery after an outage must coalesce the same way
 	// an outage storm does — N×providers concurrent deliveries for
 	// 500-1,000 sensors would slam provider 429 limits and drop most of
-	// the recoveries. Guarded by stormMu.
+	// the recoveries. Re-alerts (sustained error -> error) ride their OWN
+	// budget too (the realertStorm* twins, C5): a sustained outage
+	// re-alerts every sensor on its own cadence, and the uncoalesced
+	// fan-out outlives the provider concurrency caps and backdates into a
+	// retry herd. Guarded by stormMu.
 	stormMu                  sync.Mutex
 	stormWindowStart         time.Time
 	stormCount               int
@@ -556,6 +595,10 @@ type ProbeWorker struct {
 	recoveryStormCount       int
 	recoveryStormQueue       []stormEntry
 	recoveryStormFlushArmed  bool
+	realertStormWindowStart  time.Time
+	realertStormCount        int
+	realertStormQueue        []stormEntry
+	realertStormFlushArmed   bool
 }
 
 // retentionSeconds is how long of a probe history the in-memory series keeps.
@@ -810,6 +853,20 @@ func (pw *ProbeWorker) syncSensors(ctx context.Context) {
 			// sensor is not paused; isPaused defaults to false.
 			ps = &ProbeState{id: c.id, kick: make(chan struct{}, 1)}
 			pw.sensors[c.id] = ps
+			// M1: register the generation the moment the state is born —
+			// not only on the first Restart/SetPaused bump. Invariant: every
+			// id in pw.sensors has a pw.gens entry, and removeSensorState is
+			// the only remover of BOTH, so "gen present in genAtRead, absent
+			// under the lock" IS the read→apply-gap deletion signal for EVERY
+			// sensor. Pre-fix, a sensor loaded active at boot and never
+			// edited/paused had no gen at all, so a DELETE landing in the gap
+			// bypassed the guard above and resurrected a zombie loop (probes,
+			// alerts, statsCache repopulation, FK errors). The map is
+			// self-bounding (Remove deletes the entry) — no tombstones.
+			// History: docs/DECISIONS.md → m1-sync-gens-at-birth
+			if _, hasGen := pw.gens[c.id]; !hasGen {
+				pw.bumpGen(c.id)
+			}
 		}
 		if _, ok := pw.loops[c.id]; !ok {
 			// First spawn vs RESPAWN (see the spawnedIDs and wasPaused
@@ -1332,7 +1389,7 @@ func (pw *ProbeWorker) PingNow(ctx context.Context, id string) (probeOutcome, er
 	if !o.lost {
 		rtt = float32(o.rttMs)
 	}
-	pw.recordProbe(id, probeEntry{ts: ts.Unix(), rtt: rtt, manual: true})
+	pw.recordProbe(id, probeEntry{ts: ts.Unix(), tsMS: ts.UnixMilli(), rtt: rtt, manual: true})
 	return o, nil
 }
 
@@ -1507,7 +1564,7 @@ func (pw *ProbeWorker) doProbe(ctx context.Context, c sensorConfig) {
 	if !o.lost {
 		rtt = float32(rttMs)
 	}
-	pw.recordProbe(c.id, probeEntry{ts: now.Unix(), rtt: rtt})
+	pw.recordProbe(c.id, probeEntry{ts: now.Unix(), tsMS: now.UnixMilli(), rtt: rtt})
 
 	// The previous status feeds deriveStatus's fast-recovery rule (a sensor
 	// recovering from ERROR flips to up on one good probe). Memory is

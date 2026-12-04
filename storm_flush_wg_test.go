@@ -42,7 +42,7 @@ func TestStormFlushTrackedByAlertWG(t *testing.T) {
 	stormBudget = 0 // everything queues (and arms the flush)
 	stormWindow = 500 * time.Millisecond
 
-	if pw.stormAdmit("s1", "n1", "t1", "up", "error", 0) {
+	if pw.stormAdmit("s1", "n1", "t1", "up", "error", 0, false) {
 		t.Fatalf("budget 0 must queue the alert, not admit it")
 	}
 
@@ -73,7 +73,7 @@ func TestStormFlushExitsOnStopAlerts(t *testing.T) {
 	stormBudget = 0
 	stormWindow = 10 * time.Second // far beyond any sane drain
 
-	if pw.stormAdmit("s1", "n1", "t1", "up", "error", 0) {
+	if pw.stormAdmit("s1", "n1", "t1", "up", "error", 0, false) {
 		t.Fatalf("budget 0 must queue the alert")
 	}
 	pw.StopAlerts()

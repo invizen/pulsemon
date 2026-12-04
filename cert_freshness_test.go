@@ -83,45 +83,48 @@ func TestCertFreshnessReusesConn(t *testing.T) {
 }
 
 // TestCertReadKeyIsOriginalTarget pins the redirect cert-cache key: for an
-// HTTPS target that redirects, the cert read is recorded under the ORIGINAL
-// target (req.URL, the first hop) — the same key probeHTTP reads — not the
-// final hop. Keying it on the final hop would split read and write
-// across different keys and force a fresh handshake on every
-// probe for a redirecting target.
-
-// TestCertReadKeyIsOriginalTarget pins the redirect cert-cache key: for an
-// HTTPS target that redirects, the cert read is recorded under the ORIGINAL
-// target (req.URL, the first hop) — the same key probeHTTP reads — not the
-// final hop. Keying it on the final hop would split read and write
-// across different keys and force a fresh handshake on every
-// probe for a redirecting target.
+// HTTPS target that redirects cross-host, the cert read is recorded under
+// the ORIGINAL target (req.URL, the first hop) — the same key probeHTTP
+// reads — not the final hop. Keying it on the final hop would split read
+// and write across different keys and force a fresh handshake on every
+// probe for a redirecting target. (M7: the write is gated on the FIRST
+// hop's conn being freshly dialed AND https — an http first hop writes
+// nothing at all; pinned in m7_cert_first_hop_test.go.)
 func TestCertReadKeyIsOriginalTarget(t *testing.T) {
-	ct := newCertTracker()
+	originHost := "certkey-origin.example.test"
 	const targetHost = "certkey-target.example.test"
-	cert := selfSignedTLSForHost(t, targetHost)
+	certO := selfSignedTLSForHost(t, originHost)
+	certT := selfSignedTLSForHost(t, targetHost)
 
+	// TLS target first: the origin's redirect handler needs its port.
 	tlsSrv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
 	}))
-	tlsSrv.TLS = &tls.Config{Certificates: []tls.Certificate{cert}}
+	tlsSrv.TLS = &tls.Config{Certificates: []tls.Certificate{certT}}
 	tlsSrv.StartTLS()
 	defer tlsSrv.Close()
 	targetPort := tlsSrv.Listener.Addr().(*net.TCPAddr).Port
 
-	// Origin 302s to the cross-host TLS target.
-	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	// HTTPS origin 302s to the cross-host TLS target; the first hop is
+	// freshly dialed (no gate entry), so the read lands under the origin.
+	originSrv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, fmt.Sprintf("https://%s:%d/", targetHost, targetPort), http.StatusFound)
 	}))
-	defer origin.Close()
+	originSrv.TLS = &tls.Config{Certificates: []tls.Certificate{certO}}
+	originSrv.StartTLS()
+	defer originSrv.Close()
+	originPort := originSrv.Listener.Addr().(*net.TCPAddr).Port
 
 	startFakeDNS(t, "10.99.99.50") // target → RFC1918 (passes the redirect guard)
 	oldDialer := probeDialer
 	probeDialer = loopbackDialer{}
 	t.Cleanup(func() { probeDialer = oldDialer })
 
-	originKey := "http://" + origin.Listener.Addr().String()
+	originKey := "https://" + originHost + fmt.Sprintf(":%d", originPort)
+	target := "https://" + originHost + fmt.Sprintf(":%d", originPort) + "/"
 
-	res := probeHTTP(context.Background(), origin.URL, 5*time.Second, ct)
+	ct := newCertTracker()
+	res := probeHTTP(context.Background(), target, 5*time.Second, ct)
 	if res.Lost {
 		t.Fatalf("probe lost, want 200: %+v", res)
 	}

@@ -369,12 +369,22 @@ func healthzDBPath() string {
 	return defaultDBPath()
 }
 
-// openHealthzDB opens the data DB so the post-restart health check can read
-// the listener config (the HTTPS port). A var so tests can stub it (the
-// restart tests run where no data dir exists). nil on any failure — the
-// health check then falls back to the default HTTPS port.
+// openHealthzDB opens the data DB READ-ONLY so the post-restart health check
+// can read the listener config (the HTTPS port) and the downgrade guard can
+// read max_version_seen. READ-ONLY is the invariant (M10): every caller only
+// reads settings, and a read-write-create open mutates the data dir out from
+// under the service being updated — `sudo pulsemon update --restart` against
+// a non-root service user can leave root:root-owned -wal/-shm sidecars the
+// restarted service cannot write (SQLITE_READONLY/CANTOPEN → false rollback),
+// a pre-first-boot `pulsemon update` creates an empty schema-less DB with
+// the updater's umask, and the watchdog's RW pool contends with the new
+// binary's InitSchema migrations. mode=ro also refuses to CREATE a missing
+// DB — the nil fallback covers the first-run shape. A var so tests can stub
+// it (the restart tests run where no data dir exists). nil on any failure —
+// the health check then falls back to the default HTTPS port. History:
+// docs/DECISIONS.md → m10-healthz-db-read-only.
 var openHealthzDB = func() *store.Store {
-	db, err := store.NewStore(healthzDBPath())
+	db, err := store.NewStoreReadOnly(healthzDBPath())
 	if err != nil {
 		return nil
 	}

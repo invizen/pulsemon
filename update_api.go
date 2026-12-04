@@ -328,7 +328,12 @@ func (s *Server) handleUpdate(w http.ResponseWriter, r *http.Request) {
 	if werr := spawnUpdateWatchdog(exe, d); werr != nil {
 		fmt.Fprintf(os.Stderr, "pulsemon: watchdog spawn failed (proceeding without it): %v\n", werr)
 	}
-	if err := performRestart(d); err != nil {
+	// noBlock=true — the ONLY caller that gets --no-block: this handler
+	// runs INSIDE the server process, so a blocking restart would
+	// deadlock against its own shutdown (n10/M8). The 202 is already on
+	// the wire and the watchdog above guards the restart. History:
+	// docs/DECISIONS.md → m8-noblock-only-in-process.
+	if err := performRestart(d, true); err != nil {
 		// The response is already sent; the only audience left is the log.
 		fmt.Fprintf(os.Stderr, "pulsemon: update restart failed after install: %v (check: %s)\n", err, journalHint(d))
 	}

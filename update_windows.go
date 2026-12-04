@@ -183,13 +183,18 @@ func detectRestartWindows() string {
 // binary is ALREADY in place when this runs (installBinary did the
 // rename-aside + rename-in), so the only step left is the restart.
 //
+// The noBlock argument is IGNORED here: the Windows restart is a
+// synchronous SCM stop→start — there is no queued-job mode to opt out of —
+// and the in-process caller never reaches this function anyway
+// (apiAutoRestart = false; the VSA cannot restart its own service).
+//
 // EXTERNAL callers only: the in-dashboard update never reaches here
 // (apiAutoRestart = false — the VSA cannot restart its own service, see
 // the file header; it stages the binary and hands the operator the
 // restart). An elevated console process (`pulsemon update --restart`,
 // `pulsemon restart`, the rollback watchdog) survives the restart, so it
 // performs the synchronous stop→start (an elevated token has the rights).
-func performRestartWindows(string) error {
+func performRestartWindows(string, bool) error {
 	return restartWindowsServiceFn()
 }
 

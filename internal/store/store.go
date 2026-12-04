@@ -1704,8 +1704,17 @@ func (s *Store) BackupTo(dst string) error {
 // non-URI DSNs and hardcodes READWRITE|CREATE (a bare `path?mode=ro`
 // opens writable — probe-verified 2026-11-25), while a `file:` DSN passes
 // the query to SQLite under SQLITE_OPEN_URI, where mode=ro takes effect.
-// No pragmas at all: journal_mode(WAL) would fail on a read-only open,
-// and a one-off COUNT(*) needs no pool tuning.
+// No journal pragmas: journal_mode(WAL) is itself a write and fails on a
+// read-only open. The one pragma that IS set — busy_timeout(5000), carried
+// as the driver-level `_pragma` query parameter (M10) — is a connection
+// setting, not a database write: modernc applies it per connection after
+// the open (newConn → applyQueryParams), while SQLite's URI parser
+// ignores the unrecognized parameter (probe-verified go1.27.4 /
+// modernc v1.29.1, 2026-12-04). It bounds SQLITE_BUSY waits for readers
+// sharing the file with a live writer — the healthz/downgrade config read
+// runs while the server keeps writing, and a fail-closed reader must not
+// turn a transient busy into a refused update. History:
+// docs/DECISIONS.md → m10-healthz-db-read-only.
 func NewStoreReadOnly(path string) (*Store, error) {
 	// The path is a URI component: escape it, or a raw '?' in the path
 	// splits the DSN query — "file:/d?a/pulsemon.db?mode=ro" parses as
@@ -1723,7 +1732,7 @@ func NewStoreReadOnly(path string) (*Store, error) {
 	// m18: ToSlash FIRST (converts Windows \ to /), THEN PathEscape —
 	// the old order escaped \ to %5C before ToSlash ran, making ToSlash
 	// dead code on Windows (a backslash path would open as %5C).
-	dsn := "file:" + url.PathEscape(filepath.ToSlash(path)) + "?mode=ro"
+	dsn := "file:" + url.PathEscape(filepath.ToSlash(path)) + "?mode=ro&_pragma=busy_timeout(5000)"
 	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, err
