@@ -168,7 +168,7 @@ var smtpTLSConfigFn = func(host string) *tls.Config {
 
 // smtpPostHandshakeHook, when non-nil (tests only — nil in production),
 // runs after the implicit-TLS handshake succeeds and BEFORE sendSMTPWith
-// reassigns conn to the TLS conn: the exact interleave where C1's abort
+// reassigns conn to the TLS conn: the exact interleave where the abort
 // callback read conn concurrently with the reassignment. The pin cancels
 // the budget here to force that interleave deterministically.
 // History: docs/DECISIONS.md → c1-smtp-rawconn-abort.
@@ -310,7 +310,7 @@ func (pw *ProbeWorker) sendSMTPWith(ctx context.Context, cfg smtpConfig, subject
 		conn.Close()
 		return fmt.Errorf("smtp deadline %s: %w", addr, err)
 	}
-	// C1: the abort callback must close the RAW socket and must never read
+	// the abort callback must close the RAW socket and must never read
 	// a variable the implicit-TLS block below reassigns. The old shape's
 	// closure captured `conn` (a two-word interface) by reference, so a
 	// budget expiry concurrent with `conn = tc` was a data race (-race-

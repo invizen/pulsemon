@@ -21,11 +21,11 @@ import (
 type probeEntry struct {
 	ts int64 // UTC epoch seconds (matches CAST(strftime('%s', ts)))
 	// tsMS is the same probe's UTC epoch MILLISECONDS (0 when the producer
-	// has no ms clock — tests and pre-M3 entries). The warm-publish carry
+	// has no ms clock — tests and pre-existing entries). The warm-publish carry
 	// compares ms strictly (>) so a live probe whose DB row the warm read
 	// already captured is not appended a SECOND time: ts is
 	// second-granularity, and the old `e.ts >= lastTs()` rule re-carried
-	// the same-second probe, skewing total24/lost24 (M3). Entries grow
+	// the same-second probe, skewing total24/lost24. Entries grow
 	// 16 -> 24 bytes; the pointer-free layout the rtt comment below argues
 	// for is unchanged.
 	tsMS int64
@@ -145,14 +145,14 @@ type probeSeries struct {
 	lost24  int
 }
 
-// warmListedSeam is a test seam (M3 pin), called right after warmStats'
+// warmListedSeam is a test seam, called right after warmStats'
 // sensor-list query and before the warm read — the widest point of the
 // list→publish window a DELETE must land in to hit the startup-delete leak.
 // Nil in production; tests set it and MUST restore it (syncSensorsGapHook
 // is the precedent).
 var warmListedSeam func(pw *ProbeWorker)
 
-// recordProbeFetchedSeam is a test seam (M3 pin), called in recordProbe's
+// recordProbeFetchedSeam is a test seam, called in recordProbe's
 // defect-1 race window — between the statsCache pointer fetch (statsMu
 // already released) and the per-series lock. Nil in production; tests set
 // it and MUST restore it.
@@ -358,7 +358,7 @@ func (pw *ProbeWorker) warmStats(ctx context.Context) {
 		}
 		backfillLast60(k)
 	}
-	// M3 defect 3 (startup-delete leak): re-check existence at publish
+	// startup-delete leak: re-check existence at publish
 	// time, INSIDE the statsMu critical section. pw.Run starts concurrently
 	// with the HTTP server: a DELETE that claims state='deleting' and runs
 	// Remove() between the sensor-list query above and the publish would
@@ -437,12 +437,12 @@ func (pw *ProbeWorker) warmStats(ctx context.Context) {
 		// the same UTC second as the snapshot's newest entry is kept, not
 		// dropped (an empty snapshot reports lastTs()==0, so every live entry
 		// is carried over in that case).
-		// M3 defect 2: ms-stamped entries carry on a STRICT tsMS comparison —
+		// ms-stamped entries carry on a STRICT tsMS comparison —
 		// a live probe whose DB row the warm read already captured (same
 		// tsMS) must not be appended a second time (the second-granularity
 		// >= re-carried it and skewed total24/lost24). tsMS==0 entries (no
 		// ms clock) fall back to the second-level rule above.
-		// M3 defect 1: merge INTO `old` under its write lock and keep the
+		// merge INTO `old` under its write lock and keep the
 		// *probeSeries pointer — a pointer swap orphaned a recordProbe that
 		// had fetched the old pointer between the statsMu fetch and the
 		// series lock (it appended to the orphan; the probe was silently
@@ -485,7 +485,7 @@ func (pw *ProbeWorker) recordProbe(id string, e probeEntry) {
 	// in-flight probe (doProbe/PingNow) can complete after Remove deleted
 	// the state, and creating here would pin a ~57 KB ghost series the
 	// vanished pass never sweeps (it iterates pw.loops). "No longer exists"
-	// means absent from BOTH pw.sensors AND pw.wasPaused (M2): syncSensors
+	// means absent from BOTH pw.sensors AND pw.wasPaused: syncSensors
 	// empties pw.sensors for every PAUSED sensor (and new sensors start
 	// paused) while wasPaused marks them — and PingNow explicitly supports
 	// paused sensors, so dropping their manual rows here broke the
@@ -521,7 +521,7 @@ func (pw *ProbeWorker) recordProbe(id string, e probeEntry) {
 		pw.statsCache[id] = s
 	}
 	pw.statsMu.Unlock()
-	// M3 test seam: the defect-1 race window — the statsCache pointer is
+	// test seam: the lost-write race window — the statsCache pointer is
 	// fetched (statsMu released above) but the series lock is not yet
 	// taken. A pointer-swap publish inside this window orphans the fetched
 	// pointer; the in-place merge keeps identity, and the seam lets the pin
@@ -542,7 +542,7 @@ func (pw *ProbeWorker) recordProbe(id string, e probeEntry) {
 		if e.ts < s.raw[n-1].ts {
 			e.ts = s.raw[n-1].ts
 		}
-		// M3: keep the tail's ms monotonic too — the warm carry-over's
+		// keep the tail's ms monotonic too — the warm carry-over's
 		// strict threshold is the tail's tsMS; a same-second append with an
 		// earlier ms would leave the threshold stale-low and let the warm
 		// publish re-carry a probe the live series already holds.

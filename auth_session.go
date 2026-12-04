@@ -72,7 +72,7 @@ func (a *AuthState) CreateSession(ctx context.Context, username, password string
 	if !userExistsQuery(a, user) {
 		return "", false, true
 	}
-	// C2 hash re-check (OUTSIDE a.mu, same IsPattern): the row must
+	// hash re-check (OUTSIDE a.mu, same IsPattern): the row must
 	// STILL carry the hash the KDF matched — a delete+recreate mid-KDF
 	// passes userExists and the generation gates (credGen was deleted
 	// back to 0), but bcrypt's random salt guarantees the new row's
@@ -103,7 +103,7 @@ func (a *AuthState) CreateSession(ctx context.Context, username, password string
 		if !userExistsQuery(a, user) {
 			return "", false, true
 		}
-		// C2: re-verify the hash too — a recreate landing in this gap
+		// re-verify the hash too — a recreate landing in this gap
 		// passes existence but not the matched hash.
 		if !userHashMatchesQuery(a, user, matchedHash) {
 			return "", false, true
@@ -225,7 +225,7 @@ func (a *AuthState) SessionUserAndRenewal(tok string, renew bool) (user string, 
 	a.mu.Lock()
 	s, live := a.sessions[tok]
 	if !live || !time.Now().Before(s.expiry) || !a.sessionWithinMaxAge(s) {
-		if live { // M4: an absent key needs no delete — keep the lock pass to real work
+		if live { // an absent key needs no delete — keep the lock pass to real work
 			delete(a.sessions, tok)
 		}
 		a.mu.Unlock()
@@ -376,7 +376,7 @@ func (a *AuthState) dropUserSessionsExcept(username, keepTok string) {
 }
 
 // RotateUserSessions drops ALL of username's sessions — including the
-// caller's own (M11: the old keep-session contract let a stolen copy of
+// caller's own (the old keep-session contract let a stolen copy of
 // the change-password cookie ride for authSessionMaxAge) — and mints one
 // fresh session in the SAME lock pass, returning its token. Generation
 // semantics match the password-change drop: removeGen++ aborts in-flight
@@ -408,7 +408,7 @@ func (a *AuthState) RotateUserSessions(username string, cookieSecure bool) (stri
 
 // SessionCookieSecure reports the session's mint-time Secure pin (false
 // when the token is gone). The password-change handler preserves it
-// across the M11 rotation; the renewal path reads the same field.
+// across the rotation; the renewal path reads the same field.
 func (a *AuthState) SessionCookieSecure(tok string) bool {
 	a.mu.Lock()
 	defer a.mu.Unlock()

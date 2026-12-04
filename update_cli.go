@@ -55,7 +55,7 @@ func handleRestart(exe string, restart bool) int {
 		return 0
 	}
 	uInfo("restarting pulsemon (" + d + " service)...")
-	// Blocking restart (M8): systemctl returns only once the old process
+	// Blocking restart: systemctl returns only once the old process
 	// has exited, so the waitHealthy poll below cannot be answered by the
 	// old binary still draining. History: docs/DECISIONS.md →
 	// m8-noblock-only-in-process.
@@ -86,7 +86,7 @@ func handleRestart(exe string, restart bool) int {
 			uErr("check: " + journalHint(d))
 			return 1
 		}
-		// Blocking (M8), same invariant as the restart above: the
+		// Blocking, same invariant as the restart above: the
 		// post-rollback waitHealthy must not see the broken binary
 		// still draining answer for it.
 		if perr := performRestart(d, false); perr != nil {
@@ -138,7 +138,7 @@ func handleRollbackRestart(exe string, restart bool) int {
 		return 0
 	}
 	uInfo("restarting pulsemon (" + d + " service)...")
-	// Blocking restart (M8): the waitHealthy below must not be answerable
+	// Blocking restart: the waitHealthy below must not be answerable
 	// by the old process still draining.
 	if err := performRestart(d, false); err != nil {
 		uErr("restart failed: " + err.Error())
@@ -166,7 +166,7 @@ func handleRollbackRestart(exe string, restart bool) int {
 //
 // performRestart's noBlock argument: ONLY the in-process POST /api/update
 // handler passes true (a blocking restart from inside the server deadlocks
-// against its own shutdown — n10). Every external caller (CLI restart,
+// against its own shutdown). Every external caller (CLI restart,
 // rollback restart, the watchdog) passes false so the restart is CONFIRMED
 // complete before the caller acts on it — see runRestart. History:
 // docs/DECISIONS.md → m8-noblock-only-in-process.
@@ -251,7 +251,7 @@ func validRestartBus(bus string) bool {
 // noBlock selects the restart-job semantics, and ONLY the in-process
 // POST /api/update handler may pass true: that handler runs INSIDE the server
 // process, so a blocking restart would deadlock — systemctl waits for this
-// process to stop while this process waits for systemctl (n10). Every other
+// process to stop while this process waits for systemctl). Every other
 // caller (CLI restart, post-rollback restart, the watchdog) passes false and
 // gets a restart that returns only when the job is COMPLETE: old process
 // exited, new process starting. The old shape always passed --no-block, so

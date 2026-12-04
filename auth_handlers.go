@@ -48,7 +48,7 @@ func authUserFromContext(r *http.Request) string {
 }
 
 // maxSessionCookies caps how many duplicate pulsemon_session values one
-// request can feed the session-lock scan paths (M4).
+// request can feed the session-lock scan paths.
 const maxSessionCookies = 16
 
 // sessionCookieValues returns every pulsemon_session cookie value on the
@@ -61,7 +61,7 @@ const maxSessionCookies = 16
 // 401s a browser that holds a valid session (the login-loop DoS). Store
 // acceptance is the only discriminator cookie order cannot spoof.
 //
-// Capped at maxSessionCookies (M4): each value costs the callers below a
+// Capped at maxSessionCookies: each value costs the callers below a
 // pass over the global session lock, and unbounded duplicates would stack
 // thousands of acquisitions onto one unauthenticated request.
 // History: docs/DECISIONS.md → m4-session-cookie-cap
@@ -568,8 +568,7 @@ func (s *Server) reauthCurrentPassword(w http.ResponseWriter, r *http.Request, c
 //
 // The CURRENT password is required: without it, any valid session — a
 // stolen cookie, an unlocked browser left on the 30-day session — could
-// set a new password, and the change's session rotation (M11:
-// RotateUserSessions) would then log out every other session, so the real
+// set a new password, and the change's session rotation (RotateUserSessions) would then log out every other session, so the real
 // owner was permanently
 // locked out (account takeover). The check runs through the login
 // throttle (beginAttempt, same per-IP bucketing) with the same constant
@@ -647,7 +646,7 @@ func (s *Server) handleAuthUserPassword(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	// M11: ROTATE — the caller's own token must not survive the change
+	// ROTATE — the caller's own token must not survive the change
 	// (a stolen copy stayed valid for authSessionMaxAge). The mint-time
 	// Secure pin is preserved from the caller's session (store-resolved,
 	// so a shadowing first cookie can't name a stranger's value).

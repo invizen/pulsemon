@@ -371,7 +371,7 @@ func healthzDBPath() string {
 
 // openHealthzDB opens the data DB READ-ONLY so the post-restart health check
 // can read the listener config (the HTTPS port) and the downgrade guard can
-// read max_version_seen. READ-ONLY is the invariant (M10): every caller only
+// read max_version_seen. READ-ONLY is the invariant: every caller only
 // reads settings, and a read-write-create open mutates the data dir out from
 // under the service being updated — `sudo pulsemon update --restart` against
 // a non-root service user can leave root:root-owned -wal/-shm sidecars the

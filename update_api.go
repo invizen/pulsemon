@@ -330,7 +330,7 @@ func (s *Server) handleUpdate(w http.ResponseWriter, r *http.Request) {
 	}
 	// noBlock=true — the ONLY caller that gets --no-block: this handler
 	// runs INSIDE the server process, so a blocking restart would
-	// deadlock against its own shutdown (n10/M8). The 202 is already on
+	// deadlock against its own shutdown. The 202 is already on
 	// the wire and the watchdog above guards the restart. History:
 	// docs/DECISIONS.md → m8-noblock-only-in-process.
 	if err := performRestart(d, true); err != nil {

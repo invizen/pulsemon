@@ -202,7 +202,7 @@ type AuthState struct {
 
 	// credGenSeq: the monotonic source for credGen values — AddUserMode
 	// assigns ++credGenSeq on every create, so a recreated username never
-	// reuses 0 and a pre-recreate capture cannot match (C2). Survives
+	// reuses 0 and a pre-recreate capture cannot match. Survives
 	// Disable's map reset. Guarded by mu.
 	credGenSeq uint64
 
@@ -370,7 +370,7 @@ func (a *AuthState) userExists(username string) bool {
 var userExistsQuery = func(a *AuthState, username string) bool { return a.userExists(username) }
 
 // userHashMatches reports whether the users row STILL carries the EXACT
-// password_hash the login KDF matched — the C2 post-KDF re-check. A
+// password_hash the login KDF matched — the post-KDF hash re-check. A
 // delete+recreate (in-band or out-of-band via the CLI, same password or
 // not) always yields a different hash (bcrypt's random salt), so a
 // mismatch means the verified credentials belong to a dead account
@@ -674,7 +674,7 @@ func (a *AuthState) AddUserMode(ctx context.Context, username, password string, 
 	if err != nil {
 		return err
 	}
-	// C2: monotonic credGen — a recreated username never reuses the
+	// monotonic credGen — a recreated username never reuses the
 	// generation (0) an in-flight login captured pre-recreate, so the
 	// post-KDF gate aborts even before the hash re-check runs.
 	a.mu.Lock()
@@ -771,7 +771,7 @@ func (a *AuthState) RemoveUser(ctx context.Context, username string) error {
 // SetUserPassword replaces a user's password. It does NOT touch the
 // session store: the password-change handler follows with
 // RotateUserSessions, which drops EVERY session of the user — the
-// caller's own included (M11: the old keep-session contract let a
+// caller's own included (the old keep-session contract let a
 // stolen copy of the change-password cookie ride for
 // authSessionMaxAge) — and mints the replacement in one lock pass.
 // History: docs/DECISIONS.md → m11-password-change-session-rotation
@@ -818,7 +818,7 @@ func (a *AuthState) SetUserPassword(ctx context.Context, username, password stri
 // MATCHED ("" unless ok) — CreateSession's post-KDF gate re-checks that
 // exact row hash: bcrypt's random salt makes every password change or
 // delete+recreate (even out-of-band via the CLI, even same-password)
-// differ, so a mismatch means the verified credentials are stale (C2).
+// differ, so a mismatch means the verified credentials are stale.
 // kdfRan (fourth return) is the explicit KDF-cost signal the login and
 // change-password disconnect arms refund on: false ONLY when ctx was
 // canceled while queued on bcryptSem (zero KDF cost paid); true on every

@@ -190,7 +190,7 @@ type tcpDialer interface {
 const probeDialBound = 30 * time.Second
 
 // probeDialer is the probe client's TCP dialer (a seam — see tcpDialer).
-// The production value bounds every dial (C3): net/http strips the request
+// The production value bounds every dial: net/http strips the request
 // deadline from the dial context (probe-verified on Go 1.27.4: the dial ctx
 // carries NO deadline, and request cancellation does not fire its Done
 // channel while the dial is in flight), so an unbounded dialer blocks for
@@ -374,7 +374,7 @@ func (u uaRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
 var probeTransport = &http.Transport{
 	MaxIdleConns:        100,
 	MaxIdleConnsPerHost: 32,
-	// C3 backstop: bound concurrent conns per host:port so a slow-or-
+	// backstop: bound concurrent conns per host:port so a slow-or-
 	// blackholed host cannot grow the socket count without limit. Queue
 	// waits honor the request ctx (probe-verified on Go 1.27.4), so an
 	// over-cap probe fails at its OWN timeout — an honest loss, never an
@@ -536,7 +536,7 @@ var httpClient = &http.Client{
 // readTimes is consulted before deciding whether to force a fresh
 // handshake; a probe whose FIRST hop was https and freshly dialed
 // (the first httptrace.GotConn, Reused == false) updates it — later
-// redirect hops say nothing about the keyed host (M7). The update is
+// redirect hops say nothing about the keyed host. The update is
 // conditional on a fresh handshake on purpose: a keep-alive reuse reports
 // the cert from the pooled conn's ORIGINAL handshake, so recording "now"
 // on every successful probe would refresh the timestamp forever for any
@@ -855,7 +855,7 @@ func probeHTTP(ctx context.Context, target string, timeout time.Duration, cert *
 	// its hostname for SNI and cert verification. A fresh map per probe so
 	// pins never leak across sensors.
 	ctx = context.WithValue(ctx, pinsKey{}, &redirectPins{m: make(map[string]net.IP)})
-	// C3: the per-probe timeout rides as a context VALUE — the transport
+	// the per-probe timeout rides as a context VALUE — the transport
 	// strips the request deadline from the dial context, values survive
 	// the strip, so this is how dialWithProbeTimeout bounds each dial to
 	// the probe's own budget (min(timeout, probeDialBound)).
@@ -894,7 +894,7 @@ func probeHTTP(ctx context.Context, target string, timeout time.Duration, cert *
 	// small mutex makes the captures future-proof even though h1 + the
 	// custom DialTLSContext (no h2) call GotConn on the caller goroutine.
 	//
-	// M7: the cert-freshness gate keys the ORIGINAL target, so only the
+	// the cert-freshness gate keys the ORIGINAL target, so only the
 	// FIRST hop's connection state may drive it — firstHopSeen/firstHopReused
 	// capture the first GotConn only, and firstHopCertNA the first hop's
 	// leaf expiry. The old shape let the LAST GotConn win (connReused), but
@@ -1027,7 +1027,7 @@ func probeHTTP(ctx context.Context, target string, timeout time.Duration, cert *
 		na := presented[0].NotAfter
 		certExp = &na
 		// Record the cert read ONLY when the FIRST hop was https AND its
-		// connection was freshly dialed (M7). The freshness key is the
+		// connection was freshly dialed. The freshness key is the
 		// ORIGINAL target's (req.URL, before redirects — the same key
 		// probeHTTP reads above, so the map stays bounded by the sensor
 		// count), and a later hop's dial says nothing about it: under the

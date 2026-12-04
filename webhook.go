@@ -43,7 +43,7 @@ func (systemIPResolver) LookupIP(ctx context.Context, network, host string) ([]n
 var webhookResolver ipResolver = systemIPResolver{}
 
 // dialIPsSliced dials the already-CHECKED ips in order, slicing the
-// remaining deadline across the remaining addresses (M13, mirroring the
+// remaining deadline across the remaining addresses (mirroring the
 // stdlib net.partialDeadline shape).
 //
 // The old shape passed the FULL parent ctx to every IP: a blackholed
@@ -159,7 +159,7 @@ func dialChecked(ctx context.Context, network, addr string) (net.Conn, error) {
 		}
 	}
 	// Fall through the checked addresses in order so a blackholed first
-	// IP still yields working delivery — M13: dialIPsSliced slices the
+	// IP still yields working delivery — dialIPsSliced slices the
 	// remaining deadline per attempt, because the old full-ctx loop let
 	// the first blackhole consume the whole budget and the healthy
 	// secondary IP was dialed with an already-expired context.
@@ -353,7 +353,7 @@ func validateWebhookURL(raw string) error {
 	if len(ips) == 0 {
 		return fmt.Errorf("cannot resolve host %q: no IP addresses", host)
 	}
-	// M5: the blocklist runs BEFORE the plaintext gate. On the old order a
+	// the blocklist runs BEFORE the plaintext gate. On the old order a
 	// blocked address over http answered "must be an https:// URL ..." —
 	// actionable advice for a target that is refused outright — while the
 	// accurate "blocked address" reason stayed hidden behind it. The
@@ -420,7 +420,7 @@ type blockedRange struct {
 //   - 240.0.0.0/4 — Class E (reserved) through 255.255.255.255 (limited
 //     broadcast lands in this block). Never a valid destination.
 //
-// M5 hard entries — never cgnat-flagged, so PULSEMON_ALLOW_CGNAT must
+// hard entries — never cgnat-flagged, so PULSEMON_ALLOW_CGNAT must
 // not reach them:
 //   - 100.100.100.200/32 — Alibaba Cloud instance metadata service. It
 //     sits INSIDE 100.64.0.0/10, which the opt-out exempts for tailnets:
@@ -445,13 +445,13 @@ var blockedSubnets = []blockedRange{
 	{cidr: mustCIDR("0.0.0.0/8")},
 	{cidr: mustCIDR("198.18.0.0/15")},
 	{cidr: mustCIDR("100.64.0.0/10"), cgnat: true},
-	{cidr: mustCIDR("100.100.100.200/32")}, // Alibaba IMDS — inside the CGNAT range; HARD even under the opt-out (M5)
-	{cidr: mustCIDR("fd00:ec2::254/128")},  // AWS EC2 IPv6 IMDS — inside the allowed ULA; HARD (M5)
+	{cidr: mustCIDR("100.100.100.200/32")}, // Alibaba IMDS — inside the CGNAT range; HARD even under the opt-out
+	{cidr: mustCIDR("fd00:ec2::254/128")},  // AWS EC2 IPv6 IMDS — inside the allowed ULA; HARD
 	{cidr: mustCIDR("64:ff9b::/96")},
-	{cidr: mustCIDR("64:ff9b:1::/48")}, // RFC 8215 local-use NAT64 — embeddedIPv4 never decodes its IPv4 (M5)
+	{cidr: mustCIDR("64:ff9b:1::/48")}, // RFC 8215 local-use NAT64 — embeddedIPv4 never decodes its IPv4
 	{cidr: mustCIDR("2002::/16")},      // 6to4
 	{cidr: mustCIDR("2001::/32")},      // Teredo (RFC 4380) — was labeled but never blocked
-	{cidr: mustCIDR("fec0::/10")},      // deprecated site-local (RFC 3513) (M5)
+	{cidr: mustCIDR("fec0::/10")},      // deprecated site-local (RFC 3513)
 	{cidr: mustCIDR("240.0.0.0/4")},
 }
 

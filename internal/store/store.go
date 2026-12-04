@@ -1706,7 +1706,7 @@ func (s *Store) BackupTo(dst string) error {
 // the query to SQLite under SQLITE_OPEN_URI, where mode=ro takes effect.
 // No journal pragmas: journal_mode(WAL) is itself a write and fails on a
 // read-only open. The one pragma that IS set — busy_timeout(5000), carried
-// as the driver-level `_pragma` query parameter (M10) — is a connection
+// as the driver-level `_pragma` query parameter — is a connection
 // setting, not a database write: modernc applies it per connection after
 // the open (newConn → applyQueryParams), while SQLite's URI parser
 // ignores the unrecognized parameter (probe-verified go1.27.4 /

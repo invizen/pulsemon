@@ -23,7 +23,7 @@ type stormEntry struct {
 // stormBudget individual non-recovery alerts per stormWindow.
 // recoveryStormBudget / recoveryStormWindow bound the recovery direction
 // symmetrically, and realertStormBudget / realertStormWindow the re-alert
-// direction (sustained error -> error, C5) — see the stormMu field comment
+// direction (sustained error -> error) — see the stormMu field comment
 // in probe.go. Vars so tests can shrink them.
 var (
 	stormBudget         = 10
@@ -41,8 +41,8 @@ func isRecoveryState(oldState, state string) bool {
 }
 
 // stormDir is the storm direction one alert rides: transitions, recoveries
-// and re-alerts each have their OWN budget/queue/flush twins. C5 added the
-// third direction (the old bool could only express two).
+// and re-alerts each have their OWN budget/queue/flush twins. The re-alert direction is
+// the third (the old bool could only express two).
 type stormDir int
 
 const (
@@ -55,7 +55,7 @@ const (
 // flagged by the caller — doProbe only fires maybeRealert for sustained
 // error) ride their own budget so a mass sustained-outage re-alert
 // fan-out coalesces WITHOUT burning transition budget — the reason the
-// old code exempted re-alerts from coalescing entirely (C5).
+// old code exempted re-alerts from coalescing entirely.
 func stormDirFor(reAlert bool, oldState, state string) stormDir {
 	if reAlert {
 		return stormDirRealert

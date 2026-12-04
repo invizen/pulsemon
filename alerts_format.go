@@ -69,7 +69,7 @@ func stormSummaryLine(e stormEntry, dir stormDir) string {
 	if dir == stormDirRealert {
 		// A re-alert entry has no transition to show (oldState ==
 		// state): render "still <state> (re-alert)" like the per-sensor
-		// re-alert cards, not a bogus "error → error" line (C5).
+		// re-alert cards, not a bogus "error → error" line.
 		return fmt.Sprintf("%s: still %s (re-alert) (%s)", e.name, e.state, alertTarget(e.target))
 	}
 	return fmt.Sprintf("%s: %s → %s (%s)", e.name, e.oldState, e.state, alertTarget(e.target))

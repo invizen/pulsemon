@@ -75,7 +75,7 @@ func (ps *probeSeries) lastTs() int64 {
 // warm-publish carry-over uses it as the STRICT threshold: a live entry
 // whose tsMS does not exceed it is the same probe the warm read already
 // captured (or older), and re-appending it would duplicate the sample and
-// skew total24/lost24 (M3). Entries without an ms clock (tsMS==0) fall
+// skew total24/lost24. Entries without an ms clock (tsMS==0) fall
 // back to lastTs().
 func (ps *probeSeries) lastTsMS() int64 {
 	if ps.len() == 0 {
@@ -90,7 +90,7 @@ func (ps *probeSeries) lastTsMS() int64 {
 // copying a mutex even as a field). The caller must hold ps.mu (write);
 // other must not be aliased by ps. warmStats uses it to merge a freshly
 // built snapshot into the live cache entry WITHOUT swapping the
-// *probeSeries pointer (M3: a swap orphaned a recordProbe that had fetched
+// *probeSeries pointer (a swap orphaned a recordProbe that had fetched
 // the old pointer between the statsMu fetch and the series lock, silently
 // losing the probe). The slice fields are shared, not deep-copied: other
 // is a warmStats-local series discarded right after the merge, and later
@@ -582,7 +582,7 @@ type ProbeWorker struct {
 	// an outage storm does — N×providers concurrent deliveries for
 	// 500-1,000 sensors would slam provider 429 limits and drop most of
 	// the recoveries. Re-alerts (sustained error -> error) ride their OWN
-	// budget too (the realertStorm* twins, C5): a sustained outage
+	// budget too (the realertStorm* twins): a sustained outage
 	// re-alerts every sensor on its own cadence, and the uncoalesced
 	// fan-out outlives the provider concurrency caps and backdates into a
 	// retry herd. Guarded by stormMu.
@@ -853,7 +853,7 @@ func (pw *ProbeWorker) syncSensors(ctx context.Context) {
 			// sensor is not paused; isPaused defaults to false.
 			ps = &ProbeState{id: c.id, kick: make(chan struct{}, 1)}
 			pw.sensors[c.id] = ps
-			// M1: register the generation the moment the state is born —
+			// register the generation the moment the state is born —
 			// not only on the first Restart/SetPaused bump. Invariant: every
 			// id in pw.sensors has a pw.gens entry, and removeSensorState is
 			// the only remover of BOTH, so "gen present in genAtRead, absent
