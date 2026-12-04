@@ -8,11 +8,23 @@ import (
 	"log"
 	"net"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"golang.org/x/net/icmp"
 	"golang.org/x/net/ipv4"
 )
+
+// isPlatformBrokenSendErr reports the LINUX engine-level send errnos:
+// EBADF/ENOTSOCK mean the datagram socket handle itself is gone. Windows
+// overrides this with native Winsock matching (ping_windows.go) — Go's
+// EBADF/ENOTSOCK sentinels are synthetic APPLICATION_ERROR constants there
+// that Winsock never returns. The portable closed-conn checks stay in
+// isBrokenSendErr (ping.go).
+// History: docs/DECISIONS.md → m12-windows-broken-send-err
+func isPlatformBrokenSendErr(err error) bool {
+	return errors.Is(err, syscall.EBADF) || errors.Is(err, syscall.ENOTSOCK)
+}
 
 // dgramBootAttempts / dgramBootRetryBase cap the boot retry loop in
 // retryOpenDgram (ping.go). They live per-platform: Windows defines them in

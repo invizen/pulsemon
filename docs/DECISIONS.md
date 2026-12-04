@@ -5903,3 +5903,45 @@ systemd-run --scope comment"). Full -race gate green on esthero-zentest,
 **Commit (backfilled):** <placeholder — backfilled at card end>
 
 **Spec:** /home/zen/pulsemon/reviews/gemini-v1.2.8/C4.md
+
+## m12-windows-broken-send-err (ping.go, ping_linux.go, ping_windows.go, 2026-12-04)
+
+**Decision:** M12 — VALID, fixed. isBrokenSendErr matched
+syscall.EBADF / syscall.ENOTSOCK directly, but on Windows winDgram.send
+calls windows.Sendto, which returns NATIVE Winsock errnos (WSAENOTSOCK
+10038, WSAEBADF 10009, WSANOTINITIALISED 10093), while Go's Windows
+stdlib maps EBADF/ENOTSOCK to synthetic APPLICATION_ERROR constants
+(0x20000000+) that Winsock never returns — an invalidated datagram
+socket was therefore never classified Broken. Now errno matching is
+per-platform: isPlatformBrokenSendErr in ping_linux.go (EBADF/ENOTSOCK)
+and ping_windows.go (the three WSA* errnos via errors.Is); the shared
+isBrokenSendErr in ping.go keeps only the portable closed-conn checks
+(net.ErrClosed, os.ErrClosed — every platform's net stack returns
+them). Rule in force: platform errno matching lives in the platform
+file; shared code checks portable sentinels only.
+
+**Why:** operator-visible on Windows: an invalidated ICMP socket turned
+every sensor into false "error" outages + alerts instead of one Broken
+engine → "warning" statuses + healthz degraded + a single
+LastProbeError, and the engine-restart path never fired.
+
+**Pinned by:** m12_broken_send_test.go —
+TestM12_BrokenSendErrPlatformSeam: behavioral controls on every platform
+(EBADF / ENOTSOCK / wrapped EBADF / net.ErrClosed / os.ErrClosed →
+engine-broken; ENETUNREACH / EHOSTUNREACH / EPERM → per-target loss,
+negative control) + structural wiring (the shared checker delegates to
+isPlatformBrokenSendErr and does NOT match syscall.EBADF/ENOTSOCK
+itself; the windows override matches all three WSA* errnos; the linux
+override matches EBADF/ENOTSOCK).
+m12_windows_broken_send_win_test.go (//go:build windows) pins the
+native-Winsock behavior on Windows; compile-verified on the Linux gate
+with GOOS=windows GOARCH=amd64 go build . + go vet . (the Linux -race
+suite never compiles it). Sabotage-verified, two vectors, original
+restored + md5-checked after each: delegation dropped from ping.go →
+seam pin red (behavioral AND structural); windows override stopped
+matching WSAENOTSOCK → pin red. Full -race gate green on
+esthero-zentest (combined M12+M14 tree), 536.5s.
+
+**Commit (backfilled):** <placeholder — backfilled at card end>
+
+**Spec:** /home/zen/pulsemon/reviews/gemini-v1.2.8/M12.md

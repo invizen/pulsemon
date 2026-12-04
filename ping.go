@@ -13,7 +13,6 @@ import (
 	"os"
 	"sync"
 	"sync/atomic"
-	"syscall"
 	"time"
 
 	"golang.org/x/net/icmp"
@@ -97,8 +96,13 @@ type PingResult struct {
 // Only engine-level failures may degrade OTHER sensors' status; treating a
 // per-target error (a withdrawn VPN route, say) as engine-wide would flag
 // every concurrently-probed sensor as "warning".
+// Platform errno matching lives in isPlatformBrokenSendErr (ping_linux.go /
+// ping_windows.go): Winsock returns native WSA* errnos that Go's EBADF/
+// ENOTSOCK sentinels never equal on Windows. The portable closed-conn checks
+// stay here — every platform's net stack returns them.
+// History: docs/DECISIONS.md → m12-windows-broken-send-err
 func isBrokenSendErr(err error) bool {
-	return errors.Is(err, syscall.EBADF) || errors.Is(err, syscall.ENOTSOCK) ||
+	return isPlatformBrokenSendErr(err) ||
 		errors.Is(err, net.ErrClosed) || errors.Is(err, os.ErrClosed)
 }
 
