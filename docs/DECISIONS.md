@@ -5703,4 +5703,58 @@ verified. Full `-race` gate green on esthero-zentest, 531.8s.
 
 **Commit (backfilled):** <placeholder — backfilled at card end>
 
-**Spec:** /home/zen/pulsemon/reviews/gemini-v1.2.8/C1.md
+**Spec:** /home/zen/pulsemon/reviews/gemini-v1.2.8/C1.md## m5-metadata-hardblock-gate-order (webhook.go, 2026-12-04)
+
+**Decision:** M5 — VALID, fixed on both arms. (1) Four hard entries
+added to blockedSubnets — none cgnat-flagged, so PULSEMON_ALLOW_CGNAT
+cannot reach them: 100.100.100.200/32 (Alibaba Cloud IMDS — inside
+100.64.0.0/10, the ONE entry the tailnet opt-out exempts, so the
+metadata service rode the Tailscale allowance into alert deliveries),
+fd00:ec2::254/128 (AWS EC2 IPv6 IMDS — inside the deliberately-allowed
+ULA fc00::/7; the allowance stands for LAN relays, the metadata address
+itself never), 64:ff9b:1::/48 (RFC 8215 local-use NAT64 — its embedded
+IPv4 sits in a placement embeddedIPv4 does not decode, so the existing
+64:ff9b::/96 entry never saw it), and fec0::/10 (RFC 3513 site-local —
+not loopback/link-local/ULA in Go's view, dead address space). The
+spec's fifth listed CIDR, 64:ff9b::/96, was ALREADY in the blocklist —
+no duplicate added. (2) validateWebhookURL now runs checkWebhookIP
+BEFORE the plaintext (isPrivateOrAllowedCGNAT) gate: on the old order
+an http:// target resolving to a blocked address answered "must be an
+https:// URL ..." — actionable advice for a target refused outright —
+hiding the accurate "blocked address" reason. The IP-literal path
+(validateWebhookURLNoDNS) always judged the blocklist first; both paths
+now agree. The dial paths (dialChecked/dialCheckedCleartext) already
+ran the blocklist first and are untouched.
+
+**Why:** under PULSEMON_ALLOW_CGNAT=1 (Tailscale), a webhook or SMTP
+host resolving to 100.100.100.200 or fd00:ec2::254 got pulsemon's
+egress for free — the cloud instance metadata service, the classic SSRF
+prize (credential endpoints for IAM roles). The order defect made the
+blocklist's rejection unreadable to operators saving an http:// URL.
+
+**Trade-off:** fec0::/10 and 64:ff9b:1::/48 block address space that is
+dead or local-use by RFC — no legitimate homelab webhook target lives
+there. The IMDS entries are a /32 and a /128 (adjacency pins prove the
+surgical width): tailnet nodes, ULA relays, and public GUA space are
+unaffected, and the opt-out's whole purpose (Tailscale relays) stands.
+
+**Pinned by:** m5_metadata_blocklist_test.go —
+TestM5MetadataEndpointsHardBlocked (five metadata addresses refused
+under the opt-out, including the IPv4-mapped Alibaba form; five
+positive controls stay allowed: tailnet node, /32- and /128-adjacent
+addresses, ULA relay, public GUA),
+TestM5SavePathBlockedBeforePlaintextGate (order pin: http:// to a
+blocked address must answer "blocked address", not the https advice;
+controls: public-over-http still gets the https advice, the LAN relay
+still saves; the IMDS host is refused at save under the opt-out),
+TestM5SMTPHostRejectsMetadataUnderOptOut (SMTP inherits the entries via
+checkWebhookIP; a tailnet-adjacent relay control stays valid).
+Sabotage-verified, two vectors, original restored + md5-checked after
+each: entries removed → all five block cases plus the save/SMTP pins
+red while every control stayed green; order reverted → exactly the
+order pin red, with its own assertion showing the misleading "must be
+an https" message. Full -race gate green on esthero-zentest, 532.8s.
+
+**Commit (backfilled):** <placeholder — backfilled at card end>
+
+**Spec:** /home/zen/pulsemon/reviews/gemini-v1.2.8/M5.md

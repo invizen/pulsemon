@@ -317,6 +317,19 @@ func validateWebhookURL(raw string) error {
 	if len(ips) == 0 {
 		return fmt.Errorf("cannot resolve host %q: no IP addresses", host)
 	}
+	// M5: the blocklist runs BEFORE the plaintext gate. On the old order a
+	// blocked address over http answered "must be an https:// URL ..." —
+	// actionable advice for a target that is refused outright — while the
+	// accurate "blocked address" reason stayed hidden behind it. The
+	// IP-literal path (validateWebhookURLNoDNS) always judged the
+	// blocklist first; now both paths agree. One resolution feeds both
+	// passes (see above) — the order of the passes is all that changed.
+	// History: docs/DECISIONS.md → m5-metadata-hardblock-gate-order
+	for _, ip := range ips {
+		if err := checkWebhookIP(ip, host); err != nil {
+			return err
+		}
+	}
 	if scheme == "http" {
 		// ALL answers must be private — the SAME rule
 		// dialCheckedCleartext enforces at dial time. The old any-private
@@ -328,11 +341,6 @@ func validateWebhookURL(raw string) error {
 			if !isPrivateOrAllowedCGNAT(ip) {
 				return fmt.Errorf("must be an https:// URL unless %q is a private RFC1918/ULA host (or CGNAT under PULSEMON_ALLOW_CGNAT)", host)
 			}
-		}
-	}
-	for _, ip := range ips {
-		if err := checkWebhookIP(ip, host); err != nil {
-			return err
 		}
 	}
 	return nil
@@ -376,15 +384,38 @@ type blockedRange struct {
 //   - 240.0.0.0/4 — Class E (reserved) through 255.255.255.255 (limited
 //     broadcast lands in this block). Never a valid destination.
 //
+// M5 hard entries — never cgnat-flagged, so PULSEMON_ALLOW_CGNAT must
+// not reach them:
+//   - 100.100.100.200/32 — Alibaba Cloud instance metadata service. It
+//     sits INSIDE 100.64.0.0/10, which the opt-out exempts for tailnets:
+//     without a hard entry of its own the metadata service would ride
+//     the Tailscale allowance straight into an alert delivery.
+//   - fd00:ec2::254/128 — AWS EC2 IPv6 instance metadata service. It
+//     sits inside the deliberately-allowed ULA fc00::/7: the ULA
+//     allowance stands for LAN relays, the metadata address itself never.
+//   - 64:ff9b:1::/48 (RFC 8215) — local-use NAT64. Its embedded IPv4
+//     sits in a placement embeddedIPv4 does not decode (it knows only
+//     the ::a.b.c.d and ::ffff:0:a.b.c.d layouts), so the 64:ff9b::/96
+//     entry above does NOT cover it — the prefix itself must be blocked.
+//   - fec0::/10 (RFC 3513) — deprecated site-local. Not loopback,
+//     link-local, or ULA in Go's view, and dead address space: never a
+//     legitimate webhook or SMTP target.
+//
+// History: docs/DECISIONS.md → m5-metadata-hardblock-gate-order
+//
 // RFC1918 (10/8, 172.16/12, 192.168/16) and ULA (fc00::/7) are
 // deliberately NOT here: the design allows them so a LAN relay works.
 var blockedSubnets = []blockedRange{
 	{cidr: mustCIDR("0.0.0.0/8")},
 	{cidr: mustCIDR("198.18.0.0/15")},
 	{cidr: mustCIDR("100.64.0.0/10"), cgnat: true},
+	{cidr: mustCIDR("100.100.100.200/32")}, // Alibaba IMDS — inside the CGNAT range; HARD even under the opt-out (M5)
+	{cidr: mustCIDR("fd00:ec2::254/128")},  // AWS EC2 IPv6 IMDS — inside the allowed ULA; HARD (M5)
 	{cidr: mustCIDR("64:ff9b::/96")},
-	{cidr: mustCIDR("2002::/16")}, // 6to4
-	{cidr: mustCIDR("2001::/32")}, // Teredo (RFC 4380) — was labeled but never blocked
+	{cidr: mustCIDR("64:ff9b:1::/48")}, // RFC 8215 local-use NAT64 — embeddedIPv4 never decodes its IPv4 (M5)
+	{cidr: mustCIDR("2002::/16")},      // 6to4
+	{cidr: mustCIDR("2001::/32")},      // Teredo (RFC 4380) — was labeled but never blocked
+	{cidr: mustCIDR("fec0::/10")},      // deprecated site-local (RFC 3513) (M5)
 	{cidr: mustCIDR("240.0.0.0/4")},
 }
 
