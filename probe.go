@@ -546,7 +546,11 @@ type ProbeWorker struct {
 	// twins): a mass recovery after an outage must coalesce the same way
 	// an outage storm does — N×providers concurrent deliveries for
 	// 500-1,000 sensors would slam provider 429 limits and drop most of
-	// the recoveries. Guarded by stormMu.
+	// the recoveries. Re-alerts (sustained error -> error) ride their OWN
+	// budget too (the realertStorm* twins, C5): a sustained outage
+	// re-alerts every sensor on its own cadence, and the uncoalesced
+	// fan-out outlives the provider concurrency caps and backdates into a
+	// retry herd. Guarded by stormMu.
 	stormMu                  sync.Mutex
 	stormWindowStart         time.Time
 	stormCount               int
@@ -556,6 +560,10 @@ type ProbeWorker struct {
 	recoveryStormCount       int
 	recoveryStormQueue       []stormEntry
 	recoveryStormFlushArmed  bool
+	realertStormWindowStart  time.Time
+	realertStormCount        int
+	realertStormQueue        []stormEntry
+	realertStormFlushArmed   bool
 }
 
 // retentionSeconds is how long of a probe history the in-memory series keeps.

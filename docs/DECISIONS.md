@@ -5555,3 +5555,50 @@ after every vector.
 **Commit (backfilled):** _pending_
 
 **Spec:** /home/zen/pulsemon/reviews/gemini-v1.2.8/C3.md
+
+## c5-realert-storm-coalescing (alerts_storm.go, alerts_format.go, alerts_transport.go, probe.go, 2026-12-04)
+
+**Decision:** Re-alerts (sustained error → error) now ride their OWN storm
+budget/queue/flush — a third `stormDir` (Outage / Recovery / Realert) next
+to the outage and recovery twins — instead of bypassing coalescing entirely.
+The old `if !reAlert && !pw.stormAdmit(...)` exemption in `sendWebhook` let
+every re-alerting sensor fan out an individual delivery in the same ~30s
+window; over-budget re-alerts now coalesce into ONE "re-alert storm" summary
+with "still error (re-alert)" per-sensor lines. The exemption's two stated
+concerns are each answered by the dedicated direction rather than ignored:
+(1) "coalescing would burn transition budget" — the budget is DEDICATED
+(`realertStormBudget/Window`, 10/30s), so transition and recovery budgets
+are untouched; (2) "bogus error -> error lines" — the re-alert renderers
+emit "still <state> (re-alert)" (matching the per-sensor cardForRe wording),
+never a transition line. Re-alerts are error-only (doProbe calls maybeRealert
+only for sustained error — warning never re-alerts), so the summary header
+noun is "still error". `probe.go` gains the `realertStorm*` field twins —
+an ADD-ONLY edit inside the storm field block (L2 owns probe.go; no overlap
+with its M1/M2/M3 regions) — flagged for the merge card.
+
+**Why:** A mass sustained outage (upstream router dies, N sensors re-alert
+on their 30m cadence within the same window) fanned out N×providers
+individual deliveries; the queued ones outlived the provider concurrency
+caps — the 10s webhook / 15s SMTP deadlines start BEFORE acquiring
+MaxConnsPerHost=8 / smtpSem=8 — failed, and `scheduleAlertRetry` backdated
+alert_state.last_ts into a self-sustaining 60-90s thundering herd against
+already-dead providers.
+
+**Pinned by:** c5_realert_storm_test.go —
+TestC5RealertStormCoalescesOverBudget (5 re-alerts @ budget 2 → exactly 2
+individual cards + 1 summary counting 3 coalesced sensors, every sensor
+exactly once, summary lines re-alert-shaped; fails "want exactly 1" under
+the old bypass), TestC5RealertBudgetIndependentOfOtherDirections (re-alert
+budget 0 coalesces x0 while a fresh transition + recovery still deliver
+individually — fails if re-alerts ride a shared or outage budget),
+TestC5RealertSummaryRendering (all three provider paths carry "re-alert
+storm" + "still error (re-alert)"; outage/recovery directions render exactly
+as before — positive controls). Sabotage-verified: 4 vectors (bypass
+restored / re-alerts ride the outage budget / flush drops the direction /
+the re-alert flush is never armed) — each produced the expected BEHAVIORAL
+red (the tests' own assertion messages, never a build error), tree restored
++ md5-verified after every vector.
+
+**Commit (backfilled):** _pending_
+
+**Spec:** /home/zen/pulsemon/reviews/gemini-v1.2.8/C5.md

@@ -60,7 +60,7 @@ func TestStormSummaryTotalFailureRetriesOnce(t *testing.T) {
 	}
 
 	withPlainTransport(t, func() { // loopback httptest vs the SSRF blocklist
-		pw.deliverStormSummary(entries, false, false)
+		pw.deliverStormSummary(entries, stormDirOutage, false)
 		// Poll until the 1 immediate + 1 batch-retry POST have landed, then
 		// settle briefly so no retry goroutine is in flight when the deferred
 		// transport restore runs.
