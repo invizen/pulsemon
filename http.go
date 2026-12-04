@@ -184,9 +184,46 @@ type tcpDialer interface {
 	DialContext(ctx context.Context, network, addr string) (net.Conn, error)
 }
 
+// probeDialBound is the hard ceiling on a single probe TCP dial, with or
+// without a probe-timeout value: a dial that has not completed its TCP
+// handshake in this long is meeting a blackhole, not a slow server.
+const probeDialBound = 30 * time.Second
+
 // probeDialer is the probe client's TCP dialer (a seam — see tcpDialer).
-// Production value is the default dialer.
-var probeDialer tcpDialer = &net.Dialer{}
+// The production value bounds every dial (C3): net/http strips the request
+// deadline from the dial context (probe-verified on Go 1.27.4: the dial ctx
+// carries NO deadline, and request cancellation does not fire its Done
+// channel while the dial is in flight), so an unbounded dialer blocks for
+// the OS SYN-retry timeout (~127s on Linux) against a blackholed target —
+// one interval_s=5 sensor then accumulates ~25 stuck dialConn goroutines
+// and SYN_SENT sockets, and a fleet-wide outage cascades into EMFILE.
+// Timeout is the backstop for dial paths that carry no probe-timeout
+// value; dialWithProbeTimeout tightens each probe's dial further.
+// History: docs/DECISIONS.md → c3-probe-dial-bound
+var probeDialer tcpDialer = &net.Dialer{Timeout: probeDialBound, KeepAlive: 30 * time.Second}
+
+// probeTimeoutKey carries the per-probe timeout as a context VALUE. The
+// transport strips the request ctx's deadline from the dial context, but
+// values survive the strip (probe-verified on Go 1.27.4), so the value is
+// the only way a dial hook can see the probe's own budget.
+type probeTimeoutKey struct{}
+
+// dialWithProbeTimeout dials addr bounded to min(probeTimeout, probeDialBound).
+// The bound rides on a CHILD context because the transport hands the dial
+// hooks a context with no deadline that request cancellation does not fire
+// while the dial is in flight (both verified empirically on Go 1.27.4 —
+// see the probeDialer comment). probeHTTP sets the value; a dial path
+// without it still gets the probeDialBound ceiling from the child ctx and
+// the dialer's own Timeout.
+func dialWithProbeTimeout(ctx context.Context, addr string) (net.Conn, error) {
+	d := probeDialBound
+	if pt, ok := ctx.Value(probeTimeoutKey{}).(time.Duration); ok && pt > 0 && pt < d {
+		d = pt
+	}
+	dctx, cancel := context.WithTimeout(ctx, d)
+	defer cancel()
+	return probeDialer.DialContext(dctx, "tcp", addr)
+}
 
 // splitPinnedAddr splits addr into its host and port and, if this host is a
 // pinned cross-host redirect hop (see redirectPins), returns the checked IP
@@ -219,7 +256,7 @@ func probeDial(ctx context.Context, network, addr string) (net.Conn, error) {
 	if err != nil {
 		return nil, err
 	}
-	return probeDialer.DialContext(ctx, "tcp", dialAddr)
+	return dialWithProbeTimeout(ctx, dialAddr)
 }
 
 // probeDialTLS is the probe client's DialTLSContext: it dials, completes
@@ -260,7 +297,7 @@ func probeDialTLS(ctx context.Context, network, addr string) (net.Conn, error) {
 	if err != nil {
 		return nil, err
 	}
-	conn, err := probeDialer.DialContext(ctx, "tcp", dialAddr)
+	conn, err := dialWithProbeTimeout(ctx, dialAddr)
 	if err != nil {
 		return nil, err
 	}
@@ -335,8 +372,15 @@ func (u uaRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
 // probeTransport is the probe client's pooled (keep-alive) transport: N HTTP
 // sensors hitting one host pay one TCP handshake.
 var probeTransport = &http.Transport{
-	MaxIdleConns:          100,
-	MaxIdleConnsPerHost:   32,
+	MaxIdleConns:        100,
+	MaxIdleConnsPerHost: 32,
+	// C3 backstop: bound concurrent conns per host:port so a slow-or-
+	// blackholed host cannot grow the socket count without limit. Queue
+	// waits honor the request ctx (probe-verified on Go 1.27.4), so an
+	// over-cap probe fails at its OWN timeout — an honest loss, never an
+	// unbounded wait. 32 matches MaxIdleConnsPerHost: a normal fleet (a
+	// handful of sensors per host) never reaches it.
+	MaxConnsPerHost:       32,
 	IdleConnTimeout:       10 * time.Minute,
 	ExpectContinueTimeout: 1 * time.Second,
 	// TLS is owned by probeDialTLS (dial + handshake + verify
@@ -810,6 +854,11 @@ func probeHTTP(ctx context.Context, target string, timeout time.Duration, cert *
 	// its hostname for SNI and cert verification. A fresh map per probe so
 	// pins never leak across sensors.
 	ctx = context.WithValue(ctx, pinsKey{}, &redirectPins{m: make(map[string]net.IP)})
+	// C3: the per-probe timeout rides as a context VALUE — the transport
+	// strips the request deadline from the dial context, values survive
+	// the strip, so this is how dialWithProbeTimeout bounds each dial to
+	// the probe's own budget (min(timeout, probeDialBound)).
+	ctx = context.WithValue(ctx, probeTimeoutKey{}, timeout)
 
 	origScheme := ""
 	hasUserinfo := false

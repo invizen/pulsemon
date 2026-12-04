@@ -5495,3 +5495,63 @@ positive-free for docs beginning with English words.
 
 **Pinned by:** `TestDocCommentNamesMatchDeclarations` (fails on the
 pre-fix tree for all 19 NIT-1 shapes), full suite for NIT-4.
+
+## c3-probe-dial-bound (http.go, 2026-12-04)
+
+**Decision:** every probe TCP dial is now bounded, at three layers. (1) The
+production `probeDialer` carries `Timeout: probeDialBound` (30s) +
+`KeepAlive: 30s` instead of `&net.Dialer{}`. (2) `probeHTTP` carries the
+per-probe timeout as a context VALUE (`probeTimeoutKey{}`), and both dial
+hooks (`probeDial`, `probeDialTLS`) go through `dialWithProbeTimeout`,
+which bounds each dial to `min(probeTimeout, 30s)` on a child context.
+(3) `probeTransport` gains `MaxConnsPerHost: 32` (matching
+`MaxIdleConnsPerHost`) as a same-endpoint backstop.
+
+The mechanism that made the old shape wrong, PROBE-VERIFIED on Go 1.27.4
+on the gate box (throwaway probe, not committed): net/http strips the
+request deadline from the dial context — a custom `DialContext` saw
+`hasDeadline=false` even when the request ctx carried a 100ms deadline —
+and request cancellation does NOT fire the detached dial ctx's Done channel
+while the dial is in flight (Done is non-nil, but not tied to the request;
+the dial ran to its cap). Context VALUES survive the strip. So
+`&net.Dialer{}` (Timeout: 0) dialed blackholed targets with no deadline at
+all and blocked for the OS SYN-retry timeout (~127s on Linux); the value
+plumbing is the only way the dial hooks can see the probe's own budget.
+
+MaxConnsPerHost adjudication (the spec said "consider a backstop"): ADDED
+at 32. Probe-verified on Go 1.27.4 that the queue wait honors the request
+ctx — an over-cap request returned `deadlineExceeded` at its OWN deadline
+(300ms) while the held conn ran 2s — so an over-cap probe fails honestly
+at its probe timeout, never an unbounded wait. Note the pool key is
+host:port, so the cap bounds same-endpoint accumulation; the cross-host
+fleet case is bounded by the dial cap itself (stuck dials per sensor ≤
+min(probeTimeout, 30s), down from ~127s).
+
+**Why:** operator-visible failure the old shape caused: one blackholed HTTP
+sensor at `interval_s=5` accumulated ~25 stuck `dialConn` goroutines +
+SYN_SENT sockets; a router/VLAN outage across 100-200 HTTP sensors opened
+2,500-5,000 concurrent sockets, exhausted the default `ulimit -n` (1024,
+EMFILE), and cascaded into SQLite/API/alerting failures. The ~2-min hang
+was already observed in-tree (redirect_rebinding_test.go:185-191 had to
+patch the dialer inside the test only).
+
+**Pinned by:** c3_dial_bound_test.go — `TestC3DialBoundCarriesProbeTimeout`
+(8 subtests: the min(value, ceiling) rule at BOTH dial sites — value below
+ceiling, value above ceiling clamps, no value, non-positive value),
+`TestC3ProbeHTTPBoundsDialToProbeTimeout` (end-to-end: probeHTTP's 2s
+timeout reaches the dial ctx as ~2s, not the 30s ceiling),
+`TestC3BlackholedDialDiesWithTheProbe` (the defect shape: a blackholed dial
+dies with the probe's 1s bound instead of outliving it),
+`TestC3ProductionDialerHasUpperBound` (production dialer carries
+Timeout/KeepAlive), and `TestC3HealthyProbeStillSucceeds` (positive control:
+the bounded dialer + value plumbing do not disturb a healthy probe).
+Sabotage-verified on the gate box (full `-race` suite green, 512.7s):
+5 vectors — drop the value plumbing, revert `probeDial`, revert
+`probeDialTLS`, revert the dialer to `&net.Dialer{}`, drop the ceiling
+clamp — each produced the expected BEHAVIORAL red (the tests' own
+assertion messages, never a build error), tree restored + md5-verified
+after every vector.
+
+**Commit (backfilled):** _pending_
+
+**Spec:** /home/zen/pulsemon/reviews/gemini-v1.2.8/C3.md
