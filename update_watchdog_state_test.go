@@ -84,7 +84,7 @@ func TestVerifySensorsRefusesRestoreWhenStopNotConfirmed(t *testing.T) {
 	serviceStateFn = func(string) (string, error) { return "pending", nil }
 	var stops int
 	stopForRestoreFn = func(string) error { stops++; return nil }
-	performRestart = func(string) error { return nil }
+	performRestart = func(string, bool) error { return nil }
 	detectRestart = func() string { return "" }
 	t.Cleanup(func() {
 		restartSensorWait, serviceStateFn, stopForRestoreFn = oldWait, oldState, oldStop

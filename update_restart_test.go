@@ -34,7 +34,7 @@ func withRestart(t *testing.T, h *restartHarness) {
 	t.Helper()
 	oldDetect, oldPerform := detectRestart, performRestart
 	detectRestart = func() string { return h.detectBus }
-	performRestart = func(bus string) error {
+	performRestart = func(bus string, noBlock bool) error {
 		h.restarted = append(h.restarted, bus)
 		return h.restartErr
 	}
@@ -302,7 +302,7 @@ func TestRunRestartBoundedByTimeout(t *testing.T) {
 	t.Cleanup(func() { activeTimeout, restartTimeout = oldActive, oldRestart })
 
 	start := time.Now()
-	err := runRestart("user")
+	err := runRestart("user", false)
 	if err == nil {
 		t.Fatalf("runRestart = nil on a wedged bus, want an error")
 	}

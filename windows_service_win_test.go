@@ -74,7 +74,7 @@ func TestPerformRestartWindowsExternalOnly(t *testing.T) {
 	var restarted bool
 	restartWindowsServiceFn = func() error { restarted = true; return nil }
 	defer func() { restartWindowsServiceFn = oldRestart }()
-	if err := performRestartWindows("windows-service"); err != nil {
+	if err := performRestartWindows("windows-service", false); err != nil {
 		t.Fatalf("performRestartWindows: %v", err)
 	}
 	if !restarted {

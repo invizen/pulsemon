@@ -120,7 +120,7 @@ func TestRunRestartResetsFailedBeforeRestart(t *testing.T) {
 		t.Run(bus, func(t *testing.T) {
 			log := fakeSystemctl(t, "echo \"$@\" >> LOG\nexit 0\n")
 
-			if err := runRestart(bus); err != nil {
+			if err := runRestart(bus, true); err != nil {
 				t.Fatalf("runRestart(%q) = %v, want nil", bus, err)
 			}
 			b, err := os.ReadFile(log)
@@ -148,7 +148,7 @@ func TestRunRestartResetsFailedBeforeRestart(t *testing.T) {
 func TestRunRestartResetFailedFailureIsBestEffort(t *testing.T) {
 	log := fakeSystemctl(t, "echo \"$@\" >> LOG\ncase \"$1\" in\n  reset-failed) exit 1;;\nesac\nexit 0\n")
 
-	if err := runRestart("system"); err != nil {
+	if err := runRestart("system", true); err != nil {
 		t.Fatalf("runRestart = %v, want nil (a reset-failed failure must not block the restart)", err)
 	}
 	b, err := os.ReadFile(log)
@@ -190,7 +190,7 @@ func TestRunWatchdogUnhealthyRestartsWithSpawnBus(t *testing.T) {
 	var restarted []string
 	oD, oP := detectRestart, performRestart
 	detectRestart = func() string { return "" } // the crashed service: is-active reports nothing
-	performRestart = func(bus string) error {
+	performRestart = func(bus string, noBlock bool) error {
 		restarted = append(restarted, bus)
 		return nil
 	}
@@ -218,7 +218,7 @@ func TestRunWatchdogUnhealthyNoBusNoRestart(t *testing.T) {
 	var restarted []string
 	oD, oP := detectRestart, performRestart
 	detectRestart = func() string { return "" }
-	performRestart = func(bus string) error {
+	performRestart = func(bus string, noBlock bool) error {
 		restarted = append(restarted, bus)
 		return nil
 	}
@@ -251,7 +251,7 @@ func TestVerifySensorsRestartsWithSpawnBus(t *testing.T) {
 	restartSensorWait = func(*store.Store, time.Duration) (int, bool, string) { return 1, true, "test" }
 	serviceStateFn = func(string) (string, error) { return "stopped", nil }
 	stopForRestoreFn = func(string) error { return nil }
-	performRestart = func(bus string) error {
+	performRestart = func(bus string, noBlock bool) error {
 		restarted = append(restarted, bus)
 		return nil
 	}

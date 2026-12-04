@@ -55,7 +55,11 @@ func handleRestart(exe string, restart bool) int {
 		return 0
 	}
 	uInfo("restarting pulsemon (" + d + " service)...")
-	if err := performRestart(d); err != nil {
+	// Blocking restart (M8): systemctl returns only once the old process
+	// has exited, so the waitHealthy poll below cannot be answered by the
+	// old binary still draining. History: docs/DECISIONS.md →
+	// m8-noblock-only-in-process.
+	if err := performRestart(d, false); err != nil {
 		uErr("restart failed: " + err.Error())
 		uErr("the new binary is installed but the service did not restart — check: " + journalHint(d))
 		return 1
@@ -82,7 +86,10 @@ func handleRestart(exe string, restart bool) int {
 			uErr("check: " + journalHint(d))
 			return 1
 		}
-		if perr := performRestart(d); perr != nil {
+		// Blocking (M8), same invariant as the restart above: the
+		// post-rollback waitHealthy must not see the broken binary
+		// still draining answer for it.
+		if perr := performRestart(d, false); perr != nil {
 			uErr("restart after rollback failed: " + perr.Error())
 			uErr("check: " + journalHint(d))
 			return 1
@@ -131,7 +138,9 @@ func handleRollbackRestart(exe string, restart bool) int {
 		return 0
 	}
 	uInfo("restarting pulsemon (" + d + " service)...")
-	if err := performRestart(d); err != nil {
+	// Blocking restart (M8): the waitHealthy below must not be answerable
+	// by the old process still draining.
+	if err := performRestart(d, false); err != nil {
 		uErr("restart failed: " + err.Error())
 		uErr("check: " + journalHint(d))
 		return 1
@@ -154,9 +163,16 @@ func handleRollbackRestart(exe string, restart bool) int {
 // stub them: a unit test must NEVER run systemctl against the host it runs
 // on. The real implementations shell out to systemctl; the stubs in
 // update_restart_test.go just record what would have run.
+//
+// performRestart's noBlock argument: ONLY the in-process POST /api/update
+// handler passes true (a blocking restart from inside the server deadlocks
+// against its own shutdown — n10). Every external caller (CLI restart,
+// rollback restart, the watchdog) passes false so the restart is CONFIRMED
+// complete before the caller acts on it — see runRestart. History:
+// docs/DECISIONS.md → m8-noblock-only-in-process.
 var (
 	detectRestart  = detectRestartSystemd
-	performRestart = func(bus string) error { return runRestart(bus) }
+	performRestart = func(bus string, noBlock bool) error { return runRestart(bus, noBlock) }
 )
 
 // apiAutoRestart reports whether the in-dashboard update (POST /api/update,
@@ -232,19 +248,34 @@ func validRestartBus(bus string) bool {
 // while for the unit to settle (a slow or stuck service), and the bound keeps
 // a wedged dbus from hanging the update indefinitely.
 //
+// noBlock selects the restart-job semantics, and ONLY the in-process
+// POST /api/update handler may pass true: that handler runs INSIDE the server
+// process, so a blocking restart would deadlock — systemctl waits for this
+// process to stop while this process waits for systemctl (n10). Every other
+// caller (CLI restart, post-rollback restart, the watchdog) passes false and
+// gets a restart that returns only when the job is COMPLETE: old process
+// exited, new process starting. The old shape always passed --no-block, so
+// `pulsemon update --restart` could report success on a healthz 200 from the
+// OLD binary still draining (up to ~5s of shutdown grace) while the new
+// binary crash-looped on startup — the automatic rollback never fired.
+// History: docs/DECISIONS.md → m8-noblock-only-in-process.
+//
 // A `reset-failed` on the SAME bus runs first: a crash-looped broken binary
 // trips StartLimitBurst, and until the failed state is reset the restart
 // fails with "start-limit-hit" no matter how often it is retried — exactly
 // the state the post-rollback restart faces. Best effort: on a healthy unit
 // reset-failed is a no-op, and a reset failure must not block the restart.
-func runRestart(bus string) error {
+func runRestart(bus string, noBlock bool) error {
 	resetArgs := []string{"reset-failed", "pulsemon"}
-	// n10: --no-block makes systemctl return as soon as the restart job is
-	// queued, not when it completes. Without it an in-dashboard update
-	// (POST /api/update runs INSIDE the server process) deadlocks: the
-	// handler blocks on systemctl, systemctl waits for the old process to
-	// stop, and the server's Shutdown(5s) times out.
-	restartArgs := []string{"restart", "--no-block", "pulsemon"}
+	// --no-block ONLY for the in-process API handler (see above). The
+	// blocking `systemctl restart pulsemon` returns when the job is
+	// COMPLETE — old process gone, new one up — which is what every
+	// caller's post-restart healthz poll relies on.
+	restartArgs := []string{"restart"}
+	if noBlock {
+		restartArgs = append(restartArgs, "--no-block")
+	}
+	restartArgs = append(restartArgs, "pulsemon")
 	if bus == "user" {
 		resetArgs = append([]string{"--user"}, resetArgs...)
 		restartArgs = append([]string{"--user"}, restartArgs...)

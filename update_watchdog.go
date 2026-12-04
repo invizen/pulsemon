@@ -91,7 +91,13 @@ func runWatchdog(prev, dst, bus string, timeout time.Duration, oldPid int) int {
 		restartBus = detectRestart()
 	}
 	if restartBus != "" {
-		if err := performRestart(restartBus); err != nil {
+		// Blocking restart (M8): the watchdog is an EXTERNAL process
+		// (own scope cgroup on systemd hosts), not the service itself,
+		// and it holds the update flock across this call — the restart
+		// is confirmed complete before the lock is released, so a
+		// concurrent CLI update cannot interleave with it. History:
+		// docs/DECISIONS.md → m8-noblock-only-in-process.
+		if err := performRestart(restartBus, false); err != nil {
 			uErr("watchdog: restart after rollback failed: " + err.Error())
 			return 1
 		}
@@ -412,7 +418,10 @@ func verifySensorsIntactWatchdog(db *store.Store, prevBin, dstBin, bus string) {
 		logLine("no service bus known (none passed and none detected) — if the service's recovery action is configured it will start the service on the restored pair by itself; otherwise start the pulsemon service manually")
 		return
 	}
-	if err := performRestart(restartBus); err != nil {
+	// Blocking restart (M8): external process — the restart is confirmed
+	// complete before the watchdog exits (and before the flock drops).
+	// History: docs/DECISIONS.md → m8-noblock-only-in-process.
+	if err := performRestart(restartBus, false); err != nil {
 		logLine("restart after restore: %v — if the service's SCM recovery action is configured it will start the service on the restored pair by itself; otherwise start the pulsemon service manually", err)
 		return
 	}

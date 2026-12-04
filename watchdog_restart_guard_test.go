@@ -36,7 +36,7 @@ func watchdogFixture(t *testing.T) (prev, dst string) {
 	}
 	oD, oP := detectRestart, performRestart
 	detectRestart = func() string { return "" }
-	performRestart = func(string) error { return nil }
+	performRestart = func(string, bool) error { return nil }
 	t.Cleanup(func() { detectRestart, performRestart = oD, oP })
 	return prev, dst
 }
