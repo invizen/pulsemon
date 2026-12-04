@@ -5552,7 +5552,7 @@ clamp — each produced the expected BEHAVIORAL red (the tests' own
 assertion messages, never a build error), tree restored + md5-verified
 after every vector.
 
-**Commit (backfilled):** _pending_
+**Commit (backfilled):** 63a7eb6
 
 **Spec:** /home/zen/pulsemon/reviews/gemini-v1.2.8/C3.md
 
@@ -5599,7 +5599,7 @@ the re-alert flush is never armed) — each produced the expected BEHAVIORAL
 red (the tests' own assertion messages, never a build error), tree restored
 + md5-verified after every vector.
 
-**Commit (backfilled):** _pending_
+**Commit (backfilled):** bfa7852
 
 **Spec:** /home/zen/pulsemon/reviews/gemini-v1.2.8/C5.md
 ## m7-cert-first-hop-freshness (http.go, cert_freshness_test.go, batch2_m3_m8_test.go, m7_cert_first_hop_test.go, 2026-12-04)
@@ -5650,6 +5650,6 @@ already blocks an http first hop / notAfter records the redirect target's cert)
 never a build error), tree restored + md5-verified after every vector, pristine
 tree re-passed all pins.
 
-**Commit (backfilled):** _pending_
+**Commit (backfilled):** 401c064
 
 **Spec:** /home/zen/pulsemon/reviews/gemini-v1.2.8/M7.md
