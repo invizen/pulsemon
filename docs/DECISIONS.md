@@ -5998,3 +5998,48 @@ Full -race gate green on esthero-zentest (combined M12+M14 tree),
 **Commit (backfilled):** 612d0ef
 
 **Spec:** /home/zen/pulsemon/reviews/gemini-v1.2.8/M14.md
+
+## q7-csrf-default-port (api_middleware.go, 2026-12-04)
+
+**Decision:** Q7 — VALID (author-approved Q&A fix, not a Gemini defect
+finding), fixed. The CSRF Origin gate compared `u.Host` (browser Origin,
+default port omitted: `https://host.example`) against `r.Host` with a RAW
+string comparison — a reverse proxy forwarding Host with the explicit
+default port (`host.example:443`, the user's Caddy setup) mismatched and
+403'd a legitimate same-origin request. The gate now strips `:80` (http) /
+`:443` (https) on BOTH sides via `stripDefaultPort` (net.SplitHostPort;
+port-less/unparseable hosts return as-is → fail closed) before the
+EqualFold comparison. The scheme check (`u.Scheme` vs `s.requestScheme(r)`)
+is UNCHANGED — it is what blocks the cross-scheme attack; normalization
+only removes the footgun and never widens the gate: non-default ports
+(`:8443`, `:8080`, `:9299`) survive verbatim, so the cross-port CSRF
+vector stays blocked.
+
+**Why:** operator-visible for Caddy-fronted deployments: a proxy that
+forwards `Host: host.example:443` against the browser's
+`Origin: https://host.example` broke every state-changing API call behind
+the proxy with 403 "cross-origin request blocked".
+
+**Pinned by:** q7_csrf_port_test.go —
+TestCSRFDefaultPortNormalization: table-driven, dispatched through the
+REAL authGate (httptest + bootstrapAdmin + POST /api/auth/logout; https
+arms mark the loopback peer trusted + X-Forwarded-Proto: https, the
+TestOriginGateProxyPreservedHost pattern): (a) https Origin no port vs
+Host:443 → 200 (the fix); (b) http Origin vs https request, hosts match —
+only the scheme arm can block → 403; (c) cross-origin evil.example → 403;
+(d) same-origin exact match → 200 (positive control); (e) http Origin no
+port vs Host:80 → 200 (the :80 side); (f) Host:8443 vs https Origin → 403
+(non-default ports never stripped — a strip-any-port regression goes
+red). No pre-existing CSRF pin encoded the old strict default-port
+contract (cross-port pins use :8080, scheme pins use the non-default
+httptest port) — no contract inversion needed. Sabotage-verified:
+comparison reverted to the raw EqualFold → arms (a)+(e) went RED
+behaviorally (exactly the two fix arms; the four defense arms stayed
+green), original md5-restored (8a32c64c…). Full -race gate green on
+esthero-zentest, 542.9s.
+
+**Commit (backfilled):** pending
+
+**Spec:** /home/zen/pulsemon/reviews/gemini-v1.2.8/batch-index.md
+§Author Q&A row Q7 — "**FIX** — normalize `:80`/`:443` before comparing.
+Lives in E4."
