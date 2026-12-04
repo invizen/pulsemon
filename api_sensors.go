@@ -78,26 +78,64 @@ type SensorView struct {
 // optF is a float64 that marshals to the same JSON as a *float64 (a number,
 // null, or the -2 no-data sentinel) WITHOUT a per-element heap allocation:
 // NaN encodes null (a lost probe), -2 the no-data sentinel, anything else the
-// value. Recent and Hour are []optF so a fleet poll doesn't allocate one
-// *float64 per probe (~90/sensor, ~45k/500-sensor poll per tab). The format
-// selection mirrors encoding/json's floatEncoder exactly, so the wire bytes
-// are unchanged.
+// value. Recent and Hour are optFSlice — one MarshalJSON for the whole array —
+// so a fleet poll doesn't allocate one *float64 per probe (~90/sensor/poll
+// before). The format selection mirrors encoding/json's floatEncoder exactly,
+// so the wire bytes are unchanged.
 type optF float64
 
 func (v optF) MarshalJSON() ([]byte, error) {
+	return appendOptF(make([]byte, 0, 16), v), nil
+}
+
+// appendOptF renders one optF the way encoding/json's floatEncoder would:
+// NaN/Inf → null (invalid JSON otherwise; a corrupt REAL must never reach the
+// client malformed), else 'e' only when abs != 0 && (abs < 1e-6 || abs >= 1e21),
+// copied verbatim from the stdlib branch so the wire bytes never drift.
+// The scalar and slice marshalers share it — one source, no divergence.
+// History: docs/DECISIONS.md → m14-optfslice-wire
+func appendOptF(buf []byte, v optF) []byte {
 	f := float64(v)
-	// NaN and +/-Inf both produce invalid JSON (strconv.AppendFloat emits
-	// "NaN"/"+Inf"); a corrupt REAL in the DB must never reach the client as
-	// a malformed payload — both map to null (lost).
 	if math.IsNaN(f) || math.IsInf(f, 0) {
-		return []byte("null"), nil
+		return append(buf, "null"...)
 	}
 	abs := math.Abs(f)
-	fmt := byte('f')
+	format := byte('f')
 	if abs != 0 && (abs < 1e-6 || abs >= 1e21) {
-		fmt = 'e'
+		format = 'e'
 	}
-	return strconv.AppendFloat(nil, f, fmt, -1, 64), nil
+	b := strconv.AppendFloat(buf, f, format, -1, 64)
+	if format == 'e' {
+		// stdlib floatEncoder cleanup: strconv pads negative exponents to
+		// two digits ("e-07"), encoding/json strips the zero ("e-7").
+		n := len(b)
+		if n >= 4 && b[n-4] == 'e' && b[n-3] == '-' && b[n-2] == '0' {
+			b[n-2] = b[n-1]
+			b = b[:n-1]
+		}
+	}
+	return b
+}
+
+// optFSlice lets Recent/Hour encode as ONE buffer instead of ~90 per-element
+// MarshalJSON calls (each an alloc + a compact pass) per sensor per poll.
+// nil → null, empty → [], matching what encoding/json does for []optF.
+// History: docs/DECISIONS.md → m14-optfslice-wire
+type optFSlice []optF
+
+func (s optFSlice) MarshalJSON() ([]byte, error) {
+	if s == nil {
+		return []byte("null"), nil
+	}
+	buf := make([]byte, 0, len(s)*8+2)
+	buf = append(buf, '[')
+	for i, v := range s {
+		if i > 0 {
+			buf = append(buf, ',')
+		}
+		buf = appendOptF(buf, v)
+	}
+	return append(buf, ']'), nil
 }
 
 // isOptNaN reports whether an optF is the null (lost) sentinel.
@@ -105,18 +143,18 @@ func isOptNaN(v optF) bool { return float64(v) != float64(v) }
 
 // SensorStats is a 60-probe window summary (SPEC §4).
 type SensorStats struct {
-	RTTLast     *float64 `json:"rtt_last"`
-	RTTMin      *float64 `json:"rtt_min"`
-	RTTAvg      *float64 `json:"rtt_avg"`
-	RTTMax      *float64 `json:"rtt_max"`
-	LossPct     float64  `json:"loss_pct"`
-	LostCount   int      `json:"lost_count"`
-	Total       int      `json:"total"`
-	Recent      []optF   `json:"recent"`        // last 30 probes, newest first, null = lost (kept for compat)
-	Hour        []optF   `json:"hour"`          // 60 one-minute buckets, oldest->newest: min RTT ms, null = lost, -2 = no data
-	HourLossPct float64  `json:"hour_loss_pct"` // % of past-hour probes that were lost
-	HourRTTAvg  *float64 `json:"hour_rtt_avg"`  // avg RTT ms over the past hour
-	Uptime24h   float64  `json:"uptime_24h"`    // % of last-24h probes that replied
+	RTTLast     *float64  `json:"rtt_last"`
+	RTTMin      *float64  `json:"rtt_min"`
+	RTTAvg      *float64  `json:"rtt_avg"`
+	RTTMax      *float64  `json:"rtt_max"`
+	LossPct     float64   `json:"loss_pct"`
+	LostCount   int       `json:"lost_count"`
+	Total       int       `json:"total"`
+	Recent      optFSlice `json:"recent"`        // last 30 probes, newest first, null = lost (kept for compat)
+	Hour        optFSlice `json:"hour"`          // 60 one-minute buckets, oldest->newest: min RTT ms, null = lost, -2 = no data
+	HourLossPct float64   `json:"hour_loss_pct"` // % of past-hour probes that were lost
+	HourRTTAvg  *float64  `json:"hour_rtt_avg"`  // avg RTT ms over the past hour
+	Uptime24h   float64   `json:"uptime_24h"`    // % of last-24h probes that replied
 	// StatusWindow fields mirror the window deriveStatus actually uses (the
 	// last statusWindow probes). The inspector shows them so the badge is
 	// directly explained: a green UP can coexist with a high 60p loss% while

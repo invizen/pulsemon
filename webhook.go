@@ -42,6 +42,54 @@ func (systemIPResolver) LookupIP(ctx context.Context, network, host string) ([]n
 // deterministically). Production value is the system resolver.
 var webhookResolver ipResolver = systemIPResolver{}
 
+// dialIPsSliced dials the already-CHECKED ips in order, slicing the
+// remaining deadline across the remaining addresses (M13, mirroring the
+// stdlib net.partialDeadline shape).
+//
+// The old shape passed the FULL parent ctx to every IP: a blackholed
+// ips[0] (broken IPv6 route on a dual-stack host) consumed the entire
+// 10s/15s budget, and the healthy ips[1] was dialed with an
+// already-expired context — DialContext checks ctx.Err() first, so no
+// SYN ever left for the address that would have worked, and all three
+// alert retries failed. Each attempt now gets remaining/(attempts
+// left), capped at 3s per attempt EXCEPT the last address, which keeps
+// the uncapped remainder so the full budget stays usable on the final
+// chance. A single IP — or a ctx with no deadline — dials on the parent
+// ctx unchanged.
+//
+// Pinning contract untouched: callers blocklist-CHECK every ip BEFORE
+// calling this (checkWebhookIP, plus the cleartext privacy gate), and
+// only checked addresses are ever dialed — the DNS-rebinding defense
+// does not depend on the deadline shape.
+// History: docs/DECISIONS.md → m13-dial-deadline-slicing
+func dialIPsSliced(ctx context.Context, network, port string, ips []net.IP) (net.Conn, error) {
+	var lastErr error
+	for i, ip := range ips {
+		attemptCtx := ctx
+		var cancel context.CancelFunc
+		if len(ips) > 1 {
+			if dl, ok := ctx.Deadline(); ok {
+				if rem := time.Until(dl); rem > 0 {
+					slice := rem / time.Duration(len(ips)-i)
+					if slice > 3*time.Second && i < len(ips)-1 {
+						slice = 3 * time.Second
+					}
+					attemptCtx, cancel = context.WithTimeout(ctx, slice)
+				}
+			}
+		}
+		conn, err := webhookDialer.DialContext(attemptCtx, network, net.JoinHostPort(ip.String(), port))
+		if cancel != nil {
+			cancel()
+		}
+		if err == nil {
+			return conn, nil
+		}
+		lastErr = err
+	}
+	return nil, lastErr
+}
+
 // dialCheckedCleartext is the http-scheme dialer. On top of dialChecked it
 // refuses every non-private address: a host that was allowed http:// only
 // because it resolved PRIVATE must never be dialed in cleartext at a
@@ -74,15 +122,7 @@ func dialCheckedCleartext(ctx context.Context, network, addr string) (net.Conn, 
 			return nil, fmt.Errorf("cleartext http:// webhook target %q resolved to a public address (%s); use https://", host, ip)
 		}
 	}
-	var lastErr error
-	for _, ip := range ips {
-		conn, err := webhookDialer.DialContext(ctx, network, net.JoinHostPort(ip.String(), port))
-		if err == nil {
-			return conn, nil
-		}
-		lastErr = err
-	}
-	return nil, lastErr
+	return dialIPsSliced(ctx, network, port, ips)
 }
 
 // dialChecked resolves host (or parses a literal IP), enforces the webhook
@@ -119,15 +159,11 @@ func dialChecked(ctx context.Context, network, addr string) (net.Conn, error) {
 		}
 	}
 	// Fall through the checked addresses in order so a blackholed first
-	// IP still yields working delivery.
-	var lastErr error
-	for _, ip := range ips {
-		var c net.Conn
-		if c, lastErr = webhookDialer.DialContext(ctx, network, net.JoinHostPort(ip.String(), port)); lastErr == nil {
-			return c, nil
-		}
-	}
-	return nil, lastErr
+	// IP still yields working delivery — M13: dialIPsSliced slices the
+	// remaining deadline per attempt, because the old full-ctx loop let
+	// the first blackhole consume the whole budget and the healthy
+	// secondary IP was dialed with an already-expired context.
+	return dialIPsSliced(ctx, network, port, ips)
 }
 
 // webhookTransport is a Clone of http.DefaultTransport so it inherits sane
@@ -317,6 +353,19 @@ func validateWebhookURL(raw string) error {
 	if len(ips) == 0 {
 		return fmt.Errorf("cannot resolve host %q: no IP addresses", host)
 	}
+	// M5: the blocklist runs BEFORE the plaintext gate. On the old order a
+	// blocked address over http answered "must be an https:// URL ..." —
+	// actionable advice for a target that is refused outright — while the
+	// accurate "blocked address" reason stayed hidden behind it. The
+	// IP-literal path (validateWebhookURLNoDNS) always judged the
+	// blocklist first; now both paths agree. One resolution feeds both
+	// passes (see above) — the order of the passes is all that changed.
+	// History: docs/DECISIONS.md → m5-metadata-hardblock-gate-order
+	for _, ip := range ips {
+		if err := checkWebhookIP(ip, host); err != nil {
+			return err
+		}
+	}
 	if scheme == "http" {
 		// ALL answers must be private — the SAME rule
 		// dialCheckedCleartext enforces at dial time. The old any-private
@@ -328,11 +377,6 @@ func validateWebhookURL(raw string) error {
 			if !isPrivateOrAllowedCGNAT(ip) {
 				return fmt.Errorf("must be an https:// URL unless %q is a private RFC1918/ULA host (or CGNAT under PULSEMON_ALLOW_CGNAT)", host)
 			}
-		}
-	}
-	for _, ip := range ips {
-		if err := checkWebhookIP(ip, host); err != nil {
-			return err
 		}
 	}
 	return nil
@@ -376,15 +420,38 @@ type blockedRange struct {
 //   - 240.0.0.0/4 — Class E (reserved) through 255.255.255.255 (limited
 //     broadcast lands in this block). Never a valid destination.
 //
+// M5 hard entries — never cgnat-flagged, so PULSEMON_ALLOW_CGNAT must
+// not reach them:
+//   - 100.100.100.200/32 — Alibaba Cloud instance metadata service. It
+//     sits INSIDE 100.64.0.0/10, which the opt-out exempts for tailnets:
+//     without a hard entry of its own the metadata service would ride
+//     the Tailscale allowance straight into an alert delivery.
+//   - fd00:ec2::254/128 — AWS EC2 IPv6 instance metadata service. It
+//     sits inside the deliberately-allowed ULA fc00::/7: the ULA
+//     allowance stands for LAN relays, the metadata address itself never.
+//   - 64:ff9b:1::/48 (RFC 8215) — local-use NAT64. Its embedded IPv4
+//     sits in a placement embeddedIPv4 does not decode (it knows only
+//     the ::a.b.c.d and ::ffff:0:a.b.c.d layouts), so the 64:ff9b::/96
+//     entry above does NOT cover it — the prefix itself must be blocked.
+//   - fec0::/10 (RFC 3513) — deprecated site-local. Not loopback,
+//     link-local, or ULA in Go's view, and dead address space: never a
+//     legitimate webhook or SMTP target.
+//
+// History: docs/DECISIONS.md → m5-metadata-hardblock-gate-order
+//
 // RFC1918 (10/8, 172.16/12, 192.168/16) and ULA (fc00::/7) are
 // deliberately NOT here: the design allows them so a LAN relay works.
 var blockedSubnets = []blockedRange{
 	{cidr: mustCIDR("0.0.0.0/8")},
 	{cidr: mustCIDR("198.18.0.0/15")},
 	{cidr: mustCIDR("100.64.0.0/10"), cgnat: true},
+	{cidr: mustCIDR("100.100.100.200/32")}, // Alibaba IMDS — inside the CGNAT range; HARD even under the opt-out (M5)
+	{cidr: mustCIDR("fd00:ec2::254/128")},  // AWS EC2 IPv6 IMDS — inside the allowed ULA; HARD (M5)
 	{cidr: mustCIDR("64:ff9b::/96")},
-	{cidr: mustCIDR("2002::/16")}, // 6to4
-	{cidr: mustCIDR("2001::/32")}, // Teredo (RFC 4380) — was labeled but never blocked
+	{cidr: mustCIDR("64:ff9b:1::/48")}, // RFC 8215 local-use NAT64 — embeddedIPv4 never decodes its IPv4 (M5)
+	{cidr: mustCIDR("2002::/16")},      // 6to4
+	{cidr: mustCIDR("2001::/32")},      // Teredo (RFC 4380) — was labeled but never blocked
+	{cidr: mustCIDR("fec0::/10")},      // deprecated site-local (RFC 3513) (M5)
 	{cidr: mustCIDR("240.0.0.0/4")},
 }
 

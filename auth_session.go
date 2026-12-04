@@ -52,7 +52,7 @@ func (a *AuthState) CreateSession(ctx context.Context, username, password string
 	credGenBefore := a.credGen[lowerUser]
 	a.mu.Unlock()
 
-	user, ok, kdfRan := a.VerifyUser(ctx, username, password)
+	user, matchedHash, ok, kdfRan := a.verifyUserHash(ctx, username, password)
 	if !ok {
 		return "", false, kdfRan
 	}
@@ -70,6 +70,14 @@ func (a *AuthState) CreateSession(ctx context.Context, username, password string
 	// authGate — under write contention (15s busy_timeout) one login would
 	// stall the whole API, so the query runs with the lock released.
 	if !userExistsQuery(a, user) {
+		return "", false, true
+	}
+	// C2 hash re-check (OUTSIDE a.mu, same IsPattern): the row must
+	// STILL carry the hash the KDF matched — a delete+recreate mid-KDF
+	// passes userExists and the generation gates (credGen was deleted
+	// back to 0), but bcrypt's random salt guarantees the new row's
+	// hash differs. History: docs/DECISIONS.md → c2-login-recreate-hash-recheck
+	if !userHashMatchesQuery(a, user, matchedHash) {
 		return "", false, true
 	}
 	// Generation gate: loop while removeGen changed since the capture,
@@ -93,6 +101,11 @@ func (a *AuthState) CreateSession(ctx context.Context, username, password string
 		gen = a.removeGen // re-anchor under the lock
 		a.mu.Unlock()     // release before the existence re-verify
 		if !userExistsQuery(a, user) {
+			return "", false, true
+		}
+		// C2: re-verify the hash too — a recreate landing in this gap
+		// passes existence but not the matched hash.
+		if !userHashMatchesQuery(a, user, matchedHash) {
 			return "", false, true
 		}
 	}
@@ -212,7 +225,9 @@ func (a *AuthState) SessionUserAndRenewal(tok string, renew bool) (user string, 
 	a.mu.Lock()
 	s, live := a.sessions[tok]
 	if !live || !time.Now().Before(s.expiry) || !a.sessionWithinMaxAge(s) {
-		delete(a.sessions, tok)
+		if live { // M4: an absent key needs no delete — keep the lock pass to real work
+			delete(a.sessions, tok)
+		}
 		a.mu.Unlock()
 		return "", false, false, false, 0
 	}
@@ -358,6 +373,47 @@ func (a *AuthState) dropUserSessionsExcept(username, keepTok string) {
 	a.credGen[username]++
 	delete(a.userOKCache, username)
 	a.mu.Unlock()
+}
+
+// RotateUserSessions drops ALL of username's sessions — including the
+// caller's own (M11: the old keep-session contract let a stolen copy of
+// the change-password cookie ride for authSessionMaxAge) — and mints one
+// fresh session in the SAME lock pass, returning its token. Generation
+// semantics match the password-change drop: removeGen++ aborts in-flight
+// existence re-verifies, credGen++ aborts logins that verified the OLD
+// hash, and the cache eviction stops a zombie riding it. A token-mint
+// failure fails CLOSED: when the hash already changed, no session of the
+// user may survive.
+// History: docs/DECISIONS.md → m11-password-change-session-rotation
+func (a *AuthState) RotateUserSessions(username string, cookieSecure bool) (string, error) {
+	tok, err := newSessionToken()
+	if err != nil {
+		a.dropUserSessionsExcept(username, "")
+		return "", err
+	}
+	now := time.Now()
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	for t, s := range a.sessions {
+		if s.user == username {
+			delete(a.sessions, t)
+		}
+	}
+	a.sessions[tok] = authSession{user: username, expiry: now.Add(authSessionTTL), created: now, cookieIssued: now, cookieSecure: cookieSecure}
+	a.removeGen++
+	a.credGen[username]++
+	delete(a.userOKCache, username)
+	return tok, nil
+}
+
+// SessionCookieSecure reports the session's mint-time Secure pin (false
+// when the token is gone). The password-change handler preserves it
+// across the M11 rotation; the renewal path reads the same field.
+func (a *AuthState) SessionCookieSecure(tok string) bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	s, ok := a.sessions[tok]
+	return ok && s.cookieSecure
 }
 
 // newSessionToken returns an opaque random session id (base64url, 192 bits

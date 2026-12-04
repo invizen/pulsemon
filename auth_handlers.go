@@ -47,6 +47,10 @@ func authUserFromContext(r *http.Request) string {
 	return ""
 }
 
+// maxSessionCookies caps how many duplicate pulsemon_session values one
+// request can feed the session-lock scan paths (M4).
+const maxSessionCookies = 16
+
 // sessionCookieValues returns every pulsemon_session cookie value on the
 // request, in the order the client sent them. Callers must iterate and
 // accept through the session store: r.Cookie() returns only the FIRST
@@ -56,11 +60,19 @@ func authUserFromContext(r *http.Request) string {
 // first-cookie read hands a stranger's value to the session lookup and
 // 401s a browser that holds a valid session (the login-loop DoS). Store
 // acceptance is the only discriminator cookie order cannot spoof.
+//
+// Capped at maxSessionCookies (M4): each value costs the callers below a
+// pass over the global session lock, and unbounded duplicates would stack
+// thousands of acquisitions onto one unauthenticated request.
+// History: docs/DECISIONS.md → m4-session-cookie-cap
 func sessionCookieValues(r *http.Request) []string {
 	var out []string
 	for _, c := range r.Cookies() {
 		if c.Name == authSessionName {
 			out = append(out, c.Value)
+			if len(out) >= maxSessionCookies {
+				break
+			}
 		}
 	}
 	return out
@@ -556,8 +568,9 @@ func (s *Server) reauthCurrentPassword(w http.ResponseWriter, r *http.Request, c
 //
 // The CURRENT password is required: without it, any valid session — a
 // stolen cookie, an unlocked browser left on the 30-day session — could
-// set a new password, and SetUserPassword's dropUserSessionsExcept would
-// then log out every other session, so the real owner was permanently
+// set a new password, and the change's session rotation (M11:
+// RotateUserSessions) would then log out every other session, so the real
+// owner was permanently
 // locked out (account takeover). The check runs through the login
 // throttle (beginAttempt, same per-IP bucketing) with the same constant
 // rejection delay, and through the SAME per-username failure budget as
@@ -634,14 +647,15 @@ func (s *Server) handleAuthUserPassword(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	// Keep the CALLER's live session across the change's
-	// dropUserSessionsExcept — resolved through the store so a
-	// shadowing first cookie can't name a stranger's value as keep.
-	keep := ""
+	// M11: ROTATE — the caller's own token must not survive the change
+	// (a stolen copy stayed valid for authSessionMaxAge). The mint-time
+	// Secure pin is preserved from the caller's session (store-resolved,
+	// so a shadowing first cookie can't name a stranger's value).
+	pin := s.cookieSecure(r)
 	if tok, ok := s.sessionCookieFrom(r); ok {
-		keep = tok
+		pin = s.auth.SessionCookieSecure(tok)
 	}
-	if err := s.auth.SetUserPassword(r.Context(), user, req.Password, keep); err != nil {
+	if err := s.auth.SetUserPassword(r.Context(), user, req.Password); err != nil {
 		// Client gone while queued on bcryptSem:
 		// nothing left to tell.
 		if r.Context().Err() != nil {
@@ -658,6 +672,9 @@ func (s *Server) handleAuthUserPassword(w http.ResponseWriter, r *http.Request) 
 		}
 		respondInternal(w, "change password", err)
 		return
+	}
+	if newTok, err := s.auth.RotateUserSessions(user, pin); err == nil {
+		s.setAuthCookie(w, r, newTok, pin)
 	}
 	respondWithJSON(w, http.StatusOK, map[string]any{"ok": true})
 }

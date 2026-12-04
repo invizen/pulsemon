@@ -60,6 +60,21 @@ func (t *winDgram) send(dst net.IP, seq uint16) error {
 
 func (t *winDgram) close() error { return windows.Closesocket(t.fd) }
 
+// isPlatformBrokenSendErr reports the WINDOWS engine-level send errnos:
+// winDgram.send calls windows.Sendto directly, so an invalidated socket
+// surfaces NATIVE Winsock errnos (WSAENOTSOCK/WSAEBADF/WSANOTINITIALISED),
+// never Go's EBADF/ENOTSOCK sentinels — those map to synthetic
+// APPLICATION_ERROR constants (0x20000000+) on Windows that Winsock never
+// returns. Matching the sentinels here would leave every broken-socket
+// probe unclassified: sensors flip to false "error" outages instead of
+// "warning" + healthz degraded.
+// History: docs/DECISIONS.md → m12-windows-broken-send-err
+func isPlatformBrokenSendErr(err error) bool {
+	return errors.Is(err, windows.WSAENOTSOCK) ||
+		errors.Is(err, windows.WSAEBADF) ||
+		errors.Is(err, windows.WSANOTINITIALISED)
+}
+
 // run starts the reader goroutine, tracked by the Engine's wg so Close() can
 // block until it has stopped.
 func (t *winDgram) run(e *Engine) {

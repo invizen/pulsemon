@@ -5495,3 +5495,551 @@ positive-free for docs beginning with English words.
 
 **Pinned by:** `TestDocCommentNamesMatchDeclarations` (fails on the
 pre-fix tree for all 19 NIT-1 shapes), full suite for NIT-4.
+
+## c2-login-recreate-hash-recheck (auth.go, auth_session.go, 2026-12-04)
+
+**Decision:** Login mints are now bound to the EXACT password_hash the
+KDF matched. `verifyUserHash` (new internal core; `VerifyUser` is a thin
+wrapper keeping the 3-value signature) returns the matched hash with the
+verdict, and `CreateSession` re-checks it post-KDF via
+`userHashMatchesQuery` — `SELECT COUNT(*) FROM users WHERE username=? AND
+password_hash=?` — before the mint AND on every removeGen re-anchor
+iteration (outside a.mu, same IsPattern as userExistsQuery; a read error
+fails CLOSED — a login is retryable, unlike userExists' fail-open which
+keeps live sessions alive). Rationale: bcrypt's random salt guarantees
+any password change or delete+recreate (in-band via Disable/RemoveUser
+or out-of-band via the CLI, even same-password) produces a DIFFERENT
+hash, so a stale verification can never ride a mint. Additionally
+`AddUserMode` assigns a monotonic `credGen[username] = ++credGenSeq`
+(new field; survives Disable's map wipe) so a recreated username never
+reuses the generation `0` an in-flight login captured. The old shape was
+wrong because its post-KDF gate checked only user EXISTENCE plus two
+generation counters: `dropUserSessions` deletes `credGen[user]` (back to
+0) and an out-of-band CLI remove+add moves no counter at all — a login
+verified against the deleted user's old password passed existence +
+generations and minted a session for the RECREATED account.
+
+**Why:** An attacker holding stale credentials for a username deleted and
+recreated during an in-flight login (a ~100ms bcrypt window) received a
+live session for the new account instance — admin, if the recreation is
+the first user after Disable(). Out-of-band CLI remove+add hit the same
+gap with zero counter movement.
+
+**Pinned by:** `TestC2LoginAfterOutOfBandRecreateRejected` (out-of-band
+raw recreate mid-KDF, same password/fresh salt — only the hash re-check
+can catch it; positive control: the legitimate post-recreate login
+mints), `TestC2InBandDisableAddUserRejected` (the Disable+AddUser
+escalation shape; positive controls: new password mints, old password
+dead), `TestC2RecreateInReAnchorGapRejected` (recreate landing after the
+pre-loop check, paired with ANOTHER user's removal so credGen is
+untouched — pins the re-anchor hash re-verify),
+`TestC2CredGenMonotonicOnRecreate` (state rule: recreated names never
+reuse 0 or a prior value). M6 pins updated for the moved mechanism:
+`TestCreateSessionRemoveDuringQueryRejected` now pins the outcome (the
+same-user removal is caught at the credGen gate FIRST — monotonic
+credGen), and the re-anchor loop's re-verification is pinned by the new
+`TestCreateSessionReanchorReverifiesAfterOtherRemoval` (out-of-band row
+delete + another user's removal in the same gap). Sabotage-verified:
+removing the pre-loop hash check, the re-anchor hash re-verify, or the
+AddUserMode credGen assignment each turned its pin BEHAVIORALLY red (its
+own assertion message, not a compile error); originals restored and
+md5-verified after every vector. Full `-race` gate green on
+esthero-zentest (Go 1.27.4), 529.5s.
+
+**Commit (backfilled):** d2b39ad
+
+**Spec:** /home/zen/pulsemon/reviews/gemini-v1.2.8/C2.md
+
+## m11-password-change-session-rotation (auth.go, auth_session.go, auth_handlers.go, 2026-12-04)
+
+**Decision:** a successful password change now ROTATEs the caller's
+sessions — drop ALL of the account's sessions (including the caller's
+own) and mint one fresh replacement in the same lock pass, emitted as
+Set-Cookie so the owner's browser keeps working. AUTHOR DECISION
+(user, 2026-12-04, answering the batch Q1). The previous contract kept
+the caller's cookie alive across the change
+(`dropUserSessionsExcept(user, keep)`), which left a stolen copy of the
+change-password cookie valid for up to `authSessionMaxAge` on every
+endpoint that does not re-authenticate — exactly the credential an
+attacker holding a phished or unlocked browser would keep. Rotation
+makes the change a true session boundary: every device re-authenticates
+with the new password, and the owner alone keeps a session because the
+response hands back the rotated token.
+
+**Mechanics:** `SetUserPassword` no longer touches the session store —
+the `keepSession` parameter is removed (every caller passed `""`);
+rotation is handler-orchestrated. `RotateUserSessions` mints the token
+BEFORE locking (`rand.Read` can block) and fails CLOSED on mint error
+via `dropUserSessionsExcept(username, "")` — the hash already changed,
+so no session may survive. Generation semantics mirror the old drop:
+`removeGen++` aborts in-flight existence re-verifies,
+`credGen[username]++` aborts logins verified against the OLD hash (the
+C2 gates keep working across a change), and the `userOKCache` eviction
+stops a zombie session riding the cache. The handler resolves the
+Secure pin from the store-resolved caller session (`sessionCookieFrom`
+→ `SessionCookieSecure`) BEFORE the change, while the session still
+exists, so the rotated cookie keeps the pin and a shadowing first
+cookie cannot name a stranger's value.
+
+**Pinned by:** `m11_session_rotation_test.go` —
+`TestM11RotateUserSessionsDropsAllAndMints` (store level: every admin
+session dies including a second one, a helper user survives, the fresh
+token resolves, generations move, the cache is evicted — asserted
+BEFORE any `SessionUser` call because resolving the fresh token is a
+cache MISS that would re-prime the entry and mask the eviction) and
+`TestM11PasswordChangeRotatesCallerCookie` (HTTP level: the change
+response carries the rotated Set-Cookie, the caller's old token and a
+concurrently stolen session are dead at the store, the owner is not
+locked out, the attacker's jar is unauthenticated). Existing
+`password_change_test.go` pins updated to the rotation contract.
+Sabotage-verified: removing the rotation block, dropping nothing in
+the rotation, or skipping the credGen bump each turned its pin
+BEHAVIORALLY red (its own assertion message, not a compile error);
+originals restored and md5-verified after every vector. Full `-race`
+gate green on esthero-zentest, 538.8s.
+
+## m4-session-cookie-cap (auth_handlers.go, auth_session.go, 2026-12-04)
+
+**Decision:** `sessionCookieValues` is capped at `maxSessionCookies = 16`
+and the liveness-failure delete in `SessionUserAndRenewal` is guarded
+with `if live`. The spec suggested three changes; two are in, one is
+rejected:
+
+- **Cap (IN).** The iterator was unbounded: under `MaxHeaderBytes =
+  64 KiB` one unauthenticated request could carry ~3,000
+  `pulsemon_session` cookies, and BOTH `authGate` and the handler
+  scanned them all — the spec's estimate: ~6,000 exclusive `a.mu`
+  acquisitions per request, outside any rate limit, enough to stall
+  every authenticated dashboard poll and login. The cap bounds the
+  worst case to ≤32 bounded fast passes (gate + handler), each a single
+  map lookup — garbage tokens never reach the DB-query path (they fail
+  `!live` first). The unauthenticated work drops from lock-saturating
+  to noise against legitimate poll traffic.
+- **Batch-validate under one `a.mu` (REJECTED).** After the cap, the
+  remaining ≤32 acquisitions are sub-microsecond map probes; a batch
+  API would save ~13 of them while adding a new failure surface to the
+  repo's most contended code (multi-token revalidation across an
+  out-of-lock user query, per-token renewal decisions, stamp
+  semantics). The DoS property — unbounded work per request — dies with
+  the cap alone. Revisit only if profiling ever shows contention on the
+  capped path.
+- **`if live` guard (IN, unpinable).** Deleting an absent key is a
+  provable no-op, so the guard is a clarity fix with zero observable
+  change — no behavioral red exists to pin. Applied at the
+  liveness-failure site the spec cites; the revalidation delete in the
+  post-query re-check is left as-is (its `!live` case is "dropped
+  during the query"; the live-but-expired leak is already pinned by the
+  M6/M8 CreateSession tests).
+
+**Trade-off:** a VALID session cookie beyond position 16 is no longer
+read. Realistic clients are nowhere near it: shadowing siblings send
+1–2 same-name cookies (the session_cookie_shadow_test.go contract) and
+browsers cap per-domain cookie counts. The pins are constant-relative
+(positions expressed via `maxSessionCookies`), so raising the cap does
+not require re-deriving the tests.
+
+**Pinned by:** `m4_cookie_cap_test.go` —
+`TestM4SessionCookieValuesCapped` (flood collapses to exactly cap
+values in send order; normal-request positive control),
+`TestM4GateIgnoresValidCookieBeyondCap` (load-bearing: valid token past
+the cap → 401; cap removal or an off-by-one turns it red BEHAVIORALLY),
+`TestM4GateAcceptsValidCookieAtCap` (15 shadows + valid at the last
+allowed position must authenticate — the cap may not shrink below the
+shadowing contract). Sabotage-verified: cap removal and the `>=`→`>`
+off-by-one each turned both pins red with their own assertion messages;
+original restored and md5-verified. Full `-race` gate green on
+esthero-zentest, 534.3s.
+## c1-smtp-rawconn-abort (smtp.go, 2026-12-04)
+
+**Decision:** C1 — VALID, fixed. `sendSMTPWith`'s budget-abort callback
+captured the local `conn` INTERFACE variable by reference
+(`context.AfterFunc(budget, func() { _ = conn.Close() })`) while the
+implicit-TLS block ("tls" mode, or "auto" on 465) reassigns `conn = tc`
+after the handshake. A budget expiry (StopAlerts shutdown, abandoned
+settings-test request) firing concurrently with that reassignment was a
+two-word-interface data race — -race-detectable, and a torn value can
+crash the process — and a callback firing after the reassignment closed
+the TLS wrapper (contending on the TLS write mutex) instead of
+unblocking the socket, which is the prior review's abort contract in
+reverse: closing the conn is the ONLY way to abort a blocked net/smtp
+read. Rule now in force: the close target is captured in an immutable
+`rawConn` BEFORE the callback is registered; the callback closes
+`rawConn` only; `conn = tc` happens after a successful handshake and
+the callback never reads `conn` again. Two test seams came with the
+fix: `smtpTLSConfigFn` (production: system pool + ServerName host —
+unchanged; tests inject trust for their in-process CA) and
+`smtpPostHandshakeHook` (nil in production; tests cancel the budget at
+the exact post-handshake/pre-reassignment interleave so the race pin
+is deterministic, not randomized rounds). The seams are orthogonal to
+the defect and survive sabotage verification in both shapes.
+
+**Why:** an alert send in flight when the operator stopped alerts (or a
+settings Test request was abandoned) could crash the process on the torn
+interface read, or leave the delivery goroutine blocked on a read the
+abort never unblocked — the exact failure the 15s budget + AfterFunc
+abort was added to prevent.
+
+**Trade-off:** one extra local (`rawConn`) and a nil-check branch for the
+hook on the implicit-TLS path; the hook is a production no-op. The pin
+depends on the seams surviving refactors — if either is removed the pin
+stops compiling, which is a build failure caught before any silent
+regression.
+
+**Pinned by:** `c1_smtp_abort_race_test.go` —
+`TestC1ImplicitTLSAbortNoInterfaceRace` (deterministic: the hook cancels
+the budget between handshake success and `conn = tc`, so the callback's
+read and the reassignment write are guaranteed unordered; controls: the
+hook MUST fire — else the interleave was never exercised — and the RAW
+conn's Close MUST be called, the prior abort contract),
+`TestC1ImplicitTLSHappyPathStillDelivers` (positive control: a normal
+implicit-TLS send still completes end to end, so the race pin cannot
+pass on a build where implicit TLS is dead). Sabotage-verified:
+restoring the old closure capture (seams kept) turned the race pin red
+with a genuine `WARNING: DATA RACE` — read at the closure
+(`sendSMTPWith.func2`) vs previous write at the reassignment — while the
+happy-path control stayed green on the same sabotaged tree (a
+behavioral red, not a compile error); original restored and md5-
+verified. Full `-race` gate green on esthero-zentest, 531.8s.
+
+**Commit (backfilled):** 9c4eebd
+
+**Spec:** /home/zen/pulsemon/reviews/gemini-v1.2.8/C1.md
+
+## m5-metadata-hardblock-gate-order (webhook.go, 2026-12-04)
+
+**Decision:** M5 — VALID, fixed on both arms. (1) Four hard entries
+added to blockedSubnets — none cgnat-flagged, so PULSEMON_ALLOW_CGNAT
+cannot reach them: 100.100.100.200/32 (Alibaba Cloud IMDS — inside
+100.64.0.0/10, the ONE entry the tailnet opt-out exempts, so the
+metadata service rode the Tailscale allowance into alert deliveries),
+fd00:ec2::254/128 (AWS EC2 IPv6 IMDS — inside the deliberately-allowed
+ULA fc00::/7; the allowance stands for LAN relays, the metadata address
+itself never), 64:ff9b:1::/48 (RFC 8215 local-use NAT64 — its embedded
+IPv4 sits in a placement embeddedIPv4 does not decode, so the existing
+64:ff9b::/96 entry never saw it), and fec0::/10 (RFC 3513 site-local —
+not loopback/link-local/ULA in Go's view, dead address space). The
+spec's fifth listed CIDR, 64:ff9b::/96, was ALREADY in the blocklist —
+no duplicate added. (2) validateWebhookURL now runs checkWebhookIP
+BEFORE the plaintext (isPrivateOrAllowedCGNAT) gate: on the old order
+an http:// target resolving to a blocked address answered "must be an
+https:// URL ..." — actionable advice for a target refused outright —
+hiding the accurate "blocked address" reason. The IP-literal path
+(validateWebhookURLNoDNS) always judged the blocklist first; both paths
+now agree. The dial paths (dialChecked/dialCheckedCleartext) already
+ran the blocklist first and are untouched.
+
+**Why:** under PULSEMON_ALLOW_CGNAT=1 (Tailscale), a webhook or SMTP
+host resolving to 100.100.100.200 or fd00:ec2::254 got pulsemon's
+egress for free — the cloud instance metadata service, the classic SSRF
+prize (credential endpoints for IAM roles). The order defect made the
+blocklist's rejection unreadable to operators saving an http:// URL.
+
+**Trade-off:** fec0::/10 and 64:ff9b:1::/48 block address space that is
+dead or local-use by RFC — no legitimate homelab webhook target lives
+there. The IMDS entries are a /32 and a /128 (adjacency pins prove the
+surgical width): tailnet nodes, ULA relays, and public GUA space are
+unaffected, and the opt-out's whole purpose (Tailscale relays) stands.
+
+**Pinned by:** m5_metadata_blocklist_test.go —
+TestM5MetadataEndpointsHardBlocked (five metadata addresses refused
+under the opt-out, including the IPv4-mapped Alibaba form; five
+positive controls stay allowed: tailnet node, /32- and /128-adjacent
+addresses, ULA relay, public GUA),
+TestM5SavePathBlockedBeforePlaintextGate (order pin: http:// to a
+blocked address must answer "blocked address", not the https advice;
+controls: public-over-http still gets the https advice, the LAN relay
+still saves; the IMDS host is refused at save under the opt-out),
+TestM5SMTPHostRejectsMetadataUnderOptOut (SMTP inherits the entries via
+checkWebhookIP; a tailnet-adjacent relay control stays valid).
+Sabotage-verified, two vectors, original restored + md5-checked after
+each: entries removed → all five block cases plus the save/SMTP pins
+red while every control stayed green; order reverted → exactly the
+order pin red, with its own assertion showing the misleading "must be
+an https" message. Full -race gate green on esthero-zentest, 532.8s.
+
+**Commit (backfilled):** c7cd7f5
+
+**Spec:** /home/zen/pulsemon/reviews/gemini-v1.2.8/M5.md
+
+## m13-dial-deadline-slicing (webhook.go, 2026-12-04)
+
+**Decision:** M13 — VALID, fixed. The multi-IP dial fallback never
+reached secondary IPs: webhookDialer has Timeout: 0 and
+dialChecked/dialCheckedCleartext passed the FULL parent ctx to every
+IP in their loops. On a dual-stack host with a blackholed ips[0]
+(broken IPv6 route), the first IP consumed the entire 10s/15s budget
+and the healthy ips[1] was dialed with an already-expired context —
+DialContext checks ctx.Err() first, so no SYN ever left for the
+address that would have worked; all 3 alert retries failed. New
+helper dialIPsSliced mirrors the stdlib net.partialDeadline shape:
+each attempt gets remaining/(attempts left), capped at 3s per attempt
+EXCEPT the last address, which keeps the uncapped remainder so the
+full budget stays usable on the final chance. A single IP — or a ctx
+with no deadline — dials on the parent ctx unchanged. Both dial sites
+(dialChecked and dialCheckedCleartext) route through it AFTER their
+check loops; the DNS-rebinding defense is untouched — every resolved
+IP is still blocklist-CHECKED before any dial and only checked IPs
+are dialed (the guard pin asserts zero dial attempts on a blocked
+record).
+
+**Why:** operator-visible alert loss: on any host where the first
+resolved address is unreachable-but-not-refusing (blackhole route,
+dropped SYN), webhook alerts failed on every retry even though the
+second address worked — the fallback code existed but could never run.
+
+**Trade-off:** the 3s per-attempt cap means a slow-but-alive first IP
+gets less than its fair share when more IPs remain; the last attempt
+always recovers the full remainder, and stdlib's own dialer uses the
+same ~3s-per-address granularity, so this matches Go's behavior for
+http.DefaultTransport rather than inventing a new policy.
+
+**Pinned by:** m13_dial_fallback_test.go —
+TestM13DialFallsBackPastBlackholedIP (load-bearing: blackholed ips[0]
++ healthy ips[1] must return the healthy conn, BOTH dial sites pinned;
+the fake dialer refuses an expired attempt ctx exactly like a real one,
+so the old shape fails with its own assertion message),
+TestM13PerAttemptDeadlineCapped (the slicing arithmetic: first attempt
+~3s capped of a 10s budget, last attempt keeps the uncapped remainder),
+TestM13BlockedIPNeverDialed (pinning guard: blocked record → refusal
+with ZERO dial attempts; passes on both shapes by design so a future
+"dial first" regression cannot slip through). Sabotage-verified, two
+vectors, original restored + md5-checked after each: full-parent-ctx
+loop restored → fallback pin red on BOTH subtests ("context deadline
+exceeded, want fallback") and cap pin red, guard pin green; cap
+removed → exactly the cap pin red (first attempt 4.999s), fallback and
+guard pins green. Full -race gate green on esthero-zentest, 533.9s.
+
+**Commit (backfilled):** 032d3e4
+
+**Spec:** /home/zen/pulsemon/reviews/gemini-v1.2.8/M13.md
+
+## m6-dead-filter-sentinel-500 (api_settings.go, 2026-12-04)
+
+**Decision:** M6 — VALID, fixed. guardDeadAlertFilterInTx returned BOTH
+the dead-filter business rule (a fresh errors.New per call) and its
+internal errors (settings-read failures under lock/I-O pressure,
+corrupt stored-JSON unmarshal failures) through ONE handler branch that
+answered every error with HTTP 400 + raw err.Error() — unlike the
+adjacent SMTP guard, which errors.Is-discriminates its sentinel. Now:
+the new sentinel errDeadAlertFilter (mirroring errSMTPNoneWithCreds)
+carries the empty-filter rule; the handler answers
+errors.Is(err, errDeadAlertFilter) with 400 + the invariant text and
+routes EVERY other guard error through respondInternal("check
+alert_filter") — logged, generic 500 body, zero internal detail to the
+client. The pre-flight literal now reads errDeadAlertFilter.Error(),
+so the two paths cannot drift apart on the user-facing text. Rule in
+force: a 4xx from the settings PUT carries only user-facing validation
+text; driver/lock/I-O/corrupt-state failures are 500 + service log.
+
+**Why:** operator-visible: a transient SQLite lock/I-O failure (or a
+corrupt stored filter) answered 400 "stored alert_filter is not a JSON
+array: invalid character..." — the dashboard showed a client error for
+a server problem, raw driver text leaked over the wire, and the failure
+went unlogged (violates the respondInternal contract,
+api_middleware.go:31-35).
+
+**Trade-off:** a corrupt stored filter now answers 500 instead of 400 —
+it is server-side state the client cannot fix in that request (an admin
+re-PUT with a valid filter repairs it), and the raw detail is in the
+service log where the operator can see it. The in-tx internal-error
+branch is narrow (the write-lock pin + pre-flight absorb most of the
+race window) — the fix is error-handling correctness, not a hot bug.
+
+**Pinned by:** m6_dead_filter_status_test.go —
+TestM6DeadFilterGuardReturnsSentinel (guard half: the dead state must
+satisfy errors.Is(err, errDeadAlertFilter); positive control: healthy
+scope=all → nil, so the pin cannot pass on an always-error guard),
+TestM6InTxGuardNonDomainErrorIs500Not400 (handler half, load-bearing:
+corrupt stored filter reached through the getAllSettings seam → 500
+generic body, NO raw detail in the body, the raw detail PRESENT in the
+service log; paired control on the same server: repaired store → the
+business rule still 400s with the invariant text, so the 500 cannot be
+a blanket failure). Sabotage-verified, two vectors, original restored +
+md5-checked after each: handler reverted to the unconditional 400 →
+handler pin red (400 where 500 was required), sentinel unit pin green
+(v1 does not touch the guard); guard reverted to a fresh errors.New →
+sentinel pin red on its own assertion AND the handler control red (500
+where the sentinel 400 was required). Full -race gate green on
+esthero-zentest, 538.9s.
+
+**Commit (backfilled):** f866cdf
+
+**Spec:** /home/zen/pulsemon/reviews/gemini-v1.2.8/M6.md
+
+## c4-installer-heredoc-quotes (install.sh, 2026-12-04)
+
+**Decision:** C4 — VALID, fixed. install.sh renders the systemd unit with
+the UNQUOTED heredoc cat > "$UNIT" <<EOF; in an unquoted heredoc a quote is
+not special and \" is NOT unescaped, so the old ExecStart=\"$BIN\" and
+Environment=\"PULSEMON_DB=...\" lines wrote literal backslash+quote into
+the unit file: systemd rejected the ExecStart path (it began with a quote
+character) and named the env vars "PULSEMON_DB / "PULSEMON_ADDR. Now the
+heredoc carries bare quotes (ExecStart="$BIN",
+Environment="PULSEMON_DB=$PREFIX/data/pulsemon.db") and PULSEMON_ADDR is
+quoted too (it was unquoted before — a value with spaces would split).
+Second latent bug found while verifying, in the SAME heredoc: the watchdog
+comment's backticks around `systemd-run --scope` were unescaped, so bash
+command-substituted them at render time (the comment text was eaten and
+bash errored "Command line to execute required."); they are now escaped.
+Rule in force: inside an unquoted heredoc, write quotes bare and escape
+backticks (and $ where literal).
+
+**Why:** operator-visible: every fresh Linux install via install.sh wrote a
+unit systemd refuses to start — the service never came up after install.
+
+**Pinned by:** install_proto_pin_test.go — TestInstallUnitQuotesPaths
+rewritten from the source grep (which pinned the broken \" shape itself —
+strings.Contains could not tell ExecStart="$BIN" from ExecStart=\"$BIN\")
+to behavioral: it extracts the real heredoc from install.sh, executes it
+under bash with a PREFIX containing a space, and asserts the RENDERED
+unit: zero backslashes anywhere, the exact quoted ExecStart /
+PULSEMON_DB / PULSEMON_ADDR lines, and the backticked comment preserved.
+Sabotage-verified, two vectors, original restored + md5-checked after
+each: re-inserted \" on the Service lines → pin red; un-escaped the
+comment backticks → pin red ("rendered unit lost the backticked
+systemd-run --scope comment"). Full -race gate green on esthero-zentest,
+531.8s.
+
+**Commit (backfilled):** a4fbcdb
+
+**Spec:** /home/zen/pulsemon/reviews/gemini-v1.2.8/C4.md
+
+## m12-windows-broken-send-err (ping.go, ping_linux.go, ping_windows.go, 2026-12-04)
+
+**Decision:** M12 — VALID, fixed. isBrokenSendErr matched
+syscall.EBADF / syscall.ENOTSOCK directly, but on Windows winDgram.send
+calls windows.Sendto, which returns NATIVE Winsock errnos (WSAENOTSOCK
+10038, WSAEBADF 10009, WSANOTINITIALISED 10093), while Go's Windows
+stdlib maps EBADF/ENOTSOCK to synthetic APPLICATION_ERROR constants
+(0x20000000+) that Winsock never returns — an invalidated datagram
+socket was therefore never classified Broken. Now errno matching is
+per-platform: isPlatformBrokenSendErr in ping_linux.go (EBADF/ENOTSOCK)
+and ping_windows.go (the three WSA* errnos via errors.Is); the shared
+isBrokenSendErr in ping.go keeps only the portable closed-conn checks
+(net.ErrClosed, os.ErrClosed — every platform's net stack returns
+them). Rule in force: platform errno matching lives in the platform
+file; shared code checks portable sentinels only.
+
+**Why:** operator-visible on Windows: an invalidated ICMP socket turned
+every sensor into false "error" outages + alerts instead of one Broken
+engine → "warning" statuses + healthz degraded + a single
+LastProbeError, and the engine-restart path never fired.
+
+**Pinned by:** m12_broken_send_test.go —
+TestM12_BrokenSendErrPlatformSeam: behavioral controls on every platform
+(EBADF / ENOTSOCK / wrapped EBADF / net.ErrClosed / os.ErrClosed →
+engine-broken; ENETUNREACH / EHOSTUNREACH / EPERM → per-target loss,
+negative control) + structural wiring (the shared checker delegates to
+isPlatformBrokenSendErr and does NOT match syscall.EBADF/ENOTSOCK
+itself; the windows override matches all three WSA* errnos; the linux
+override matches EBADF/ENOTSOCK).
+m12_windows_broken_send_win_test.go (//go:build windows) pins the
+native-Winsock behavior on Windows; compile-verified on the Linux gate
+with GOOS=windows GOARCH=amd64 go build . + go vet . (the Linux -race
+suite never compiles it). Sabotage-verified, two vectors, original
+restored + md5-checked after each: delegation dropped from ping.go →
+seam pin red (behavioral AND structural); windows override stopped
+matching WSAENOTSOCK → pin red. Full -race gate green on
+esthero-zentest (combined M12+M14 tree), 536.5s.
+
+**Commit (backfilled):** 7f60ac6
+
+**Spec:** /home/zen/pulsemon/reviews/gemini-v1.2.8/M12.md
+
+## m14-optfslice-wire (api_sensors.go, 2026-12-04)
+
+**Decision:** M14 — VALID, fixed. optF carried MarshalJSON on the SCALAR
+type, so encoding/json invoked it via reflection for every element of
+Recent (30) + Hour (60): ~90 fresh []byte allocs + a json.compact pass
+per sensor per 5s poll (~45,000+/poll at 500 sensors × tabs) — the
+per-probe *float64 allocs optF was created to kill came right back.
+Now: `type optFSlice []optF` with a SINGLE MarshalJSON writing the whole
+array into one pre-sized buffer (nil → null, empty → [], matching
+encoding/json for []optF); Recent/Hour retyped optFSlice (assignable
+from []optF, so stats.go and existing tests compile untouched). Both
+the scalar and slice marshalers share one appendOptF helper — one
+formatting source, no divergence. appendOptF copies the stdlib
+floatEncoder 'f'/'e' selection branch verbatim (abs != 0 &&
+(abs < 1e-6 || abs >= 1e21)) PLUS the stdlib exponent cleanup
+(strconv pads "e-07", encoding/json trims to "e-7" — the OLD scalar
+optF.MarshalJSON lacked the trim and would have emitted 1e-07 where
+the stdlib emits 1e-7; the pins carry a negative control for the
+padded form). NaN/Inf → null. Rule in force: slice-typed JSON fields
+marshal as ONE buffer via a slice MarshalJSON sharing a single
+append helper with the scalar form; per-element float formatting is
+copied verbatim from encoding/json's floatEncoder, never reinvented.
+Scalar optF.MarshalJSON is kept (existing pins in non-owned files
+depend on it) and now delegates to appendOptF.
+
+**Why:** operator-visible: ~45,000+ avoidable allocs + compact passes
+per dashboard poll at fleet size — GC churn on the hot JSON path; the
+wire bytes must not drift by even one character (dashboards + the
+Android app parse them).
+
+**Pinned by:** m14_optfslice_wire_test.go —
+TestM14OptFSliceWireBytes: byte-identity against a []*float64 stdlib
+reference over value/null/-2/int/1e-7/1e+21/-5e-7/123456.789/NaN/Inf,
+including the padded-exponent negative control;
+TestM14SensorStatsRecentHourWireBytes: whole-struct wire bytes exact;
+TestM14SensorStatsMarshalAllocBudget: marshal allocs ≤ 40 (was 91
+pre-patch — bytes alone cannot catch the regression, the alloc pin
+can). Benchmarked with -benchmem on the gate box (BenchmarkM14
+SensorStatsJSON, -count=3): BEFORE 91 allocs/op, 1360 B/op, ~6480
+ns/op → AFTER 3 allocs/op, 1408 B/op, ~3980 ns/op. Diet pin
+(TestDietedFilesStayBelowCommentRatioOne) green. Sabotage-verified,
+three vectors, original restored + md5-checked after each: dropped the
+'e' branch (always 'f') → wire pin red (missing "1e-7"/"1e+21");
+disabled NaN/Inf → null → wire pin red (invalid JSON 'N'); renamed
+optFSlice.MarshalJSON away → byte pins stayed GREEN but the alloc
+budget pin went red at 91 allocs/op (the regression bytes cannot see).
+Full -race gate green on esthero-zentest (combined M12+M14 tree),
+536.5s, GOOS=windows GOARCH=amd64 build + vet green.
+
+**Commit (backfilled):** 612d0ef
+
+**Spec:** /home/zen/pulsemon/reviews/gemini-v1.2.8/M14.md
+
+## q7-csrf-default-port (api_middleware.go, 2026-12-04)
+
+**Decision:** Q7 — VALID (author-approved Q&A fix, not a Gemini defect
+finding), fixed. The CSRF Origin gate compared `u.Host` (browser Origin,
+default port omitted: `https://host.example`) against `r.Host` with a RAW
+string comparison — a reverse proxy forwarding Host with the explicit
+default port (`host.example:443`, the user's Caddy setup) mismatched and
+403'd a legitimate same-origin request. The gate now strips `:80` (http) /
+`:443` (https) on BOTH sides via `stripDefaultPort` (net.SplitHostPort;
+port-less/unparseable hosts return as-is → fail closed) before the
+EqualFold comparison. The scheme check (`u.Scheme` vs `s.requestScheme(r)`)
+is UNCHANGED — it is what blocks the cross-scheme attack; normalization
+only removes the footgun and never widens the gate: non-default ports
+(`:8443`, `:8080`, `:9299`) survive verbatim, so the cross-port CSRF
+vector stays blocked.
+
+**Why:** operator-visible for Caddy-fronted deployments: a proxy that
+forwards `Host: host.example:443` against the browser's
+`Origin: https://host.example` broke every state-changing API call behind
+the proxy with 403 "cross-origin request blocked".
+
+**Pinned by:** q7_csrf_port_test.go —
+TestCSRFDefaultPortNormalization: table-driven, dispatched through the
+REAL authGate (httptest + bootstrapAdmin + POST /api/auth/logout; https
+arms mark the loopback peer trusted + X-Forwarded-Proto: https, the
+TestOriginGateProxyPreservedHost pattern): (a) https Origin no port vs
+Host:443 → 200 (the fix); (b) http Origin vs https request, hosts match —
+only the scheme arm can block → 403; (c) cross-origin evil.example → 403;
+(d) same-origin exact match → 200 (positive control); (e) http Origin no
+port vs Host:80 → 200 (the :80 side); (f) Host:8443 vs https Origin → 403
+(non-default ports never stripped — a strip-any-port regression goes
+red). No pre-existing CSRF pin encoded the old strict default-port
+contract (cross-port pins use :8080, scheme pins use the non-default
+httptest port) — no contract inversion needed. Sabotage-verified:
+comparison reverted to the raw EqualFold → arms (a)+(e) went RED
+behaviorally (exactly the two fix arms; the four defense arms stayed
+green), original md5-restored (8a32c64c…). Full -race gate green on
+esthero-zentest, 542.9s.
+
+**Commit (backfilled):** 0424645
+
+**Spec:** /home/zen/pulsemon/reviews/gemini-v1.2.8/batch-index.md
+§Author Q&A row Q7 — "**FIX** — normalize `:80`/`:443` before comparing.
+Lives in E4."

@@ -363,8 +363,20 @@ func (s *Server) authGate() http.Handler {
 				// the host comparison). requestScheme uses the same
 				// trusted-peer rule as cookieSecure, so a direct attacker
 				// can't spoof it.
+				//
+				// Normalize default ports on BOTH sides before the host
+				// comparison: a browser omits :80/:443 in Origin, but a
+				// reverse proxy may forward Host with the explicit port
+				// (host.example:443) — the raw comparison 403'd that
+				// legitimate same-origin request. Only the two default
+				// ports are stripped (see stripDefaultPort); any other
+				// port survives, so the cross-port gate above stays
+				// intact, and the scheme arm below is untouched — it is
+				// what blocks the cross-scheme attack.
+				// History: docs/DECISIONS.md → q7-csrf-default-port
 				if err != nil || u.Host == "" || r.Host == "" ||
-					!strings.EqualFold(u.Host, r.Host) ||
+					!strings.EqualFold(stripDefaultPort(u.Host, s.requestScheme(r)),
+						stripDefaultPort(r.Host, s.requestScheme(r))) ||
 					!strings.EqualFold(u.Scheme, s.requestScheme(r)) {
 					respondWithError(w, http.StatusForbidden, "cross-origin request blocked")
 					return
@@ -552,4 +564,26 @@ func (s *Server) authGate() http.Handler {
 		// handles the unauthenticated experience.
 		s.mux.ServeHTTP(w, r)
 	})
+}
+
+// stripDefaultPort removes the scheme's DEFAULT port (:80 for http, :443
+// for https) from a host:port string, so the CSRF Origin gate can compare
+// a browser's Origin — which omits the default port (https://host.example)
+// — against a Host header a reverse proxy may forward with the explicit
+// port (host.example:443). Only those two defaults are stripped: any other
+// port (including :8443) is preserved verbatim, so the cross-port CSRF
+// vector this gate exists for stays blocked, and normalization never
+// widens the gate. A host without a port (or an unparseable one) is
+// returned unchanged — the comparison then fails closed as before.
+// The caller compares results case-insensitively (EqualFold).
+// History: docs/DECISIONS.md → q7-csrf-default-port
+func stripDefaultPort(host, scheme string) string {
+	h, p, err := net.SplitHostPort(host)
+	if err != nil {
+		return host
+	}
+	if (scheme == "https" && p == "443") || (scheme == "http" && p == "80") {
+		return h
+	}
+	return host
 }

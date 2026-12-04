@@ -157,6 +157,23 @@ var smtpDial = dialChecked
 // A var so tests can shorten it.
 var smtpConnDeadline = 15 * time.Second
 
+// smtpTLSConfigFn builds the tls.Config for sendSMTPWith's implicit-TLS
+// upgrade. A var seam so tests can inject InsecureSkipVerify/RootCAs for
+// their in-process CA (production verifies against the system pool);
+// ServerName always stays the configured host.
+// History: docs/DECISIONS.md → c1-smtp-rawconn-abort.
+var smtpTLSConfigFn = func(host string) *tls.Config {
+	return &tls.Config{ServerName: host}
+}
+
+// smtpPostHandshakeHook, when non-nil (tests only — nil in production),
+// runs after the implicit-TLS handshake succeeds and BEFORE sendSMTPWith
+// reassigns conn to the TLS conn: the exact interleave where C1's abort
+// callback read conn concurrently with the reassignment. The pin cancels
+// the budget here to force that interleave deterministically.
+// History: docs/DECISIONS.md → c1-smtp-rawconn-abort.
+var smtpPostHandshakeHook func(budget context.Context, cancel context.CancelFunc)
+
 // errSMTPNotConfigured is a sentinel for "the SMTP provider has no
 // host/sender/recipient configured" — a configuration gap that cannot
 // succeed on retry. The retry loop classifies it with errors.Is, not a
@@ -293,18 +310,33 @@ func (pw *ProbeWorker) sendSMTPWith(ctx context.Context, cfg smtpConfig, subject
 		conn.Close()
 		return fmt.Errorf("smtp deadline %s: %w", addr, err)
 	}
-	stop := context.AfterFunc(budget, func() { _ = conn.Close() })
+	// C1: the abort callback must close the RAW socket and must never read
+	// a variable the implicit-TLS block below reassigns. The old shape's
+	// closure captured `conn` (a two-word interface) by reference, so a
+	// budget expiry concurrent with `conn = tc` was a data race (-race-
+	// detectable; a torn interface value can crash the process), and firing
+	// after the reassignment closed the TLS wrapper instead of unblocking
+	// the socket. rawConn is written once, before registration — immutable
+	// thereafter, so the callback and the main path never share a variable.
+	// History: docs/DECISIONS.md → c1-smtp-rawconn-abort.
+	rawConn := conn
+	stop := context.AfterFunc(budget, func() { _ = rawConn.Close() })
 	defer stop()
 
 	// Implicit TLS ("tls" mode, or "auto" on 465): handshake on the raw conn
 	// BEFORE the SMTP conversation starts.
 	implicitTLS := cfg.TLS == "tls" || (cfg.TLS == "auto" && cfg.Port == 465)
 	if implicitTLS {
-		tc := tls.Client(conn, &tls.Config{ServerName: cfg.Host})
+		tc := tls.Client(rawConn, smtpTLSConfigFn(cfg.Host))
 		if err := tc.HandshakeContext(budget); err != nil {
-			conn.Close()
+			rawConn.Close()
 			return fmt.Errorf("smtp tls handshake: %w", err)
 		}
+		if smtpPostHandshakeHook != nil {
+			smtpPostHandshakeHook(budget, cancel)
+		}
+		// Reassign ONLY after a successful handshake: the abort callback
+		// keeps closing rawConn (the socket), never tc.
 		conn = tc
 	}
 

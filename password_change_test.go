@@ -38,8 +38,9 @@ func authedStatus(t *testing.T, client *http.Client, baseURL string) bool {
 
 // TestChangePasswordRequiresCurrentPassword pins the current-password
 // gate: accepting a new password from ANY valid session without
-// verifying the current one — with SetUserPassword dropping the user's
-// other sessions — would make a stolen cookie (or an unlocked browser
+// verifying the current one — with the change's session rotation
+// (M11) dropping EVERY session of the account — would make a stolen cookie
+// (or an unlocked browser
 // left on the 30-day session) a permanent account takeover: one request
 // sets a new password and the real owner's sessions are all logged out,
 // forever.
@@ -90,10 +91,11 @@ func TestChangePasswordRequiresCurrentPassword(t *testing.T) {
 	}
 
 	// 3. The OWNER changes the password with the correct current one →
-	//    200; old password dead, new one works, the caller's own session
-	//    survives (keep-session contract), and the attacker's session is
-	//    dropped (dropUserSessionsExcept — the normal, intended effect
-	//    of a real password change).
+	//    200; old password dead, new one works, and the M11 rotation
+	//    drops EVERY session of the account — the caller's old token
+	//    included (the response's Set-Cookie hands the jar a working
+	//    replacement, so the owner is not locked out) and the
+	//    attacker's session with it.
 	if code := postJSONStatus(t, owner, httpSrv.URL+pwPath,
 		`{"current_password":"secretpw","password":"newpass99"}`); code != 200 {
 		t.Fatalf("owner change with correct current: got %d, want 200", code)
@@ -107,7 +109,7 @@ func TestChangePasswordRequiresCurrentPassword(t *testing.T) {
 		t.Errorf("new password after change: got %d, want 200", code)
 	}
 	if !authedStatus(t, owner, httpSrv.URL) {
-		t.Error("owner's own session was dropped by its own password change")
+		t.Error("owner locked out by its own password change — the rotated cookie must keep the jar working")
 	}
 	if authedStatus(t, attacker, httpSrv.URL) {
 		t.Error("attacker session survived a legitimate password change")

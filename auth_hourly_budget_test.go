@@ -201,7 +201,7 @@ func TestSetUserPasswordRejectsCommonPassword(t *testing.T) {
 	// "password" clears the 8-char floor and is on the list; "password123"
 	// likewise. Both must be refused with errPasswordCommon.
 	for _, pw := range []string{"password", "password123"} {
-		if err := a.SetUserPassword(context.Background(), "admin", pw, ""); !errors.Is(err, errPasswordCommon) {
+		if err := a.SetUserPassword(context.Background(), "admin", pw); !errors.Is(err, errPasswordCommon) {
 			t.Fatalf("SetUserPassword(%q) = %v, want errPasswordCommon", pw, err)
 		}
 	}
