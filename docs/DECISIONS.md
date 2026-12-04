@@ -5900,7 +5900,7 @@ comment backticks → pin red ("rendered unit lost the backticked
 systemd-run --scope comment"). Full -race gate green on esthero-zentest,
 531.8s.
 
-**Commit (backfilled):** <placeholder — backfilled at card end>
+**Commit (backfilled):** a4fbcdb
 
 **Spec:** /home/zen/pulsemon/reviews/gemini-v1.2.8/C4.md
 
@@ -5942,7 +5942,7 @@ seam pin red (behavioral AND structural); windows override stopped
 matching WSAENOTSOCK → pin red. Full -race gate green on
 esthero-zentest (combined M12+M14 tree), 536.5s.
 
-**Commit (backfilled):** <placeholder — backfilled at card end>
+**Commit (backfilled):** 7f60ac6
 
 **Spec:** /home/zen/pulsemon/reviews/gemini-v1.2.8/M12.md
 
@@ -5995,6 +5995,6 @@ budget pin went red at 91 allocs/op (the regression bytes cannot see).
 Full -race gate green on esthero-zentest (combined M12+M14 tree),
 536.5s, GOOS=windows GOARCH=amd64 build + vet green.
 
-**Commit (backfilled):** <placeholder — backfilled at card end>
+**Commit (backfilled):** 612d0ef
 
 **Spec:** /home/zen/pulsemon/reviews/gemini-v1.2.8/M14.md
