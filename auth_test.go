@@ -1709,7 +1709,7 @@ func TestBcryptSemCoversGenerate(t *testing.T) {
 	if n := len(a.bcryptSem); n != 0 {
 		t.Fatalf("sem occupied after AddUser = %d, want 0 (slot leaked)", n)
 	}
-	if err := a.SetUserPassword(context.Background(), "semuser", "newpassword-1", ""); err != nil {
+	if err := a.SetUserPassword(context.Background(), "semuser", "newpassword-1"); err != nil {
 		t.Fatalf("SetUserPassword (live ctx, free sem): %v", err)
 	}
 	if u, ok, _ := a.VerifyUser(context.Background(), "semuser", "newpassword-1"); !ok || u != "semuser" {
@@ -1736,7 +1736,7 @@ func TestBcryptSemCoversGenerate(t *testing.T) {
 	if n != 0 {
 		t.Fatalf("users rows from canceled calls = %d, want 0", n)
 	}
-	if err := a.SetUserPassword(ctx, "semuser", "newpassword-2", ""); !errors.Is(err, context.Canceled) {
+	if err := a.SetUserPassword(ctx, "semuser", "newpassword-2"); !errors.Is(err, context.Canceled) {
 		t.Fatalf("SetUserPassword(canceled ctx, full sem) = %v, want context.Canceled", err)
 	}
 	// Release BEFORE the live VerifyUser below: it needs a slot, and a
@@ -2197,7 +2197,7 @@ func TestPasswordOver72Bytes(t *testing.T) {
 	if err := srv.auth.AddUser(context.Background(), "admin", strings.Repeat("a", 72)); err != nil {
 		t.Fatalf("72-byte password must be accepted: %v", err)
 	}
-	if err := srv.auth.SetUserPassword(context.Background(), "admin", long, ""); !errors.Is(err, errPasswordTooLong) {
+	if err := srv.auth.SetUserPassword(context.Background(), "admin", long); !errors.Is(err, errPasswordTooLong) {
 		t.Fatalf("SetUserPassword 73 bytes: err %v, want errPasswordTooLong", err)
 	}
 }

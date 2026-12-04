@@ -373,6 +373,47 @@ func (a *AuthState) dropUserSessionsExcept(username, keepTok string) {
 	a.mu.Unlock()
 }
 
+// RotateUserSessions drops ALL of username's sessions — including the
+// caller's own (M11: the old keep-session contract let a stolen copy of
+// the change-password cookie ride for authSessionMaxAge) — and mints one
+// fresh session in the SAME lock pass, returning its token. Generation
+// semantics match the password-change drop: removeGen++ aborts in-flight
+// existence re-verifies, credGen++ aborts logins that verified the OLD
+// hash, and the cache eviction stops a zombie riding it. A token-mint
+// failure fails CLOSED: when the hash already changed, no session of the
+// user may survive.
+// History: docs/DECISIONS.md → m11-password-change-session-rotation
+func (a *AuthState) RotateUserSessions(username string, cookieSecure bool) (string, error) {
+	tok, err := newSessionToken()
+	if err != nil {
+		a.dropUserSessionsExcept(username, "")
+		return "", err
+	}
+	now := time.Now()
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	for t, s := range a.sessions {
+		if s.user == username {
+			delete(a.sessions, t)
+		}
+	}
+	a.sessions[tok] = authSession{user: username, expiry: now.Add(authSessionTTL), created: now, cookieIssued: now, cookieSecure: cookieSecure}
+	a.removeGen++
+	a.credGen[username]++
+	delete(a.userOKCache, username)
+	return tok, nil
+}
+
+// SessionCookieSecure reports the session's mint-time Secure pin (false
+// when the token is gone). The password-change handler preserves it
+// across the M11 rotation; the renewal path reads the same field.
+func (a *AuthState) SessionCookieSecure(tok string) bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	s, ok := a.sessions[tok]
+	return ok && s.cookieSecure
+}
+
 // newSessionToken returns an opaque random session id (base64url, 192 bits
 // of entropy — it lives only in the cookie and the in-memory map).
 func newSessionToken() (string, error) {

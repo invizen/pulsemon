@@ -768,10 +768,14 @@ func (a *AuthState) RemoveUser(ctx context.Context, username string) error {
 	return nil
 }
 
-// SetUserPassword replaces a user's password and drops that user's other
-// sessions (the caller's own session, if any, is kept so "change my
-// password" does not log the operator out mid-panel).
-func (a *AuthState) SetUserPassword(ctx context.Context, username, password, keepSession string) error {
+// SetUserPassword replaces a user's password. It does NOT touch the
+// session store: the password-change handler follows with
+// RotateUserSessions, which drops EVERY session of the user — the
+// caller's own included (M11: the old keep-session contract let a
+// stolen copy of the change-password cookie ride for
+// authSessionMaxAge) — and mints the replacement in one lock pass.
+// History: docs/DECISIONS.md → m11-password-change-session-rotation
+func (a *AuthState) SetUserPassword(ctx context.Context, username, password string) error {
 	username = strings.ToLower(username)
 	// rune count, not bytes — a multi-byte password with <8 runes must
 	// still be rejected as weak (len() counts UTF-8 bytes).
@@ -806,7 +810,6 @@ func (a *AuthState) SetUserPassword(ctx context.Context, username, password, kee
 	if err := a.db.SetUserPassword(username, string(hash)); err != nil {
 		return err
 	}
-	a.dropUserSessionsExcept(username, keepSession)
 	log.Println("Dashboard password changed: " + username)
 	return nil
 }

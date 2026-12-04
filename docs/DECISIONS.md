@@ -5546,6 +5546,54 @@ own assertion message, not a compile error); originals restored and
 md5-verified after every vector. Full `-race` gate green on
 esthero-zentest (Go 1.27.4), 529.5s.
 
-**Commit (backfilled):** pending
+**Commit (backfilled):** d2b39ad
 
 **Spec:** /home/zen/pulsemon/reviews/gemini-v1.2.8/C2.md
+
+## m11-password-change-session-rotation (auth.go, auth_session.go, auth_handlers.go, 2026-12-04)
+
+**Decision:** a successful password change now ROTATEs the caller's
+sessions — drop ALL of the account's sessions (including the caller's
+own) and mint one fresh replacement in the same lock pass, emitted as
+Set-Cookie so the owner's browser keeps working. AUTHOR DECISION
+(user, 2026-12-04, answering the batch Q1). The previous contract kept
+the caller's cookie alive across the change
+(`dropUserSessionsExcept(user, keep)`), which left a stolen copy of the
+change-password cookie valid for up to `authSessionMaxAge` on every
+endpoint that does not re-authenticate — exactly the credential an
+attacker holding a phished or unlocked browser would keep. Rotation
+makes the change a true session boundary: every device re-authenticates
+with the new password, and the owner alone keeps a session because the
+response hands back the rotated token.
+
+**Mechanics:** `SetUserPassword` no longer touches the session store —
+the `keepSession` parameter is removed (every caller passed `""`);
+rotation is handler-orchestrated. `RotateUserSessions` mints the token
+BEFORE locking (`rand.Read` can block) and fails CLOSED on mint error
+via `dropUserSessionsExcept(username, "")` — the hash already changed,
+so no session may survive. Generation semantics mirror the old drop:
+`removeGen++` aborts in-flight existence re-verifies,
+`credGen[username]++` aborts logins verified against the OLD hash (the
+C2 gates keep working across a change), and the `userOKCache` eviction
+stops a zombie session riding the cache. The handler resolves the
+Secure pin from the store-resolved caller session (`sessionCookieFrom`
+→ `SessionCookieSecure`) BEFORE the change, while the session still
+exists, so the rotated cookie keeps the pin and a shadowing first
+cookie cannot name a stranger's value.
+
+**Pinned by:** `m11_session_rotation_test.go` —
+`TestM11RotateUserSessionsDropsAllAndMints` (store level: every admin
+session dies including a second one, a helper user survives, the fresh
+token resolves, generations move, the cache is evicted — asserted
+BEFORE any `SessionUser` call because resolving the fresh token is a
+cache MISS that would re-prime the entry and mask the eviction) and
+`TestM11PasswordChangeRotatesCallerCookie` (HTTP level: the change
+response carries the rotated Set-Cookie, the caller's old token and a
+concurrently stolen session are dead at the store, the owner is not
+locked out, the attacker's jar is unauthenticated). Existing
+`password_change_test.go` pins updated to the rotation contract.
+Sabotage-verified: removing the rotation block, dropping nothing in
+the rotation, or skipping the credGen bump each turned its pin
+BEHAVIORALLY red (its own assertion message, not a compile error);
+originals restored and md5-verified after every vector. Full `-race`
+gate green on esthero-zentest, 538.8s.

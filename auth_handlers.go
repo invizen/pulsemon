@@ -556,8 +556,9 @@ func (s *Server) reauthCurrentPassword(w http.ResponseWriter, r *http.Request, c
 //
 // The CURRENT password is required: without it, any valid session — a
 // stolen cookie, an unlocked browser left on the 30-day session — could
-// set a new password, and SetUserPassword's dropUserSessionsExcept would
-// then log out every other session, so the real owner was permanently
+// set a new password, and the change's session rotation (M11:
+// RotateUserSessions) would then log out every other session, so the real
+// owner was permanently
 // locked out (account takeover). The check runs through the login
 // throttle (beginAttempt, same per-IP bucketing) with the same constant
 // rejection delay, and through the SAME per-username failure budget as
@@ -634,14 +635,15 @@ func (s *Server) handleAuthUserPassword(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	// Keep the CALLER's live session across the change's
-	// dropUserSessionsExcept — resolved through the store so a
-	// shadowing first cookie can't name a stranger's value as keep.
-	keep := ""
+	// M11: ROTATE — the caller's own token must not survive the change
+	// (a stolen copy stayed valid for authSessionMaxAge). The mint-time
+	// Secure pin is preserved from the caller's session (store-resolved,
+	// so a shadowing first cookie can't name a stranger's value).
+	pin := s.cookieSecure(r)
 	if tok, ok := s.sessionCookieFrom(r); ok {
-		keep = tok
+		pin = s.auth.SessionCookieSecure(tok)
 	}
-	if err := s.auth.SetUserPassword(r.Context(), user, req.Password, keep); err != nil {
+	if err := s.auth.SetUserPassword(r.Context(), user, req.Password); err != nil {
 		// Client gone while queued on bcryptSem:
 		// nothing left to tell.
 		if r.Context().Err() != nil {
@@ -658,6 +660,9 @@ func (s *Server) handleAuthUserPassword(w http.ResponseWriter, r *http.Request) 
 		}
 		respondInternal(w, "change password", err)
 		return
+	}
+	if newTok, err := s.auth.RotateUserSessions(user, pin); err == nil {
+		s.setAuthCookie(w, r, newTok, pin)
 	}
 	respondWithJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
