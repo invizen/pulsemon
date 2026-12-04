@@ -5649,3 +5649,58 @@ shadowing contract). Sabotage-verified: cap removal and the `>=`→`>`
 off-by-one each turned both pins red with their own assertion messages;
 original restored and md5-verified. Full `-race` gate green on
 esthero-zentest, 534.3s.
+## c1-smtp-rawconn-abort (smtp.go, 2026-12-04)
+
+**Decision:** C1 — VALID, fixed. `sendSMTPWith`'s budget-abort callback
+captured the local `conn` INTERFACE variable by reference
+(`context.AfterFunc(budget, func() { _ = conn.Close() })`) while the
+implicit-TLS block ("tls" mode, or "auto" on 465) reassigns `conn = tc`
+after the handshake. A budget expiry (StopAlerts shutdown, abandoned
+settings-test request) firing concurrently with that reassignment was a
+two-word-interface data race — -race-detectable, and a torn value can
+crash the process — and a callback firing after the reassignment closed
+the TLS wrapper (contending on the TLS write mutex) instead of
+unblocking the socket, which is the prior review's abort contract in
+reverse: closing the conn is the ONLY way to abort a blocked net/smtp
+read. Rule now in force: the close target is captured in an immutable
+`rawConn` BEFORE the callback is registered; the callback closes
+`rawConn` only; `conn = tc` happens after a successful handshake and
+the callback never reads `conn` again. Two test seams came with the
+fix: `smtpTLSConfigFn` (production: system pool + ServerName host —
+unchanged; tests inject trust for their in-process CA) and
+`smtpPostHandshakeHook` (nil in production; tests cancel the budget at
+the exact post-handshake/pre-reassignment interleave so the race pin
+is deterministic, not randomized rounds). The seams are orthogonal to
+the defect and survive sabotage verification in both shapes.
+
+**Why:** an alert send in flight when the operator stopped alerts (or a
+settings Test request was abandoned) could crash the process on the torn
+interface read, or leave the delivery goroutine blocked on a read the
+abort never unblocked — the exact failure the 15s budget + AfterFunc
+abort was added to prevent.
+
+**Trade-off:** one extra local (`rawConn`) and a nil-check branch for the
+hook on the implicit-TLS path; the hook is a production no-op. The pin
+depends on the seams surviving refactors — if either is removed the pin
+stops compiling, which is a build failure caught before any silent
+regression.
+
+**Pinned by:** `c1_smtp_abort_race_test.go` —
+`TestC1ImplicitTLSAbortNoInterfaceRace` (deterministic: the hook cancels
+the budget between handshake success and `conn = tc`, so the callback's
+read and the reassignment write are guaranteed unordered; controls: the
+hook MUST fire — else the interleave was never exercised — and the RAW
+conn's Close MUST be called, the prior abort contract),
+`TestC1ImplicitTLSHappyPathStillDelivers` (positive control: a normal
+implicit-TLS send still completes end to end, so the race pin cannot
+pass on a build where implicit TLS is dead). Sabotage-verified:
+restoring the old closure capture (seams kept) turned the race pin red
+with a genuine `WARNING: DATA RACE` — read at the closure
+(`sendSMTPWith.func2`) vs previous write at the reassignment — while the
+happy-path control stayed green on the same sabotaged tree (a
+behavioral red, not a compile error); original restored and md5-
+verified. Full `-race` gate green on esthero-zentest, 531.8s.
+
+**Commit (backfilled):** <placeholder — backfilled at card end>
+
+**Spec:** /home/zen/pulsemon/reviews/gemini-v1.2.8/C1.md
