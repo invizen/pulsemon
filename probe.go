@@ -818,6 +818,20 @@ func (pw *ProbeWorker) syncSensors(ctx context.Context) {
 			// sensor is not paused; isPaused defaults to false.
 			ps = &ProbeState{id: c.id, kick: make(chan struct{}, 1)}
 			pw.sensors[c.id] = ps
+			// M1: register the generation the moment the state is born —
+			// not only on the first Restart/SetPaused bump. Invariant: every
+			// id in pw.sensors has a pw.gens entry, and removeSensorState is
+			// the only remover of BOTH, so "gen present in genAtRead, absent
+			// under the lock" IS the read→apply-gap deletion signal for EVERY
+			// sensor. Pre-fix, a sensor loaded active at boot and never
+			// edited/paused had no gen at all, so a DELETE landing in the gap
+			// bypassed the guard above and resurrected a zombie loop (probes,
+			// alerts, statsCache repopulation, FK errors). The map is
+			// self-bounding (Remove deletes the entry) — no tombstones.
+			// History: docs/DECISIONS.md → m1-sync-gens-at-birth
+			if _, hasGen := pw.gens[c.id]; !hasGen {
+				pw.bumpGen(c.id)
+			}
 		}
 		if _, ok := pw.loops[c.id]; !ok {
 			// First spawn vs RESPAWN (see the spawnedIDs and wasPaused
