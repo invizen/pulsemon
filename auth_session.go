@@ -225,7 +225,9 @@ func (a *AuthState) SessionUserAndRenewal(tok string, renew bool) (user string, 
 	a.mu.Lock()
 	s, live := a.sessions[tok]
 	if !live || !time.Now().Before(s.expiry) || !a.sessionWithinMaxAge(s) {
-		delete(a.sessions, tok)
+		if live { // M4: an absent key needs no delete — keep the lock pass to real work
+			delete(a.sessions, tok)
+		}
 		a.mu.Unlock()
 		return "", false, false, false, 0
 	}

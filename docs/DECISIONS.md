@@ -5597,3 +5597,55 @@ the rotation, or skipping the credGen bump each turned its pin
 BEHAVIORALLY red (its own assertion message, not a compile error);
 originals restored and md5-verified after every vector. Full `-race`
 gate green on esthero-zentest, 538.8s.
+
+## m4-session-cookie-cap (auth_handlers.go, auth_session.go, 2026-12-04)
+
+**Decision:** `sessionCookieValues` is capped at `maxSessionCookies = 16`
+and the liveness-failure delete in `SessionUserAndRenewal` is guarded
+with `if live`. The spec suggested three changes; two are in, one is
+rejected:
+
+- **Cap (IN).** The iterator was unbounded: under `MaxHeaderBytes =
+  64 KiB` one unauthenticated request could carry ~3,000
+  `pulsemon_session` cookies, and BOTH `authGate` and the handler
+  scanned them all — the spec's estimate: ~6,000 exclusive `a.mu`
+  acquisitions per request, outside any rate limit, enough to stall
+  every authenticated dashboard poll and login. The cap bounds the
+  worst case to ≤32 bounded fast passes (gate + handler), each a single
+  map lookup — garbage tokens never reach the DB-query path (they fail
+  `!live` first). The unauthenticated work drops from lock-saturating
+  to noise against legitimate poll traffic.
+- **Batch-validate under one `a.mu` (REJECTED).** After the cap, the
+  remaining ≤32 acquisitions are sub-microsecond map probes; a batch
+  API would save ~13 of them while adding a new failure surface to the
+  repo's most contended code (multi-token revalidation across an
+  out-of-lock user query, per-token renewal decisions, stamp
+  semantics). The DoS property — unbounded work per request — dies with
+  the cap alone. Revisit only if profiling ever shows contention on the
+  capped path.
+- **`if live` guard (IN, unpinable).** Deleting an absent key is a
+  provable no-op, so the guard is a clarity fix with zero observable
+  change — no behavioral red exists to pin. Applied at the
+  liveness-failure site the spec cites; the revalidation delete in the
+  post-query re-check is left as-is (its `!live` case is "dropped
+  during the query"; the live-but-expired leak is already pinned by the
+  M6/M8 CreateSession tests).
+
+**Trade-off:** a VALID session cookie beyond position 16 is no longer
+read. Realistic clients are nowhere near it: shadowing siblings send
+1–2 same-name cookies (the session_cookie_shadow_test.go contract) and
+browsers cap per-domain cookie counts. The pins are constant-relative
+(positions expressed via `maxSessionCookies`), so raising the cap does
+not require re-deriving the tests.
+
+**Pinned by:** `m4_cookie_cap_test.go` —
+`TestM4SessionCookieValuesCapped` (flood collapses to exactly cap
+values in send order; normal-request positive control),
+`TestM4GateIgnoresValidCookieBeyondCap` (load-bearing: valid token past
+the cap → 401; cap removal or an off-by-one turns it red BEHAVIORALLY),
+`TestM4GateAcceptsValidCookieAtCap` (15 shadows + valid at the last
+allowed position must authenticate — the cap may not shrink below the
+shadowing contract). Sabotage-verified: cap removal and the `>=`→`>`
+off-by-one each turned both pins red with their own assertion messages;
+original restored and md5-verified. Full `-race` gate green on
+esthero-zentest, 534.3s.

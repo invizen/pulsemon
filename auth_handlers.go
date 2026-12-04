@@ -47,6 +47,10 @@ func authUserFromContext(r *http.Request) string {
 	return ""
 }
 
+// maxSessionCookies caps how many duplicate pulsemon_session values one
+// request can feed the session-lock scan paths (M4).
+const maxSessionCookies = 16
+
 // sessionCookieValues returns every pulsemon_session cookie value on the
 // request, in the order the client sent them. Callers must iterate and
 // accept through the session store: r.Cookie() returns only the FIRST
@@ -56,11 +60,19 @@ func authUserFromContext(r *http.Request) string {
 // first-cookie read hands a stranger's value to the session lookup and
 // 401s a browser that holds a valid session (the login-loop DoS). Store
 // acceptance is the only discriminator cookie order cannot spoof.
+//
+// Capped at maxSessionCookies (M4): each value costs the callers below a
+// pass over the global session lock, and unbounded duplicates would stack
+// thousands of acquisitions onto one unauthenticated request.
+// History: docs/DECISIONS.md → m4-session-cookie-cap
 func sessionCookieValues(r *http.Request) []string {
 	var out []string
 	for _, c := range r.Cookies() {
 		if c.Name == authSessionName {
 			out = append(out, c.Value)
+			if len(out) >= maxSessionCookies {
+				break
+			}
 		}
 	}
 	return out
