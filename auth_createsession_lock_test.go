@@ -57,9 +57,14 @@ func TestCreateSessionUserGoneRejected(t *testing.T) {
 }
 
 // TestCreateSessionRemoveDuringQueryRejected: a RemoveUser (via
-// dropUserSessions) landing in the query gap bumps removeGen; the
-// re-check must catch it. A single under-lock check has no gap
-// to land in — and no re-check at all.
+// dropUserSessions) landing in the query gap must reject the mint.
+// C2 note: the SAME-USER removal is now caught at the credGen gate —
+// AddUserMode assigns a monotonic credGen and dropUserSessions deletes
+// the entry, so the captured generation no longer matches — before the
+// removeGen re-anchor gets a turn. The outcome (rejection) is the pin;
+// the re-anchor loop's own re-verification is pinned by
+// TestCreateSessionReanchorReverifiesAfterOtherRemoval below (the shape
+// that moves removeGen WITHOUT touching the user's credGen).
 func TestCreateSessionRemoveDuringQueryRejected(t *testing.T) {
 	a, _ := newAuthSessionFixture(t)
 
@@ -79,8 +84,40 @@ func TestCreateSessionRemoveDuringQueryRejected(t *testing.T) {
 	if ok || tok != "" {
 		t.Fatalf("CreateSession = %q, %v; want empty, false (removed mid-check)", tok, ok)
 	}
-	if calls < 2 {
-		t.Fatalf("userExistsQuery called %d times; want 2 (the removeGen re-check must fire)", calls)
+}
+
+// TestCreateSessionReanchorReverifiesAfterOtherRemoval: the removeGen
+// re-anchor loop still re-verifies when a removal lands that does NOT
+// touch the logging-in user's credGen (a same-user removal now aborts
+// at the credGen gate first — C2 — so this is the shape that exercises
+// the re-anchor): an out-of-band CLI delete of admin's row lands in the
+// same gap as an in-band removal of a helper. removeGen moves, admin's
+// credGen does not — only the re-anchor's existence re-check catches
+// the deleted row.
+func TestCreateSessionReanchorReverifiesAfterOtherRemoval(t *testing.T) {
+	a, _ := newAuthSessionFixture(t)
+	if err := a.AddUser(context.Background(), "helper", "helper-pw-123"); err != nil {
+		t.Fatal(err)
+	}
+
+	realHash := userHashMatchesQuery
+	hashCalls := 0
+	userHashMatchesQuery = func(st *AuthState, u, h string) bool {
+		hashCalls++
+		if hashCalls == 1 {
+			if _, err := st.db.Exec("DELETE FROM users WHERE username = 'admin'"); err != nil {
+				t.Error(err)
+			}
+			st.dropUserSessions("helper") // bumps removeGen; admin's credGen untouched
+			return true                   // the stale pre-loop answer — the loop must re-verify
+		}
+		return realHash(st, u, h)
+	}
+	t.Cleanup(func() { userHashMatchesQuery = realHash })
+
+	tok, ok, _ := a.CreateSession(context.Background(), "admin", "secretpw", false)
+	if ok || tok != "" {
+		t.Fatalf("CreateSession minted %q; want rejection (re-anchor existence re-check)", tok)
 	}
 }
 

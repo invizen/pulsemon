@@ -200,6 +200,12 @@ type AuthState struct {
 	// count; entries are deleted on RemoveUser/Disable. Guarded by mu.
 	credGen map[string]uint64
 
+	// credGenSeq: the monotonic source for credGen values — AddUserMode
+	// assigns ++credGenSeq on every create, so a recreated username never
+	// reuses 0 and a pre-recreate capture cannot match (C2). Survives
+	// Disable's map reset. Guarded by mu.
+	credGenSeq uint64
+
 	// userOKCache: username → last time we confirmed the account exists
 	// in the users table (see userOKTTL). Guarded by mu. Sessions are
 	// in-memory, so an out-of-band `pulsemon auth-user remove` (a separate
@@ -362,6 +368,30 @@ func (a *AuthState) userExists(username string) bool {
 // OUTSIDE a.mu (IsAdmin pattern — no lock held across I/O); a var so tests
 // can stub it to prove the lock is free while the query runs.
 var userExistsQuery = func(a *AuthState, username string) bool { return a.userExists(username) }
+
+// userHashMatches reports whether the users row STILL carries the EXACT
+// password_hash the login KDF matched — the C2 post-KDF re-check. A
+// delete+recreate (in-band or out-of-band via the CLI, same password or
+// not) always yields a different hash (bcrypt's random salt), so a
+// mismatch means the verified credentials belong to a dead account
+// instance. A read error fails CLOSED here — unlike userExists, whose
+// fail-open keeps live sessions alive: a login is retryable, and minting
+// on a row that cannot be verified is the escalation this prevents.
+// History: docs/DECISIONS.md → c2-login-recreate-hash-recheck
+func (a *AuthState) userHashMatches(username, passwordHash string) bool {
+	var n int
+	if err := a.db.QueryRow("SELECT COUNT(*) FROM users WHERE username = ? AND password_hash = ?", username, passwordHash).Scan(&n); err != nil {
+		log.Printf("auth: hash re-check failed for %q (rejecting mint): %v", username, err)
+		return false
+	}
+	return n > 0
+}
+
+// userHashMatchesQuery is the out-of-lock seam for userHashMatches — the
+// same stubbing contract as userExistsQuery (no lock held across I/O).
+var userHashMatchesQuery = func(a *AuthState, username, passwordHash string) bool {
+	return a.userHashMatches(username, passwordHash)
+}
 
 // Enabled reports whether at least one user exists, memoized for enabledTTL
 // so the 5s dashboard poll doesn't pay a SELECT COUNT(*) per request.
@@ -644,6 +674,13 @@ func (a *AuthState) AddUserMode(ctx context.Context, username, password string, 
 	if err != nil {
 		return err
 	}
+	// C2: monotonic credGen — a recreated username never reuses the
+	// generation (0) an in-flight login captured pre-recreate, so the
+	// post-KDF gate aborts even before the hash re-check runs.
+	a.mu.Lock()
+	a.credGenSeq++
+	a.credGen[username] = a.credGenSeq
+	a.mu.Unlock()
 	a.refreshEnabledNow() // first user enables auth — don't wait for the TTL
 	log.Println("Dashboard user added: " + username)
 	return nil
@@ -774,20 +811,21 @@ func (a *AuthState) SetUserPassword(ctx context.Context, username, password, kee
 	return nil
 }
 
-// VerifyUser reports whether username/password is a valid account. The
-// third return, kdfRan, says whether the bcrypt KDF actually RAN: false
-// only when ctx was canceled while queued on bcryptSem (zero KDF cost
-// paid); true on every path that acquired a slot — bcrypt runs
-// ctx-ignoring to completion, so a disconnect mid-KDF still paid. The
-// login and change-password disconnect arms key their per-IP throttle
-// refund on this explicit acquire-site signal. An elapsed-time
-// heuristic (kdfCostFloor, 25ms) would fail BOTH
-// ways: on fast CPUs where cost 10 finishes in 20–25ms, a PAID KDF would
-// read as "fast" and get refunded — an unbounded per-IP guessing channel with
-// recordUserFail and loginSlowDown skipped; under a saturated semaphore,
-// a legitimate queue wait ≥25ms with zero KDF cost would read as "paid" and
-// not get refunded — operator self-lockout.
-func (a *AuthState) VerifyUser(ctx context.Context, username, password string) (string, bool, bool) {
+// verifyUserHash is VerifyUser's core plus the password_hash the password
+// MATCHED ("" unless ok) — CreateSession's post-KDF gate re-checks that
+// exact row hash: bcrypt's random salt makes every password change or
+// delete+recreate (even out-of-band via the CLI, even same-password)
+// differ, so a mismatch means the verified credentials are stale (C2).
+// kdfRan (fourth return) is the explicit KDF-cost signal the login and
+// change-password disconnect arms refund on: false ONLY when ctx was
+// canceled while queued on bcryptSem (zero KDF cost paid); true on every
+// path that acquired a slot — bcrypt runs ctx-ignoring to completion, so
+// a disconnect mid-KDF still paid. An elapsed-time heuristic (25ms floor)
+// would fail BOTH ways: fast-CPU paid KDFs read as "fast" and get
+// refunded (an unbounded guessing channel), or long queue waits with zero
+// KDF cost read as "paid" (operator self-lockout).
+// History: docs/DECISIONS.md → c2-login-recreate-hash-recheck
+func (a *AuthState) verifyUserHash(ctx context.Context, username, password string) (string, string, bool, bool) {
 	username = strings.ToLower(username)
 	hash, err := a.db.UserHash(username)
 	if err != nil || hash == "" {
@@ -798,20 +836,27 @@ func (a *AuthState) VerifyUser(ctx context.Context, username, password string) (
 		// it needs the concurrency cap too. The acquire is ctx-aware: a disconnected
 		// client skips the KDF; the live-client timing equalizer is untouched.
 		if !a.acquireBcryptSem(ctx) {
-			return "", false, false // queued cancel: the KDF never ran
+			return "", "", false, false // queued cancel: the KDF never ran
 		}
 		defer a.releaseBcryptSem()
 		bcrypt.CompareHashAndPassword(dummyBcryptHash, []byte(password))
-		return "", false, true
+		return "", "", false, true
 	}
 	if !a.acquireBcryptSem(ctx) {
-		return "", false, false // queued cancel: the KDF never ran
+		return "", "", false, false // queued cancel: the KDF never ran
 	}
 	defer a.releaseBcryptSem()
 	if bcrypt.CompareHashAndPassword([]byte(hash), []byte(password)) != nil {
-		return "", false, true
+		return "", "", false, true
 	}
-	return username, true, true
+	return username, hash, true, true
+}
+
+// VerifyUser reports whether username/password is a valid account — the
+// public face of verifyUserHash (see there for the kdfRan semantics).
+func (a *AuthState) VerifyUser(ctx context.Context, username, password string) (string, bool, bool) {
+	u, _, ok, kdfRan := a.verifyUserHash(ctx, username, password)
+	return u, ok, kdfRan
 }
 
 // Disable removes ALL users, opening the dashboard again.

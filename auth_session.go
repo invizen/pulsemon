@@ -52,7 +52,7 @@ func (a *AuthState) CreateSession(ctx context.Context, username, password string
 	credGenBefore := a.credGen[lowerUser]
 	a.mu.Unlock()
 
-	user, ok, kdfRan := a.VerifyUser(ctx, username, password)
+	user, matchedHash, ok, kdfRan := a.verifyUserHash(ctx, username, password)
 	if !ok {
 		return "", false, kdfRan
 	}
@@ -70,6 +70,14 @@ func (a *AuthState) CreateSession(ctx context.Context, username, password string
 	// authGate — under write contention (15s busy_timeout) one login would
 	// stall the whole API, so the query runs with the lock released.
 	if !userExistsQuery(a, user) {
+		return "", false, true
+	}
+	// C2 hash re-check (OUTSIDE a.mu, same IsPattern): the row must
+	// STILL carry the hash the KDF matched — a delete+recreate mid-KDF
+	// passes userExists and the generation gates (credGen was deleted
+	// back to 0), but bcrypt's random salt guarantees the new row's
+	// hash differs. History: docs/DECISIONS.md → c2-login-recreate-hash-recheck
+	if !userHashMatchesQuery(a, user, matchedHash) {
 		return "", false, true
 	}
 	// Generation gate: loop while removeGen changed since the capture,
@@ -93,6 +101,11 @@ func (a *AuthState) CreateSession(ctx context.Context, username, password string
 		gen = a.removeGen // re-anchor under the lock
 		a.mu.Unlock()     // release before the existence re-verify
 		if !userExistsQuery(a, user) {
+			return "", false, true
+		}
+		// C2: re-verify the hash too — a recreate landing in this gap
+		// passes existence but not the matched hash.
+		if !userHashMatchesQuery(a, user, matchedHash) {
 			return "", false, true
 		}
 	}

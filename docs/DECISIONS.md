@@ -5495,3 +5495,57 @@ positive-free for docs beginning with English words.
 
 **Pinned by:** `TestDocCommentNamesMatchDeclarations` (fails on the
 pre-fix tree for all 19 NIT-1 shapes), full suite for NIT-4.
+
+## c2-login-recreate-hash-recheck (auth.go, auth_session.go, 2026-12-04)
+
+**Decision:** Login mints are now bound to the EXACT password_hash the
+KDF matched. `verifyUserHash` (new internal core; `VerifyUser` is a thin
+wrapper keeping the 3-value signature) returns the matched hash with the
+verdict, and `CreateSession` re-checks it post-KDF via
+`userHashMatchesQuery` — `SELECT COUNT(*) FROM users WHERE username=? AND
+password_hash=?` — before the mint AND on every removeGen re-anchor
+iteration (outside a.mu, same IsPattern as userExistsQuery; a read error
+fails CLOSED — a login is retryable, unlike userExists' fail-open which
+keeps live sessions alive). Rationale: bcrypt's random salt guarantees
+any password change or delete+recreate (in-band via Disable/RemoveUser
+or out-of-band via the CLI, even same-password) produces a DIFFERENT
+hash, so a stale verification can never ride a mint. Additionally
+`AddUserMode` assigns a monotonic `credGen[username] = ++credGenSeq`
+(new field; survives Disable's map wipe) so a recreated username never
+reuses the generation `0` an in-flight login captured. The old shape was
+wrong because its post-KDF gate checked only user EXISTENCE plus two
+generation counters: `dropUserSessions` deletes `credGen[user]` (back to
+0) and an out-of-band CLI remove+add moves no counter at all — a login
+verified against the deleted user's old password passed existence +
+generations and minted a session for the RECREATED account.
+
+**Why:** An attacker holding stale credentials for a username deleted and
+recreated during an in-flight login (a ~100ms bcrypt window) received a
+live session for the new account instance — admin, if the recreation is
+the first user after Disable(). Out-of-band CLI remove+add hit the same
+gap with zero counter movement.
+
+**Pinned by:** `TestC2LoginAfterOutOfBandRecreateRejected` (out-of-band
+raw recreate mid-KDF, same password/fresh salt — only the hash re-check
+can catch it; positive control: the legitimate post-recreate login
+mints), `TestC2InBandDisableAddUserRejected` (the Disable+AddUser
+escalation shape; positive controls: new password mints, old password
+dead), `TestC2RecreateInReAnchorGapRejected` (recreate landing after the
+pre-loop check, paired with ANOTHER user's removal so credGen is
+untouched — pins the re-anchor hash re-verify),
+`TestC2CredGenMonotonicOnRecreate` (state rule: recreated names never
+reuse 0 or a prior value). M6 pins updated for the moved mechanism:
+`TestCreateSessionRemoveDuringQueryRejected` now pins the outcome (the
+same-user removal is caught at the credGen gate FIRST — monotonic
+credGen), and the re-anchor loop's re-verification is pinned by the new
+`TestCreateSessionReanchorReverifiesAfterOtherRemoval` (out-of-band row
+delete + another user's removal in the same gap). Sabotage-verified:
+removing the pre-loop hash check, the re-anchor hash re-verify, or the
+AddUserMode credGen assignment each turned its pin BEHAVIORALLY red (its
+own assertion message, not a compile error); originals restored and
+md5-verified after every vector. Full `-race` gate green on
+esthero-zentest (Go 1.27.4), 529.5s.
+
+**Commit (backfilled):** pending
+
+**Spec:** /home/zen/pulsemon/reviews/gemini-v1.2.8/C2.md
