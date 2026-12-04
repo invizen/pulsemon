@@ -5945,3 +5945,56 @@ esthero-zentest (combined M12+M14 tree), 536.5s.
 **Commit (backfilled):** <placeholder — backfilled at card end>
 
 **Spec:** /home/zen/pulsemon/reviews/gemini-v1.2.8/M12.md
+
+## m14-optfslice-wire (api_sensors.go, 2026-12-04)
+
+**Decision:** M14 — VALID, fixed. optF carried MarshalJSON on the SCALAR
+type, so encoding/json invoked it via reflection for every element of
+Recent (30) + Hour (60): ~90 fresh []byte allocs + a json.compact pass
+per sensor per 5s poll (~45,000+/poll at 500 sensors × tabs) — the
+per-probe *float64 allocs optF was created to kill came right back.
+Now: `type optFSlice []optF` with a SINGLE MarshalJSON writing the whole
+array into one pre-sized buffer (nil → null, empty → [], matching
+encoding/json for []optF); Recent/Hour retyped optFSlice (assignable
+from []optF, so stats.go and existing tests compile untouched). Both
+the scalar and slice marshalers share one appendOptF helper — one
+formatting source, no divergence. appendOptF copies the stdlib
+floatEncoder 'f'/'e' selection branch verbatim (abs != 0 &&
+(abs < 1e-6 || abs >= 1e21)) PLUS the stdlib exponent cleanup
+(strconv pads "e-07", encoding/json trims to "e-7" — the OLD scalar
+optF.MarshalJSON lacked the trim and would have emitted 1e-07 where
+the stdlib emits 1e-7; the pins carry a negative control for the
+padded form). NaN/Inf → null. Rule in force: slice-typed JSON fields
+marshal as ONE buffer via a slice MarshalJSON sharing a single
+append helper with the scalar form; per-element float formatting is
+copied verbatim from encoding/json's floatEncoder, never reinvented.
+Scalar optF.MarshalJSON is kept (existing pins in non-owned files
+depend on it) and now delegates to appendOptF.
+
+**Why:** operator-visible: ~45,000+ avoidable allocs + compact passes
+per dashboard poll at fleet size — GC churn on the hot JSON path; the
+wire bytes must not drift by even one character (dashboards + the
+Android app parse them).
+
+**Pinned by:** m14_optfslice_wire_test.go —
+TestM14OptFSliceWireBytes: byte-identity against a []*float64 stdlib
+reference over value/null/-2/int/1e-7/1e+21/-5e-7/123456.789/NaN/Inf,
+including the padded-exponent negative control;
+TestM14SensorStatsRecentHourWireBytes: whole-struct wire bytes exact;
+TestM14SensorStatsMarshalAllocBudget: marshal allocs ≤ 40 (was 91
+pre-patch — bytes alone cannot catch the regression, the alloc pin
+can). Benchmarked with -benchmem on the gate box (BenchmarkM14
+SensorStatsJSON, -count=3): BEFORE 91 allocs/op, 1360 B/op, ~6480
+ns/op → AFTER 3 allocs/op, 1408 B/op, ~3980 ns/op. Diet pin
+(TestDietedFilesStayBelowCommentRatioOne) green. Sabotage-verified,
+three vectors, original restored + md5-checked after each: dropped the
+'e' branch (always 'f') → wire pin red (missing "1e-7"/"1e+21");
+disabled NaN/Inf → null → wire pin red (invalid JSON 'N'); renamed
+optFSlice.MarshalJSON away → byte pins stayed GREEN but the alloc
+budget pin went red at 91 allocs/op (the regression bytes cannot see).
+Full -race gate green on esthero-zentest (combined M12+M14 tree),
+536.5s, GOOS=windows GOARCH=amd64 build + vet green.
+
+**Commit (backfilled):** <placeholder — backfilled at card end>
+
+**Spec:** /home/zen/pulsemon/reviews/gemini-v1.2.8/M14.md
