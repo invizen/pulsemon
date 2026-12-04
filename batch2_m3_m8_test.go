@@ -77,12 +77,15 @@ func TestVerifyHTTPCertPublicHostnameSelfSignedByPeerIP(t *testing.T) {
 // block and must not hold the global cert lock).
 func TestProbeHTTPCertEvictAnyChangeOutsideLock(t *testing.T) {
 	src := readSource(t, "http.go")
-	// (a) the eviction condition is "any change" (not na.After).
-	if !regexp.MustCompile(`evict := havePrev && !na\.Equal\(prevNA\)`).MatchString(src) {
-		t.Fatal("probeHTTP must evict the idle pool on ANY expiry change (evict := havePrev && !na.Equal(prevNA)), not only a later expiry")
+	// (a) the eviction condition is "any change" (not na.After). M7 renamed
+	// the compared variable to firstHopCertNA (the FIRST hop's leaf expiry —
+	// the cert the pooled hop-0 conn was handshaken against); the any-change
+	// semantics are unchanged.
+	if !regexp.MustCompile(`evict := havePrev && !firstHopCertNA\.Equal\(prevNA\)`).MatchString(src) {
+		t.Fatal("probeHTTP must evict the idle pool on ANY expiry change (evict := havePrev && !firstHopCertNA.Equal(prevNA)), not only a later expiry")
 	}
-	if regexp.MustCompile(`if havePrev && na\.After\(prevNA\)`).MatchString(src) {
-		t.Fatal("the old later-only eviction (na.After(prevNA)) is still present — a shorter-lived replacement never evicts")
+	if regexp.MustCompile(`if havePrev && firstHopCertNA\.After\(prevNA\)`).MatchString(src) {
+		t.Fatal("the old later-only eviction (firstHopCertNA.After(prevNA)) is still present — a shorter-lived replacement never evicts")
 	}
 	// (b) the close is gated on `evict` (decided under the lock, closed outside).
 	if !regexp.MustCompile(`if evict \{[\s\S]*?probeTransport\.CloseIdleConnections\(\)`).MatchString(src) {

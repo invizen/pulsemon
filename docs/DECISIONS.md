@@ -5602,3 +5602,54 @@ red (the tests' own assertion messages, never a build error), tree restored
 **Commit (backfilled):** _pending_
 
 **Spec:** /home/zen/pulsemon/reviews/gemini-v1.2.8/C5.md
+## m7-cert-first-hop-freshness (http.go, cert_freshness_test.go, batch2_m3_m8_test.go, m7_cert_first_hop_test.go, 2026-12-04)
+
+**Decision:** The certTracker freshness gate now keys STRICTLY on the FIRST hop:
+`GotConn` captures `firstHopSeen`/`firstHopReused`/`firstHopCertNA` on the first
+invocation only (the old `connReused` "last hop wins" capture is gone), and the
+readTimes/notAfter write fires only when the first hop was https AND freshly
+dialed (`firstHopSeen && !firstHopReused && scheme==https &&
+!firstHopCertNA.IsZero()`), recording the FIRST hop's leaf expiry — not the
+redirect target's — so the renewal-eviction comparison tracks the cert hop 0's
+pooled conn handshaked against. The gate's key is the ORIGINAL target
+(`req.URL`, pre-redirect) and `CheckRedirect` forces `req.Close` on every https
+hop, so a redirecting sensor's final hop ALWAYS dials fresh: under last-hop-wins
+the final hop's `Reused == false` refreshed `readTimes[orig]` every tick, the
+stale gate never fired, hop 0's pooled TLS conn was reused indefinitely, and
+hop 0's cert was never re-verified. An `http://`→`https://` redirect no longer
+writes dead `"http://..."` keys either (http first hop → no write; the IsZero
+guard is a second layer — an http hop has no TLS cert to read). Empirically
+verified on the gate box (Go 1.27.4): `info.Conn` for a probeDialTLS hop IS the
+handshaken `*tls.Conn`, so `ConnectionState()` reads the first hop's leaf inside
+GotConn. `TestCertReadKeyIsOriginalTarget` (cert_freshness_test.go) was
+repurposed from the old http-origin/dead-key shape to an https-origin cross-host
+redirect (write still lands under the ORIGINAL target, never the final hop);
+`TestProbeHTTPCertEvictAnyChangeOutsideLock` (batch2_m3_m8_test.go) was
+re-targeted from `na` to `firstHopCertNA` (any-change semantics unchanged).
+
+**Why:** For any redirecting HTTPS target polling faster than the 10-min
+freshness window, hop 0's freshness window never expired: if `app.lan`'s cert
+expired or rotated while the redirect target's cert stayed valid, hop 0 reused
+its stale pooled TLS conn indefinitely and kept reporting UP — an operator's
+expiring cert stayed invisible until the pooled conn happened to recycle.
+
+**Pinned by:** m7_cert_first_hop_test.go —
+TestM7RedirectReusedFirstHopDoesNotRefreshCertGate (cross-host https→https:
+probe 1 records the gate under the original target with the ORIGIN's ~2h
+expiry, not the target's ~48h; probe 3 reuses hop 0's pooled conn — origin saw
+exactly 2 conns, the positive control that reuse really happened — and the
+timestamp must not advance; probe 4's backdated gate forces a fresh hop-0 dial
+that re-records; fails "reused first hop refreshed the cert gate" under
+last-hop-wins), TestM7HTTPToHTTPSRedirectWritesNoDeadKeys (http origin → https
+target: probe reaches the TLS hop (CertExpiry set — positive control the
+redirect ran) yet writes ZERO tracker entries; fails "dead keys" under the old
+shape). Sabotage-verified: 3 vectors (last-hop-wins reuse capture restored /
+BOTH guard layers removed — scheme check + IsZero, since the IsZero guard alone
+already blocks an http first hop / notAfter records the redirect target's cert)
+— each produced the expected BEHAVIORAL red (the tests' own assertion messages,
+never a build error), tree restored + md5-verified after every vector, pristine
+tree re-passed all pins.
+
+**Commit (backfilled):** _pending_
+
+**Spec:** /home/zen/pulsemon/reviews/gemini-v1.2.8/M7.md

@@ -534,8 +534,9 @@ var httpClient = &http.Client{
 // touching shared state.
 //
 // readTimes is consulted before deciding whether to force a fresh
-// handshake; a probe whose final connection was freshly dialed
-// (httptrace.GotConn Reused == false) updates it. The update is
+// handshake; a probe whose FIRST hop was https and freshly dialed
+// (the first httptrace.GotConn, Reused == false) updates it — later
+// redirect hops say nothing about the keyed host (M7). The update is
 // conditional on a fresh handshake on purpose: a keep-alive reuse reports
 // the cert from the pooled conn's ORIGINAL handshake, so recording "now"
 // on every successful probe would refresh the timestamp forever for any
@@ -881,8 +882,8 @@ func probeHTTP(ctx context.Context, target string, timeout time.Duration, cert *
 	// on keep-alive reuse (where no DNS happens at all), and it works for
 	// IPv6 targets (a pre-flight resolver would be IPv4-only). GotConn
 	// fires synchronously on this goroutine for every connection in the
-	// redirect chain; the last one wins, which is the final hop — the
-	// same connection that determines the terminal status and cert.
+	// redirect chain; connAt/resolved take the LAST one, which is the final
+	// hop — the same connection that determines the terminal status.
 	//
 	// connAt stamps that same final GotConn: it is the start of the
 	// reported RTT (see the Elapsed note on httpProbeResult) — the
@@ -892,18 +893,37 @@ func probeHTTP(ctx context.Context, target string, timeout time.Duration, cert *
 	// The httptrace docs allow hooks on other goroutines (h2 does); a
 	// small mutex makes the captures future-proof even though h1 + the
 	// custom DialTLSContext (no h2) call GotConn on the caller goroutine.
-	// connReused (info.Reused) feeds the cert.readTimes write gate: only a
-	// freshly dialed conn re-read the cert, so only it may advance the
-	// freshness timestamp.
+	//
+	// M7: the cert-freshness gate keys the ORIGINAL target, so only the
+	// FIRST hop's connection state may drive it — firstHopSeen/firstHopReused
+	// capture the first GotConn only, and firstHopCertNA the first hop's
+	// leaf expiry. The old shape let the LAST GotConn win (connReused), but
+	// CheckRedirect forces req.Close on every https hop, so a redirecting
+	// sensor's final hop always reported Reused == false and refreshed
+	// readTimes[orig] every tick: the stale gate never fired, hop 0's pooled
+	// TLS conn was reused indefinitely, and an expiring/rotated cert on the
+	// original host was never re-verified (sensor stayed UP). Empirically
+	// verified on the gate box (Go 1.27.4): info.Conn for a probeDialTLS hop
+	// IS the handshaken *tls.Conn, so ConnectionState() reads it back here.
+	// History: docs/DECISIONS.md → m7-cert-first-hop-freshness
 	var mu sync.Mutex
 	var resolved string
 	var connAt time.Time
-	var connReused bool
+	var firstHopSeen, firstHopReused bool
+	var firstHopCertNA time.Time
 	trace := &httptrace.ClientTrace{
 		GotConn: func(info httptrace.GotConnInfo) {
 			mu.Lock()
 			connAt = time.Now()
-			connReused = info.Reused
+			if !firstHopSeen {
+				firstHopSeen = true
+				firstHopReused = info.Reused
+				if tc, ok := info.Conn.(*tls.Conn); ok {
+					if cs := tc.ConnectionState(); len(cs.PeerCertificates) > 0 {
+						firstHopCertNA = cs.PeerCertificates[0].NotAfter
+					}
+				}
+			}
 			if info.Conn != nil && info.Conn.RemoteAddr() != nil {
 				if h, _, err := net.SplitHostPort(info.Conn.RemoteAddr().String()); err == nil {
 					resolved = h
@@ -1006,36 +1026,46 @@ func probeHTTP(ctx context.Context, target string, timeout time.Duration, cert *
 	if len(presented) > 0 {
 		na := presented[0].NotAfter
 		certExp = &na
-		// Record the cert read ONLY when this probe's final connection
-		// was freshly dialed (GotConn Reused == false). A keep-alive
-		// reuse reports the cert from the pooled conn's ORIGINAL
-		// handshake, so refreshing the timestamp on every successful
-		// probe would defeat the freshness gate for any sensor polling
-		// faster than cert.freshness (see the cert.readTimes doc).
+		// Record the cert read ONLY when the FIRST hop was https AND its
+		// connection was freshly dialed (M7). The freshness key is the
+		// ORIGINAL target's (req.URL, before redirects — the same key
+		// probeHTTP reads above, so the map stays bounded by the sensor
+		// count), and a later hop's dial says nothing about it: under the
+		// old last-hop-wins gate every cross-host https redirect forced a
+		// fresh FINAL hop (CheckRedirect sets req.Close on every https
+		// hop), refreshed readTimes[orig] every tick, and hop 0's pooled
+		// TLS conn was reused indefinitely — hop 0's cert was never
+		// re-verified while the gate stayed permanently fresh. An http
+		// first hop would key a dead "http://..." entry the gate never
+		// reads (the lookup above only runs for https targets). The
+		// recorded expiry is the FIRST hop's leaf, so the renewal-eviction
+		// comparison below tracks the cert the pooled hop-0 conn was
+		// handshaken against, not a redirect target's.
 		//
-		// Key on the ORIGINAL target (req.URL, before redirects) — the
-		// same key probeHTTP reads above — so a redirecting HTTPS target
-		// does not force a fresh handshake on every probe, and the map
-		// stays bounded by the sensor count (not the number of redirect
-		// hops). Go's Client does not mutate req.URL across redirects, so
-		// this is stable.
+		// A keep-alive REUSE of hop 0 must NOT advance the timestamp: it
+		// reports the pooled conn's ORIGINAL handshake cert, so refreshing
+		// on every successful probe would defeat the freshness gate for
+		// any sensor polling faster than cert.freshness (see the
+		// cert.readTimes doc).
+		//
+		// Track the leaf's expiry (notAfter) this probe saw. A genuine
+		// renewal presents a cert whose expiry is LATER than the last
+		// one seen; a load balancer / CDN serving different certs from
+		// different nodes presents certs of the SAME (or non-increasing)
+		// expiry. Comparing expiries — not the serial|expiry fingerprint
+		// the code used to keep — is what keeps the latter from flipping
+		// on every 10-min forced handshake.
 		mu.Lock()
-		reused := connReused
+		writeCert := firstHopSeen && !firstHopReused &&
+			strings.EqualFold(req.URL.Scheme, "https") && !firstHopCertNA.IsZero()
 		mu.Unlock()
-		if !reused {
+		if writeCert {
 			hostKey := req.URL.Scheme + "://" + req.URL.Host
 			cert.mu.Lock()
 			now := time.Now()
 			cert.readTimes[hostKey] = now
-			// Track the leaf's expiry (notAfter) this probe saw. A genuine
-			// renewal presents a cert whose expiry is LATER than the last
-			// one seen; a load balancer / CDN serving different certs from
-			// different nodes presents certs of the SAME (or non-increasing)
-			// expiry. Comparing expiries — not the serial|expiry fingerprint
-			// the code used to keep — is what keeps the latter from flipping
-			// on every 10-min forced handshake.
 			prevNA, havePrev := cert.notAfter[hostKey]
-			cert.notAfter[hostKey] = na
+			cert.notAfter[hostKey] = firstHopCertNA
 			// m8: evict the whole idle pool on ANY expiry change (not just a
 			// later one): the pool holds the conn handshaken against the
 			// PREVIOUS cert, which must not be reused after a replacement —
@@ -1045,7 +1075,7 @@ func probeHTTP(ctx context.Context, target string, timeout time.Duration, cert *
 			// decision is made under cert.mu; the pool is closed OUTSIDE it
 			// (CloseIdleConnections can block and must not hold the global
 			// cert lock).
-			evict := havePrev && !na.Equal(prevNA)
+			evict := havePrev && !firstHopCertNA.Equal(prevNA)
 			// Prune at most once per cert.freshness window: a full map
 			// scan under the global lock on every HTTPS probe is O(N)
 			// per probe at fleet scale, and stale entries are
