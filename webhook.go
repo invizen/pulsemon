@@ -42,6 +42,54 @@ func (systemIPResolver) LookupIP(ctx context.Context, network, host string) ([]n
 // deterministically). Production value is the system resolver.
 var webhookResolver ipResolver = systemIPResolver{}
 
+// dialIPsSliced dials the already-CHECKED ips in order, slicing the
+// remaining deadline across the remaining addresses (M13, mirroring the
+// stdlib net.partialDeadline shape).
+//
+// The old shape passed the FULL parent ctx to every IP: a blackholed
+// ips[0] (broken IPv6 route on a dual-stack host) consumed the entire
+// 10s/15s budget, and the healthy ips[1] was dialed with an
+// already-expired context — DialContext checks ctx.Err() first, so no
+// SYN ever left for the address that would have worked, and all three
+// alert retries failed. Each attempt now gets remaining/(attempts
+// left), capped at 3s per attempt EXCEPT the last address, which keeps
+// the uncapped remainder so the full budget stays usable on the final
+// chance. A single IP — or a ctx with no deadline — dials on the parent
+// ctx unchanged.
+//
+// Pinning contract untouched: callers blocklist-CHECK every ip BEFORE
+// calling this (checkWebhookIP, plus the cleartext privacy gate), and
+// only checked addresses are ever dialed — the DNS-rebinding defense
+// does not depend on the deadline shape.
+// History: docs/DECISIONS.md → m13-dial-deadline-slicing
+func dialIPsSliced(ctx context.Context, network, port string, ips []net.IP) (net.Conn, error) {
+	var lastErr error
+	for i, ip := range ips {
+		attemptCtx := ctx
+		var cancel context.CancelFunc
+		if len(ips) > 1 {
+			if dl, ok := ctx.Deadline(); ok {
+				if rem := time.Until(dl); rem > 0 {
+					slice := rem / time.Duration(len(ips)-i)
+					if slice > 3*time.Second && i < len(ips)-1 {
+						slice = 3 * time.Second
+					}
+					attemptCtx, cancel = context.WithTimeout(ctx, slice)
+				}
+			}
+		}
+		conn, err := webhookDialer.DialContext(attemptCtx, network, net.JoinHostPort(ip.String(), port))
+		if cancel != nil {
+			cancel()
+		}
+		if err == nil {
+			return conn, nil
+		}
+		lastErr = err
+	}
+	return nil, lastErr
+}
+
 // dialCheckedCleartext is the http-scheme dialer. On top of dialChecked it
 // refuses every non-private address: a host that was allowed http:// only
 // because it resolved PRIVATE must never be dialed in cleartext at a
@@ -74,15 +122,7 @@ func dialCheckedCleartext(ctx context.Context, network, addr string) (net.Conn, 
 			return nil, fmt.Errorf("cleartext http:// webhook target %q resolved to a public address (%s); use https://", host, ip)
 		}
 	}
-	var lastErr error
-	for _, ip := range ips {
-		conn, err := webhookDialer.DialContext(ctx, network, net.JoinHostPort(ip.String(), port))
-		if err == nil {
-			return conn, nil
-		}
-		lastErr = err
-	}
-	return nil, lastErr
+	return dialIPsSliced(ctx, network, port, ips)
 }
 
 // dialChecked resolves host (or parses a literal IP), enforces the webhook
@@ -119,15 +159,11 @@ func dialChecked(ctx context.Context, network, addr string) (net.Conn, error) {
 		}
 	}
 	// Fall through the checked addresses in order so a blackholed first
-	// IP still yields working delivery.
-	var lastErr error
-	for _, ip := range ips {
-		var c net.Conn
-		if c, lastErr = webhookDialer.DialContext(ctx, network, net.JoinHostPort(ip.String(), port)); lastErr == nil {
-			return c, nil
-		}
-	}
-	return nil, lastErr
+	// IP still yields working delivery — M13: dialIPsSliced slices the
+	// remaining deadline per attempt, because the old full-ctx loop let
+	// the first blackhole consume the whole budget and the healthy
+	// secondary IP was dialed with an already-expired context.
+	return dialIPsSliced(ctx, network, port, ips)
 }
 
 // webhookTransport is a Clone of http.DefaultTransport so it inherits sane

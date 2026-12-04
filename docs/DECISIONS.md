@@ -5757,4 +5757,54 @@ an https" message. Full -race gate green on esthero-zentest, 532.8s.
 
 **Commit (backfilled):** <placeholder — backfilled at card end>
 
-**Spec:** /home/zen/pulsemon/reviews/gemini-v1.2.8/M5.md
+**Spec:** /home/zen/pulsemon/reviews/gemini-v1.2.8/M5.md## m13-dial-deadline-slicing (webhook.go, 2026-12-04)
+
+**Decision:** M13 — VALID, fixed. The multi-IP dial fallback never
+reached secondary IPs: webhookDialer has Timeout: 0 and
+dialChecked/dialCheckedCleartext passed the FULL parent ctx to every
+IP in their loops. On a dual-stack host with a blackholed ips[0]
+(broken IPv6 route), the first IP consumed the entire 10s/15s budget
+and the healthy ips[1] was dialed with an already-expired context —
+DialContext checks ctx.Err() first, so no SYN ever left for the
+address that would have worked; all 3 alert retries failed. New
+helper dialIPsSliced mirrors the stdlib net.partialDeadline shape:
+each attempt gets remaining/(attempts left), capped at 3s per attempt
+EXCEPT the last address, which keeps the uncapped remainder so the
+full budget stays usable on the final chance. A single IP — or a ctx
+with no deadline — dials on the parent ctx unchanged. Both dial sites
+(dialChecked and dialCheckedCleartext) route through it AFTER their
+check loops; the DNS-rebinding defense is untouched — every resolved
+IP is still blocklist-CHECKED before any dial and only checked IPs
+are dialed (the guard pin asserts zero dial attempts on a blocked
+record).
+
+**Why:** operator-visible alert loss: on any host where the first
+resolved address is unreachable-but-not-refusing (blackhole route,
+dropped SYN), webhook alerts failed on every retry even though the
+second address worked — the fallback code existed but could never run.
+
+**Trade-off:** the 3s per-attempt cap means a slow-but-alive first IP
+gets less than its fair share when more IPs remain; the last attempt
+always recovers the full remainder, and stdlib's own dialer uses the
+same ~3s-per-address granularity, so this matches Go's behavior for
+http.DefaultTransport rather than inventing a new policy.
+
+**Pinned by:** m13_dial_fallback_test.go —
+TestM13DialFallsBackPastBlackholedIP (load-bearing: blackholed ips[0]
++ healthy ips[1] must return the healthy conn, BOTH dial sites pinned;
+the fake dialer refuses an expired attempt ctx exactly like a real one,
+so the old shape fails with its own assertion message),
+TestM13PerAttemptDeadlineCapped (the slicing arithmetic: first attempt
+~3s capped of a 10s budget, last attempt keeps the uncapped remainder),
+TestM13BlockedIPNeverDialed (pinning guard: blocked record → refusal
+with ZERO dial attempts; passes on both shapes by design so a future
+"dial first" regression cannot slip through). Sabotage-verified, two
+vectors, original restored + md5-checked after each: full-parent-ctx
+loop restored → fallback pin red on BOTH subtests ("context deadline
+exceeded, want fallback") and cap pin red, guard pin green; cap
+removed → exactly the cap pin red (first attempt 4.999s), fallback and
+guard pins green. Full -race gate green on esthero-zentest, 533.9s.
+
+**Commit (backfilled):** <placeholder — backfilled at card end>
+
+**Spec:** /home/zen/pulsemon/reviews/gemini-v1.2.8/M13.md
