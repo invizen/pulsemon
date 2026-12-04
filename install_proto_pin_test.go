@@ -127,21 +127,93 @@ func protoArgv(t *testing.T, block, url string) ([]string, string) {
 }
 
 // TestInstallUnitQuotesPaths: the systemd unit template is an
-// unquoted heredoc — ExecStart=/Environment= values containing a space
-// (e.g. $HOME with a space) must land in the unit QUOTED, or systemd's
-// ExecStart word-splitting breaks the service on any such install.
+// unquoted heredoc — the pin EXECUTES the real heredoc block from
+// install.sh under bash and asserts the RENDERED unit file, because a
+// source-text grep cannot tell `ExecStart="$BIN"` from the broken
+// `ExecStart=\"$BIN\"` (in an unquoted heredoc \" is NOT escaped — it
+// writes a literal backslash-quote into the unit, and systemd rejects
+// ExecStart as a non-absolute path). Also pins that backticks in the
+// heredoc comments are escaped: unescaped `x` is command substitution
+// at render time.
 func TestInstallUnitQuotesPaths(t *testing.T) {
 	src, err := os.ReadFile("install.sh")
 	if err != nil {
 		t.Fatal(err)
 	}
-	s := string(src)
-	if !strings.Contains(s, `ExecStart=\"$BIN\"`) {
-		t.Fatal("install.sh: ExecStart must be double-quoted (paths with spaces break systemd word-splitting)")
+	block, ok := unitHeredocBlock(string(src))
+	if !ok {
+		t.Fatal("install.sh: could not extract the unit heredoc (cat > \"$UNIT\" <<EOF ... EOF)")
 	}
-	if !strings.Contains(s, `Environment=\"PULSEMON_DB=$PREFIX/data/pulsemon.db\"`) {
-		t.Fatal("install.sh: the PULSEMON_DB Environment= line must be double-quoted (same space-in-path break)")
+
+	// Path WITH a space: the positive control for why the values are
+	// quoted at all (systemd word-splitting on unquoted ExecStart).
+	dir := t.TempDir()
+	prefix := filepath.Join(dir, "my dir", "pulsemon")
+	unit := filepath.Join(dir, "pulsemon.service")
+	script := "set -eu\n" +
+		"PREFIX=" + shellQuote(prefix) + "\n" +
+		"BIN=\"$PREFIX/pulsemon\"\n" +
+		"PULSEMON_ADDR=" + shellQuote(":9299") + "\n" +
+		"UNIT=" + shellQuote(unit) + "\n" +
+		block
+	out, err := exec.Command("bash", "-c", script).CombinedOutput()
+	if err != nil {
+		t.Fatalf("heredoc block failed under bash (unescaped command substitution?): %v\n%s", err, out)
 	}
+	rendered, err := os.ReadFile(unit)
+	if err != nil {
+		t.Fatalf("heredoc did not write the unit file: %v", err)
+	}
+	rs := string(rendered)
+
+	// The defect shape: literal backslash-quote anywhere in the unit.
+	if strings.Contains(rs, `\`) {
+		t.Errorf("rendered unit contains a backslash — the heredoc escapes were not unquoted-heredoc safe:\n%s", rs)
+	}
+	// Exact rendered lines (quoted, absolute, space-tolerant).
+	want := []string{
+		`ExecStart="` + prefix + `/pulsemon"`,
+		`Environment="PULSEMON_DB=` + prefix + `/data/pulsemon.db"`,
+		`Environment="PULSEMON_ADDR=:9299"`,
+	}
+	for _, w := range want {
+		if !strings.Contains(rs, w) {
+			t.Errorf("rendered unit missing %q, got:\n%s", w, rs)
+		}
+	}
+	// Positive control for the backtick escape: the watchdog comment must
+	// render WITH its backticks (unescaped `systemd-run --scope` would
+	// command-substitute at render time and eat the text).
+	if !strings.Contains(rs, "`systemd-run --scope`") {
+		t.Errorf("rendered unit lost the backticked systemd-run --scope comment (heredoc backticks must be escaped):\n%s", rs)
+	}
+}
+
+// unitHeredocBlock extracts the unit-writing heredoc verbatim from
+// install.sh: the `cat > "$UNIT" <<EOF` line through its closing EOF.
+func unitHeredocBlock(s string) (string, bool) {
+	lines := strings.Split(s, "\n")
+	start := -1
+	for i, l := range lines {
+		if strings.TrimSpace(l) == `cat > "$UNIT" <<EOF` {
+			start = i
+			break
+		}
+	}
+	if start < 0 {
+		return "", false
+	}
+	for j := start + 1; j < len(lines); j++ {
+		if lines[j] == "EOF" {
+			return strings.Join(lines[start:j+1], "\n"), true
+		}
+	}
+	return "", false
+}
+
+// shellQuote single-quotes s for bash (no single quotes in test paths).
+func shellQuote(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
 }
 
 // TestInstallHealthcheckGloboff: the post-install curl healthcheck

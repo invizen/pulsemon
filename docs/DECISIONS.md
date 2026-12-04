@@ -5865,3 +5865,41 @@ esthero-zentest, 538.9s.
 **Commit (backfilled):** f866cdf
 
 **Spec:** /home/zen/pulsemon/reviews/gemini-v1.2.8/M6.md
+
+## c4-installer-heredoc-quotes (install.sh, 2026-12-04)
+
+**Decision:** C4 — VALID, fixed. install.sh renders the systemd unit with
+the UNQUOTED heredoc cat > "$UNIT" <<EOF; in an unquoted heredoc a quote is
+not special and \" is NOT unescaped, so the old ExecStart=\"$BIN\" and
+Environment=\"PULSEMON_DB=...\" lines wrote literal backslash+quote into
+the unit file: systemd rejected the ExecStart path (it began with a quote
+character) and named the env vars "PULSEMON_DB / "PULSEMON_ADDR. Now the
+heredoc carries bare quotes (ExecStart="$BIN",
+Environment="PULSEMON_DB=$PREFIX/data/pulsemon.db") and PULSEMON_ADDR is
+quoted too (it was unquoted before — a value with spaces would split).
+Second latent bug found while verifying, in the SAME heredoc: the watchdog
+comment's backticks around `systemd-run --scope` were unescaped, so bash
+command-substituted them at render time (the comment text was eaten and
+bash errored "Command line to execute required."); they are now escaped.
+Rule in force: inside an unquoted heredoc, write quotes bare and escape
+backticks (and $ where literal).
+
+**Why:** operator-visible: every fresh Linux install via install.sh wrote a
+unit systemd refuses to start — the service never came up after install.
+
+**Pinned by:** install_proto_pin_test.go — TestInstallUnitQuotesPaths
+rewritten from the source grep (which pinned the broken \" shape itself —
+strings.Contains could not tell ExecStart="$BIN" from ExecStart=\"$BIN\")
+to behavioral: it extracts the real heredoc from install.sh, executes it
+under bash with a PREFIX containing a space, and asserts the RENDERED
+unit: zero backslashes anywhere, the exact quoted ExecStart /
+PULSEMON_DB / PULSEMON_ADDR lines, and the backticked comment preserved.
+Sabotage-verified, two vectors, original restored + md5-checked after
+each: re-inserted \" on the Service lines → pin red; un-escaped the
+comment backticks → pin red ("rendered unit lost the backticked
+systemd-run --scope comment"). Full -race gate green on esthero-zentest,
+531.8s.
+
+**Commit (backfilled):** <placeholder — backfilled at card end>
+
+**Spec:** /home/zen/pulsemon/reviews/gemini-v1.2.8/C4.md

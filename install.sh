@@ -254,13 +254,16 @@ After=network-online.target
 Wants=network-online.target
 
 [Service]
-ExecStart=\"$BIN\"
-Environment=\"PULSEMON_DB=$PREFIX/data/pulsemon.db\"
-Environment=PULSEMON_ADDR=$PULSEMON_ADDR
+# Unquoted heredoc: do NOT escape the quotes below — an escaped quote is
+# written into the unit literally and systemd then rejects ExecStart.
+# Backticks in comments must be escaped or bash command-substitutes them.
+ExecStart="$BIN"
+Environment="PULSEMON_DB=$PREFIX/data/pulsemon.db"
+Environment="PULSEMON_ADDR=$PULSEMON_ADDR"
 Restart=on-failure
 RestartSec=5
 NoNewPrivileges=yes
-# The self-update watchdog detaches into its own `systemd-run --scope`
+# The self-update watchdog detaches into its own \`systemd-run --scope\`
 # cgroup, but KillMode=process is the belt-and-suspenders: a
 # stop/restart kills only the main process, so a watchdog that did not
 # make it into a scope (no systemd-run) survives the restart it guards.
