@@ -5701,9 +5701,11 @@ happy-path control stayed green on the same sabotaged tree (a
 behavioral red, not a compile error); original restored and md5-
 verified. Full `-race` gate green on esthero-zentest, 531.8s.
 
-**Commit (backfilled):** <placeholder — backfilled at card end>
+**Commit (backfilled):** 9c4eebd
 
-**Spec:** /home/zen/pulsemon/reviews/gemini-v1.2.8/C1.md## m5-metadata-hardblock-gate-order (webhook.go, 2026-12-04)
+**Spec:** /home/zen/pulsemon/reviews/gemini-v1.2.8/C1.md
+
+## m5-metadata-hardblock-gate-order (webhook.go, 2026-12-04)
 
 **Decision:** M5 — VALID, fixed on both arms. (1) Four hard entries
 added to blockedSubnets — none cgnat-flagged, so PULSEMON_ALLOW_CGNAT
@@ -5755,9 +5757,11 @@ red while every control stayed green; order reverted → exactly the
 order pin red, with its own assertion showing the misleading "must be
 an https" message. Full -race gate green on esthero-zentest, 532.8s.
 
-**Commit (backfilled):** <placeholder — backfilled at card end>
+**Commit (backfilled):** c7cd7f5
 
-**Spec:** /home/zen/pulsemon/reviews/gemini-v1.2.8/M5.md## m13-dial-deadline-slicing (webhook.go, 2026-12-04)
+**Spec:** /home/zen/pulsemon/reviews/gemini-v1.2.8/M5.md
+
+## m13-dial-deadline-slicing (webhook.go, 2026-12-04)
 
 **Decision:** M13 — VALID, fixed. The multi-IP dial fallback never
 reached secondary IPs: webhookDialer has Timeout: 0 and
@@ -5805,6 +5809,59 @@ exceeded, want fallback") and cap pin red, guard pin green; cap
 removed → exactly the cap pin red (first attempt 4.999s), fallback and
 guard pins green. Full -race gate green on esthero-zentest, 533.9s.
 
-**Commit (backfilled):** <placeholder — backfilled at card end>
+**Commit (backfilled):** 032d3e4
 
 **Spec:** /home/zen/pulsemon/reviews/gemini-v1.2.8/M13.md
+
+## m6-dead-filter-sentinel-500 (api_settings.go, 2026-12-04)
+
+**Decision:** M6 — VALID, fixed. guardDeadAlertFilterInTx returned BOTH
+the dead-filter business rule (a fresh errors.New per call) and its
+internal errors (settings-read failures under lock/I-O pressure,
+corrupt stored-JSON unmarshal failures) through ONE handler branch that
+answered every error with HTTP 400 + raw err.Error() — unlike the
+adjacent SMTP guard, which errors.Is-discriminates its sentinel. Now:
+the new sentinel errDeadAlertFilter (mirroring errSMTPNoneWithCreds)
+carries the empty-filter rule; the handler answers
+errors.Is(err, errDeadAlertFilter) with 400 + the invariant text and
+routes EVERY other guard error through respondInternal("check
+alert_filter") — logged, generic 500 body, zero internal detail to the
+client. The pre-flight literal now reads errDeadAlertFilter.Error(),
+so the two paths cannot drift apart on the user-facing text. Rule in
+force: a 4xx from the settings PUT carries only user-facing validation
+text; driver/lock/I-O/corrupt-state failures are 500 + service log.
+
+**Why:** operator-visible: a transient SQLite lock/I-O failure (or a
+corrupt stored filter) answered 400 "stored alert_filter is not a JSON
+array: invalid character..." — the dashboard showed a client error for
+a server problem, raw driver text leaked over the wire, and the failure
+went unlogged (violates the respondInternal contract,
+api_middleware.go:31-35).
+
+**Trade-off:** a corrupt stored filter now answers 500 instead of 400 —
+it is server-side state the client cannot fix in that request (an admin
+re-PUT with a valid filter repairs it), and the raw detail is in the
+service log where the operator can see it. The in-tx internal-error
+branch is narrow (the write-lock pin + pre-flight absorb most of the
+race window) — the fix is error-handling correctness, not a hot bug.
+
+**Pinned by:** m6_dead_filter_status_test.go —
+TestM6DeadFilterGuardReturnsSentinel (guard half: the dead state must
+satisfy errors.Is(err, errDeadAlertFilter); positive control: healthy
+scope=all → nil, so the pin cannot pass on an always-error guard),
+TestM6InTxGuardNonDomainErrorIs500Not400 (handler half, load-bearing:
+corrupt stored filter reached through the getAllSettings seam → 500
+generic body, NO raw detail in the body, the raw detail PRESENT in the
+service log; paired control on the same server: repaired store → the
+business rule still 400s with the invariant text, so the 500 cannot be
+a blanket failure). Sabotage-verified, two vectors, original restored +
+md5-checked after each: handler reverted to the unconditional 400 →
+handler pin red (400 where 500 was required), sentinel unit pin green
+(v1 does not touch the guard); guard reverted to a fresh errors.New →
+sentinel pin red on its own assertion AND the handler control red (500
+where the sentinel 400 was required). Full -race gate green on
+esthero-zentest, 538.9s.
+
+**Commit (backfilled):** <placeholder — backfilled at card end>
+
+**Spec:** /home/zen/pulsemon/reviews/gemini-v1.2.8/M6.md

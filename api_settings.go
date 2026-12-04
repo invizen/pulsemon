@@ -258,7 +258,9 @@ func (s *Server) validateSettingsPut(w http.ResponseWriter, r *http.Request, req
 			_ = json.Unmarshal([]byte(f), &effFilter)
 		}
 		if len(effFilter) == 0 {
-			respondWithError(w, http.StatusBadRequest, "alert_filter cannot be empty when alert_scope is tags or sensors")
+			// Sentinel-sourced so the pre-flight and in-tx paths
+			// cannot drift apart on the user-facing text.
+			respondWithError(w, http.StatusBadRequest, errDeadAlertFilter.Error())
 			return nil, nil, false
 		}
 	}
@@ -390,7 +392,20 @@ func (s *Server) applySettingsTx(w http.ResponseWriter, r *http.Request, req *se
 		// non-"all" scope with an empty filter. 400; deferred rollback
 		// leaves the store untouched.
 		if err := guardDeadAlertFilterInTx(r.Context(), tx); err != nil {
-			respondWithError(w, http.StatusBadRequest, err.Error())
+			if errors.Is(err, errDeadAlertFilter) {
+				// The dead-filter business rule: user-facing 400
+				// with the invariant text — the same sentinel split
+				// the SMTP guard's provider loop above uses.
+				respondWithError(w, http.StatusBadRequest, err.Error())
+				return false
+			}
+			// Everything else the guard can return (a settings-read
+			// failure under lock/I-O pressure, a corrupt stored
+			// filter) is INTERNAL: the old shape answered 400 + raw
+			// err.Error(), leaking driver text to the client and
+			// going unlogged. respondInternal logs the detail and
+			// answers a generic 500.
+			respondInternal(w, "check alert_filter", err)
 			return false
 		}
 	}
@@ -848,6 +863,15 @@ func guardSMTPNoCredsOverTLSInTx(ctx context.Context, tx *sql.Tx, incoming map[s
 	return nil
 }
 
+// errDeadAlertFilter: the dead-alert invariant rejection (a non-"all"
+// alert_scope with an empty alert_filter). A sentinel so the handler can
+// errors.Is-discriminate the BUSINESS rule (400 + user-facing text) from
+// the guard's other errors — settings-read failures, corrupt stored
+// JSON — which are internal and must go through respondInternal (500,
+// logged, generic body), mirroring errSMTPNoneWithCreds in the provider
+// loop. History: docs/DECISIONS.md → m6-dead-filter-sentinel-500
+var errDeadAlertFilter = errors.New("alert_filter cannot be empty when alert_scope is tags or sensors")
+
 // guardDeadAlertFilterInTx re-applies the alert_scope/alert_filter
 // dead-alert invariant against the LIVE in-tx settings state (mirrors
 // guardSMTPNoCredsOverTLSInTx): the handler's pre-flight guard evaluated
@@ -891,7 +915,11 @@ func guardDeadAlertFilterInTx(ctx context.Context, tx *sql.Tx) error {
 		}
 	}
 	if len(filter) == 0 {
-		return errors.New("alert_filter cannot be empty when alert_scope is tags or sensors")
+		// The business rule rides the SENTINEL so the handler's
+		// errors.Is split (400 vs respondInternal) can tell it apart
+		// from the guard's internal errors; a fresh errors.New per
+		// call made every failure look like a client error.
+		return errDeadAlertFilter
 	}
 	return nil
 }
