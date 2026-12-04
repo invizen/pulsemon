@@ -20,6 +20,15 @@ import (
 // queries per sensor — the whole point of v0.1.18.
 type probeEntry struct {
 	ts int64 // UTC epoch seconds (matches CAST(strftime('%s', ts)))
+	// tsMS is the same probe's UTC epoch MILLISECONDS (0 when the producer
+	// has no ms clock — tests and pre-M3 entries). The warm-publish carry
+	// compares ms strictly (>) so a live probe whose DB row the warm read
+	// already captured is not appended a SECOND time: ts is
+	// second-granularity, and the old `e.ts >= lastTs()` rule re-carried
+	// the same-second probe, skewing total24/lost24 (M3). Entries grow
+	// 16 -> 24 bytes; the pointer-free layout the rtt comment below argues
+	// for is unchanged.
+	tsMS int64
 	// rtt is the reply time in ms; NaN = lost probe (matches SQL
 	// rtt_ms IS NULL). A value — not *float64 — so the series is
 	// pointer-free: 16-byte entries, no per-reply heap float for the GC to
@@ -136,6 +145,19 @@ type probeSeries struct {
 	lost24  int
 }
 
+// warmListedSeam is a test seam (M3 pin), called right after warmStats'
+// sensor-list query and before the warm read — the widest point of the
+// list→publish window a DELETE must land in to hit the startup-delete leak.
+// Nil in production; tests set it and MUST restore it (syncSensorsGapHook
+// is the precedent).
+var warmListedSeam func(pw *ProbeWorker)
+
+// recordProbeFetchedSeam is a test seam (M3 pin), called in recordProbe's
+// defect-1 race window — between the statsCache pointer fetch (statsMu
+// already released) and the per-series lock. Nil in production; tests set
+// it and MUST restore it.
+var recordProbeFetchedSeam func()
+
 // warmStats loads every active AND paused sensor's 24h probe history into the
 // cache so a fresh process (deploy/restart) serves populated cards immediately
 // instead of blanking them until each sensor re-accumulates a window. Paused
@@ -174,6 +196,9 @@ func (pw *ProbeWorker) warmStats(ctx context.Context) {
 	rows.Close() // hold the connection only for the list; backfill uses separate queries
 	if listErr != nil {
 		log.Printf("stats warm: sensor list ended early: %v", listErr)
+	}
+	if warmListedSeam != nil {
+		warmListedSeam(pw)
 	}
 	skByID := make(map[int64]string, len(keys))
 	for _, k := range keys {
@@ -254,7 +279,7 @@ func (pw *ProbeWorker) warmStats(ctx context.Context) {
 				byID[id] = a
 			}
 			// ts_ms (epoch ms) -> the series' epoch-seconds unit.
-			e := probeEntry{ts: tsMS / 1000, rtt: float32(math.NaN()), manual: mRaw == 1}
+			e := probeEntry{ts: tsMS / 1000, tsMS: tsMS, rtt: float32(math.NaN()), manual: mRaw == 1}
 			if rtt != nil {
 				e.rtt = float32(*rtt)
 			}
@@ -318,7 +343,7 @@ func (pw *ProbeWorker) warmStats(ctx context.Context) {
 		}
 		s := &probeSeries{}
 		for i := len(got) - 1; i >= 0; i-- { // append oldest-first
-			e := probeEntry{ts: got[i].tsMS / 1000, rtt: float32(math.NaN()), manual: got[i].mRaw == 1}
+			e := probeEntry{ts: got[i].tsMS / 1000, tsMS: got[i].tsMS, rtt: float32(math.NaN()), manual: got[i].mRaw == 1}
 			if got[i].rtt != nil {
 				e.rtt = float32(*got[i].rtt)
 			}
@@ -333,9 +358,71 @@ func (pw *ProbeWorker) warmStats(ctx context.Context) {
 		}
 		backfillLast60(k)
 	}
+	// M3 defect 3 (startup-delete leak): re-check existence at publish
+	// time, INSIDE the statsMu critical section. pw.Run starts concurrently
+	// with the HTTP server: a DELETE that claims state='deleting' and runs
+	// Remove() between the sensor-list query above and the publish would
+	// otherwise re-insert the deleted sensor's ~60-85 KB series, which the
+	// vanished pass (iterating pw.loops) never reclaims — the sensor's loop
+	// is already gone. The re-check must run under statsMu because
+	// removeSensorState's statsCache delete serializes against the publish:
+	// a claim that commits BEFORE the query excludes the sid outright; a
+	// claim that commits AFTER leaves Remove blocked on statsMu until the
+	// publish finishes, and Remove then deletes whatever the publish
+	// inserted. Holding statsMu across one chunked IN query per 500 ids
+	// stalls recordProbe/PingNow for ~ms at STARTUP only (warm runs once,
+	// before probe loops start) — the alternative is the leak.
+	// History: docs/DECISIONS.md → m3-warm-publish-inplace-merge
+	ids := make([]string, 0, len(keys))
+	for _, k := range keys {
+		ids = append(ids, k.id)
+	}
+	alive := make(map[string]bool, len(keys))
+	aliveAll := false
 	pw.statsMu.Lock()
+	if ctx.Err() != nil {
+		log.Printf("stats warm: aborted before publish (shutdown)")
+		pw.statsMu.Unlock()
+		return
+	}
+	for i := 0; i < len(ids); i += store.InQueryChunk {
+		end := i + store.InQueryChunk
+		if end > len(ids) {
+			end = len(ids)
+		}
+		q := make([]string, end-i)
+		for j := range q {
+			q[j] = "?"
+		}
+		args := make([]any, 0, end-i)
+		for _, id := range ids[i:end] {
+			args = append(args, id)
+		}
+		rows, err := pw.db.QueryContext(ctx,
+			`SELECT id FROM sensors WHERE id IN (`+strings.Join(q, ",")+`) AND state IN ('active','paused')`, args...)
+		if err != nil {
+			log.Printf("stats warm: publish existence re-check failed: %v (publishing unfiltered)", err)
+			aliveAll = true
+			break
+		}
+		for rows.Next() {
+			var id string
+			if rows.Scan(&id) == nil {
+				alive[id] = true
+			}
+		}
+		rows.Close()
+		if ctx.Err() != nil {
+			log.Printf("stats warm: aborted during publish re-check (shutdown)")
+			pw.statsMu.Unlock()
+			return
+		}
+	}
 	built := 0
 	for sid, a := range byID {
+		if !aliveAll && !alive[sid] {
+			continue // deleted since the list query — never publish a ghost series
+		}
 		// Don't clobber a live write that landed DURING the warm read:
 		// recordProbe (probe loop or API PingNow) may have appended a
 		// fresher entry while this chunk query was in flight. Carry the
@@ -350,17 +437,35 @@ func (pw *ProbeWorker) warmStats(ctx context.Context) {
 		// the same UTC second as the snapshot's newest entry is kept, not
 		// dropped (an empty snapshot reports lastTs()==0, so every live entry
 		// is carried over in that case).
+		// M3 defect 2: ms-stamped entries carry on a STRICT tsMS comparison —
+		// a live probe whose DB row the warm read already captured (same
+		// tsMS) must not be appended a second time (the second-granularity
+		// >= re-carried it and skewed total24/lost24). tsMS==0 entries (no
+		// ms clock) fall back to the second-level rule above.
+		// M3 defect 1: merge INTO `old` under its write lock and keep the
+		// *probeSeries pointer — a pointer swap orphaned a recordProbe that
+		// had fetched the old pointer between the statsMu fetch and the
+		// series lock (it appended to the orphan; the probe was silently
+		// lost). assignData copies data fields only, never the embedded
+		// RWMutex.
 		if old := pw.statsCache[sid]; old != nil {
 			old.mu.Lock()
 			for _, e := range old.snapshot() {
-				if e.ts >= a.series.lastTs() {
+				if e.tsMS == 0 {
+					if e.ts >= a.series.lastTs() {
+						a.series.append(e)
+					}
+				} else if e.tsMS > a.series.lastTsMS() {
 					a.series.append(e)
 				}
 			}
+			old.assignData(a.series)
 			old.mu.Unlock()
+			built += old.len()
+		} else {
+			pw.statsCache[sid] = a.series
+			built += a.series.len()
 		}
-		pw.statsCache[sid] = a.series
-		built += a.series.len()
 	}
 	pw.statsMu.Unlock()
 	log.Printf("stats warm: loaded %d probes for %d sensors", built, len(byID))
@@ -416,6 +521,14 @@ func (pw *ProbeWorker) recordProbe(id string, e probeEntry) {
 		pw.statsCache[id] = s
 	}
 	pw.statsMu.Unlock()
+	// M3 test seam: the defect-1 race window — the statsCache pointer is
+	// fetched (statsMu released above) but the series lock is not yet
+	// taken. A pointer-swap publish inside this window orphans the fetched
+	// pointer; the in-place merge keeps identity, and the seam lets the pin
+	// hold the interleave deterministically.
+	if recordProbeFetchedSeam != nil {
+		recordProbeFetchedSeam()
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	// Monotonic ts clamp: probeEntry.ts is captured
@@ -425,8 +538,17 @@ func (pw *ProbeWorker) recordProbe(id string, e probeEntry) {
 	// cutoff walks depend on. Clamping to the newest stored ts costs one
 	// comparison per append and restores the invariant; equality is fine
 	// for the cutoff walks.
-	if n := len(s.raw); n > 0 && e.ts < s.raw[n-1].ts {
-		e.ts = s.raw[n-1].ts
+	if n := len(s.raw); n > 0 {
+		if e.ts < s.raw[n-1].ts {
+			e.ts = s.raw[n-1].ts
+		}
+		// M3: keep the tail's ms monotonic too — the warm carry-over's
+		// strict threshold is the tail's tsMS; a same-second append with an
+		// earlier ms would leave the threshold stale-low and let the warm
+		// publish re-carry a probe the live series already holds.
+		if e.tsMS > 0 && e.tsMS < s.raw[n-1].tsMS {
+			e.tsMS = s.raw[n-1].tsMS
+		}
 	}
 	s.append(e)
 }
