@@ -5862,6 +5862,6 @@ sentinel pin red on its own assertion AND the handler control red (500
 where the sentinel 400 was required). Full -race gate green on
 esthero-zentest, 538.9s.
 
-**Commit (backfilled):** <placeholder — backfilled at card end>
+**Commit (backfilled):** f866cdf
 
 **Spec:** /home/zen/pulsemon/reviews/gemini-v1.2.8/M6.md
