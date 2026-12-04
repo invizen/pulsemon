@@ -6038,7 +6038,7 @@ behaviorally (exactly the two fix arms; the four defense arms stayed
 green), original md5-restored (8a32c64c…). Full -race gate green on
 esthero-zentest, 542.9s.
 
-**Commit (backfilled):** pending
+**Commit (backfilled):** 0424645
 
 **Spec:** /home/zen/pulsemon/reviews/gemini-v1.2.8/batch-index.md
 §Author Q&A row Q7 — "**FIX** — normalize `:80`/`:443` before comparing.
