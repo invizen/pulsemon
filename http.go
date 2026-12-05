@@ -1241,9 +1241,12 @@ func validURL(t string) bool {
 		return false
 	}
 	// A bracketed IPv6 literal must be a valid IP literal, not a garbage
-	// string that happens to contain a colon.
+	// string that happens to contain a colon. A ZONE is refused too:
+	// url.Parse decodes %25 to %, and netip parses "fe80::1%eth0" with
+	// Zone()="eth0" — but a probe dial has no link scope to resolve a
+	// zone in (the same stance the webhook validator takes).
 	if strings.Contains(host, ":") {
-		if ip, err := netip.ParseAddr(host); err != nil || !ip.IsValid() {
+		if ip, err := netip.ParseAddr(host); err != nil || !ip.IsValid() || ip.Zone() != "" {
 			return false
 		}
 		return true

@@ -190,7 +190,8 @@ func (s *Server) handleAuthLogin(w http.ResponseWriter, r *http.Request) {
 	// Per-IP failure throttle: reject a locked-out client FAST, before any
 	// bcrypt work. beginAttempt counts the attempt in the SAME locked
 	// section that admits it — not recorded again below. Bucketed, not
-	// keyed on the full address (see throttleKey); full address in logs.
+	// keyed on the full address (see throttleKey); engage logs carry the
+	// bucket key (the full address for private/loopback sources).
 	ip := s.auth.ClientIP(r)
 	key := throttleKey(ip)
 	if ok, wait := s.auth.beginAttempt(key); !ok {
@@ -507,6 +508,13 @@ func (s *Server) reauthCurrentPassword(w http.ResponseWriter, r *http.Request, c
 		respondWithError(w, http.StatusBadRequest, errPasswordTooLong.Error())
 		return false
 	}
+	if caller == "" {
+		// Auth is off (no session): there is no account to reauthenticate
+		// against. Return before the KDF and the throttle maps — a ""
+		// username bucket would accumulate spray fails for no verifier.
+		respondWithError(w, http.StatusForbidden, "reauthentication required")
+		return false
+	}
 	// Per-IP failure throttle, identical bucketing to login: this endpoint
 	// verifies a real password, so it carries the same 7-failures/60s →
 	// 5-minute lockout (beginAttempt counts in the same locked section).
@@ -624,6 +632,10 @@ func (s *Server) handleAuthUserPassword(w http.ResponseWriter, r *http.Request) 
 		// empty-credential category (400, uncharged) BEFORE beginAttempt
 		// and before the KDF on req.Current.
 		// Same sentinel text as the SetUserPassword 400 it replaces.
+		respondWithError(w, http.StatusBadRequest, errPasswordWeak.Error())
+		return
+	}
+	if strings.TrimSpace(req.Password) == "" {
 		respondWithError(w, http.StatusBadRequest, errPasswordWeak.Error())
 		return
 	}

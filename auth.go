@@ -575,6 +575,9 @@ func (a *AuthState) AddUserMode(ctx context.Context, username, password string, 
 	if utf8.RuneCountInString(password) < minPasswordLen {
 		return errPasswordWeak
 	}
+	if strings.TrimSpace(password) == "" {
+		return errPasswordWeak
+	}
 	if len(password) > 72 { // bcrypt input limit
 		return errPasswordTooLong
 	}
@@ -791,6 +794,9 @@ func (a *AuthState) SetUserPassword(ctx context.Context, username, password stri
 	// rune count, not bytes — a multi-byte password with <8 runes must
 	// still be rejected as weak (len() counts UTF-8 bytes).
 	if utf8.RuneCountInString(password) < minPasswordLen {
+		return errPasswordWeak
+	}
+	if strings.TrimSpace(password) == "" {
 		return errPasswordWeak
 	}
 	// the O(1) length cap runs BEFORE isCommonPassword (which allocates

@@ -363,6 +363,7 @@ func (a *AuthState) beginAttempt(ip string) (bool, time.Duration) {
 		}
 	}
 	if len(kept) >= loginFailMax {
+		log.Printf("auth: login throttle: IP bucket %s locked out for %s after %d failures within %s", ip, loginLockout, loginFailMax, loginFailWindow)
 		a.loginThrottle.lockout[ip] = now.Add(loginLockout)
 		a.loginThrottle.fails[ip] = kept
 		return false, loginLockout
@@ -494,6 +495,7 @@ func (a *AuthState) beginUserAttempt(username, ipBucket string) (bool, time.Dura
 		// refused WITHOUT counting (mirrors beginAttempt's per-IP
 		// crossing) — the KDF never runs, so no budget is consumed.
 		// Checked BEFORE the hourly increment for that reason.
+		log.Printf("auth: account %q locked out for %s — %d failures within %s", username, loginLockout, loginFailMax, loginFailWindow)
 		a.loginThrottle.userLock[username] = now.Add(loginLockout)
 		a.loginThrottle.userFails[username] = kept
 		return false, loginLockout, false
@@ -512,6 +514,7 @@ func (a *AuthState) beginUserAttempt(username, ipBucket string) (bool, time.Dura
 	if b.count >= loginHourFailMax {
 		// Budget spent: refuse WITHOUT counting and WITHOUT a userFails
 		// append — the check never ran; reserved=false, callers refund nothing.
+		log.Printf("auth: account %q locked out for %s — hourly failure budget (%d) spent", username, loginHourLockout, loginHourFailMax)
 		a.loginThrottle.userLock[username] = now.Add(loginHourLockout)
 		a.loginThrottle.userFails[username] = kept
 		return false, loginHourLockout, false

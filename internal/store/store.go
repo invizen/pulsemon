@@ -1510,7 +1510,7 @@ func (db *Store) SetUserPassword(username, passwordHash string) error {
 		return err
 	}
 	if n, _ := res.RowsAffected(); n == 0 {
-		return fmt.Errorf("no such user: %s", username)
+		return fmt.Errorf("%w: %s", ErrUserNotFound, username)
 	}
 	return nil
 }
@@ -1614,7 +1614,7 @@ func (db *Store) ActiveSensorIDs(ctx context.Context) ([]string, error) {
 	for rows.Next() {
 		var id string
 		if err := rows.Scan(&id); err != nil {
-			return ids, err
+			return nil, err // never a partial set: resume restores exactly the snapshot
 		}
 		ids = append(ids, id)
 	}
