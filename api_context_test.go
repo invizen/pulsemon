@@ -94,7 +94,7 @@ func TestFix_HandlerDBCallsHonorRequestContext(t *testing.T) {
 // TestFix_MaintenanceAndTagDeleteHonorRequestContext pins the ctx
 // contract: the last four ctx-less DB calls on the request path —
 // ActiveSensorIDs, EnterMaintenanceWithFreshSnapshot, LeaveMaintenanceFromSnapshot,
-// DeleteTag — now carry the request context. Same pool-level fast-fail
+// DeleteTagReturning — now carry the request context. Same pool-level fast-fail
 // contract as TestFix_HandlerDBCallsHonorRequestContext: a dead ctx means
 // the statement never runs.
 //
@@ -149,15 +149,15 @@ func TestFix_MaintenanceAndTagDeleteHonorRequestContext(t *testing.T) {
 
 	// 2-4. The three narrow-window methods, called directly with a
 	// canceled ctx: each must fast-fail with the store intact.
-	if _, err := db.DeleteTag(ctx, "ctxtag"); err == nil {
-		t.Error("DeleteTag with a canceled ctx: want an error (statement never ran)")
+	if _, err := db.DeleteTagReturning(ctx, "ctxtag"); err == nil {
+		t.Error("DeleteTagReturning with a canceled ctx: want an error (statement never ran)")
 	}
 	var n int
 	if err := db.QueryRow("SELECT COUNT(*) FROM sensor_tags WHERE tag = 'ctxtag'").Scan(&n); err != nil {
 		t.Fatal(err)
 	}
 	if n != 1 {
-		t.Error("DeleteTag with a canceled ctx deleted the tag row")
+		t.Error("DeleteTagReturning with a canceled ctx deleted the tag row")
 	}
 	if _, err := db.EnterMaintenanceWithFreshSnapshot(ctx); err == nil {
 		t.Error("EnterMaintenanceWithFreshSnapshot with a canceled ctx: want an error")
@@ -192,14 +192,14 @@ func TestFix_MaintenanceAndTagDeleteHonorRequestContext(t *testing.T) {
 	if got := db.GetSetting("maintenance_mode"); got == "1" {
 		t.Error("LeaveMaintenanceFromSnapshot with live ctx did not clear the mode flag")
 	}
-	if _, err := db.DeleteTag(context.Background(), "ctxtag"); err != nil {
-		t.Errorf("DeleteTag with live ctx: %v", err)
+	if _, err := db.DeleteTagReturning(context.Background(), "ctxtag"); err != nil {
+		t.Errorf("DeleteTagReturning with live ctx: %v", err)
 	}
 	if err := db.QueryRow("SELECT COUNT(*) FROM sensor_tags WHERE tag = 'ctxtag'").Scan(&n); err != nil {
 		t.Fatal(err)
 	}
 	if n != 0 {
-		t.Error("DeleteTag with live ctx did not delete the tag row")
+		t.Error("DeleteTagReturning with live ctx did not delete the tag row")
 	}
 }
 

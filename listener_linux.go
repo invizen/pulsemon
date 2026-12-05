@@ -56,19 +56,9 @@ func autoRestarts() bool { return true }
 // Callers must have flushed their API response BEFORE calling this: the
 // process is about to die.
 func requestRestart() restartOutcome {
-	exe, _ := os.Executable()
 	switch {
 	case isSystemdManaged():
-		cmd := exec.Command(exe, "restart")
-		env := make([]string, 0, len(os.Environ()))
-		for _, kv := range os.Environ() {
-			if strings.HasPrefix(kv, "SYSTEMD_EXEC_PID=") {
-				continue // the helper must act as an external caller
-			}
-			env = append(env, kv)
-		}
-		cmd.Env = env
-		cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+		cmd := newRestartHelperCmd()
 		if err := cmd.Start(); err != nil {
 			return restartOutcome{hint: "restart the pulsemon service to apply TLS"}
 		}
@@ -152,17 +142,25 @@ func reexec() error {
 	return cmd.Start()
 }
 
-// startRestartHelper spawns the detached `pulsemon restart` helper that
-// performs the actual systemctl restart. The helper must NOT inherit
-// SYSTEMD_EXEC_PID (it acts as an external caller, not the service). It is
-// invoked through startRestartHelperFn so the systemd-managed path of
-// runRestartCommand is testable WITHOUT spawning a real process.
-func startRestartHelper() error {
+// newRestartHelperCmd builds the detached `pulsemon restart` helper command
+// shared by startRestartHelper (CLI) and requestRestart (server, which adds
+// the reaping Wait): the helper must NOT inherit SYSTEMD_EXEC_PID (it acts
+// as an external caller, not the service) and runs in its own session — one
+// spawn shape so the two paths cannot drift (N1).
+func newRestartHelperCmd() *exec.Cmd {
 	exe, _ := os.Executable()
 	cmd := exec.Command(exe, "restart")
 	cmd.Env = filterEnv("SYSTEMD_EXEC_PID=")
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
-	return cmd.Start()
+	return cmd
+}
+
+// startRestartHelper spawns the detached `pulsemon restart` helper that
+// performs the actual systemctl restart. It is invoked through
+// startRestartHelperFn so the systemd-managed path of runRestartCommand is
+// testable WITHOUT spawning a real process.
+func startRestartHelper() error {
+	return newRestartHelperCmd().Start()
 }
 
 // startRestartHelperFn and restartSystemdServiceFn are the two external side

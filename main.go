@@ -398,9 +398,7 @@ func startListener(srv *http.Server, db *store.Store, stop <-chan struct{}) {
 				}
 				signalBound()    // the socket is bound — the server is reachable
 				defer ln.Close() // no leaked socket on a retry after a failed serve
-				errCh := make(chan error, 1)
-				go func() { errCh <- srv.Serve(ln) }()
-				return <-errCh
+				return srv.Serve(ln)
 			})
 		}
 	}()
@@ -425,9 +423,7 @@ func listenTLS(srv *http.Server, addr string, signalBound func()) error {
 	}
 	signalBound() // the socket is bound — the server is reachable
 	defer ln.Close()
-	errCh := make(chan error, 1)
-	go func() { errCh <- srv.ServeTLS(ln, "", "") }()
-	return <-errCh
+	return srv.ServeTLS(ln, "", "")
 }
 
 // certFingerprint is the change-detector fingerprint for the cert/key pair.

@@ -276,48 +276,6 @@ func (a *AuthState) SessionUserAndRenewal(tok string, renew bool) (user string, 
 	return s.user, true, due, pinSecure, maxAge
 }
 
-// CookieRenewalDue reports whether the session's browser cookie is old
-// enough to warrant a re-issue (and stamps cookieIssued=now when it is).
-// The cookie carries a fixed Max-Age=authSessionTTL set at login, so a
-// continuously-active user — whose in-memory expiry ValidSession slides on
-// every request — would still be logged out when the browser deletes the
-// cookie exactly TTL after login. Re-issuing once the cookie ages past
-// half the TTL keeps an active user's cookie ≥ half a TTL from browser-
-// side expiry; an idle user's cookie and session both lapse after TTL of
-// inactivity (the intended sliding behavior). The gate re-issues the SAME
-// token (no rotation) when this returns true — at most one Set-Cookie per
-// half-TTL of activity, never per request.
-//
-// The third return is the renewed cookie's lifetime: the full TTL, capped
-// at the session's REMAINING absolute lifetime (created +
-// authSessionMaxAge − now) — uncapped, a renewal near the 30-day cap
-// handed the browser a week-long cookie for a session the server rejects
-// within a day. A session at/past the cap gets no renewal at all.
-func (a *AuthState) CookieRenewalDue(tok string) (due bool, pinSecure bool, maxAge time.Duration) {
-	if tok == "" {
-		return false, false, 0
-	}
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	s, ok := a.sessions[tok]
-	if !ok || !time.Now().Before(s.expiry) {
-		return false, false, 0
-	}
-	maxAge = authSessionTTL
-	if rem := s.created.Add(authSessionMaxAge).Sub(time.Now()); rem < maxAge {
-		maxAge = rem
-	}
-	if maxAge <= 0 {
-		return false, s.cookieSecure, 0
-	}
-	if time.Since(s.cookieIssued) < authSessionTTL/2 {
-		return false, s.cookieSecure, maxAge
-	}
-	s.cookieIssued = time.Now()
-	a.sessions[tok] = s
-	return true, s.cookieSecure, maxAge
-}
-
 // stampCookieIssued records that the browser cookie was re-issued (
 // the stamp belongs to the EMIT, not the check — SessionUserAndRenewal
 // reports due without stamping, so a noRenew request never advances the
@@ -442,7 +400,7 @@ func (s *Server) setAuthCookie(w http.ResponseWriter, r *http.Request, value str
 }
 
 // setAuthCookieLifetime is setAuthCookie with an explicit cookie lifetime:
-// session-cookie RENEWALS pass the CookieRenewalDue-capped lifetime so a
+// session-cookie RENEWALS pass the renewal-capped lifetime so a
 // renewal near the absolute session cap cannot advertise a full-TTL cookie
 // for a session about to die.
 func (s *Server) setAuthCookieLifetime(w http.ResponseWriter, r *http.Request, value string, pinSecure bool, lifetime time.Duration) {

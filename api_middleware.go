@@ -501,7 +501,7 @@ func (s *Server) authGate() http.Handler {
 				// SAME token once the cookie ages past half the TTL:
 				// at most one Set-Cookie per ~3.5 days of activity,
 				// never per 5s poll. The re-issue lifetime is the
-				// CookieRenewalDue-capped one: a renewal near the
+				// renewal-capped one: a renewal near the
 				// 30-day absolute cap expires with the session, not a
 				// week past it.
 				// Skip the renewal on logout/disable: both handlers end the

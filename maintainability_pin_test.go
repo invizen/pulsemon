@@ -88,7 +88,7 @@ func TestAuthSplitFilesStaySplit(t *testing.T) {
 	anchors := map[string][]string{
 		"auth.go":          {"type AuthState", "func NewAuthState"},
 		"auth_throttle.go": {"func throttleKey", "func (a *AuthState) ClientIP", "func (a *AuthState) beginAttempt"},
-		"auth_session.go":  {"func (a *AuthState) CreateSession", "func (a *AuthState) CookieRenewalDue"},
+		"auth_session.go":  {"func (a *AuthState) CreateSession", "func (a *AuthState) SessionUserAndRenewal"},
 		"auth_handlers.go": {"func (s *Server) handleAuthLogin", "func (s *Server) requireAdmin"},
 	}
 	for name, syms := range anchors {

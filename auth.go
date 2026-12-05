@@ -47,8 +47,8 @@ const (
 	// authSessionMaxAge is the ABSOLUTE session lifetime from login, independent
 	// of activity: a sliding TTL alone would let a continuously-active (or
 	// periodically-replayed stolen) cookie never lapse. Sliding 7-day, absolute
-	// 30-day; CookieRenewalDue keeps an active cookie ≥ half the TTL from
-	// expiring on the browser side.
+	// 30-day; the gate's renewal check keeps an active cookie ≥ half the
+	// TTL from expiring on the browser side.
 	authSessionMaxAge = 30 * 24 * time.Hour
 	bcryptCost        = bcrypt.DefaultCost
 	minPasswordLen    = 8
@@ -157,9 +157,8 @@ type authSession struct {
 	// after login even though ValidSession slides the in-memory expiry on
 	// every use — the sliding-session design was defeated by the cookie's
 	// fixed expiry. authGate re-issues the
-	// same token once the cookie ages past half the TTL
-	// (CookieRenewalDue), keeping an active user's cookie ahead of its
-	// browser-side expiry.
+	// same token once the cookie ages past half the TTL, keeping an
+	// active user's cookie ahead of its browser-side expiry.
 	cookieIssued time.Time
 	// cookieSecure pins the Secure decision made when the session was
 	// minted: renewals re-issue the cookie on a

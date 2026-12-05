@@ -1372,15 +1372,6 @@ func setSettingConn(c *sql.Conn, key, value string) error {
 	return err
 }
 
-// DeleteTag removes one tag from every sensor; returns how many sensors lost it.
-func (db *Store) DeleteTag(ctx context.Context, tag string) (int64, error) {
-	res, err := db.ExecContext(ctx, "DELETE FROM sensor_tags WHERE tag = ?", tag)
-	if err != nil {
-		return 0, err
-	}
-	return res.RowsAffected()
-}
-
 // DeleteTagReturning removes one tag from every sensor and returns the
 // sensor ids it came off of, atomically. A pre-SELECT + delete pair would
 // leave a TOCTOU window in which a sensor gaining/losing the tag between

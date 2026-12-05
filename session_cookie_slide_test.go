@@ -19,7 +19,7 @@ import (
 // the sliding-session design (server expiry = last-use+7d is always >=
 // cookie expiry = login+7d, so the cookie always died first). The gate
 // now re-issues the SAME token once the cookie ages past half the TTL
-// (CookieRenewalDue), and SessionUser (the gate-exempt /api/auth/status
+// (the gate's renewal decision), and SessionUser (the gate-exempt /api/auth/status
 // path) slides like ValidSession. A regression fails (no Set-Cookie on an
 // aged session; SessionUser leaves the backdated expiry alone).
 func TestFix_SessionCookieSlides(t *testing.T) {
@@ -144,8 +144,9 @@ func TestFix_SessionCookieSlides(t *testing.T) {
 // at the absolute cap. Capped, the browser drops the cookie when the
 // session actually dies; a session at/past the cap gets no renewal at all.
 //
-// Method-level: CookieRenewalDue's third return is the capped lifetime
-// (full TTL for a young session, ≈1d at day 29, 0/due=false at the cap).
+// Method-level: SessionUserAndRenewal's maxAge return is the capped
+// lifetime (full TTL for a young session, ≈1d at day 29, 0/due=false at
+// the cap).
 // Gate-level: the Set-Cookie on a day-29 renewal carries Max-Age ≈ 1d —
 // NOT the full 7d — and the value is the same token.
 func TestFix_RenewalCookieCappedByMaxAge(t *testing.T) {
@@ -175,19 +176,19 @@ func TestFix_RenewalCookieCappedByMaxAge(t *testing.T) {
 		t.Fatal("CreateSession failed")
 	}
 	age(tok, time.Now().Add(-10*24*time.Hour), time.Now().Add(-authSessionTTL/2))
-	if due, _, maxAge := srv.auth.CookieRenewalDue(tok); !due || maxAge != authSessionTTL {
+	if _, _, due, _, maxAge := srv.auth.SessionUserAndRenewal(tok, true); !due || maxAge != authSessionTTL {
 		t.Fatalf("day-10 renewal: due=%v maxAge=%v, want due + full %v", due, maxAge, authSessionTTL)
 	}
 	// Day 29 + 1h (→ ~23h remaining): renewal due, lifetime capped to the
 	// remaining absolute lifetime, not the full TTL.
 	age(tok, time.Now().Add(-29*24*time.Hour-time.Hour), time.Now().Add(-authSessionTTL/2))
-	if due, _, maxAge := srv.auth.CookieRenewalDue(tok); !due || maxAge > 24*time.Hour || maxAge < 22*time.Hour {
+	if _, _, due, _, maxAge := srv.auth.SessionUserAndRenewal(tok, true); !due || maxAge > 24*time.Hour || maxAge < 22*time.Hour {
 		t.Fatalf("day-29 renewal: due=%v maxAge=%v, want due + ~23h cap (not the full %v)", due, maxAge, authSessionTTL)
 	}
 	// At/past the cap: no renewal (the session is dead to validation
 	// anyway; advertising any cookie life would be a lie).
 	age(tok, time.Now().Add(-30*24*time.Hour-time.Hour), time.Now().Add(-authSessionTTL/2))
-	if due, _, maxAge := srv.auth.CookieRenewalDue(tok); due || maxAge != 0 {
+	if _, _, due, _, maxAge := srv.auth.SessionUserAndRenewal(tok, true); due || maxAge != 0 {
 		t.Fatalf("past-cap renewal: due=%v maxAge=%v, want no renewal", due, maxAge)
 	}
 
