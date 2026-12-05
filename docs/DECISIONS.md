@@ -6261,3 +6261,43 @@ tree re-passed all pins.
 **Why:** five "intentional, keep" adjudications, two backlog items (Q2, Q6), and two fixes routed into wave 1 (Q1→M11/E1, Q7→E4). Without this entry a future review pass re-litigates all eight questions from scratch.
 **Pinned by:** n/a — docs-only record (no code contract).
 **Spec:** /home/zen/pulsemon/reviews/gemini-v1.2.8/QUESTIONS-FOR-AUTHOR.md + batch-index.md §Author Q&A
+
+## m1-hourly-admission-boundary (auth_throttle.go, auth_hourly_budget_test.go, 2026-12-05)
+
+**Decision:** `beginUserAttempt`'s hourly cap check now runs BEFORE the count
+increment, not after. Old shape: `b.count++` then
+`if b.count >= loginHourFailMax` — the attempt whose increment reached the cap
+was refused before its KDF ran, so only 29 credential checks ran per hour (the
+30th attempt was rejected even with the correct password), and that refusal
+appended `now` to `userFails` — a phantom charge against the 7/60s rolling
+window for a check that never ran — while returning `reserved=true` for an
+attempt that took nothing. New rule: exactly `loginHourFailMax` (30) attempts
+per hour per username get the KDF; the 31st is refused with the 1-hour lockout,
+the pruned rolling slice is written back WITHOUT a timestamp, and
+`reserved=false` (both call sites — login and password change — refund only
+what was reserved, so a refusal refunds nothing at the username layer). The
+per-IP layer and the rolling-60s branch are unchanged (the rolling refusal
+already checked before recording).
+
+**Why:** operator-visible off-by-one: a legitimate user who had made 29
+attempts in the hour (a buggy client retrying) found their 30th attempt — which
+should have been the last free check — refused and the account locked an hour
+early, while the refusal's own phantom timestamp counted toward the 7/60s
+rolling lockout.
+
+**Pinned by:** `TestRecordUserFailHourlyBudgetLocks` — seeds count 29, asserts
+the 30th attempt is ADMITTED (no lock, count 30), the 31st is REFUSED with a
+~1h lockout, the count stays at 30 (refusal not counted), and `userFails`
+length stays 1 (no phantom timestamp).
+`TestHourlyBudgetPersistsAcrossRollingLockout` — a 7-fail burst + 24 paced
+attempts (30 admitted + the refusal) locks for an hour at count 30: the budget
+persists across rolling-lockout expiry. Positive controls:
+`TestHourlyBudgetSelfResetsAfterWindow` (elapsed budget re-anchors, no
+immediate re-lock), `TestClearUserFailClearsHourlyBudget` (success clears the
+budget), `TestKnownGoodExemptFromHourlyLock` (operator exemption unaffected).
+Sabotage-verified: old hourly block restored (increment-first + phantom append
++ reserved=true) → the boundary pin FAILS ("the 30th attempt in the hour must
+be admitted"); tree MD5-verified restored. Diet pin green (auth_throttle.go is
+dieted; the function's comments were trimmed to house style when the pin fired
+at 50:45).
+**Spec:** chat-pasted findings batch 2026-12-04 (findings m1–m5).

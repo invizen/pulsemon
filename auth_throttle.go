@@ -459,8 +459,7 @@ func (a *AuthState) beginUserAttempt(username, ipBucket string) (bool, time.Dura
 	defer a.loginThrottle.Unlock()
 	a.ensureThrottleMaps()
 	now := time.Now()
-	// Known-good (username, IP bucket) pair: exempt from the reservation
-	// and the lockout (see knownGoodKey).
+	// Known-good (username, IP bucket) pair: exempt (see knownGoodKey).
 	if t, ok := a.loginThrottle.knownGood[knownGoodKey(username, ipBucket)]; ok && now.Sub(t) < knownGoodTTL {
 		return true, 0, false
 	}
@@ -490,12 +489,9 @@ func (a *AuthState) beginUserAttempt(username, ipBucket string) (bool, time.Dura
 		a.loginThrottle.userFails[username] = kept
 		return false, loginLockout, false
 	}
-	// Hourly budget: re-anchor by wall clock (>= so the budget is already
-	// reset the instant a 1h lockout lifts) and count this attempt BEFORE
-	// the KDF. It PERSISTS across rolling lockouts, so a 7-fails/60s →
-	// 5-min burst repeated every 6 min (~70/hr) can't outrun the 30/hr
-	// cap. The crossing attempt stays counted — it is the 30th in the
-	// hour (the pre-C3 contract: the 30th fail was the one that locked).
+	// Hourly budget: re-anchor by wall clock (>=: reset the instant a 1h
+	// lockout lifts). PERSISTS across rolling lockouts, so paced bursts
+	// (~70/hr via 7-fails/60s → 5-min cycles) can't outrun the 30/hr cap.
 	b := a.loginThrottle.userHour[username]
 	if b == nil {
 		b = &userHourBudget{}
@@ -504,13 +500,16 @@ func (a *AuthState) beginUserAttempt(username, ipBucket string) (bool, time.Dura
 	if now.Sub(b.start) >= loginHourWindow {
 		b.start, b.count = now, 0
 	}
-	b.count++
 	if b.count >= loginHourFailMax {
+		// Budget spent: refuse WITHOUT counting and WITHOUT a userFails
+		// append — the check never ran; reserved=false, callers refund nothing.
 		a.loginThrottle.userLock[username] = now.Add(loginHourLockout)
-		a.loginThrottle.userFails[username] = append(kept, now)
-		return false, loginHourLockout, true
+		a.loginThrottle.userFails[username] = kept
+		return false, loginHourLockout, false
 	}
-	// Admitted: the timestamp IS the attempt (reserved before the KDF).
+	// Admitted: increment AFTER the cap check (exactly loginHourFailMax
+	// KDFs/hr). History: docs/DECISIONS.md → m1-hourly-admission-boundary.
+	b.count++
 	a.loginThrottle.userFails[username] = append(kept, now)
 	return true, 0, true
 }

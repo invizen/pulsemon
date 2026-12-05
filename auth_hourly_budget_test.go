@@ -10,11 +10,16 @@ import (
 	"time"
 )
 
-// TestRecordUserFailHourlyBudgetLocks pins the core of the paced-login fix:
-// an attacker who stays UNDER the 60s rolling threshold (7/60s) is still
-// capped by the hourly budget. 29 fails spread over the past 50 min (rolling
-// window empty — all pruned) + 1 more = the 30th in the hour → a 1-hour
-// lockout, not the 5-min rolling one.
+// TestRecordUserFailHourlyBudgetLocks pins the core of the paced-login fix
+// and its admission boundary: an attacker who stays UNDER the 60s rolling
+// threshold (7/60s) is still capped by the hourly budget — exactly
+// loginHourFailMax (30) attempts get the KDF per hour. 29 paced fails seed
+// the budget (rolling window empty — all pruned); the 30th is ADMITTED
+// (count reaches 30, no lock — the cap check runs BEFORE the increment);
+// the 31st is REFUSED with a 1-hour lockout, not the 5-min rolling one.
+// The refusal must not append a userFails timestamp or climb the count: the
+// check never ran, and a phantom entry would charge the rolling window for
+// an attempt that never happened.
 func TestRecordUserFailHourlyBudgetLocks(t *testing.T) {
 	a := NewAuthState(newTestDB(t))
 	a.ensureThrottleMaps()
@@ -27,25 +32,52 @@ func TestRecordUserFailHourlyBudgetLocks(t *testing.T) {
 		count: 29,
 	}
 
-	// One more attempt: rolling stays at 1 (no 7/60s trip), hourly hits 30.
-	a.beginUserAttempt("admin", "")
+	// Attempt 30: ADMITTED — 29 < 30, so it still gets its KDF.
+	ok, _, reserved := a.beginUserAttempt("admin", "")
+	if !ok || !reserved {
+		t.Fatal("the 30th attempt in the hour must be admitted (budget 29 < 30)")
+	}
+	a.loginThrottle.Lock()
+	_, locked := a.loginThrottle.userLock["admin"]
+	b := a.loginThrottle.userHour["admin"]
+	a.loginThrottle.Unlock()
+	if locked {
+		t.Fatal("account locked on the 30th attempt — the lockout belongs to the 31st")
+	}
+	if b == nil || b.count != 30 {
+		t.Fatalf("hourly budget after the 30th attempt = %+v, want count 30", b)
+	}
 
+	// Attempt 31: REFUSED with the 1-hour lockout. The count stays at the
+	// cap and no phantom failure timestamp is appended.
+	ok, _, reserved = a.beginUserAttempt("admin", "")
+	if ok || reserved {
+		t.Fatal("the 31st attempt in the hour must be refused with no reservation")
+	}
 	a.loginThrottle.Lock()
 	until, locked := a.loginThrottle.userLock["admin"]
+	b = a.loginThrottle.userHour["admin"]
+	fails := len(a.loginThrottle.userFails["admin"])
 	a.loginThrottle.Unlock()
 	if !locked {
-		t.Fatal("account not locked after the 30th fail in the hour")
+		t.Fatal("account not locked after the 31st fail in the hour")
 	}
 	if rem := until.Sub(time.Now()); rem < 50*time.Minute || rem > time.Hour {
 		t.Fatalf("lockout remaining = %v, want ~1h (the hourly lockout, not the 5-min rolling)", rem)
+	}
+	if b == nil || b.count != 30 {
+		t.Fatalf("hourly budget after the refusal = %+v, want count 30 (the refused attempt is not counted)", b)
+	}
+	if fails != 1 {
+		t.Fatalf("userFails length = %d, want 1 — the refusal must not append a phantom failure timestamp", fails)
 	}
 }
 
 // TestHourlyBudgetPersistsAcrossRollingLockout is the discriminating pin for
 // the burst-attack vector: 7-fail bursts every 6 min
 // (~70/hr). The hourly budget must SURVIVE the rolling lockout expiry
-// (checkUserLock wipes userFails, not userHour), so a burst + 23 paced fails
-// reaches the 30/hr cap and locks for an hour.
+// (checkUserLock wipes userFails, not userHour), so a burst + 24 paced
+// attempts (30 admitted + the refusal) locks for an hour.
 func TestHourlyBudgetPersistsAcrossRollingLockout(t *testing.T) {
 	a := NewAuthState(newTestDB(t))
 	a.ensureThrottleMaps()
@@ -82,9 +114,11 @@ func TestHourlyBudgetPersistsAcrossRollingLockout(t *testing.T) {
 		t.Fatalf("hourly budget after rolling-lockout expiry = %+v, want count 7 (must persist)", b)
 	}
 
-	// 23 more attempts, each in a FRESH 60s window (rolling never re-trips)
-	// → the hourly budget climbs 8..30 and the account locks for an hour.
-	for i := 0; i < 23; i++ {
+	// 24 more attempts, each in a FRESH 60s window (rolling never re-trips):
+	// the first 23 climb the hourly budget 8..30 (all ADMITTED — the cap
+	// check runs BEFORE the increment) and the 24th is refused with the
+	// 1-hour lockout. The count stays at the cap.
+	for i := 0; i < 24; i++ {
 		a.loginThrottle.Lock()
 		delete(a.loginThrottle.userFails, "admin") // fresh 60s window
 		a.loginThrottle.Unlock()
@@ -95,7 +129,7 @@ func TestHourlyBudgetPersistsAcrossRollingLockout(t *testing.T) {
 	b = a.loginThrottle.userHour["admin"]
 	a.loginThrottle.Unlock()
 	if !locked {
-		t.Fatal("account not locked after burst-1 + 23 paced fails")
+		t.Fatal("account not locked after burst-1 + 24 paced attempts")
 	}
 	if b.count != 30 {
 		t.Fatalf("hourly budget = %d, want 30", b.count)
