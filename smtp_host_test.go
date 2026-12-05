@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"net"
 	"testing"
 )
@@ -15,8 +16,8 @@ func TestValidateSMTPHostTrims(t *testing.T) {
 	withFakeResolver(t, map[string][]net.IP{
 		"mail.example": {net.ParseIP("10.0.0.25")},
 	})
-	if err := validateSMTPHost("  mail.example  "); err != nil {
-		t.Fatalf(`validateSMTPHost("  mail.example  ") = %v, want nil`, err)
+	if err := validateSMTPHost(context.Background(), "  mail.example  "); err != nil {
+		t.Fatalf(`validateSMTPHost(context.Background(), "  mail.example  ") = %v, want nil`, err)
 	}
 }
 
@@ -45,12 +46,12 @@ func TestValidateSMTPHostIP(t *testing.T) {
 		{"", false},                // empty
 	}
 	for _, c := range cases {
-		err := validateSMTPHost(c.host)
+		err := validateSMTPHost(context.Background(), c.host)
 		if c.ok && err != nil {
-			t.Errorf("validateSMTPHost(%q) = %v, want nil", c.host, err)
+			t.Errorf("validateSMTPHost(context.Background(), %q) = %v, want nil", c.host, err)
 		}
 		if !c.ok && err == nil {
-			t.Errorf("validateSMTPHost(%q) = nil, want an error", c.host)
+			t.Errorf("validateSMTPHost(context.Background(), %q) = nil, want an error", c.host)
 		}
 	}
 }
@@ -61,14 +62,14 @@ func TestValidateSMTPHostIP(t *testing.T) {
 func TestValidateSMTPHostFormat(t *testing.T) {
 	// Malformed hostnames: refused on format, before resolution.
 	for _, bad := range []string{"bad host", "exa mple.com", "-leading.com", "trailing-.com", "a..com", longLabel + ".com"} {
-		if err := validateSMTPHost(bad); err == nil {
-			t.Errorf("validateSMTPHost(%q) = nil, want a format error", bad)
+		if err := validateSMTPHost(context.Background(), bad); err == nil {
+			t.Errorf("validateSMTPHost(context.Background(), %q) = nil, want a format error", bad)
 		}
 	}
 	// localhost resolves to 127.0.0.1 (loopback) on every platform we care
 	// about, so it must be refused by the resolved-answer check.
-	if err := validateSMTPHost("localhost"); err == nil {
-		t.Error("validateSMTPHost(\"localhost\") = nil, want a loopback error")
+	if err := validateSMTPHost(context.Background(), "localhost"); err == nil {
+		t.Error("validateSMTPHost(context.Background(), \"localhost\") = nil, want a loopback error")
 	}
 }
 

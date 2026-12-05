@@ -173,20 +173,20 @@ func TestCGNATOptOutCleartextWebhookGates(t *testing.T) {
 		"pub.lan":   {net.ParseIP("93.184.216.34")},
 	})
 	setAllowCGNAT(t, false)
-	if err := validateWebhookURL("http://tail.lan/notify"); err == nil {
-		t.Error("validateWebhookURL(http://tail.lan) by default = nil, want refusal")
+	if err := validateWebhookURL(context.Background(), "http://tail.lan/notify"); err == nil {
+		t.Error("validateWebhookURL(context.Background(), http://tail.lan) by default = nil, want refusal")
 	}
 	setAllowCGNAT(t, true)
-	if err := validateWebhookURL("http://tail.lan/notify"); err != nil {
-		t.Errorf("validateWebhookURL(http://tail.lan) with opt-out = %v, want allow", err)
+	if err := validateWebhookURL(context.Background(), "http://tail.lan/notify"); err != nil {
+		t.Errorf("validateWebhookURL(context.Background(), http://tail.lan) with opt-out = %v, want allow", err)
 	}
 	// Mixed records stay refused even under the opt-out: a name that
 	// answers with a public address too cannot be trusted for cleartext.
-	if err := validateWebhookURL("http://mixed.lan/notify"); err == nil {
+	if err := validateWebhookURL(context.Background(), "http://mixed.lan/notify"); err == nil {
 		t.Error("mixed CGNAT+public records with opt-out accepted, want refusal")
 	}
 	// Pure public stays refused.
-	if err := validateWebhookURL("http://pub.lan/notify"); err == nil {
+	if err := validateWebhookURL(context.Background(), "http://pub.lan/notify"); err == nil {
 		t.Error("public host with opt-out accepted, want refusal (opt-out is CGNAT-only)")
 	}
 

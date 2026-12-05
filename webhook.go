@@ -322,7 +322,7 @@ func validateWebhookURLNoDNS(raw string) (string, string, error) {
 // %25eth0 in the URL) SURVIVE url.Parse and net.ParseIP rejects them, so
 // they are refused explicitly (a webhook dial has no link scope; a zone'd
 // literal is never a valid alert destination).
-func validateWebhookURL(raw string) error {
+func validateWebhookURL(ctx context.Context, raw string) error {
 	host, scheme, err := validateWebhookURLNoDNS(raw)
 	if err != nil {
 		return err
@@ -333,12 +333,14 @@ func validateWebhookURL(raw string) error {
 	// Resolve ONCE and reuse the answers for both the private-check (http
 	// relaxation) and the blocklist pass — resolving twice
 	// (httpAllowsPrivate + LookupIP) would double DNS and let the two
-	// answers disagree across a round-robin/rebind boundary. Bounded at 5s:
-	// a bare net.LookupIP has no deadline and a hung resolver stalled the
-	// caller indefinitely.
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	// answers disagree across a round-robin/rebind boundary. Bounded at 5s
+	// AND derived from the CALLER's context: a bare net.LookupIP has no
+	// deadline, a hung resolver stalled the caller indefinitely, and a
+	// settings PUT whose client left must not pin the resolver for the
+	// full cap (N2).
+	lctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	ips, err := webhookResolver.LookupIP(ctx, "ip", host)
+	ips, err := webhookResolver.LookupIP(lctx, "ip", host)
 	if err != nil {
 		if scheme == "http" {
 			// An http host whose privacy
@@ -615,7 +617,7 @@ func validateSMTPHostNoDNS(host string) error {
 // answers is what keeps loopback/metadata out. Hostnames are resolved and
 // every answer is checked, closing the save-time DNS-rebinding hole the
 // webhook path closes.
-func validateSMTPHost(host string) error {
+func validateSMTPHost(ctx context.Context, host string) error {
 	// Trim ONCE up front: the NoDNS pass once trimmed
 	// its own copy, so a row stored as " mail.lan " passed the shape
 	// check and then died as cannot resolve smtp host " mail.lan " —
@@ -627,13 +629,15 @@ func validateSMTPHost(host string) error {
 	if net.ParseIP(host) != nil {
 		return nil // IP literal: fully judged by the NoDNS pass.
 	}
-	// 5s deadline — context.Background() alone never times out. Resolved
-	// through the webhookResolver seam (production = the system
-	// resolver), the same seam the webhook SSRF checks use, so the
-	// resolved-answer path is testable without live DNS.
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	// 5s deadline derived from the CALLER's context — Background alone
+	// never times out, and a settings PUT whose client left must not pin
+	// the resolver for the full cap (N2). Resolved through the
+	// webhookResolver seam (production = the system resolver), the same
+	// seam the webhook SSRF checks use, so the resolved-answer path is
+	// testable without live DNS.
+	lctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	ips, err := webhookResolver.LookupIP(ctx, "ip", host)
+	ips, err := webhookResolver.LookupIP(lctx, "ip", host)
 	if err != nil {
 		return fmt.Errorf("cannot resolve smtp host %q: %v", host, err)
 	}

@@ -25,8 +25,12 @@ func (pw *ProbeWorker) finalRecoveryFromWarning(id, oldStatus, newStatus string)
 		return false
 	}
 	var from, to string
+	// ORDER BY id, NOT ts: a backward NTP step (or two events sharing a ts)
+	// inverts ts ordering and OFFSET 1 picks the wrong row — the rowid is
+	// monotonic for an append-only log. History: docs/DECISIONS.md →
+	// n2-clockstep-and-ctx-hygiene.
 	err := pw.db.QueryRow(`SELECT from_status, to_status FROM events
-		WHERE sensor_id = ? ORDER BY ts DESC LIMIT 1 OFFSET 1`, id).Scan(&from, &to)
+		WHERE sensor_id = ? ORDER BY id DESC LIMIT 1 OFFSET 1`, id).Scan(&from, &to)
 	if err != nil {
 		return false // no prior event (fresh sensor, 24h-purged history): no evidence of an alerted outage
 	}
@@ -202,7 +206,10 @@ func (pw *ProbeWorker) scheduleAlertRetry(id, status string) {
 		back = 0
 	}
 	backdated := time.Now().UTC().Add(-back)
-	res, err := pw.db.Exec(`UPDATE alert_state SET last_ts = ? WHERE sensor_id = ? AND status = ?`,
+	// ExecContext on stopCtx: the entry check above cannot cover a cancel
+	// landing MID-statement — a write racing db.Close() is exactly what n9
+	// guards against, and the context aborts it too.
+	res, err := pw.db.ExecContext(pw.stopCtx, `UPDATE alert_state SET last_ts = ? WHERE sensor_id = ? AND status = ?`,
 		store.FormatTS(backdated), id, status)
 	if err == nil {
 		if n, _ := res.RowsAffected(); n > 0 {

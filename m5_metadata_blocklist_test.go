@@ -29,6 +29,7 @@ package main
 // path must inherit the new entries through checkWebhookIP.
 
 import (
+	"context"
 	"net"
 	"strings"
 	"testing"
@@ -94,29 +95,29 @@ func TestM5SavePathBlockedBeforePlaintextGate(t *testing.T) {
 	// reason. On the old order the plaintext gate ran first and answered
 	// "must be an https:// URL ..." (link-local is not private) — the
 	// accurate refusal stayed hidden.
-	err := validateWebhookURL("http://metadata.example/hook")
+	err := validateWebhookURL(context.Background(), "http://metadata.example/hook")
 	if err == nil || !strings.Contains(err.Error(), "blocked address") {
-		t.Errorf(`validateWebhookURL("http://metadata.example/hook") = %v, want the "blocked address" refusal (blocklist before the plaintext gate)`, err)
+		t.Errorf(`validateWebhookURL(context.Background(), "http://metadata.example/hook") = %v, want the "blocked address" refusal (blocklist before the plaintext gate)`, err)
 	}
 	// Sanity: https to the same blocked address — same accurate reason in
 	// both orders (the blocklist pass is scheme-independent).
-	if err := validateWebhookURL("https://metadata.example/hook"); err == nil || !strings.Contains(err.Error(), "blocked address") {
-		t.Errorf(`validateWebhookURL("https://metadata.example/hook") = %v, want the "blocked address" refusal`, err)
+	if err := validateWebhookURL(context.Background(), "https://metadata.example/hook"); err == nil || !strings.Contains(err.Error(), "blocked address") {
+		t.Errorf(`validateWebhookURL(context.Background(), "https://metadata.example/hook") = %v, want the "blocked address" refusal`, err)
 	}
 	// Control: the plaintext gate survives the reorder — a public target
 	// over http still gets the https advice.
-	if err := validateWebhookURL("http://public.example/hook"); err == nil || !strings.Contains(err.Error(), "must be an https") {
-		t.Errorf(`validateWebhookURL("http://public.example/hook") = %v, want the plaintext-gate refusal`, err)
+	if err := validateWebhookURL(context.Background(), "http://public.example/hook"); err == nil || !strings.Contains(err.Error(), "must be an https") {
+		t.Errorf(`validateWebhookURL(context.Background(), "http://public.example/hook") = %v, want the plaintext-gate refusal`, err)
 	}
 	// Control: a private LAN relay over http still saves.
-	if err := validateWebhookURL("http://lan.example/hook"); err != nil {
-		t.Errorf(`validateWebhookURL("http://lan.example/hook") = %v, want allowed (private LAN relay)`, err)
+	if err := validateWebhookURL(context.Background(), "http://lan.example/hook"); err != nil {
+		t.Errorf(`validateWebhookURL(context.Background(), "http://lan.example/hook") = %v, want allowed (private LAN relay)`, err)
 	}
 	// The new hard entry at the save path, under the opt-out: the metadata
 	// host must be refused even when CGNAT is allowed (old shape: saved
 	// clean, then delivered the alert body to the IMDS at dial time).
 	setAllowCGNAT(t, true)
-	if err := validateWebhookURL("https://imds.example/hook"); err == nil {
+	if err := validateWebhookURL(context.Background(), "https://imds.example/hook"); err == nil {
 		t.Error("https://imds.example (100.100.100.200) saved under PULSEMON_ALLOW_CGNAT — the hard entry must not ride the opt-out")
 	}
 }
@@ -129,7 +130,7 @@ func TestM5SMTPHostRejectsMetadataUnderOptOut(t *testing.T) {
 		"imds.example": {net.ParseIP("100.100.100.200")},
 	})
 	setAllowCGNAT(t, true)
-	if err := validateSMTPHost("imds.example"); err == nil {
+	if err := validateSMTPHost(context.Background(), "imds.example"); err == nil {
 		t.Error("validateSMTPHost accepted the Alibaba IMDS address under the CGNAT opt-out — the SMTP path must inherit the webhook blocklist hard entries")
 	}
 	// Control: a tailnet-adjacent mail relay still validates under the
@@ -137,7 +138,7 @@ func TestM5SMTPHostRejectsMetadataUnderOptOut(t *testing.T) {
 	withFakeResolver(t, map[string][]net.IP{
 		"mail.tail.example": {net.ParseIP("100.100.100.101")},
 	})
-	if err := validateSMTPHost("mail.tail.example"); err != nil {
+	if err := validateSMTPHost(context.Background(), "mail.tail.example"); err != nil {
 		t.Errorf("validateSMTPHost refused the tailnet relay: %v", err)
 	}
 }

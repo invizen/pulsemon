@@ -85,18 +85,18 @@ func TestValidateWebhookURLCleartextAllPrivate(t *testing.T) {
 	})
 	// Mixed records over http: the dial rule would refuse this on every
 	// delivery, so save must refuse it too.
-	if err := validateWebhookURL("http://mixed.example/hook"); err == nil {
+	if err := validateWebhookURL(context.Background(), "http://mixed.example/hook"); err == nil {
 		t.Error("mixed A records over http://: accepted at save, but dialCheckedCleartext refuses it on every delivery")
 	} else if !strings.Contains(err.Error(), "https://") {
 		t.Errorf("mixed A records over http://: err = %v, want the https-required message", err)
 	}
 	// All-private over http: a legitimate LAN relay — must save.
-	if err := validateWebhookURL("http://lan.example/hook"); err != nil {
+	if err := validateWebhookURL(context.Background(), "http://lan.example/hook"); err != nil {
 		t.Errorf("all-private over http://: rejected (%v), want accepted (LAN relay)", err)
 	}
 	// The gate is scheme-scoped: the same mixed name over https is fine
 	// (TLS to a public address is the normal case).
-	if err := validateWebhookURL("https://mixed.example/hook"); err != nil {
+	if err := validateWebhookURL(context.Background(), "https://mixed.example/hook"); err != nil {
 		t.Errorf("mixed A records over https://: rejected (%v), want accepted", err)
 	}
 }

@@ -9,6 +9,7 @@ package main
 // in-tx writer persists the empty string.
 
 import (
+	"context"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -129,15 +130,15 @@ func TestSmtpFromToCanBeCleared(t *testing.T) {
 // and an invalid non-empty address still fails — the clear must not open
 // a hole for garbage.
 func TestSmtpFromToValidationStillGuards(t *testing.T) {
-	if err := validateProviderUpdateInternal("smtp", nil, nil,
+	if err := validateProviderUpdateInternal(context.Background(), "smtp", nil, nil,
 		map[string]string{"from": "", "to": ""}, map[string]string{}, false); err != nil {
 		t.Fatalf("empty from/to => %v, want nil (clearing must skip validation like port/tls_mode)", err)
 	}
-	if err := validateProviderUpdateInternal("smtp", nil, nil,
+	if err := validateProviderUpdateInternal(context.Background(), "smtp", nil, nil,
 		map[string]string{"from": "ops@home.lan"}, map[string]string{}, false); err != nil {
 		t.Fatalf("valid bare address => %v, want nil", err)
 	}
-	if err := validateProviderUpdateInternal("smtp", nil, nil,
+	if err := validateProviderUpdateInternal(context.Background(), "smtp", nil, nil,
 		map[string]string{"to": "not-an-address"}, map[string]string{}, false); err == nil {
 		t.Fatal("invalid to address => nil, want an error (validation must still guard non-empty values)")
 	}

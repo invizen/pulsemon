@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"net"
 	"net/url"
 	"strconv"
@@ -43,7 +44,7 @@ func TestProbeIPv6EdgeCases(t *testing.T) {
 		if ip != nil {
 			ipStr = ip.String() + " loop=" + strconv.FormatBool(ip.IsLoopback()) + " linkloc=" + strconv.FormatBool(ip.IsLinkLocalUnicast()) + " priv=" + strconv.FormatBool(ip.IsPrivate())
 		}
-		err := validateWebhookURL(raw)
+		err := validateWebhookURL(context.Background(), raw)
 		verdict := "ALLOWED"
 		if err != nil {
 			verdict = "REFUSED: " + err.Error()

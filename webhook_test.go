@@ -416,19 +416,19 @@ func TestValidateWebhookURLIPv6(t *testing.T) {
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			err := validateWebhookURL(c.url)
+			err := validateWebhookURL(context.Background(), c.url)
 			if c.ok {
 				if err != nil {
-					t.Errorf("validateWebhookURL(%q) = %v, want nil", c.url, err)
+					t.Errorf("validateWebhookURL(context.Background(), %q) = %v, want nil", c.url, err)
 				}
 				return
 			}
 			if err == nil {
-				t.Errorf("validateWebhookURL(%q) = nil, want refusal", c.url)
+				t.Errorf("validateWebhookURL(context.Background(), %q) = nil, want refusal", c.url)
 				return
 			}
 			if c.wantErr != "" && !strings.Contains(err.Error(), c.wantErr) {
-				t.Errorf("validateWebhookURL(%q) error = %q, want it to contain %q", c.url, err.Error(), c.wantErr)
+				t.Errorf("validateWebhookURL(context.Background(), %q) error = %q, want it to contain %q", c.url, err.Error(), c.wantErr)
 			}
 		})
 	}
@@ -535,14 +535,14 @@ func TestValidateWebhookURLScheme(t *testing.T) {
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			err := validateWebhookURL(c.url)
+			err := validateWebhookURL(context.Background(), c.url)
 			if c.ok {
 				if err != nil {
-					t.Errorf("validateWebhookURL(%q) = %v, want nil", c.url, err)
+					t.Errorf("validateWebhookURL(context.Background(), %q) = %v, want nil", c.url, err)
 				}
 			} else {
 				if err == nil {
-					t.Errorf("validateWebhookURL(%q) = nil, want refusal", c.url)
+					t.Errorf("validateWebhookURL(context.Background(), %q) = nil, want refusal", c.url)
 				}
 			}
 		})
@@ -562,11 +562,11 @@ func TestValidateWebhookURLHTTPPrivateHostname(t *testing.T) {
 	if len(ips) == 0 || !ips[0].IsPrivate() {
 		t.Fatalf("fake resolver returned %v, want a private IP", ips)
 	}
-	if err := validateWebhookURL("http://bridge.lan/hook"); err != nil {
-		t.Errorf("validateWebhookURL(http://bridge.lan/hook) = %v, want nil (private RFC1918 host)", err)
+	if err := validateWebhookURL(context.Background(), "http://bridge.lan/hook"); err != nil {
+		t.Errorf("validateWebhookURL(context.Background(), http://bridge.lan/hook) = %v, want nil (private RFC1918 host)", err)
 	}
-	if err := validateWebhookURL("https://bridge.lan/hook"); err != nil {
-		t.Errorf("validateWebhookURL(https://bridge.lan/hook) = %v, want nil", err)
+	if err := validateWebhookURL(context.Background(), "https://bridge.lan/hook"); err != nil {
+		t.Errorf("validateWebhookURL(context.Background(), https://bridge.lan/hook) = %v, want nil", err)
 	}
 }
 
@@ -582,11 +582,11 @@ func TestValidateWebhookURLHTTPPublicHostname(t *testing.T) {
 	if len(ips) == 0 || ips[0].IsPrivate() {
 		t.Fatalf("fake resolver returned %v, want a public IP", ips)
 	}
-	if err := validateWebhookURL("http://public.example/hook"); err == nil {
-		t.Error("validateWebhookURL(http://public.example/hook) = nil, want refusal (public host over http)")
+	if err := validateWebhookURL(context.Background(), "http://public.example/hook"); err == nil {
+		t.Error("validateWebhookURL(context.Background(), http://public.example/hook) = nil, want refusal (public host over http)")
 	}
-	if err := validateWebhookURL("https://public.example/hook"); err != nil {
-		t.Errorf("validateWebhookURL(https://public.example/hook) = %v, want nil", err)
+	if err := validateWebhookURL(context.Background(), "https://public.example/hook"); err != nil {
+		t.Errorf("validateWebhookURL(context.Background(), https://public.example/hook) = %v, want nil", err)
 	}
 }
 

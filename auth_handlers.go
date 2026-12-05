@@ -259,7 +259,13 @@ func (s *Server) handleAuthLogin(w http.ResponseWriter, r *http.Request) {
 		s.auth.recordUserFail(userKey, key)
 		// Constant-time-ish delay on rejection: equalizes the unknown-user /
 		// wrong-password paths (closes the timing oracle), ~5 guesses/s/IP.
-		time.Sleep(loginSlowDown)
+		// Skippable on disconnect: an abandoned request has no audience for
+		// the equalizer; parking 200ms is pure waste.
+		select {
+		case <-time.After(loginSlowDown):
+		case <-r.Context().Done():
+			return
+		}
 		respondWithError(w, http.StatusUnauthorized, "invalid username or password")
 		return
 	}
@@ -551,8 +557,13 @@ func (s *Server) reauthCurrentPassword(w http.ResponseWriter, r *http.Request, c
 		// (no userExists gate, unlike login).
 		s.auth.recordUserFail(caller, key)
 		// Constant-time-ish delay on rejection, same as a rejected login:
-		// caps an online attacker at ~5 guesses/second per IP.
-		time.Sleep(loginSlowDown)
+		// caps an online attacker at ~5 guesses/second per IP. Skippable on
+		// disconnect (no audience; the fail is already recorded).
+		select {
+		case <-time.After(loginSlowDown):
+		case <-r.Context().Done():
+			return false
+		}
 		respondWithError(w, http.StatusForbidden, "current password incorrect")
 		return false
 	}

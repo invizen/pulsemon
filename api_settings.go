@@ -291,13 +291,13 @@ func (s *Server) validateSettingsPut(w http.ResponseWriter, r *http.Request, req
 		}
 		seenKind[prov.Kind] = true
 		storedExtras[i] = providerExtrasFrom(pre, prov.Kind)
-		if err := validateProviderUpdate(prov.Kind, prov.URL, prov.Enabled, prov.Extra, storedExtras[i]); err != nil {
+		if err := validateProviderUpdate(r.Context(), prov.Kind, prov.URL, prov.Enabled, prov.Extra, storedExtras[i]); err != nil {
 			respondWithError(w, http.StatusBadRequest, err.Error())
 			return nil, nil, false
 		}
 	}
 	if req.WebhookURL != nil {
-		if err := validateProviderUpdate("google_chat", req.WebhookURL, nil, nil, nil); err != nil {
+		if err := validateProviderUpdate(r.Context(), "google_chat", req.WebhookURL, nil, nil, nil); err != nil {
 			respondWithError(w, http.StatusBadRequest, err.Error())
 			return nil, nil, false
 		}
@@ -644,8 +644,8 @@ func (s *Server) handleSettingsPut(w http.ResponseWriter, r *http.Request) {
 // see the tls_mode=none guard. The withDNS variants split the URL checks:
 // the in-transaction save path must not run the 5s DNS lookup under the
 // SQLite write lock.
-func validateProviderUpdate(kind string, url *string, enabled *bool, extra, storedExtra map[string]string) error {
-	return validateProviderUpdateInternal(kind, url, enabled, extra, storedExtra, true)
+func validateProviderUpdate(ctx context.Context, kind string, url *string, enabled *bool, extra, storedExtra map[string]string) error {
+	return validateProviderUpdateInternal(ctx, kind, url, enabled, extra, storedExtra, true)
 }
 
 // validateProviderUpdateNoDNS is the format-only twin for the
@@ -653,10 +653,12 @@ func validateProviderUpdate(kind string, url *string, enabled *bool, extra, stor
 // enforced by the pre-transaction pass in handleSettingsPut, so a URL that
 // cannot be resolved is rejected before the write begins.
 func validateProviderUpdateNoDNS(kind string, url *string, enabled *bool, extra, storedExtra map[string]string) error {
-	return validateProviderUpdateInternal(kind, url, enabled, extra, storedExtra, false)
+	// ctx unused: withDNS=false never resolves (the in-tx path must not run
+	// DNS under the write lock); Background keeps the caller cheap.
+	return validateProviderUpdateInternal(context.Background(), kind, url, enabled, extra, storedExtra, false)
 }
 
-func validateProviderUpdateInternal(kind string, url *string, enabled *bool, extra, storedExtra map[string]string, withDNS bool) error {
+func validateProviderUpdateInternal(ctx context.Context, kind string, url *string, enabled *bool, extra, storedExtra map[string]string, withDNS bool) error {
 	if _, ok := providerByKey(kind); !ok {
 		return fmt.Errorf("unknown alert provider: %q", kind)
 	}
@@ -669,7 +671,7 @@ func validateProviderUpdateInternal(kind string, url *string, enabled *bool, ext
 			// as a URL.
 			var err error
 			if withDNS {
-				err = validateWebhookURL(u)
+				err = validateWebhookURL(ctx, u)
 			} else {
 				_, _, err = validateWebhookURLNoDNS(u)
 			}
@@ -685,7 +687,7 @@ func validateProviderUpdateInternal(kind string, url *string, enabled *bool, ext
 			// reserved space.
 			var err error
 			if withDNS {
-				err = validateSMTPHost(u)
+				err = validateSMTPHost(ctx, u)
 			} else {
 				err = validateSMTPHostNoDNS(u)
 			}
