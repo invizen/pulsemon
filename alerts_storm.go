@@ -249,6 +249,31 @@ func (pw *ProbeWorker) flushStorm(dir stormDir, armedAt time.Time) {
 	})
 }
 
+// flushStormsForShutdown delivers every non-empty storm queue immediately
+// (m9): the window deadline may sit beyond the shutdown pre-drain, and a
+// flush that drops on stopCtx loses the summary — permanently for the
+// recovery direction (alert_state already says "up"; no re-alert tick comes
+// for a sensor that is up). flushStorm takes its queue under stormMu, so a
+// pending timer flush that races this one finds an empty queue and no-ops
+// (no double delivery). The summaries deliver via launchAlert (tracked in
+// alertWG), so shutdownAlerts' pre-drain joins them.
+func (pw *ProbeWorker) flushStormsForShutdown() {
+	type shot struct {
+		dir     stormDir
+		armedAt time.Time
+	}
+	pw.stormMu.Lock()
+	shots := [3]shot{
+		{stormDirOutage, pw.stormWindowStart},
+		{stormDirRecovery, pw.recoveryStormWindowStart},
+		{stormDirRealert, pw.realertStormWindowStart},
+	}
+	pw.stormMu.Unlock()
+	for _, s := range shots {
+		pw.flushStorm(s.dir, s.armedAt)
+	}
+}
+
 // deliverStormSummary sends the coalesced summary of ONE direction to every
 // active provider in parallel (same fan-out contract as sendWebhookDeliver).
 // It is a global meta-alert — NOT queued on any sensor's alertGate — so it

@@ -365,7 +365,18 @@ func (pw *ProbeWorker) sendWebhook(id, name, target, oldState, state string, rtt
 		return true
 	}
 	done := make(chan bool, 1)
+	// m9: the JOB holds its own alertWG count from enqueue until the
+	// consumer finishes it. The caller's count releases on stopCtx while
+	// the job may still be queued or unwinding, so without this the
+	// cleanup drain could report "deliveries drained" with deliveries
+	// still in flight. The Add is never a zero-counter Add concurrent
+	// with Wait: every production sendWebhook caller runs inside a
+	// launchAlert goroutine (probe.go doProbe, alerts_state.go retries),
+	// which holds a count until sendWebhook returns — the same reasoning
+	// as the storm-arm Add (storm_flush_wg_test.go).
+	pw.alertWG.Add(1)
 	if !pw.enqueueAlert(id, func() {
+		defer pw.alertWG.Done()
 		// Guarantee a `done` value even if the delivery panics: a skipped
 		// send would park this caller on `<-done` forever and leak its
 		// alertWG count; the buffer-1 channel makes the defer exact (the
@@ -380,6 +391,7 @@ func (pw *ProbeWorker) sendWebhook(id, name, target, oldState, state string, rtt
 	}) {
 		// FIFO full (provider degradation): dropped, not delivered — report
 		// false so the caller schedules its 1-minute retry.
+		pw.alertWG.Done() // the job never ran — release its count
 		return false
 	}
 	select {
