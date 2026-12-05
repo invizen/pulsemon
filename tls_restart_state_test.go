@@ -1,3 +1,5 @@
+//go:build linux
+
 // m3 regression pins: the TLS restart state machine.
 //  1. a restart that did NOT happen must re-arm the dedupe flag, or every
 //     later TLS change is silently dropped until the process dies;

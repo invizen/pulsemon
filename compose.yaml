@@ -20,7 +20,10 @@ services:
     security_opt: [no-new-privileges]
     read_only: true
     tmpfs:
-      - /tmp
+      # Hardened: bounded size + noexec/nosuid/nodev. The image ships NO /tmp
+      # (scratch) and pulsemon keeps temp state in memory (temp_store MEMORY), so
+      # this is a constrained safety net, not a working directory.
+      - /tmp:noexec,nosuid,nodev,size=64m
     healthcheck:
       # K2 (2026-10-19 review): HTTP form — verifies the running server
       # answers /api/healthz, not just that the store opens.

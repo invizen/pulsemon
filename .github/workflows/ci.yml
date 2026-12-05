@@ -22,6 +22,10 @@ permissions:
 jobs:
   test:
     runs-on: ubuntu-latest
+    # Job-level cap. The inner `go test -timeout 25m` only bounds the test run;
+    # without this a hang in checkout/setup or a wedged step runs to GitHub's
+    # 6h default. 30m leaves headroom over the 25m test budget.
+    timeout-minutes: 30
     steps:
       # Actions are pinned by full commit SHA, not mutable tags (2026-11-11
       # nit): a tag can be moved after review, and signed-release discipline
@@ -38,6 +42,13 @@ jobs:
 
       - name: go vet
         run: go vet ./...
+      # Cross-platform vet + multi-arch build: windows-release.yml cross-compiles
+      # and the Dockerfile is multi-arch (TARGETARCH), so catch windows-only
+      # compile/vet errors and linux/arm64 build breaks here, not at release time.
+      - name: go vet (windows)
+        run: GOOS=windows go vet ./...
+      - name: go build (linux/arm64)
+        run: CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build ./...
 
       - name: go test -race
         # Explicit -timeout: the default 10m panic bomb fires MID-SUITE on a
