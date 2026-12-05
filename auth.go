@@ -120,8 +120,10 @@ var dummyBcryptHash = []byte(fmt.Sprintf("$2a$%02d$N9qo8uLOickgx2ZMRZoMyeIjZAgcf
 // acquireBcryptSem blocks until a KDF slot frees up or ctx is canceled.
 // Returns false (no slot taken) when ctx completes first — the caller must
 // then skip the KDF entirely. The semaphore (a.bcryptSem) bounds CONCURRENT
-// bcrypt KDFs to runtime.NumCPU, so a multi-IP burst cannot drive more
-// parallel KDFs than there are cores. Blocking (it queues, never rejects)
+// bcrypt KDFs to the process CPU budget — GOMAXPROCS-derived (cgroup-aware,
+// unlike NumCPU which counts host cores) — so a multi-IP burst cannot drive
+// more parallel KDFs than the container is allowed. Blocking (it queues,
+// never rejects)
 // so under attack the operator's login waits for a free core instead of
 // 429ing — the exact regression a select/default variant would cause. Both
 // KDF flavors go through it (verify + generate; setup mode is an
@@ -317,10 +319,11 @@ type AuthState struct {
 	// construction; empty (the default) means the header is never trusted.
 	trustedProxies []*net.IPNet
 
-	// bcryptSem bounds concurrent bcrypt KDFs to runtime.NumCPU (see
-	// acquireBcryptSem). Per-instance: the server constructs exactly one
-	// AuthState, so the bound is process-wide in production; a test's
-	// instance is isolated, which is what the saturating tests want.
+	// bcryptSem bounds concurrent bcrypt KDFs to the process CPU budget
+	// (GOMAXPROCS-derived, cgroup-aware — see acquireBcryptSem). Per-instance:
+	// the server constructs exactly one AuthState, so the bound is process-wide
+	// in production; a test's instance is isolated, which is what the
+	// saturating tests want.
 	bcryptSem chan struct{}
 }
 
@@ -331,7 +334,9 @@ func NewAuthState(db *store.Store) *AuthState {
 		userOKCache: map[string]time.Time{},
 		adminCache:  map[string]adminEntry{},
 		credGen:     map[string]uint64{},
-		bcryptSem:   make(chan struct{}, runtime.NumCPU()),
+		// GOMAXPROCS not NumCPU: cgroup-aware, so a CPU-quota'd container
+		// sizes the cap to its quota. History: docs/DECISIONS.md → m2-bcryptsem-cpubudget.
+		bcryptSem: make(chan struct{}, max(1, runtime.GOMAXPROCS(0)-1)),
 	}
 	a.trustedProxies = parseTrustedProxies(os.Getenv("PULSEMON_TRUSTED_PROXIES"))
 	return a
@@ -594,9 +599,9 @@ func (a *AuthState) AddUserMode(ctx context.Context, username, password string, 
 	}
 	// Same bcrypt semaphore as VerifyUser: setup
 	// mode is an unauthenticated surface, so without the cap concurrent
-	// bootstrap POSTs would run NumCPU-or-more parallel KDFs. A canceled
-	// ctx (client gone) skips the KDF — it never ran, so the caller's
-	// throttle refund logic treats it as a no-KDF rejection.
+	// bootstrap POSTs would run as many parallel KDFs as the box has cores.
+	// A canceled ctx (client gone) skips the KDF — it never ran, so the
+	// caller's throttle refund logic treats it as a no-KDF rejection.
 	if !a.acquireBcryptSem(ctx) {
 		return ctx.Err()
 	}
@@ -797,8 +802,8 @@ func (a *AuthState) SetUserPassword(ctx context.Context, username, password stri
 	}
 	// Same bcrypt semaphore as VerifyUser: this is
 	// a KDF too — a session holder (or a throttled spray) must not drive
-	// NumCPU-or-more parallel GenerateFromPassword calls on top of the
-	// login-path KDFs.
+	// GenerateFromPassword calls in parallel beyond the CPU budget on top
+	// of the login-path KDFs.
 	if !a.acquireBcryptSem(ctx) {
 		return ctx.Err()
 	}

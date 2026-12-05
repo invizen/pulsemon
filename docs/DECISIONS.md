@@ -6301,3 +6301,29 @@ be admitted"); tree MD5-verified restored. Diet pin green (auth_throttle.go is
 dieted; the function's comments were trimmed to house style when the pin fired
 at 50:45).
 **Spec:** chat-pasted findings batch 2026-12-04 (findings m1–m5).
+
+## m2-bcryptsem-cpubudget (auth.go, auth_test.go, 2026-12-05)
+
+**Decision:** `NewAuthState` sizes `bcryptSem` with
+`max(1, runtime.GOMAXPROCS(0)-1)` instead of `runtime.NumCPU()`. go1.27's
+GOMAXPROCS is cgroup-aware (it reflects the container's CPU quota — verified
+against the go1.27.4 runtime on the zentest gate box), while NumCPU counts
+host cores regardless: on a 2-CPU-quota container on a 64-core host the old
+sizing admitted 64 concurrent KDFs, driving the quota into throttling and
+stalling every login — including the throttled ones. `-1` leaves one P for
+non-KDF work; `max(1, …)` keeps a single-P box from deadlocking (a 0 cap
+would park every KDF forever). The blocking (queue, never reject) contract of
+`acquireBcryptSem` is unchanged, and every saturating test sizes from
+`cap(a.bcryptSem)`, so they adapt automatically.
+
+**Why:** containerized deployments got a KDF cap sized to the wrong machine:
+the semaphore is supposed to stop a multi-IP burst from saturating the CPU,
+but inside a quota'd container it instead permitted 32× the real budget (64
+slots on a 2-CPU quota), throttling the quota and stalling every login.
+
+**Pinned by:** `TestBcryptSemCapacity` — asserts the CONTRACT
+`cap(a.bcryptSem) == max(1, runtime.GOMAXPROCS(0)-1)` (passes on any box,
+any quota), not a numeric value. Sabotage-verified: sizing reverted to
+`runtime.NumCPU()` → the pin FAILS ("capacity = 4, want 3" on the 4-CPU gate
+box); tree MD5-verified restored.
+**Spec:** chat-pasted findings batch 2026-12-04 (findings m1–m5).

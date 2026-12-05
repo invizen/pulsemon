@@ -1668,15 +1668,18 @@ func TestLoginUnknownUserRecordsUserFail(t *testing.T) {
 	}
 }
 
-// TestBcryptSemCapacity pins the bcrypt semaphore capacity to
-// runtime.NumCPU(): the concurrency cap must match the box's core count so a
-// multi-IP burst can't drive more parallel KDFs than there are cores. A
-// blocking semaphore (not select/default) queues the excess rather than
-// rejecting it — under attack the operator's login waits, it doesn't fail.
+// TestBcryptSemCapacity pins the bcrypt semaphore capacity to the process CPU
+// budget: max(1, GOMAXPROCS(0)-1). GOMAXPROCS is cgroup-aware, so inside a
+// CPU-quota'd container the cap follows the quota instead of the host core
+// count (NumCPU). The -1 leaves one P for non-KDF work; max(1,…) keeps a
+// single-P box from deadlocking (a 0 cap parks every KDF forever). A blocking
+// semaphore (not select/default) queues the excess rather than rejecting it —
+// under attack the operator's login waits, it doesn't fail.
 func TestBcryptSemCapacity(t *testing.T) {
 	a := NewAuthState(nil)
-	if cap(a.bcryptSem) != runtime.NumCPU() {
-		t.Fatalf("bcryptSem capacity = %d, want %d (runtime.NumCPU)", cap(a.bcryptSem), runtime.NumCPU())
+	want := max(1, runtime.GOMAXPROCS(0)-1)
+	if cap(a.bcryptSem) != want {
+		t.Fatalf("bcryptSem capacity = %d, want %d (max(1, GOMAXPROCS(0)-1))", cap(a.bcryptSem), want)
 	}
 }
 

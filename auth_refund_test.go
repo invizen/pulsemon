@@ -16,7 +16,7 @@ import (
 // A client that disconnects while QUEUED on bcryptSem pays zero KDF cost,
 // so under the refund contract ("throttling is for KDF cost") its admission
 // must come back — without the refund, an attacker who saturates the
-// semaphore (NumCPU slots) turns every operator timeout/double-submit into
+// semaphore (CPU-budget slots) turns every operator timeout/double-submit into
 // a free budget burn, and the operator's own IP walks into the 7/60s
 // 5-minute lockout without typing a single wrong password.
 //
