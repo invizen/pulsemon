@@ -976,7 +976,7 @@ func TestWatchdogNoopWhenHealthy(t *testing.T) {
 	t.Setenv("PULSEMON_DB", filepath.Join(tmp, "x.db"))
 
 	hz := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Write([]byte(`{"status":"ok","version":"v9.9.9"}`))
+		w.Write([]byte(`{"status":"ok","sensors":1,"version":"v9.9.9"}`))
 	}))
 	defer hz.Close()
 	t.Setenv("PULSEMON_ADDR", strings.TrimPrefix(hz.URL, "http://"))

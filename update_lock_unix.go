@@ -3,6 +3,7 @@
 package main
 
 import (
+	"errors"
 	"os"
 
 	"golang.org/x/sys/unix"
@@ -14,12 +15,20 @@ import (
 // the open file description, so it releases automatically on close or
 // crash — no stale-lock cleanup needed.
 func tryFlock(f *os.File) (bool, error) {
-	err := unix.Flock(int(f.Fd()), unix.LOCK_EX|unix.LOCK_NB)
-	if err == unix.EWOULDBLOCK {
-		return false, nil
+	for {
+		err := unix.Flock(int(f.Fd()), unix.LOCK_EX|unix.LOCK_NB)
+		// Go 1.14+ async-preemption SIGURG can interrupt the syscall and
+		// surface EINTR; the lock state is unchanged, so retry instead of
+		// reporting a false failure. EINTR is transient — this converges.
+		if errors.Is(err, unix.EINTR) {
+			continue
+		}
+		if err == unix.EWOULDBLOCK {
+			return false, nil
+		}
+		if err != nil {
+			return false, err
+		}
+		return true, nil
 	}
-	if err != nil {
-		return false, err
-	}
-	return true, nil
 }

@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strings"
 	"time"
 )
@@ -318,15 +319,32 @@ func journalHint(bus string) string {
 }
 
 // unitFileCandidates are the pulsemon systemd unit files the CLI consults
-// for unit-level environment: the user unit first
-// (install.sh's default), then the system unit.
+// for unit-level environment: the user unit first (install.sh's default),
+// then the system unit, each followed by its .service.d/*.conf drop-ins
+// (systemd applies drop-ins after the main unit, so in unitEnvVar's
+// last-wins scan a drop-in overrides the unit it belongs to).
 func unitFileCandidates() []string {
 	var out []string
 	if home, err := os.UserHomeDir(); err == nil {
-		out = append(out, filepath.Join(home, ".config/systemd/user/pulsemon.service"))
+		base := filepath.Join(home, ".config/systemd/user")
+		out = append(out, filepath.Join(base, "pulsemon.service"))
+		out = append(out, sortedDropIns(filepath.Join(base, "pulsemon.service.d"))...)
 	}
-	out = append(out, "/etc/systemd/system/pulsemon.service")
+	sys := "/etc/systemd/system"
+	out = append(out, filepath.Join(sys, "pulsemon.service"))
+	out = append(out, sortedDropIns(filepath.Join(sys, "pulsemon.service.d"))...)
 	return out
+}
+
+// sortedDropIns returns the <unit>.service.d/*.conf drop-in files sorted by
+// name (systemd applies drop-ins in lexical order).
+func sortedDropIns(dir string) []string {
+	matches, err := filepath.Glob(filepath.Join(dir, "*.conf"))
+	if err != nil {
+		return nil
+	}
+	sort.Strings(matches)
+	return matches
 }
 
 // unitEnvVar returns name's value from the pulsemon unit's Environment=
@@ -335,9 +353,12 @@ func unitFileCandidates() []string {
 // PULSEMON_DB — the post-restart healthz poll and the DB lookup then fell
 // back to defaults, so a non-default-port install could never verify its
 // own update. Shell env wins (callers check it first); this is the
-// fallback. Understands systemd's Environment= shapes: K=V, quoted K=V,
-// and space-separated lists.
+// fallback. Parses systemd's Environment= shapes quote-aware (a value with
+// spaces survives intact) and is LAST-WINS across the main unit and its
+// drop-ins, matching systemd's override semantics.
 func unitEnvVar(name string) string {
+	result := ""
+	found := false
 	for _, path := range unitFileCandidates() {
 		data, err := os.ReadFile(path)
 		if err != nil {
@@ -348,15 +369,73 @@ func unitEnvVar(name string) string {
 			if !strings.HasPrefix(line, "Environment=") {
 				continue
 			}
-			for _, kv := range strings.Fields(strings.TrimPrefix(line, "Environment=")) {
-				kv = strings.Trim(kv, `"'`)
-				if k, v, ok := strings.Cut(kv, "="); ok && k == name {
-					return strings.Trim(v, `"'`)
+			for _, kv := range envAssignments(strings.TrimPrefix(line, "Environment=")) {
+				if kv[0] == name {
+					// Last-wins: a later Environment= line, or a drop-in
+					// scanned after the main unit, overrides earlier ones.
+					result = kv[1]
+					found = true
 				}
 			}
 		}
 	}
-	return ""
+	if !found {
+		return ""
+	}
+	return result
+}
+
+// envAssignments parses a systemd Environment= value into KEY/VALUE pairs,
+// honoring single/double quoting so a value containing spaces
+// (Environment=PULSEMON_DB="/opt/my db/app.db") is not torn apart the way
+// strings.Fields would tear it. Quotes around the key, the value, or both
+// are stripped.
+func envAssignments(value string) [][2]string {
+	var out [][2]string
+	for _, tok := range splitUnquoted(value) {
+		tok = strings.Trim(tok, `"'`)
+		if tok == "" {
+			continue
+		}
+		k, v, ok := strings.Cut(tok, "=")
+		if !ok {
+			continue
+		}
+		out = append(out, [2]string{strings.Trim(k, `"'`), strings.Trim(v, `"'`)})
+	}
+	return out
+}
+
+// splitUnquoted splits s on spaces/tabs that are not inside single or double
+// quotes, keeping the quote characters in the tokens (envAssignments trims
+// them). An unterminated quote runs to end-of-string.
+func splitUnquoted(s string) []string {
+	var out []string
+	var cur strings.Builder
+	var quote rune
+	for _, r := range s {
+		switch {
+		case quote != 0:
+			cur.WriteRune(r)
+			if r == quote {
+				quote = 0
+			}
+		case r == '\'' || r == '"':
+			quote = r
+			cur.WriteRune(r)
+		case r == ' ' || r == '	':
+			if cur.Len() > 0 {
+				out = append(out, cur.String())
+				cur.Reset()
+			}
+		default:
+			cur.WriteRune(r)
+		}
+	}
+	if cur.Len() > 0 {
+		out = append(out, cur.String())
+	}
+	return out
 }
 
 // systemctlPath is the systemctl binary the updater/restart helpers execute.

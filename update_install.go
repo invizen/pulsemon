@@ -351,8 +351,22 @@ var healthzTimeout = 15 * time.Second
 // the monitor — the body check is what makes polling several candidate
 // ports safe.
 func healthzPayloadOK(body string) bool {
-	return strings.Contains(body, `"status":"ok"`) ||
-		strings.Contains(body, `"status":"degraded"`)
+	var hz struct {
+		Status  string          `json:"status"`
+		Sensors json.RawMessage `json:"sensors"`
+	}
+	if err := json.Unmarshal([]byte(body), &hz); err != nil {
+		return false
+	}
+	if hz.Status != "ok" && hz.Status != "degraded" {
+		return false
+	}
+	// A real pulsemon healthz always carries the sensor count — both the
+	// "ok" and the "degraded" (ICMP-unavailable) variants include it. The
+	// presence requirement is what makes multi-port polling safe: a bare
+	// {"status":"ok"} from some other service sharing the port no longer
+	// passes.
+	return len(hz.Sensors) > 0 && string(hz.Sensors) != "null"
 }
 
 // healthzDBPath is the DB path the post-restart health check opens: the

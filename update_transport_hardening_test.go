@@ -85,8 +85,7 @@ func TestDownloadAssetStagesInTargetDir(t *testing.T) {
 	defer srv.Close()
 
 	dir := t.TempDir()
-	client := &http.Client{CheckRedirect: releaseCheckRedirect}
-	got, err := downloadAsset(client, srv.URL+"/asset", dir)
+	got, err := downloadAsset(srv.URL+"/asset", dir)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -61,7 +61,7 @@ func TestHandleRestartHappy(t *testing.T) {
 	healthz := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/api/healthz" {
 			w.WriteHeader(http.StatusOK)
-			w.Write([]byte(`{"status":"ok"}`))
+			w.Write([]byte(`{"status":"ok","sensors":1}`))
 			return
 		}
 		http.NotFound(w, r)
@@ -230,7 +230,7 @@ func TestHealthzTarget(t *testing.T) {
 func TestWaitHealthyReachesServer(t *testing.T) {
 	healthz := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
-		w.Write([]byte(`{"status":"ok"}`))
+		w.Write([]byte(`{"status":"ok","sensors":1}`))
 	}))
 	defer healthz.Close()
 	setHealthzTarget(t, healthz)

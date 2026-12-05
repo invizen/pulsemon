@@ -234,7 +234,7 @@ func fetchChecksumSidecar(client *http.Client, url string) (string, error) {
 	return hexd, nil
 }
 
-func downloadAsset(client *http.Client, url, dir string) (string, error) {
+func downloadAsset(url, dir string) (string, error) {
 	// gets its own 90s budget (with ResponseHeaderTimeout) separate from the
 	// short fetchRelease client: handleUpdate's write deadline is 90s, and a
 	// 30s client timeout would cut off a slow WAN transfer despite that.
@@ -373,7 +373,7 @@ func verifyDownloadedAsset(client *http.Client, sel releaseSelection, tmp string
 	}
 
 	// Gate 2: integrity (defense in depth on top of the signature).
-	verifySHA := strings.TrimPrefix(sel.sha, "sha256:")
+	verifySHA := strings.ToLower(strings.TrimPrefix(sel.sha, "sha256:"))
 	if verifySHA == "" {
 		if sel.sidecarURL == "" {
 			return "", fmt.Errorf("no trusted SHA-256 sidecar asset found in release")

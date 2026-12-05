@@ -3,6 +3,7 @@
 package main
 
 import (
+	"errors"
 	"os/exec"
 
 	"golang.org/x/sys/windows"
@@ -16,6 +17,13 @@ const stillActive = 259
 func processGone(pid int) bool {
 	h, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION, false, uint32(pid))
 	if err != nil {
+		// ERROR_ACCESS_DENIED: the process EXISTS but belongs to another
+		// user / is protected — mirror Linux's EPERM (exists, not ours),
+		// not ESRCH (gone). Any other OpenProcess failure (invalid PID)
+		// means gone.
+		if errors.Is(err, windows.ERROR_ACCESS_DENIED) {
+			return false
+		}
 		return true
 	}
 	defer windows.CloseHandle(h)

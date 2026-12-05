@@ -482,7 +482,7 @@ func runUpdate(args []string) int {
 	defer lockFile.Close()
 
 	uInfo("downloading " + rel.TagName + "...")
-	tmp, err := downloadAsset(client, assetURL, filepath.Dir(exe))
+	tmp, err := downloadAsset(assetURL, filepath.Dir(exe))
 	if err != nil {
 		uErr("download: " + err.Error())
 		return 1

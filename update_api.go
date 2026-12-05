@@ -240,7 +240,7 @@ func (s *Server) handleUpdate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	tmp, err := downloadAsset(client, sel.assetURL, filepath.Dir(exe))
+	tmp, err := downloadAsset(sel.assetURL, filepath.Dir(exe))
 	if err != nil {
 		log.Printf("update: download: %v", err)
 		respondWithError(w, http.StatusBadGateway, "binary download failed; try again later")
@@ -275,6 +275,14 @@ func (s *Server) handleUpdate(w http.ResponseWriter, r *http.Request) {
 	if err := installBinary(tmp, exe, digest); err != nil {
 		respondInternal(w, "install", err)
 		return
+	}
+
+	// Refresh the write deadline: the entry-level 90s budget can lapse
+	// during fetch(30s)+download(90s)+verify+install+VACUUM-into backup,
+	// and the 202/installed answer below MUST reach the client before the
+	// restart SIGTERMs us. Give the final writes a fresh 90s.
+	if rc := http.NewResponseController(w); rc != nil {
+		_ = rc.SetWriteDeadline(time.Now().Add(90 * time.Second))
 	}
 
 	// Restart decision: auto-restart ONLY when a live service is

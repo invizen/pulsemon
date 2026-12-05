@@ -23,7 +23,7 @@ func TestWaitHealthyReachesTLSServer(t *testing.T) {
 	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		hits++
 		w.WriteHeader(http.StatusOK)
-		w.Write([]byte(`{"status":"ok"}`))
+		w.Write([]byte(`{"status":"ok","sensors":1}`))
 	}))
 	defer srv.Close()
 
@@ -62,7 +62,7 @@ func TestWaitHealthyReachesTLSOnConfiguredPort(t *testing.T) {
 
 	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/api/healthz" {
-			w.Write([]byte(`{"status":"ok"}`))
+			w.Write([]byte(`{"status":"ok","sensors":1}`))
 			return
 		}
 		http.NotFound(w, r)

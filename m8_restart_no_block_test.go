@@ -94,7 +94,7 @@ func TestM8CliRestartWaitsForOldProcess(t *testing.T) {
 	healthz := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/api/healthz" {
 			w.WriteHeader(http.StatusOK)
-			w.Write([]byte(`{"status":"ok"}`))
+			w.Write([]byte(`{"status":"ok","sensors":1}`))
 			return
 		}
 		http.NotFound(w, r)

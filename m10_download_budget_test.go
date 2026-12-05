@@ -41,8 +41,7 @@ func TestDownloadAssetErrorLeavesNoTempFile(t *testing.T) {
 	}))
 	defer srv.Close()
 	dir := t.TempDir()
-	client := &http.Client{}
-	_, err := downloadAsset(client, srv.URL+"/asset", dir)
+	_, err := downloadAsset(srv.URL+"/asset", dir)
 	if err == nil {
 		t.Fatal("downloadAsset must fail on the Content-Length mismatch")
 	}
@@ -63,7 +62,7 @@ func TestDownloadAssetCreatesStagedFile(t *testing.T) {
 	}))
 	defer srv.Close()
 	dir := t.TempDir()
-	got, err := downloadAsset(nil, srv.URL+"/asset", dir)
+	got, err := downloadAsset(srv.URL+"/asset", dir)
 	if err != nil {
 		t.Fatal(err)
 	}
