@@ -23,6 +23,9 @@ function toggleTheme() {
 }
 
 let viewMode = localStorage.getItem('pulsemon_view') || 'cards';
+// Sensor-type tab filter: 'all' or a raw sensor type ('icmp', 'http',
+// 'tcp', ...). Persisted like viewMode; the tabs derive from the live fleet.
+let typeFilter = localStorage.getItem('pulsemon_type') || 'all';
 const $ = id => document.getElementById(id);
 
 // ---------- CSP-safe click dispatch (replaces inline onclick) ----------
@@ -47,7 +50,7 @@ const ACT = {
   setGraphRange, confirmClearHistory, setTag, openInspector, echoPing,
   togglePause, cloneSensor, confirmInlineDelete, removeFormTag, startUpdate,
   undismissUpdate, dismissUpdate, copyCmd, removeAuthUser, toggleScopeItem,
-  toggleProvider, testWebhook, clearFilters
+  toggleProvider, testWebhook, clearFilters, setType
 };
 document.addEventListener('click', e => {
   const el = e.target.closest ? e.target.closest('[data-act]') : null;
@@ -368,6 +371,23 @@ function typeLabel(s) {
   return /^https:/i.test(s.target || '') ? 'HTTPS' : 'HTTP';
 }
 
+// Sensor-type tabs: derived from the types actually present in the fleet
+// (never hardcoded), stable display order, fleet-wide counts. Unknown type
+// strings still get a tab (uppercased) so nothing can go invisible.
+const TYPE_TAB_ORDER = ['icmp', 'http', 'tcp'];
+const TYPE_TAB_LABELS = { icmp: 'PING', http: 'HTTP', tcp: 'TCP' };
+function typeTabs() {
+  const counts = {};
+  for (const s of SENSORS) {
+    const t = s.type || 'icmp'; // typeLabel's stance: anything but http/tcp reads PING
+    counts[t] = (counts[t] || 0) + 1;
+  }
+  return Object.keys(counts).sort((a, b) => {
+    const ia = TYPE_TAB_ORDER.indexOf(a), ib = TYPE_TAB_ORDER.indexOf(b);
+    return (ia < 0 ? TYPE_TAB_ORDER.length : ia) - (ib < 0 ? TYPE_TAB_ORDER.length : ib) || a.localeCompare(b);
+  }).map(t => ({ type: t, label: TYPE_TAB_LABELS[t] || t.toUpperCase(), count: counts[t] }));
+}
+
 function httpStatusBadge(s) {
   if (s.type !== 'http' || s.state === 'paused' || s.http_status == null) return '';
   const code = Number.isInteger(s.http_status) ? s.http_status : null; // defensive: server type is *int
@@ -520,7 +540,32 @@ function render() {
       (activeTags.has(t) ? on : off) + '">' + esc(t) + '</button>';
   }).join('');
 
-  let list = SENSORS.filter(s => (activeTags.size === 0 || [...activeTags].some(t => (s.tags || []).includes(t))) &&
+  // Sensor-type tabs: ALL + one per type present, with fleet-wide counts.
+  // A persisted selection whose type vanished (last TCP sensor deleted,
+  // stale localStorage) falls back to ALL instead of stranding the grid on
+  // a dead tab. Single-type fleets get no tab row.
+  const tabs = typeTabs();
+  if (typeFilter !== 'all' && !tabs.some(tb => tb.type === typeFilter)) {
+    typeFilter = 'all';
+    localStorage.setItem('pulsemon_type', typeFilter);
+  }
+  const typeRow = $('type-chips');
+  if (tabs.length >= 2) {
+    typeRow.className = 'flex items-center gap-1.5 overflow-x-auto text-[12px] font-mono py-0.5 scrollbar-none';
+    typeRow.innerHTML =
+      '<button data-act="setType" ' + dataArgs('all') + ' class="px-2.5 py-1 rounded-md whitespace-nowrap transition ' +
+      (typeFilter === 'all' ? on : off) + '">ALL <span class="opacity-60">' + SENSORS.length + '</span></button>' +
+      tabs.map(tb =>
+        '<button data-act="setType" ' + dataArgs(tb.type) + ' class="px-2.5 py-1 rounded-md whitespace-nowrap transition ' +
+        (typeFilter === tb.type ? on : off) + '">' + esc(tb.label) + ' <span class="opacity-60">' + tb.count + '</span></button>'
+      ).join('');
+  } else {
+    typeRow.className = 'hidden';
+    typeRow.innerHTML = '';
+  }
+
+  let list = SENSORS.filter(s => (typeFilter === 'all' || (s.type || 'icmp') === typeFilter) &&
+    (activeTags.size === 0 || [...activeTags].some(t => (s.tags || []).includes(t))) &&
     (!searchQ || s.name.toLowerCase().includes(searchQ) || s.target.toLowerCase().includes(searchQ) || (s.tags || []).join(' ').toLowerCase().includes(searchQ)));
 
   const sort = $('sort').value;
@@ -546,7 +591,7 @@ function render() {
   } else if (list.length === 0) {
     grid.innerHTML = ''; tableWrap.classList.add('hidden'); empty.classList.remove('hidden');
     $('empty-title').textContent = 'No sensors match your filter';
-    $('empty-sub').textContent = 'Clear search query or active tag selections.';
+    $('empty-sub').textContent = 'Clear search query, tag, or type selections.';
     // 2026-11-26 QA B2: "Add your first sensor" is misleading when sensors
     // exist and a filter is hiding them — the actionable button is
     // Clear filters.
@@ -777,10 +822,18 @@ function setTag(t) {
   render();
 }
 
+function setType(t) {
+  typeFilter = t;
+  localStorage.setItem('pulsemon_type', t);
+  render();
+}
+
 // 2026-11-26 QA B2: the filtered empty state's actionable button.
 function clearFilters() {
   searchQ = '';
   activeTags.clear();
+  typeFilter = 'all';
+  localStorage.setItem('pulsemon_type', 'all');
   const q = $('q');
   if (q) q.value = '';
   render();
