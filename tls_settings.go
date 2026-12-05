@@ -625,11 +625,15 @@ func (s *Server) handleTLSSettingsDelete(w http.ResponseWriter, r *http.Request)
 		respondWithError(w, http.StatusConflict, "TLS is configured by environment (PULSEMON_CERT/PULSEMON_KEY); stop those to use the dashboard upload")
 		return
 	}
-	if c.source != "dashboard" {
+	dir := tlsDir(s.db)
+	// Either file present is enough to proceed: a PARTIAL state (one file
+	// removed, the other's removal failed) must stay retryable. Gating on
+	// source == "dashboard" — which loadListenerCfg sets only when BOTH
+	// files exist — would 409 the retry and orphan the remaining file.
+	if !fileExists(filepath.Join(dir, "cert.pem")) && !fileExists(filepath.Join(dir, "key.pem")) {
 		respondWithError(w, http.StatusConflict, "no dashboard-installed certificate to remove")
 		return
 	}
-	dir := tlsDir(s.db)
 	// remove key.pem FIRST. If cert.pem were removed first and the
 	// key removal then failed, loadListenerCfg would see cert.pem missing
 	// (source == "") and a subsequent DELETE would 409 — orphaning the
