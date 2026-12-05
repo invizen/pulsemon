@@ -95,8 +95,11 @@ func TestResetBumpsGeneration(t *testing.T) {
 	if !regexp.MustCompile(`gen uint64`).MatchString(psrc) {
 		t.Fatal("ProbeState must carry a gen uint64 field")
 	}
-	if !regexp.MustCompile(`if ps\.gen != gen \{`).MatchString(psrc) {
-		t.Fatal("doProbe must discard its status write if ps.gen != gen (a history clear ran mid-probe)")
+	// The gen check now lives inside doProbe's COMPOUND state-identity bail
+	// (m5 merged pointer + liveness + ctx into the same condition): the
+	// status write block must still discard on a gen mismatch.
+	if !regexp.MustCompile(`if !live \|\| ps != origPS \|\| ps\.gen != gen \|\| ctx\.Err\(\) != nil \{`).MatchString(psrc) {
+		t.Fatal("doProbe's status write block must bail on !live || ps != origPS || ps.gen != gen || ctx.Err() != nil — the gen check discards the stale status write when a history clear ran mid-probe (m9)")
 	}
 }
 

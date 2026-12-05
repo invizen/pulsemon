@@ -6451,4 +6451,11 @@ designed. The two `stateUnchanged` call sites guard a microsecond window
 (no seam exists between the write block and rememberStatus) that no
 deterministic test can drive; the helper's contract is pinned by
 TestStateUnchanged and the write-block condition by the respawn pin.
+Deliberate pin update: batch3's `TestResetBumpsGeneration` source-shape
+regex pinned the write-block bail literally as `if ps.gen != gen {`; m5
+merged that check into the compound state-identity bail, so the regex now
+pins the full condition (`!live || ps != origPS || ps.gen != gen ||
+ctx.Err() != nil`). The m9 contract (a gen mismatch discards the stale
+status write) is unchanged — covered by the shape pin plus
+TestResetStatsForBumpsGen and the respawn pin.
 **Spec:** chat-pasted findings batch 2026-12-04 (findings m1–m5).
