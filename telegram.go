@@ -25,28 +25,35 @@ import (
 // and unescaped < > injects live markup into the card. &amp; / &lt; render
 // identically to & / < in Telegram HTML mode, so escaping is zero-cost.
 func telegramCard(oldState, state, name, target string, rttMs float64) string {
-	target = alertTarget(target)
-	icon := statusIcon(state)
-	if icon == "" {
-		icon = "✅"
-	}
-	title := recoveryTitle(oldState, state)
-	card := fmt.Sprintf("%s <b>pulsemon: %s</b>\n<b>Sensor:</b> %s\n<b>Target:</b> %s\n<b>State:</b> %s",
-		icon, html.EscapeString(title), html.EscapeString(name), html.EscapeString(target), html.EscapeString(state))
-	if rttMs > 0 {
-		card += fmt.Sprintf("\n<b>Ping:</b> %d ms", int(rttMs+0.5))
-	}
-	return card
+	return fitCardTarget(alertTarget(target), telegramTextMax,
+		func(t string) string { return telegramCardBody(oldState, state, name, t, rttMs, false) })
 }
 
 func telegramCardRe(state, name, target string, rttMs float64) string {
-	target = alertTarget(target)
+	return fitCardTarget(alertTarget(target), telegramTextMax,
+		func(t string) string { return telegramCardBody(state, state, name, t, rttMs, true) })
+}
+
+// telegramCardBody renders the Telegram HTML card. The target arrives
+// alertTarget-processed (credentials/query stripped) but NOT percent-encoded:
+// the HTML escape below is Telegram's hardening, and the pins require the
+// raw <b> to arrive escaped as markup. The cap is measured on the ESCAPED
+// card — that is what Telegram counts — and the truncation hits the raw
+// target, so the re-escape is whole (no partial entity).
+func telegramCardBody(oldState, state, name, target string, rttMs float64, reAlert bool) string {
 	icon := statusIcon(state)
 	if icon == "" {
 		icon = "✅"
 	}
-	card := fmt.Sprintf("%s <b>pulsemon: still %s (re-alert)</b>\n<b>Sensor:</b> %s\n<b>Target:</b> %s\n<b>State:</b> %s — no change, re-notifying",
-		icon, html.EscapeString(state), html.EscapeString(name), html.EscapeString(target), html.EscapeString(state))
+	var card string
+	if reAlert {
+		card = fmt.Sprintf("%s <b>pulsemon: still %s (re-alert)</b>\n<b>Sensor:</b> %s\n<b>Target:</b> %s\n<b>State:</b> %s — no change, re-notifying",
+			icon, html.EscapeString(state), html.EscapeString(name), html.EscapeString(target), html.EscapeString(state))
+	} else {
+		title := recoveryTitle(oldState, state)
+		card = fmt.Sprintf("%s <b>pulsemon: %s</b>\n<b>Sensor:</b> %s\n<b>Target:</b> %s\n<b>State:</b> %s",
+			icon, html.EscapeString(title), html.EscapeString(name), html.EscapeString(target), html.EscapeString(state))
+	}
 	if rttMs > 0 {
 		card += fmt.Sprintf("\n<b>Ping:</b> %d ms", int(rttMs+0.5))
 	}

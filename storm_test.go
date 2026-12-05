@@ -710,20 +710,23 @@ func TestHotReloadCertNoRespinWhileBroken(t *testing.T) {
 // each line in *…*. * is
 // legal in sensor names (validSensorName only blocks quotes/angles/backticks/
 // controls), so a raw * in a NAME renders as literal formatting in Google
-// Chat / Discord — the name must be backslash-escaped. The target, however,
-// is a URL and stays VERBATIM (escaping its * / _ / ~ broke clickable links,
-// n4); a * inside an auto-linked URL token is not emphasis on either
-// platform, so the verbatim target is safe. The emphasis markers (format
+// Chat / Discord — the name must be backslash-escaped. The target's markup
+// characters (including *) are percent-encoded (alertDisplayTarget, m10):
+// a stray * in the target could pair with the line's own emphasis markers
+// or with another entry's *, and %2A keeps the URL valid and clickable —
+// the old n4 "verbatim" rule was about mdEscape's BACKSLASHES, which
+// corrupt the link; percent-encoding does not (deliberate pin update,
+// DECISIONS → m10-target-markup-caps). The emphasis markers (format
 // string, not data) stay intact.
 func TestStormSummaryMarkdownEscapesAsterisks(t *testing.T) {
 	entries := []stormEntry{
 		{id: "a", name: "nas*01", target: "https://nas.lan/x*y", oldState: "up", state: "error"},
 	}
 	md := stormSummaryMarkdown(entries, 0, stormDirOutage)
-	// Name's * is escaped; the URL target's * is verbatim (clickable).
-	want := "*nas\\*01: up → error (https://nas.lan/x*y)*"
+	// Name's * is escaped; the target's * is percent-encoded (clickable).
+	want := "*nas\\*01: up → error (https://nas.lan/x%2Ay)*"
 	if !strings.Contains(md, want) {
-		t.Fatalf("markdown line wrong (name escaped, target verbatim):\n%s\nwant line %q", md, want)
+		t.Fatalf("markdown line wrong (name escaped, target markup-encoded):\n%s\nwant line %q", md, want)
 	}
 	if !strings.Contains(md, "*pulsemon: alert storm — 1 sensors changed state (coalesced to limit alert noise)*") {
 		t.Fatalf("header emphasis lost: %q", md)

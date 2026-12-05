@@ -102,17 +102,18 @@ func stormSummaryMarkdown(entries []stormEntry, maxRunes int, dir stormDir) stri
 		// Escape the emphasis chars in the NAME only (free text — a name like
 		// db_primary_01 would otherwise render "primary" in italics, and a raw *
 		// in the name renders as literal formatting), with mention tokens
-		// neutralized. The TARGET is a URL/hostname and stays VERBATIM: mdEscape
-		// would inject backslashes into _ and ~ in the path and break the clickable
-		// link — but it IS mention-neutralized, exactly like the per-sensor
-		// discordCard/discordCardRe: a target path like https://example.com/@every-
-		// one would mass-ping the channel on clients that ignore
-		// allowed_mentions.parse = []. The emphasis markers come from the format
-		// string.
+		// neutralized. The TARGET is a URL/hostname: mdEscape would inject
+		// backslashes into _ and ~ and break the clickable link — but it IS
+		// mention-neutralized AND markup-percent-encoded (alertDisplayTarget),
+		// exactly like the per-sensor discordCard/discordCardRe: a target path
+		// like https://example.com/@everyone would mass-ping the channel on
+		// clients that ignore allowed_mentions.parse = [], and
+		// https://host/<users/all> would mass-mention in Google Chat. The
+		// emphasis markers come from the format string.
 		if dir == stormDirRealert {
-			lines[i] = "*" + mdEscape(discordMentionSafe(e.name)) + ": still " + e.state + " (re-alert) (" + discordMentionSafe(alertTarget(e.target)) + ")*"
+			lines[i] = "*" + mdEscape(discordMentionSafe(e.name)) + ": still " + e.state + " (re-alert) (" + discordMentionSafe(alertDisplayTarget(e.target)) + ")*"
 		} else {
-			lines[i] = "*" + mdEscape(discordMentionSafe(e.name)) + ": " + e.oldState + " → " + e.state + " (" + discordMentionSafe(alertTarget(e.target)) + ")*"
+			lines[i] = "*" + mdEscape(discordMentionSafe(e.name)) + ": " + e.oldState + " → " + e.state + " (" + discordMentionSafe(alertDisplayTarget(e.target)) + ")*"
 		}
 	}
 	return truncateSummaryLines(header, lines, maxRunes)
@@ -276,6 +277,64 @@ func discordMentionSafe(s string) string {
 	return s
 }
 
+// alertMarkupReplacer / alertDisplayTarget: the Markdown alert paths
+// percent-encode the six characters that form provider markup syntax —
+// < > (Google Chat mentions <users/all> and masked links <url|text>,
+// Discord <@user> mentions), | (the masked-link separator), [ ] (Discord /
+// Google Chat [text](url) link syntax) and * (Discord emphasis).
+// validURL accepts all six in the URL path (probe-verified 2026-12-05:
+// <users/all>, <https://evil|text>, a|b, [x](y), *, <b>bold</b> all parse
+// and pass the save-time gate), so the render path is the gate.
+// Percent-encoding keeps the URL valid and auto-linkable — unlike mdEscape's
+// backslashes, which break the link (n4) — and is display-only: the stored
+// target and the probe target are untouched. Telegram (HTML-escaped) and
+// SMTP (plain text) keep alertTarget: their carriers have no Markdown
+// parser, and the Telegram pins require the raw <b> to arrive escaped as
+// markup rather than percent-encoded.
+// History: docs/DECISIONS.md → m10-target-markup-caps
+var alertMarkupReplacer = strings.NewReplacer(
+	"<", "%3C",
+	">", "%3E",
+	"|", "%7C",
+	"[", "%5B",
+	"]", "%5D",
+	"*", "%2A",
+)
+
+func alertDisplayTarget(target string) string {
+	return alertMarkupReplacer.Replace(alertTarget(target))
+}
+
+// fitCardTarget renders an alert card with the given target and re-renders
+// with the target truncated when the card would exceed the provider's rune
+// cap (maxRunes; 0 = uncapped, e.g. SMTP). The overflow minus one (for the
+// ellipsis) is subtracted from the target's rune count: for cards that
+// embed the target verbatim the result lands exactly at the cap, and for
+// Telegram — where the rendered target is html-escaped and each removed
+// rune shrinks the card by 1-5 runes — the guarantee is <= cap. The
+// truncation hits the TARGET only: the Sensor/State lines stay intact, so
+// the operator never loses the state because the URL was long. The target
+// is truncated on a rune boundary and re-escaped as a whole (Telegram), so
+// no partial entity or split rune can reach the provider. A 2048-byte
+// target (validURL's ceiling) overflows the Discord 2000 cap by itself;
+// the markup chars encode up to 3x and Telegram's escape up to 5x, so the
+// cap is load-bearing for every webhook provider.
+func fitCardTarget(target string, maxRunes int, render func(string) string) string {
+	if maxRunes <= 0 {
+		return render(target)
+	}
+	card := render(target)
+	over := utf8.RuneCountInString(card) - maxRunes
+	if over <= 0 {
+		return card
+	}
+	keep := utf8.RuneCountInString(target) - over - 1
+	if keep < 0 {
+		keep = 0
+	}
+	return render(string([]rune(target)[:keep]) + "…")
+}
+
 // mdEscape backslash-escapes the Markdown metacharacters that
 // validSensorName permits: the emphasis characters * _ ~ ` (a sensor named
 // db_primary_01 would otherwise render with "primary" italicized) and the
@@ -310,32 +369,33 @@ var mdReplacer = strings.NewReplacer(
 )
 
 func cardFor(oldState, state, name, target string, rttMs float64) string {
-	target = alertTarget(target)
-	// Escape the name (free text) only; the target is a URL/hostname and stays
-	// verbatim so it renders and auto-links cleanly
-	name = mdEscape(name)
-	icon := statusIcon(state)
-	if icon == "" {
-		icon = "✅"
-	}
-	title := recoveryTitle(oldState, state)
-	card := fmt.Sprintf("%s *pulsemon: %s*\n*Sensor*: %s\n*Target*: %s\n*State*: **%s**",
-		icon, title, name, target, state)
-	if rttMs > 0 {
-		card += fmt.Sprintf("\n*Ping*: %d ms", int(rttMs+0.5))
-	}
-	return card
+	return fitCardTarget(alertDisplayTarget(target), googleChatMax,
+		func(t string) string { return cardForBody(oldState, state, name, t, rttMs, false) })
 }
 
 func cardForRe(state, name, target string, rttMs float64) string {
-	target = alertTarget(target)
+	return fitCardTarget(alertDisplayTarget(target), googleChatMax,
+		func(t string) string { return cardForBody(state, state, name, t, rttMs, true) })
+}
+
+// cardForBody renders the Google Chat card. The target arrives already
+// display-processed (alertDisplayTarget: credentials stripped, markup
+// percent-encoded, cap applied); the name is escaped here (free text).
+func cardForBody(oldState, state, name, target string, rttMs float64, reAlert bool) string {
 	name = mdEscape(name)
 	icon := statusIcon(state)
 	if icon == "" {
 		icon = "✅"
 	}
-	card := fmt.Sprintf("%s *pulsemon: still %s (re-alert)*\n*Sensor*: %s\n*Target*: %s\n*State*: **%s** — no change, re-notifying",
-		icon, state, name, target, state)
+	var card string
+	if reAlert {
+		card = fmt.Sprintf("%s *pulsemon: still %s (re-alert)*\n*Sensor*: %s\n*Target*: %s\n*State*: **%s** — no change, re-notifying",
+			icon, state, name, target, state)
+	} else {
+		title := recoveryTitle(oldState, state)
+		card = fmt.Sprintf("%s *pulsemon: %s*\n*Sensor*: %s\n*Target*: %s\n*State*: **%s**",
+			icon, title, name, target, state)
+	}
 	if rttMs > 0 {
 		card += fmt.Sprintf("\n*Ping*: %d ms", int(rttMs+0.5))
 	}
@@ -344,33 +404,34 @@ func cardForRe(state, name, target string, rttMs float64) string {
 
 // Discord uses Markdown (**bold**, no *italic* emphasis); the card is plain
 // content. Same information, Discord-flavored. name/target are sanitized
-// first: credentials stripped (F22) and mention tokens neutralized (F23).
+// first: credentials stripped (F22), mention tokens neutralized (F23) and
+// markup percent-encoded (m10).
 func discordCard(oldState, state, name, target string, rttMs float64) string {
-	// Name: mention-neutralized + emphasis-escaped (free text). Target:
-	// mention-neutralized + credentials stripped, but VERBATIM (no mdEscape)
-	// so the URL renders and auto-links cleanly
-	name = mdEscape(discordMentionSafe(name))
-	target = discordMentionSafe(alertTarget(target))
-	icon := statusIcon(state)
-	if icon == "" {
-		icon = "✅"
-	}
-	title := recoveryTitle(oldState, state)
-	card := fmt.Sprintf("%s **pulsemon: %s**\n**Sensor:** %s\n**Target:** %s\n**State:** %s", icon, title, name, target, state)
-	if rttMs > 0 {
-		card += fmt.Sprintf("\n**Ping:** %d ms", int(rttMs+0.5))
-	}
-	return card
+	return fitCardTarget(discordMentionSafe(alertDisplayTarget(target)), discordContentMax,
+		func(t string) string { return discordCardBody(oldState, state, name, t, rttMs, false) })
 }
 
 func discordCardRe(state, name, target string, rttMs float64) string {
+	return fitCardTarget(discordMentionSafe(alertDisplayTarget(target)), discordContentMax,
+		func(t string) string { return discordCardBody(state, state, name, t, rttMs, true) })
+}
+
+// discordCardBody renders the Discord card. The target arrives already
+// display-processed (mention-neutralized + alertDisplayTarget + cap); the
+// name is escaped here (free text).
+func discordCardBody(oldState, state, name, target string, rttMs float64, reAlert bool) string {
 	name = mdEscape(discordMentionSafe(name))
-	target = discordMentionSafe(alertTarget(target))
 	icon := statusIcon(state)
 	if icon == "" {
 		icon = "✅"
 	}
-	card := fmt.Sprintf("%s **pulsemon: still %s (re-alert)**\n**Sensor:** %s\n**Target:** %s\n**State:** %s — no change, re-notifying", icon, state, name, target, state)
+	var card string
+	if reAlert {
+		card = fmt.Sprintf("%s **pulsemon: still %s (re-alert)**\n**Sensor:** %s\n**Target:** %s\n**State:** %s — no change, re-notifying", icon, state, name, target, state)
+	} else {
+		title := recoveryTitle(oldState, state)
+		card = fmt.Sprintf("%s **pulsemon: %s**\n**Sensor:** %s\n**Target:** %s\n**State:** %s", icon, title, name, target, state)
+	}
 	if rttMs > 0 {
 		card += fmt.Sprintf("\n**Ping:** %d ms", int(rttMs+0.5))
 	}
