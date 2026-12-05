@@ -395,7 +395,7 @@ function httpStatusBadge(s) {
   const cls = code >= 200 && code < 300 ? 'bg-ok/10 text-ok border-ok/30'
             : code >= 300 && code < 400 ? 'bg-warn/10 text-warn border-warn/30'
             : 'bg-bad/10 text-bad border-bad/30';
-  return `<span class="px-1 py-0.2 rounded border text-[10px] font-mono ${cls}">${code}</span>`;
+  return `<span class="px-1 py-0.5 rounded border text-[10px] font-mono ${cls}">${code}</span>`;
 }
 
 function certNote(s) {
@@ -691,7 +691,7 @@ function cardHtml(s) {
         '<div class="min-w-0">' +
           '<div class="flex items-center gap-1.5 min-w-0">' +
             '<h3 class="text-[14px] font-semibold text-slate-100 font-mono truncate hover:text-ok">' + esc(s.name) + '</h3>' +
-            '<span class="px-1.5 py-0.2 rounded text-[10px] font-mono font-semibold border ' + (isHttp ? 'bg-jit/10 border-jit/30 text-jit' : 'bg-surface-800 border-surface-700 text-slate-400') + '">' + typeLabel(s) + '</span>' +
+            '<span class="px-1.5 py-0.5 rounded text-[10px] font-mono font-semibold border ' + (isHttp ? 'bg-jit/10 border-jit/30 text-jit' : 'bg-surface-800 border-surface-700 text-slate-400') + '">' + typeLabel(s) + '</span>' +
           '</div>' +
         '</div>' +
       '</div>' +
@@ -699,7 +699,7 @@ function cardHtml(s) {
     '</div>' +
 
     '<div class="flex flex-wrap items-start gap-1 min-h-[2.5rem]">' +
-      ((s.tags || []).length ? (s.tags || []).map(t => '<span class="text-[11px] font-mono text-slate-500 px-1.5 py-0.2 rounded bg-surface-950 border border-surface-800">' + esc(t) + '</span>').join('') : '') +
+      ((s.tags || []).length ? (s.tags || []).map(t => '<span class="text-[11px] font-mono text-slate-500 px-1.5 py-0.5 rounded bg-surface-950 border border-surface-800">' + esc(t) + '</span>').join('') : '') +
     '</div>' +
 
     '<div class="grid grid-cols-3 gap-2 p-2 bg-surface-950/70 rounded-lg border border-surface-800/80 font-mono text-center">' +
@@ -775,9 +775,9 @@ function renderTable(list) {
 
     return '<tr class="hover:bg-surface-850/50 transition-colors">' +
       '<td class="py-2 px-3.5"><span class="inline-flex items-center gap-1.5 ' + m.cls.split(' ')[0] + ' font-semibold"><span class="w-2 h-2 rounded-full ' + m.dot + '"></span>' + m.label + '</span></td>' +
-      '<td class="py-2 px-3.5 font-semibold text-slate-200"><span class="hover:text-ok cursor-pointer" data-act="openInspector" ' + dataArgs(s.id) + '>' + esc(s.name) + '</span><span class="ml-1.5 px-1 py-0.2 rounded text-[10px] font-mono border ' + (s.type === 'http' ? 'bg-jit/10 border-jit/30 text-jit' : 'bg-surface-800 border-surface-700 text-slate-500') + '">' + typeLabel(s) + '</span></td>' +
+      '<td class="py-2 px-3.5 font-semibold text-slate-200"><span class="hover:text-ok cursor-pointer" data-act="openInspector" ' + dataArgs(s.id) + '>' + esc(s.name) + '</span><span class="ml-1.5 px-1 py-0.5 rounded text-[10px] font-mono border ' + (s.type === 'http' ? 'bg-jit/10 border-jit/30 text-jit' : 'bg-surface-800 border-surface-700 text-slate-500') + '">' + typeLabel(s) + '</span></td>' +
       '<td class="url-mono py-2 px-3.5 text-slate-500 text-[12px] hidden md:table-cell max-w-[200px] truncate">' + esc(s.target) + '</td>' +
-      '<td class="py-2 px-3.5">' + ((s.tags || []).length ? (s.tags || []).map(t => '<span class="inline-block px-1.5 py-0.2 rounded text-[11px] bg-surface-950 border border-surface-800 text-slate-400 mr-1">' + esc(t) + '</span>').join('') : '<span class="text-slate-600">—</span>') + '</td>' +
+      '<td class="py-2 px-3.5">' + ((s.tags || []).length ? (s.tags || []).map(t => '<span class="inline-block px-1.5 py-0.5 rounded text-[11px] bg-surface-950 border border-surface-800 text-slate-400 mr-1">' + esc(t) + '</span>').join('') : '<span class="text-slate-600">—</span>') + '</td>' +
       '<td class="py-2 px-3.5 text-right font-semibold ' + (st && st.rtt_last != null ? 'text-slate-100' : 'text-slate-500') + '"><span class="mr-1">' + badge + '</span>' + rtt + cert + '</td>' +
       '<td class="py-2 px-3.5 text-right text-jit">' + jit + '</td>' +
       '<td class="py-2 px-3.5 text-right ' + (!paused && st && st.hour_loss_pct > 0 ? 'text-warn font-semibold' : 'text-slate-400') + '">' + loss + '</td>' +
@@ -1450,7 +1450,7 @@ async function renderAuthPanel() {
   authState = status;
   if (status.enabled && status.authed) {
     badge.textContent = 'on';
-    badge.className = 'px-1.5 py-0.2 rounded text-[10px] font-mono font-semibold border bg-ok/15 border-ok/40 text-ok';
+    badge.className = 'px-1.5 py-0.5 rounded text-[10px] font-mono font-semibold border bg-ok/15 border-ok/40 text-ok';
     onBox.classList.remove('hidden');
     offBox.classList.add('hidden');
     $('auth-me').textContent = status.user || '…';
@@ -1475,7 +1475,7 @@ async function renderAuthPanel() {
     ).join('');
   } else {
     badge.textContent = 'off';
-    badge.className = 'px-1.5 py-0.2 rounded text-[10px] font-mono font-semibold border bg-surface-800 border-surface-700 text-slate-500';
+    badge.className = 'px-1.5 py-0.5 rounded text-[10px] font-mono font-semibold border bg-surface-800 border-surface-700 text-slate-500';
     onBox.classList.add('hidden');
     offBox.classList.remove('hidden');
     // Two "off" states: a fresh install (no account has ever existed)

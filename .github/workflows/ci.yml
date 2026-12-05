@@ -76,7 +76,7 @@ jobs:
           node-version: 22
 
       - name: Frontend regression pins
-        run: node --test web/test/frontend.test.mjs web/test/auth_reauth.test.mjs web/test/conn_banner.test.mjs web/test/poll_layout.test.mjs web/test/auth_gate.test.mjs web/test/type_seg.test.mjs
+        run: node --test web/test/frontend.test.mjs web/test/auth_reauth.test.mjs web/test/conn_banner.test.mjs web/test/poll_layout.test.mjs web/test/auth_gate.test.mjs web/test/type_seg.test.mjs web/test/dead_class.test.mjs
 
       # Vulnerability scan of the module graph against the public OSV.dev
       # database (stdlib + deps). No third-party action: plain tool install,
