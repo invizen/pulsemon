@@ -174,6 +174,21 @@ var warmListedSeam func(pw *ProbeWorker)
 // it and MUST restore it.
 var recordProbeFetchedSeam func()
 
+// warmChunkRowsErrSeam is a test seam, called at fetchChunk24's Phase-1
+// read decision point in place of the rows.Err() result; returning
+// non-nil simulates a mid-scan failure (the chunk's partial rows must be
+// re-queued for the last-60 backfill, never published as complete). Nil
+// in production; tests set it and MUST restore it (warmListedSeam is the
+// precedent).
+var warmChunkRowsErrSeam func() error
+
+// warmBackfillRowsErrSeam is a test seam, called at backfillLast60's
+// Phase-2 read decision point in place of the rows.Err() result; returning
+// non-nil simulates a mid-scan failure (the truncated tail must not
+// overwrite the complete Phase-1 series). Nil in production; tests set it
+// and MUST restore it.
+var warmBackfillRowsErrSeam func(id string) error
+
 // warmStats loads every active AND paused sensor's 24h probe history into the
 // cache so a fresh process (deploy/restart) serves populated cards immediately
 // instead of blanking them until each sensor re-accumulates a window. Paused
@@ -304,8 +319,19 @@ func (pw *ProbeWorker) warmStats(ctx context.Context) {
 			a.series.append(e)
 			a.n24++
 		}
-		if err := rows.Err(); err != nil {
-			log.Printf("stats warm: 24h chunk read ended early: %v", err)
+		readErr := rows.Err()
+		if warmChunkRowsErrSeam != nil {
+			readErr = warmChunkRowsErrSeam()
+		}
+		if readErr != nil {
+			log.Printf("stats warm: 24h chunk read ended early: %v", readErr)
+			// m8: the chunk's Phase-1 series is PARTIAL — drop it so the
+			// slow split re-queues these sensors for the last-60 backfill
+			// (a complete superset read, or skipped on its own failure).
+			// Publishing a truncated window as complete is the defect.
+			for _, k := range chunk {
+				delete(byID, k.id)
+			}
 		}
 	}
 	for i := 0; i < len(keys); i += store.InQueryChunk {
@@ -353,8 +379,16 @@ func (pw *ProbeWorker) warmStats(ctx context.Context) {
 			}
 			got = append(got, r)
 		}
-		if err := rows.Err(); err != nil {
-			log.Printf("stats warm: last-60 backfill read ended early for %s: %v", k.id, err)
+		readErr := rows.Err()
+		if warmBackfillRowsErrSeam != nil {
+			readErr = warmBackfillRowsErrSeam(k.id)
+		}
+		if readErr != nil {
+			log.Printf("stats warm: last-60 backfill read ended early for %s: %v", k.id, readErr)
+			// m8: keep the Phase-1 series (a complete 24h window) — a
+			// truncated tail must not overwrite it; the sensor stays on
+			// its Phase-1 data (or out of the cache, same as no history).
+			return
 		}
 		if len(got) == 0 {
 			return // no history: leave the sensor out of the cache

@@ -6511,3 +6511,13 @@ kept) → red on body-write persistence (n=1). Tree MD5-verified restored.
 **Pinned by:** TestIsLostCatchesNonFinite, TestRttFinite, TestWarmStatsSanitizesCorruptRTT (fast sensor exercises the Phase-1 cast, slow sensor the Phase-2 backfill cast, plus the JSON-encode contract via computeSensorStats), TestSensorHistoryNonFiniteReadsAsLost. Sabotage-verified: 4/4 vectors red (isLost revert, Phase-1 guard removal, Phase-2 guard removal, /history sanitize removal); tree MD5-verified restored.
 
 **Spec:** chat-pasted findings batch 2026-12-05 (findings m6–m10).
+
+## m8-warm-truncated-publish (stats.go, m8_warm_truncated_test.go, 2026-12-05)
+
+**Decision:** A warm read that ends early never publishes a truncated series. Phase 2 (`backfillLast60`) now early-returns on `rows.Err()`, keeping the complete Phase-1 series (or leaving the sensor out of the cache, same as the no-history path). Phase 1 (`fetchChunk24`) — an adjacent gap the finding did not cite, same invariant — drops the chunk's partial `byID` entries on `rows.Err()` so the slow split re-queues those sensors for the complete last-60 backfill instead of publishing a truncated 24h window as complete. The finding's claim 2 (cancel before publish) was verified ALREADY GUARDED at HEAD (`ctx.Err()` right after `statsMu.Lock()` + per re-check chunk) — no code change, regression-pinned.
+
+**Why:** The finding's suggested fix (early return on `rows.Err()` in `backfillLast60`) was adopted as-is. The Phase-1 drop was added because a chunk read ending late leaves sensors with `n24 ≥ 60` and a partial series, which skips the slow re-backfill and publishes the truncation — same defect class, same function, same batch. A mid-scan `rows.Err()` needs an I/O fault mid-scan and cannot be injected without a seam, so both decision points carry deterministic seams (`warmChunkRowsErrSeam`, `warmBackfillRowsErrSeam`; `warmListedSeam` precedent); each pin pairs the defect shape with a positive control proving the seam drives the branch.
+
+**Pinned by:** TestWarmBackfillRowsErrKeepsPhase1, TestWarmChunkRowsErrRequeuesSensor, TestWarmStatsCancelledPublishesNothing. Sabotage-verified: 4/4 vectors red (early-return removal, requeue-drop removal, each seam-reference removal); tree MD5-verified restored.
+
+**Spec:** chat-pasted findings batch 2026-12-05 (findings m6–m10).
