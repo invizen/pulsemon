@@ -1677,17 +1677,16 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 	respondWithJSON(w, http.StatusOK, events)
 }
 
-// normalizeProbeType maps any incoming probe type to the canonical set:
-// "http", "tcp" (both case-insensitive), or "icmp" (the default for
-// empty/unknown values, so old dashboards that omit the field keep
-// creating ICMP sensors).
+// normalizeProbeType lowercases and trims the incoming probe type. Empty
+// (old dashboards omit the field) becomes "icmp" — applyDefaults/clamp
+// default the same way. A non-empty UNKNOWN type passes through so
+// sensorSpec.validateCrossField rejects it at write time, instead of
+// silently probing an unvalidated target as if it were icmp.
+// History: docs/DECISIONS.md → m4-probe-type-reject-unknown.
 func normalizeProbeType(t string) string {
-	switch strings.ToLower(strings.TrimSpace(t)) {
-	case "http":
-		return "http"
-	case "tcp":
-		return "tcp"
-	default:
+	s := strings.ToLower(strings.TrimSpace(t))
+	if s == "" {
 		return "icmp"
 	}
+	return s
 }

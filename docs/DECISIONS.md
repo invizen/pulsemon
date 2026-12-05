@@ -6374,3 +6374,37 @@ delayed fn, so the re-arm cannot resurrect them. Sabotage-verified: each of
 the three vectors individually reverted → its pin FAILS with the defect
 message; tree MD5-verified restored.
 **Spec:** chat-pasted findings batch 2026-12-04 (findings m1–m5).
+
+## m4-probe-type-reject-unknown (api_sensors.go, api_sensor_type_test.go, 2026-12-05)
+
+**Decision:** `normalizeProbeType` no longer coerces an unknown probe type
+to "icmp". It lowercases and trims the input; empty (old dashboards omit
+the field) still becomes "icmp" — matching `applyDefaults`/`clamp` — and a
+non-empty UNKNOWN type passes through so `sensorSpec.validateCrossField`'s
+unknown-type arm rejects it at write time with the 400 "unknown sensor type
+%q — expected icmp, http or tcp". Previously the function's default arm made
+that rejection unreachable from the API: POST/PATCH `{"type":"https"}`
+silently created/converted an ICMP sensor and probed an unvalidated target
+as if it were pinged — exactly what the validateCrossField comment says must
+never happen (the probe dispatch would fall through to the ICMP path).
+
+**Why:** a typo'd type ("https" for "http") became a silently misconfigured
+sensor: the client's intent (a URL check) was dropped, the target was never
+validated for the type that actually got probed, and the operator saw a
+green ICMP sensor pinging a host they meant to check over HTTPS. The 400
+with the explicit message is the only shape that surfaces the typo.
+
+**Pinned by:** `TestNormalizeProbeTypePassesThroughUnknown` (known types
+lower+trim; empty/whitespace → icmp; https/udp/icmp2 pass through),
+`TestPostSensorRejectsUnknownProbeType` (type=https with an ICMP-VALID
+target → 400 + "unknown sensor type" + `SensorCount` stays 0 — the old
+shape was 201 + a created sensor), `TestPatchSensorRejectsUnknownProbeType`
+(PATCH type=https on an icmp sensor → 400 + the stored type unchanged — the
+old shape was a silent 200 coercion), positive controls
+`TestPostSensorAcceptsKnownAndOmittedProbeType` (tcp → 201 tcp; omitted →
+201 icmp). Existing pins unchanged: `TestNormalizeProbeTypeTCP`,
+`TestValidateCrossFieldRejectsUnknownType`,
+`TestValidateCrossFieldRejectsEmptyType`. Sabotage-verified: old switch
+restored → all three pins FAIL (POST 201, PATCH 200, unit coerces); tree
+MD5-verified restored.
+**Spec:** chat-pasted findings batch 2026-12-04 (findings m1–m5).
