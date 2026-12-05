@@ -156,7 +156,7 @@ func TestClearHistoryAtomicOnFailure(t *testing.T) {
 	if _, err := db.Exec(`CREATE TABLE users (username TEXT PRIMARY KEY, is_admin INTEGER NOT NULL DEFAULT 0)`); err != nil {
 		t.Fatalf("create users: %v", err)
 	}
-	if _, err := db.Exec(`CREATE TABLE sensors (id TEXT PRIMARY KEY, name TEXT, status TEXT, sk INTEGER)`); err != nil {
+	if _, err := db.Exec(`CREATE TABLE sensors (id TEXT PRIMARY KEY, name TEXT, status TEXT, state TEXT NOT NULL DEFAULT 'active', sk INTEGER)`); err != nil {
 		t.Fatalf("create sensors: %v", err)
 	}
 	if _, err := db.Exec(`CREATE TABLE probes (id INTEGER PRIMARY KEY, sk INTEGER, ts_ms INTEGER, rtt_ms REAL)`); err != nil {

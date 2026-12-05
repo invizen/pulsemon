@@ -814,14 +814,6 @@ func (s *Server) handleSensorByID(w http.ResponseWriter, r *http.Request) {
 		var one int
 		var curState string
 		var curSk int64
-		if err := s.db.QueryRowContext(r.Context(), "SELECT 1, state, sk FROM sensors WHERE id = ?", id).Scan(&one, &curState, &curSk); err != nil {
-			if errors.Is(err, sql.ErrNoRows) {
-				respondWithError(w, http.StatusNotFound, "sensor not found")
-				return
-			}
-			respondInternal(w, "delete sensor "+id, err)
-			return
-		}
 		// Claim the 'deleting' mark ATOMICALLY (UPDATE … WHERE state <> 'deleting',
 		// RowsAffected decides): two overlapping DELETEs must not both cascade —
 		// the loser's restoreState would restore 'active' while the winner is
@@ -837,12 +829,30 @@ func (s *Server) handleSensorByID(w http.ResponseWriter, r *http.Request) {
 		// filter (syncSensors, stats rescan, maintenance enter, ActiveSensorIDs)
 		// and from the dashboard list, so the sensor is dead to the whole system
 		// for the entire cascade window.
-		claim, err := s.db.ExecContext(ctx, "UPDATE sensors SET state = 'deleting' WHERE id = ? AND state <> 'deleting'", id)
-		if err != nil {
-			respondInternal(w, "mark sensor deleting", err)
+		// The existence read and the claim commit together (BEGIN IMMEDIATE): a
+		// concurrent PATCH cannot slip between them and strand a stale curState
+		// for the compensating restore below.
+		claimed := false
+		if err := s.db.ImmediateTx(r.Context(), func(c *sql.Conn) error {
+			if err := c.QueryRowContext(r.Context(), "SELECT 1, state, sk FROM sensors WHERE id = ?", id).Scan(&one, &curState, &curSk); err != nil {
+				return err
+			}
+			claim, err := c.ExecContext(r.Context(), "UPDATE sensors SET state = 'deleting' WHERE id = ? AND state <> 'deleting'", id)
+			if err != nil {
+				return err
+			}
+			n, _ := claim.RowsAffected()
+			claimed = n > 0
+			return nil
+		}); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				respondWithError(w, http.StatusNotFound, "sensor not found")
+				return
+			}
+			respondInternal(w, "delete sensor "+id, err)
 			return
 		}
-		if n, _ := claim.RowsAffected(); n == 0 {
+		if !claimed {
 			respondWithError(w, http.StatusConflict, "sensor is being deleted")
 			return
 		}
@@ -1013,7 +1023,9 @@ func (s *Server) handleSensorHistory(w http.ResponseWriter, r *http.Request) {
 	// contract);
 	// probes are keyed by the INTEGER sk (migration 14).
 	var sk int64
-	if err := s.db.QueryRowContext(r.Context(), "SELECT sk FROM sensors WHERE id = ?", id).Scan(&sk); err != nil {
+	// A sensor mid-delete ('deleting') 404s like a gone row: the cascade is
+	// shrinking its history under us.
+	if err := s.db.QueryRowContext(r.Context(), "SELECT sk FROM sensors WHERE id = ? AND state <> 'deleting'", id).Scan(&sk); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			respondWithError(w, http.StatusNotFound, "sensor not found")
 		} else {
@@ -1089,7 +1101,8 @@ func (s *Server) handleSensorClearHistory(w http.ResponseWriter, r *http.Request
 
 	var name string
 	var sk int64
-	if err := s.db.QueryRowContext(r.Context(), "SELECT name, sk FROM sensors WHERE id = ?", id).Scan(&name, &sk); err != nil {
+	// A mid-delete sensor is gone to this endpoint — the cascade owns the rows.
+	if err := s.db.QueryRowContext(r.Context(), "SELECT name, sk FROM sensors WHERE id = ? AND state <> 'deleting'", id).Scan(&name, &sk); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			respondWithError(w, http.StatusNotFound, "sensor not found")
 		} else {
@@ -1295,7 +1308,8 @@ func (s *Server) handleSensorClone(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 
 	var src Sensor
-	err := scanSensorRow(s.db.QueryRowContext(r.Context(), "SELECT "+sensorCols+" FROM sensors WHERE id = ?", id), &src)
+	// A mid-delete sensor must not be cloned — the cascade owns the row.
+	err := scanSensorRow(s.db.QueryRowContext(r.Context(), "SELECT "+sensorCols+" FROM sensors WHERE id = ? AND state <> 'deleting'", id), &src)
 	if err != nil {
 		// Existence-check contract (pinned by
 		// TestSensorExistenceCheckDistinguishesErrors): only sql.ErrNoRows
@@ -1555,7 +1569,8 @@ func (s *Server) handleSensorGraph(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var exists int
-	if err := s.db.QueryRowContext(r.Context(), "SELECT COUNT(*) FROM sensors WHERE id = ?", id).Scan(&exists); err != nil {
+	// A mid-delete sensor 404s like a gone row.
+	if err := s.db.QueryRowContext(r.Context(), "SELECT COUNT(*) FROM sensors WHERE id = ? AND state <> 'deleting'", id).Scan(&exists); err != nil {
 		// A DB error (canceled ctx, SQLITE_BUSY, I/O) is a transient 500,
 		// not "sensor not found" — only a zero count means the sensor is
 		// genuinely gone (the handleSensorByID/handleSensorPing contract).
