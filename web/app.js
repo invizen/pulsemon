@@ -540,28 +540,31 @@ function render() {
       (activeTags.has(t) ? on : off) + '">' + esc(t) + '</button>';
   }).join('');
 
-  // Sensor-type tabs: ALL + one per type present, with fleet-wide counts.
-  // A persisted selection whose type vanished (last TCP sensor deleted,
-  // stale localStorage) falls back to ALL instead of stranding the grid on
-  // a dead tab. Single-type fleets get no tab row.
+  // Sensor-type segmented control in the toolbar: ALL + one segment per
+  // type present, with fleet-wide counts. A persisted selection whose type
+  // vanished (last TCP sensor deleted, stale localStorage) falls back to
+  // ALL instead of stranding the grid on a dead segment. Single-type
+  // fleets hide the whole control.
   const tabs = typeTabs();
   if (typeFilter !== 'all' && !tabs.some(tb => tb.type === typeFilter)) {
     typeFilter = 'all';
     localStorage.setItem('pulsemon_type', typeFilter);
   }
-  const typeRow = $('type-chips');
+  const typeSeg = $('type-seg');
   if (tabs.length >= 2) {
-    typeRow.className = 'flex items-center gap-1.5 overflow-x-auto text-[12px] font-mono py-0.5 scrollbar-none';
-    typeRow.innerHTML =
-      '<button data-act="setType" ' + dataArgs('all') + ' class="px-2.5 py-1 rounded-md whitespace-nowrap transition ' +
-      (typeFilter === 'all' ? on : off) + '">ALL <span class="opacity-60">' + SENSORS.length + '</span></button>' +
+    typeSeg.className = 'flex items-center bg-surface-950 border border-surface-800 rounded-lg p-0.5 font-mono text-[11px] overflow-x-auto scrollbar-none';
+    const segBtn = 'px-2 py-1 rounded whitespace-nowrap transition ';
+    const segOn = 'text-white bg-surface-800';
+    const segOff = 'text-slate-400 hover:text-white';
+    typeSeg.innerHTML =
+      '<span class="text-slate-500 px-1.5 text-[10px] font-semibold tracking-wider shrink-0">TYPE</span>' +
+      '<button data-act="setType" ' + dataArgs('all') + ' class="' + segBtn + (typeFilter === 'all' ? segOn : segOff) + '">ALL <span class="opacity-60">' + SENSORS.length + '</span></button>' +
       tabs.map(tb =>
-        '<button data-act="setType" ' + dataArgs(tb.type) + ' class="px-2.5 py-1 rounded-md whitespace-nowrap transition ' +
-        (typeFilter === tb.type ? on : off) + '">' + esc(tb.label) + ' <span class="opacity-60">' + tb.count + '</span></button>'
+        '<button data-act="setType" ' + dataArgs(tb.type) + ' class="' + segBtn + (typeFilter === tb.type ? segOn : segOff) + '">' + esc(tb.label) + ' <span class="opacity-60">' + tb.count + '</span></button>'
       ).join('');
   } else {
-    typeRow.className = 'hidden';
-    typeRow.innerHTML = '';
+    typeSeg.className = 'hidden';
+    typeSeg.innerHTML = '';
   }
 
   let list = SENSORS.filter(s => (typeFilter === 'all' || (s.type || 'icmp') === typeFilter) &&
