@@ -6501,3 +6501,13 @@ exhaust); V3 (negative guard dropped) → red on the ORIGINAL panic
 (`index out of range [-1]`); V4 (full old-shape revert, seam scaffolding
 kept) → red on body-write persistence (n=1). Tree MD5-verified restored.
 **Spec:** chat-pasted findings batch 2026-12-05 (findings m6–m10).
+
+## m7-nonfinite-real-rtt (stats.go, api_sensors.go, m7_nonfinite_rtt_test.go, 2026-12-05)
+
+**Decision:** Non-finite or out-of-float32-range REALs read as lost everywhere in the RTT pipeline: `isLost` now catches NaN + ±Inf; a new `rttFinite` predicate guards both `warmStats` float32 casts (corrupt REALs stay the NaN lost sentinel instead of casting to ±Inf); `/api/sensors/{id}/history` reads a corrupt REAL as lost (`rtt` null) instead of failing the response's JSON encode.
+
+**Why:** Probe-verified on the gate box (modernc 1.29.1): the driver stores ±Inf as `real` and NaN as NULL, SQL `1e400` stores as ±Inf, `float32(1e300)` overflows to +Inf, and `json.Marshal(*float64 +Inf)` fails with "unsupported value: +Inf" — so a single corrupt REAL in `probes` broke the entire `GET /api/sensors` fleet response. The finding scoped /api/sensors + /graph; `/history` was verified to carry the same vector (it scans `rtt_ms` straight into a `*float64` wire field) and is fixed with the same predicate — same defect class, same batch.
+
+**Pinned by:** TestIsLostCatchesNonFinite, TestRttFinite, TestWarmStatsSanitizesCorruptRTT (fast sensor exercises the Phase-1 cast, slow sensor the Phase-2 backfill cast, plus the JSON-encode contract via computeSensorStats), TestSensorHistoryNonFiniteReadsAsLost. Sabotage-verified: 4/4 vectors red (isLost revert, Phase-1 guard removal, Phase-2 guard removal, /history sanitize removal); tree MD5-verified restored.
+
+**Spec:** chat-pasted findings batch 2026-12-05 (findings m6–m10).

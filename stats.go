@@ -45,9 +45,25 @@ type probeEntry struct {
 	manual bool
 }
 
-// isLost reports whether a series RTT is a lost probe (NaN). Written as a
-// self-comparison because Go's math.IsNaN only takes float64.
-func isLost(rtt float32) bool { return rtt != rtt }
+// isLost reports whether a series RTT is a lost probe: NaN (the house
+// sentinel, matching SQL rtt_ms IS NULL) OR ±Inf. Inf arrives from corrupt
+// REALs — the modernc driver stores +Inf/-Inf as real (probe-verified) —
+// and from values above MaxFloat32 whose float32 cast overflows to +Inf.
+// Inf must read as lost here or it propagates into the *float64 API fields
+// (RTTLast, RTTMin/Max/Avg, GraphPoint.Avg/Max) and json.Marshal fails the
+// whole response: "unsupported value: +Inf".
+// History: docs/DECISIONS.md → m7-nonfinite-real-rtt
+func isLost(rtt float32) bool {
+	f := float64(rtt)
+	return math.IsNaN(f) || math.IsInf(f, 0)
+}
+
+// rttFinite reports whether a DB REAL is a usable RTT: finite and within
+// float32 range (the series' storage type). Non-finite or out-of-range
+// values stay the NaN lost sentinel instead of casting to ±Inf.
+func rttFinite(v float64) bool {
+	return !math.IsNaN(v) && !math.IsInf(v, 0) && math.Abs(v) <= math.MaxFloat32
+}
 
 // rttToPtr converts a series RTT (NaN = lost) to the API shape
 // (*float64, nil = lost) without changing the JSON contract. The
@@ -280,7 +296,9 @@ func (pw *ProbeWorker) warmStats(ctx context.Context) {
 			}
 			// ts_ms (epoch ms) -> the series' epoch-seconds unit.
 			e := probeEntry{ts: tsMS / 1000, tsMS: tsMS, rtt: float32(math.NaN()), manual: mRaw == 1}
-			if rtt != nil {
+			// rttFinite: a corrupt REAL (±Inf, above MaxFloat32) stays the
+			// NaN sentinel instead of casting to +Inf (m7).
+			if rtt != nil && rttFinite(*rtt) {
 				e.rtt = float32(*rtt)
 			}
 			a.series.append(e)
@@ -344,7 +362,7 @@ func (pw *ProbeWorker) warmStats(ctx context.Context) {
 		s := &probeSeries{}
 		for i := len(got) - 1; i >= 0; i-- { // append oldest-first
 			e := probeEntry{ts: got[i].tsMS / 1000, tsMS: got[i].tsMS, rtt: float32(math.NaN()), manual: got[i].mRaw == 1}
-			if got[i].rtt != nil {
+			if got[i].rtt != nil && rttFinite(*got[i].rtt) {
 				e.rtt = float32(*got[i].rtt)
 			}
 			s.append(e)

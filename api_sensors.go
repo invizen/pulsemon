@@ -1043,6 +1043,13 @@ func (s *Server) handleSensorHistory(w http.ResponseWriter, r *http.Request) {
 			log.Printf("API: skipping corrupt probe row for %s: %v", logSafe(id), err)
 			continue
 		}
+		// A corrupt REAL (±Inf, NaN, or above MaxFloat32) reads as lost
+		// rather than failing this response's JSON encode — the same
+		// sentinel policy the series applies (isLost/rttFinite).
+		// History: docs/DECISIONS.md → m7-nonfinite-real-rtt
+		if rtt != nil && !rttFinite(*rtt) {
+			rtt = nil
+		}
 		// ts_ms is epoch ms: the API's ts resolution is now millisecond
 		// (the INTEGER layout's design granularity), displayed via the
 		// same RFC3339Nano format as before.
