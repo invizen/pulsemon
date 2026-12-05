@@ -81,7 +81,12 @@ func handleRestart(exe string, restart bool) int {
 		// did not take, even if the old binary comes back healthy).
 		uErr("service restarted but is not answering healthz yet (" + detail + ")")
 		uErr("rolling back to the previous binary (" + exe + ".prev) and restarting...")
-		if rerr := rollbackBinary(exe); rerr != nil {
+		// rollbackBinaryFile, not rollbackBinary (m16): on Windows a
+		// rename over the still-mapped image fails, and the platform
+		// helper stops the service best-effort first — the same
+		// primitive the watchdog's rollback sites use. On non-Windows
+		// it is the same plain rename.
+		if rerr := rollbackBinaryFile(exe+".prev", exe); rerr != nil {
 			uErr("rollback failed: " + rerr.Error())
 			uErr("check: " + journalHint(d))
 			return 1

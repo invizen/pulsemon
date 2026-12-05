@@ -327,6 +327,13 @@ func (s *Server) handleUpdate(w http.ResponseWriter, r *http.Request) {
 	backupPreUpdateForWatchdog(s.db)
 	if werr := spawnUpdateWatchdog(exe, d); werr != nil {
 		fmt.Fprintf(os.Stderr, "pulsemon: watchdog spawn failed (proceeding without it): %v\n", werr)
+		// No watchdog means no consumer for the safety copy (m16): drop
+		// it rather than strand a full DB copy (secrets included) and
+		// leave a stale baseline for a later update's watchdog. A
+		// SUCCESSFUL spawn keeps the backup — the watchdog owns its
+		// lifecycle (the healthy path removes it, the unhealthy path
+		// restores from it), including when performRestart below fails.
+		removeStalePreUpdateBackup()
 	}
 	// noBlock=true — the ONLY caller that gets --no-block: this handler
 	// runs INSIDE the server process, so a blocking restart would

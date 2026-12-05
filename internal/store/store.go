@@ -1729,9 +1729,21 @@ func (db *Store) SeedSensors() error {
 // on the in-progress file, and a stray Remove from the first would delete
 // the second's snapshot mid-write).
 func (s *Store) BackupTo(dst string) error {
-	tmp := dst + ".tmp." + NewID()
+	// Stage inside a 0700 temp dir (m16): VACUUM INTO creates the file
+	// with umask-filtered permissions, so a caller running with a 0022
+	// umask would expose the snapshot (the full DB — secrets included)
+	// as 0644 between creation and the chmod below. Inside a private
+	// staging dir the intermediate window is unreachable regardless of
+	// the caller's umask. Same parent as dst, so the final rename stays
+	// on one filesystem and atomic.
+	stage, err := os.MkdirTemp(filepath.Dir(dst), ".pulsemon-backup-*")
+	if err != nil {
+		return err
+	}
+	tmp := filepath.Join(stage, "backup."+NewID())
 	if _, err := s.Exec("VACUUM INTO ?", tmp); err != nil {
 		_ = os.Remove(tmp)
+		_ = os.Remove(stage)
 		return err
 	}
 	// VACUUM INTO creates the file with umask-filtered permissions; the
@@ -1740,6 +1752,7 @@ func (s *Store) BackupTo(dst string) error {
 	// world-readable.
 	if err := os.Chmod(tmp, 0o600); err != nil {
 		_ = os.Remove(tmp)
+		_ = os.Remove(stage)
 		return fmt.Errorf("chmod backup %s: %w", tmp, err)
 	}
 	if err := os.Rename(tmp, dst); err != nil {
@@ -1747,8 +1760,10 @@ func (s *Store) BackupTo(dst string) error {
 		// temp name: the rename is the last step, and a failed rename
 		// would otherwise strand the snapshot on disk.
 		_ = os.Remove(tmp)
+		_ = os.Remove(stage)
 		return err
 	}
+	_ = os.Remove(stage) // empty now; best-effort cleanup
 	return nil
 }
 

@@ -119,6 +119,17 @@ func fetchRelease(client *http.Client, version string) (*ghRelease, error) {
 	if err := json.NewDecoder(io.LimitReader(resp.Body, 2<<20)).Decode(&rel); err != nil {
 		return nil, err
 	}
+	// Validate the RESPONSE tag, not just the request (m16): an empty
+	// or control-char tag must not ride into releaseSelection and the
+	// asset URLs, and an explicit pin must come back as itself — a
+	// /tags/vX.Y.Z endpoint answering with a different tag is not the
+	// release we asked for.
+	if !validVersionToken(rel.TagName) {
+		return nil, fmt.Errorf("release at %s has an invalid tag name %q", url, rel.TagName)
+	}
+	if version != "latest" && rel.TagName != version {
+		return nil, fmt.Errorf("release tag %q does not match requested version %q", rel.TagName, version)
+	}
 	return &rel, nil
 }
 
@@ -182,6 +193,11 @@ func fetchChecksumSidecar(client *http.Client, url string) (string, error) {
 		return "", err
 	}
 	req.Header.Set("User-Agent", userAgent())
+	// The API asset endpoint (the a.URL fallback for an empty
+	// BrowserDownloadURL) serves JSON metadata UNLESS this Accept
+	// header is set — releaseAsset.URL documents the same contract
+	// (m16). Without it the sidecar fetch decodes JSON as checksums.
+	req.Header.Set("Accept", "application/octet-stream")
 	req.Header.Set("Accept-Encoding", "identity")
 	resp, err := client.Do(req)
 	if err != nil {
@@ -412,6 +428,9 @@ func fetchReleaseSignature(client *http.Client, url string) ([]byte, error) {
 		return nil, err
 	}
 	req.Header.Set("User-Agent", userAgent())
+	// Same contract as fetchChecksumSidecar: the API asset endpoint
+	// serves JSON metadata without this Accept header (m16).
+	req.Header.Set("Accept", "application/octet-stream")
 	req.Header.Set("Accept-Encoding", "identity")
 	resp, err := client.Do(req)
 	if err != nil {

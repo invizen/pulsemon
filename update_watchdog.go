@@ -264,8 +264,15 @@ func restoreDatabaseFile(backup, live string) error {
 	// The staged temp file is complete and synced — only now may the live
 	// -wal/-shm be removed (they replay over the snapshot otherwise) and the
 	// temp file renamed into place.
-	_ = os.Remove(live + "-wal")
-	_ = os.Remove(live + "-shm")
+	// Removal failures are fatal BEFORE the rename (m16): a surviving
+	// -wal would replay stale frames over the restored DB on the next
+	// open. ErrNotExist is the normal case (no sidecars) and passes.
+	if err := os.Remove(live + "-wal"); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("remove %s-wal before restore: %w", live, err)
+	}
+	if err := os.Remove(live + "-shm"); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("remove %s-shm before restore: %w", live, err)
+	}
 	return os.Rename(tmpName, live)
 }
 
@@ -339,6 +346,12 @@ func verifySensorsIntactWatchdog(db *store.Store, prevBin, dstBin, bus string) {
 	}
 	if want == 0 {
 		logLine("no sensors in the pre-update backup — nothing to verify")
+		// The backup is a full DB copy (secrets included) and this is
+		// the healthy path's terminal point: nothing will consume it
+		// (m16). An empty baseline carries no restore value anyway.
+		if err := os.Remove(backup); err != nil && !errors.Is(err, os.ErrNotExist) {
+			logLine("note: unused pre-update backup %s could not be removed (%v)", backup, err)
+		}
 		return
 	}
 
@@ -484,7 +497,17 @@ func watchdogTimeout() time.Duration {
 // pulsemon.service's cgroup, where KillMode=control-group (the default)
 // kills it with the service on the very restart it was guarding.
 func spawnUpdateWatchdog(exe, bus string) error {
-	return detachSpawn(buildWatchdogCommand(exe, bus))
+	cmd := buildWatchdogCommand(exe, bus)
+	// systemd-run --no-block exits as soon as the scoped job is queued,
+	// so run it SYNCHRONOUSLY: dispatch is complete when Run returns.
+	// The old Start() returned before systemd-run migrated the PID out
+	// of the service cgroup, and an immediate performRestart could
+	// SIGTERM the still-cgrouped watchdog (m16). The plain (non-systemd)
+	// command IS the long-running watchdog and must stay detached.
+	if run := systemdRunPath(); run != "" && cmd.Path == run {
+		return cmd.Run()
+	}
+	return detachSpawn(cmd)
 }
 
 // buildWatchdogCommand returns the command that spawns the detached
@@ -524,9 +547,17 @@ func buildWatchdogCommand(exe, bus string) *exec.Cmd {
 		"--timeout", watchdogTimeout().String(),
 		"--old-pid", strconv.Itoa(os.Getpid())}
 	if run := systemdRunPath(); bus != "" && run != "" {
-		prefix := []string{"--scope"}
+		// --no-block: systemd-run enqueues the scoped job and returns
+		// immediately, so spawnUpdateWatchdog can run it synchronously —
+		// dispatch is complete when Run returns. Start() (the old shape)
+		// returned before systemd-run migrated the PID out of
+		// pulsemon.service's cgroup, and an immediate performRestart
+		// could SIGTERM the still-cgrouped watchdog on units without
+		// KillMode=process (m16). --collect garbage-collects the scope
+		// unit once the watchdog exits.
+		prefix := []string{"--scope", "--no-block", "--collect"}
 		if bus == "user" {
-			prefix = []string{"--user", "--scope"}
+			prefix = []string{"--user", "--scope", "--no-block", "--collect"}
 		}
 		return exec.Command(run, append(prefix, append([]string{watchdogBin}, args...)...)...)
 	}

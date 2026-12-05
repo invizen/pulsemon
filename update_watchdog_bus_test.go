@@ -71,8 +71,10 @@ func TestBuildWatchdogCommandPassesBus(t *testing.T) {
 			bus    string
 			prefix []string
 		}{
-			{"user", []string{"--user", "--scope"}},
-			{"system", []string{"--scope"}},
+			// m16 (deliberate pin update): --no-block --collect joined
+			// the scope prefix (synchronous spawn).
+			{"user", []string{"--user", "--scope", "--no-block", "--collect"}},
+			{"system", []string{"--scope", "--no-block", "--collect"}},
 		} {
 			cmd := buildWatchdogCommand(exe, tc.bus)
 			want := append([]string{"/usr/bin/systemd-run"}, append(tc.prefix, prev, "update", "watchdog")...)

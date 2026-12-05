@@ -407,8 +407,10 @@ func TestBuildWatchdogCommandSystemdScope(t *testing.T) {
 		bus    string
 		prefix []string // args between systemd-run and the watchdog binary
 	}{
-		{"user", []string{"--user", "--scope"}},
-		{"system", []string{"--scope"}},
+		// m16 (deliberate pin update): --no-block --collect joined the
+		// scope prefix so the spawn can run synchronously.
+		{"user", []string{"--user", "--scope", "--no-block", "--collect"}},
+		{"system", []string{"--scope", "--no-block", "--collect"}},
 		{"", nil}, // unknown bus: no scope wrapping
 	}
 	for _, tc := range cases {
