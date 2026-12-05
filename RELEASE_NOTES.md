@@ -1,17 +1,25 @@
-# pulsemon v1.3.0
+# pulsemon v1.3.1
 
 ## What's new
 
-### Sensor-type views
-The dashboard toolbar gains a **TYPE** segmented control beside Sort and
-the card/table toggles: ALL, plus one segment per sensor type present in
-your fleet (PING, HTTP, TCP), each carrying a live count.
+### Dashboard polish
+A batch of fixes around the v1.3.0 sensor-type control and toolbar —
+all client-side, with no backend, API, or schema changes, and the
+shipped stylesheet untouched.
 
-- Selecting a type filters the grid and the table to that type; the HTTP
-  segment covers both HTTP and HTTPS sensors.
-- The selection persists across reloads and composes with tag filters,
-  search, and sort — "Clear filters" resets everything.
-- Segments derive from the fleet itself: single-type setups don't see the
-  control at all, and a segment whose type disappears falls back to ALL.
-
-No backend, API, or schema changes — the filter is entirely client-side.
+- Type-segment counts render muted: the class they used was missing
+  from the precompiled stylesheet, so they showed at full opacity.
+- The saved type filter survives session expiry — an auth re-prompt
+  used to reset it back to ALL.
+- The toolbar behaves on narrow screens: the type segment, sort, and
+  view toggles wrap instead of overflowing, and a long tag list
+  scrolls inside its own strip instead of pushing the controls.
+- The tag strip and type segment now hide their overflow scrollbars as
+  intended (the class was referenced but never defined; scrolling
+  still works).
+- Type-segment buttons expose `aria-pressed`, so screen readers
+  announce the selected type.
+- `make css` build fix: the Tailwind config's content globs pointed at
+  files that no longer exist, so a regeneration would have produced an
+  unstyled dashboard. The globs are fixed; the shipped stylesheet is
+  unchanged in this release.
