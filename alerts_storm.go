@@ -321,8 +321,8 @@ func (pw *ProbeWorker) deliverStormSummary(entries []stormEntry, dir stormDir, r
 	case stormDirRealert:
 		kind = "re-alert"
 	}
-	mdChat := stormSummaryMarkdown(entries, googleChatMax, dir)
-	mdDiscord := stormSummaryMarkdown(entries, discordContentMax, dir)
+	mdChat := stormSummaryMarkdown(entries, googleChatMax, dir, false)
+	mdDiscord := stormSummaryMarkdown(entries, discordContentMax, dir, true)
 	subject := fmt.Sprintf("pulsemon: %s storm — %d sensors %s", kind, len(entries), stormSummaryCountNoun(dir))
 	body := stormSummaryPlain(entries, 0, dir)
 	var wg sync.WaitGroup

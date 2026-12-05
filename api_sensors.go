@@ -242,7 +242,14 @@ func (s *Server) fetchSensors(ctx context.Context) []Sensor {
 		return nil
 	}
 	for i := range out {
-		out[i].Tags = tagMap[out[i].ID]
+		// GET must emit "tags": [] (not null) for tagless sensors, matching the
+		// POST path's cleanTags (non-nil empty slice) — a map miss yields a nil
+		// slice that serialises as null.
+		tags := tagMap[out[i].ID]
+		if tags == nil {
+			tags = []string{}
+		}
+		out[i].Tags = tags
 	}
 	return out
 }

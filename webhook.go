@@ -168,7 +168,7 @@ func dialChecked(ctx context.Context, network, addr string) (net.Conn, error) {
 
 // webhookTransport is a Clone of http.DefaultTransport so it inherits sane
 // idle-lifecycle limits (IdleConnTimeout 90s, MaxIdleConns 100,
-// MaxIdleConnsPerHost 2, TLSHandshakeTimeout 10s) — a bare &http.Transport{}
+// TLSHandshakeTimeout 10s) — a bare &http.Transport{}
 // leaves those at 0 (unbounded idle conns, no handshake timeout). Three
 // overrides preserve the security contract:
 //   - Proxy: nil — DefaultTransport uses ProxyFromEnvironment; webhook egress
@@ -190,6 +190,10 @@ var webhookTransport = func() *http.Transport {
 	t.Proxy = nil
 	t.DialContext = dialChecked
 	t.MaxConnsPerHost = 8
+	// MaxIdleConnsPerHost 2 (DefaultTransport) would discard 6 of the 8 conns
+	// a mass-recovery fan-out opens; match the active cap so idle conns are
+	// reused instead of re-handshaking on the next burst.
+	t.MaxIdleConnsPerHost = 8
 	return t
 }()
 

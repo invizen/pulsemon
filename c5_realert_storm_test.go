@@ -199,7 +199,7 @@ func TestC5RealertSummaryRendering(t *testing.T) {
 		{id: "a", name: "nas", target: "https://nas.lan/health", oldState: "error", state: "error"},
 	}
 	// Markdown (google_chat / discord).
-	md := stormSummaryMarkdown(entries, 0, stormDirRealert)
+	md := stormSummaryMarkdown(entries, 0, stormDirRealert, false)
 	if !strings.Contains(md, "re-alert storm") || !strings.Contains(md, "1 sensors still error") {
 		t.Errorf("markdown re-alert header wrong:\n%s", md)
 	}
@@ -224,7 +224,7 @@ func TestC5RealertSummaryRendering(t *testing.T) {
 	}
 	// Positive control: the outage direction is unchanged — transition
 	// lines, "changed state" noun, "alert storm" header.
-	mdO := stormSummaryMarkdown(entries, 0, stormDirOutage)
+	mdO := stormSummaryMarkdown(entries, 0, stormDirOutage, false)
 	if !strings.Contains(mdO, "alert storm") || !strings.Contains(mdO, "changed state") {
 		t.Errorf("outage markdown must be unchanged:\n%s", mdO)
 	}

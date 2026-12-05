@@ -93,10 +93,18 @@ func stormSummaryCountNoun(dir stormDir) string {
 // stormSummaryMarkdown renders the summary for google_chat / discord.
 // maxRunes is the destination provider's content cap (googleChatMax /
 // discordContentMax); 0 = uncapped (see truncateSummaryLines).
-func stormSummaryMarkdown(entries []stormEntry, maxRunes int, dir stormDir) string {
-	header := stormSummaryHeader("⚠️ *pulsemon: alert storm — %d sensors changed state (coalesced to limit alert noise)*",
-		"✅ *pulsemon: recovery storm — %d sensors recovered (coalesced to limit alert noise)*",
-		"🔁 *pulsemon: re-alert storm — %d sensors still error (coalesced to limit alert noise)*", dir, len(entries))
+func stormSummaryMarkdown(entries []stormEntry, maxRunes int, dir stormDir, discord bool) string {
+	// Google Chat bolds with a single *; Discord with a double **. The shared
+	// summary must read as BOLD on both — Discord parses a single * as italics,
+	// contradicting the per-sensor discordCard's **bold** (and its "no *italic*
+	// emphasis" note).
+	bold := "*"
+	if discord {
+		bold = "**"
+	}
+	header := stormSummaryHeader("⚠️ "+bold+"pulsemon: alert storm — %d sensors changed state (coalesced to limit alert noise)"+bold,
+		"✅ "+bold+"pulsemon: recovery storm — %d sensors recovered (coalesced to limit alert noise)"+bold,
+		"🔁 "+bold+"pulsemon: re-alert storm — %d sensors still error (coalesced to limit alert noise)"+bold, dir, len(entries))
 	lines := make([]string, len(entries))
 	for i, e := range entries {
 		// Escape the emphasis chars in the NAME only (free text — a name like
@@ -111,9 +119,9 @@ func stormSummaryMarkdown(entries []stormEntry, maxRunes int, dir stormDir) stri
 		// https://host/<users/all> would mass-mention in Google Chat. The
 		// emphasis markers come from the format string.
 		if dir == stormDirRealert {
-			lines[i] = "*" + mdEscape(discordMentionSafe(e.name)) + ": still " + e.state + " (re-alert) (" + discordMentionSafe(alertDisplayTarget(e.target)) + ")*"
+			lines[i] = bold + mdEscape(discordMentionSafe(e.name)) + ": still " + e.state + " (re-alert) (" + discordMentionSafe(alertDisplayTarget(e.target)) + ")" + bold
 		} else {
-			lines[i] = "*" + mdEscape(discordMentionSafe(e.name)) + ": " + e.oldState + " → " + e.state + " (" + discordMentionSafe(alertDisplayTarget(e.target)) + ")*"
+			lines[i] = bold + mdEscape(discordMentionSafe(e.name)) + ": " + e.oldState + " → " + e.state + " (" + discordMentionSafe(alertDisplayTarget(e.target)) + ")" + bold
 		}
 	}
 	return truncateSummaryLines(header, lines, maxRunes)
@@ -389,11 +397,11 @@ func cardForBody(oldState, state, name, target string, rttMs float64, reAlert bo
 	}
 	var card string
 	if reAlert {
-		card = fmt.Sprintf("%s *pulsemon: still %s (re-alert)*\n*Sensor*: %s\n*Target*: %s\n*State*: **%s** — no change, re-notifying",
+		card = fmt.Sprintf("%s *pulsemon: still %s (re-alert)*\n*Sensor*: %s\n*Target*: %s\n*State*: *%s* — no change, re-notifying",
 			icon, state, name, target, state)
 	} else {
 		title := recoveryTitle(oldState, state)
-		card = fmt.Sprintf("%s *pulsemon: %s*\n*Sensor*: %s\n*Target*: %s\n*State*: **%s**",
+		card = fmt.Sprintf("%s *pulsemon: %s*\n*Sensor*: %s\n*Target*: %s\n*State*: *%s*",
 			icon, title, name, target, state)
 	}
 	if rttMs > 0 {

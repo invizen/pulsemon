@@ -69,7 +69,7 @@ func TestCardsEncodeTargetMarkup(t *testing.T) {
 	}
 	// Storm summary (Markdown) — the finding's second location.
 	entries := []stormEntry{{id: "a", name: "s1", target: target, oldState: "up", state: "error"}}
-	md := stormSummaryMarkdown(entries, googleChatMax, stormDirOutage)
+	md := stormSummaryMarkdown(entries, googleChatMax, stormDirOutage, false)
 	if strings.Contains(md, "<users/all>") || strings.Contains(md, "[x](y)") {
 		t.Errorf("storm markdown carries raw markup from the target: %q", md)
 	}

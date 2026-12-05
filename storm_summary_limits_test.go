@@ -47,7 +47,7 @@ func TestStormSummaryCapsPerProvider(t *testing.T) {
 
 	// Discord (2,000): the body stays under the cap and the footer names
 	// exactly how many sensors were cut.
-	md := stormSummaryMarkdown(entries, discordContentMax, stormDirOutage)
+	md := stormSummaryMarkdown(entries, discordContentMax, stormDirOutage, false)
 	if n := utf8.RuneCountInString(md); n > discordContentMax {
 		t.Errorf("discord body is %d runes, exceeds the %d cap", n, discordContentMax)
 	}
@@ -72,7 +72,7 @@ func TestStormSummaryCapsPerProvider(t *testing.T) {
 	}
 
 	// Google Chat (4,096): the full list fits — no footer, every line.
-	gc := stormSummaryMarkdown(entries, googleChatMax, stormDirOutage)
+	gc := stormSummaryMarkdown(entries, googleChatMax, stormDirOutage, false)
 	if n := utf8.RuneCountInString(gc); n > googleChatMax {
 		t.Errorf("google_chat body is %d runes, exceeds the %d cap", n, googleChatMax)
 	}

@@ -13,29 +13,33 @@ import (
 // non-zero quality factor. A bare "gzip" (the common case, e.g.
 // "gzip, deflate, br") qualifies; an explicit "gzip;q=0" declines it.
 // Encoding names compare case-insensitively (RFC 9110 §8.4: coding names
-// are case-insensitive), so "GZIP" qualifies too.
+// are case-insensitive), so "GZIP" qualifies too. Multiple Accept-Encoding
+// header lines are treated as one comma-joined list (RFC 9110 §5.3), and q
+// parameter NAMES are case-insensitive too, so "gzip;Q=0" declines gzip.
 func acceptsGzip(r *http.Request) bool {
-	ae := r.Header.Get("Accept-Encoding")
-	if ae == "" {
-		return false
-	}
-	for _, part := range strings.Split(ae, ",") {
-		enc := strings.TrimSpace(part)
-		q := 1.0
-		if i := strings.IndexByte(enc, ';'); i >= 0 {
-			name := strings.TrimSpace(enc[:i])
-			for _, p := range strings.Split(enc[i+1:], ";") {
-				p = strings.TrimSpace(p)
-				if strings.HasPrefix(p, "q=") {
-					if f, err := strconv.ParseFloat(strings.TrimPrefix(p, "q="), 64); err == nil {
-						q = f
+	// RFC 9110: multiple Accept-Encoding field lines are equivalent to one
+	// comma-joined list — Header.Get would see only the first and miss the
+	// rest. Parameter NAMES are case-insensitive too, so "gzip;Q=0" declines
+	// gzip just like "gzip;q=0".
+	for _, ae := range r.Header.Values("Accept-Encoding") {
+		for _, part := range strings.Split(ae, ",") {
+			enc := strings.TrimSpace(part)
+			q := 1.0
+			if i := strings.IndexByte(enc, ';'); i >= 0 {
+				name := strings.TrimSpace(enc[:i])
+				for _, p := range strings.Split(enc[i+1:], ";") {
+					p = strings.TrimSpace(p)
+					if nm, val, found := strings.Cut(p, "="); found && strings.EqualFold(nm, "q") {
+						if f, err := strconv.ParseFloat(val, 64); err == nil {
+							q = f
+						}
 					}
 				}
+				enc = name
 			}
-			enc = name
-		}
-		if strings.EqualFold(enc, "gzip") && q > 0 {
-			return true
+			if strings.EqualFold(enc, "gzip") && q > 0 {
+				return true
+			}
 		}
 	}
 	return false

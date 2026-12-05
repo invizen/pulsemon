@@ -185,7 +185,16 @@ func (s *Server) handleHealthz(w http.ResponseWriter, r *http.Request) {
 	// rationale doesn't hold — and a pre-bootstrap host must not be able to
 	// fingerprint the exact version (the operator hasn't even set a password
 	// yet).
-	if !s.auth.Enabled() && s.auth.Bootstrapped() {
+	// Read Bootstrapped() FIRST: on the first in-process sighting of the flag
+	// it latches AND refreshes the Enabled() cache (see Bootstrapped), so the
+	// Enabled() read below sees the healed value. Reading Enabled() first
+	// leaves a one-request window where a CLI first-user add reads
+	// (stale-false Enabled, live-true Bootstrapped) and healthz reveals the
+	// Version to an unauthenticated poller mid-enablement — the same torn pair
+	// authGate settles with EnabledNow, but healthz is too hot to pay a fresh
+	// COUNT per poll; the latch heal is free.
+	bootstrapped := s.auth.Bootstrapped()
+	if !s.auth.Enabled() && bootstrapped {
 		hz["version"] = Version
 	} else if _, ok := s.sessionCookieFrom(r); ok {
 		hz["version"] = Version

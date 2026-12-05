@@ -360,11 +360,14 @@ func (ps *probeSeries) graphPoints(bucketSecs, rangeSecs int, nowUnix int64) []G
 			p.LossPct = float64(a.lost) / float64(a.total) * 100
 		}
 		if a.total-a.lost > 0 {
-			avg := a.sumRTT / float64(a.total-a.lost)
+			// roundRTT (stats.go) collapses the float32→float64 widening noise
+			// (12.34 → 12.340000152587891) a raw avg/max would emit into /graph
+			// JSON — the same 1µs resolution stats.go already applies.
+			avg := roundRTT(a.sumRTT / float64(a.total-a.lost))
 			p.Avg = &avg
 		}
 		if a.hasRTT {
-			v := float64(a.maxRTT)
+			v := roundRTT(float64(a.maxRTT))
 			p.Max = &v
 		}
 		points = append(points, p)
