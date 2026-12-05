@@ -1487,13 +1487,18 @@ func realProbeTarget(ctx context.Context, probeType, target string, timeout time
 }
 
 func (pw *ProbeWorker) doProbe(ctx context.Context, c sensorConfig) {
-	// capture the sensor's generation BEFORE the probe (up to 30s). A
-	// history clear (ResetStatsFor/All) bumps it; if it changes while we're
-	// in flight, we discard our stale status write below.
+	// capture the sensor's generation AND state pointer BEFORE the probe
+	// (up to 30s). A history clear (ResetStatsFor/All) bumps gen; a
+	// Remove/Restart deletes the state or RESPAWNS it — a fresh ProbeState
+	// starts at gen 0, indistinguishable from an old gen 0 by gen alone.
+	// Every post-probe write path checks both (plus liveness and ctx)
+	// before touching state or alerts.
 	pw.mu.Lock()
 	var gen uint64
+	var origPS *ProbeState
 	if ps, ok := pw.sensors[c.id]; ok {
 		gen = ps.gen
+		origPS = ps
 	}
 	pw.mu.Unlock()
 	// timeout_ms<=0 fallback for a legacy zeroed row:
@@ -1580,25 +1585,34 @@ func (pw *ProbeWorker) doProbe(ctx context.Context, c sensorConfig) {
 	// Keep the fast-retry flag and, for HTTP sensors, the status code + cert
 	// expiry in lockstep so sensorLoop picks the next-tick cadence and the card
 	// shows "HTTP 503" / "cert expires in 3d" without a DB read per poll.
+	//
+	// Write only to THIS probe's state: same pointer (a Restart respawn makes
+	// a fresh ProbeState whose gen 0 can match an old gen 0), same gen (a
+	// history clear bumps it), still present (a Remove deletes it — falling
+	// through would continue into rememberStatus, the status tx and the alert
+	// path for a sensor that is gone), and the loop not cancelled. A mismatch
+	// means the result no longer describes live state — drop it.
+	// History: docs/DECISIONS.md → m5-doProbe-post-probe-guards.
 	pw.mu.Lock()
-	if ps, ok := pw.sensors[c.id]; ok {
-		if ps.gen != gen {
-			// a history clear ran while this probe was in flight. Discard
-			// the stale status write — writing ps.fastRetry / lastStatus / the
-			// alert back would resurrect pre-clear state and emit a spurious
-			// recovery alert on the next good tick.
-			pw.mu.Unlock()
-			return
-		}
-		ps.fastRetry = newStatus == "error"
-		if c.probeType == "http" {
-			ps.lastHTTPStatus = o.httpCode
-			ps.lastCertExpiry = o.certExpiry
-		}
+	ps, live := pw.sensors[c.id]
+	if !live || ps != origPS || ps.gen != gen || ctx.Err() != nil {
+		pw.mu.Unlock()
+		return
+	}
+	ps.fastRetry = newStatus == "error"
+	if c.probeType == "http" {
+		ps.lastHTTPStatus = o.httpCode
+		ps.lastCertExpiry = o.certExpiry
 	}
 	pw.mu.Unlock()
 
 	if newStatus == oldStatus {
+		// The state may have moved since the write block (clear, respawn,
+		// delete, or shutdown): do not resurrect a pre-clear lastStatus or
+		// re-alert for state this probe no longer owns.
+		if !pw.stateUnchanged(ctx, c.id, origPS, gen) {
+			return
+		}
 		pw.rememberStatus(c.id, newStatus)
 		// No transition: a sustained ERROR may be due for a re-alert.
 		// Warning is never re-alerted (loss flapping is dashboard noise).
@@ -1631,6 +1645,14 @@ func (pw *ProbeWorker) doProbe(ctx context.Context, c sensorConfig) {
 		// lastStatus is NOT advanced, so the next tick sees the same
 		// transition and retries the write + event instead of believing it is done.
 		log.Printf("ProbeWorker: failed to record status transition for %s: %v", c.id, err)
+		return
+	}
+	// The transition is durable, but the state may have moved under us while
+	// the tx ran: advancing lastStatus or alerting would describe a sensor
+	// this probe no longer owns. The next tick re-derives from the cleared/
+	// respawned state (empty lastStatus → DB fallback), or the sensor is gone
+	// and the loop exits.
+	if !pw.stateUnchanged(ctx, c.id, origPS, gen) {
 		return
 	}
 	pw.rememberStatus(c.id, newStatus) // only once the new status + event are durable
@@ -1679,6 +1701,19 @@ func (pw *ProbeWorker) currentStatus(ctx context.Context, id string) (string, er
 		return "", err
 	}
 	return s, nil
+}
+
+// stateUnchanged reports whether the sensor's in-memory state is still the
+// one this probe captured: same pointer (a Remove/Restart respawn makes a
+// fresh ProbeState whose gen 0 can match an old gen 0), same gen (a history
+// clear bumps it), still present, and the loop not cancelled. Every post-
+// probe write path checks it before touching state or alerts.
+// History: docs/DECISIONS.md → m5-doProbe-post-probe-guards.
+func (pw *ProbeWorker) stateUnchanged(ctx context.Context, id string, origPS *ProbeState, gen uint64) bool {
+	pw.mu.Lock()
+	defer pw.mu.Unlock()
+	ps, live := pw.sensors[id]
+	return live && ps == origPS && ps.gen == gen && ctx.Err() == nil
 }
 
 // rememberStatus records the durable status in memory (no-op if the sensor was

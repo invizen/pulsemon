@@ -6408,3 +6408,47 @@ old shape was a silent 200 coercion), positive controls
 restored → all three pins FAIL (POST 201, PATCH 200, unit coerces); tree
 MD5-verified restored.
 **Spec:** chat-pasted findings batch 2026-12-04 (findings m1–m5).
+
+## m5-doProbe-post-probe-guards (probe.go, m5_racing_probe_test.go, 2026-12-05)
+
+**Decision:** `doProbe` now captures the sensor's state POINTER alongside
+the generation, and every post-probe write path verifies the state is still
+this probe's own — same pointer, same gen, still present, loop not cancelled
+— before writing. The status write block (fastRetry/lastHTTPStatus/
+lastCertExpiry) bails on any mismatch instead of falling through; the
+no-transition branch gates `rememberStatus` + `maybeRealert` behind a new
+`stateUnchanged` helper; the post-tx path gates `rememberStatus` +
+`setAlertState` + the alert launch behind the same check.
+
+**Why:** the pre-INSERT liveness/gen guard only covered the window up to the
+probes INSERT. After it, the status write block's `if ps, ok` fell through
+when the state was gone: `rememberStatus` is a no-op, but the status tx and
+alert path continued for a sensor whose loop was just torn down — the events
+INSERT's FK only saves the fully-deleted case (a Restart leaves the row
+alive, so the tx completes and setAlertState/launchAlert fire). And gen
+alone cannot see a Restart respawn: syncSensors recreates state as a fresh
+ProbeState at gen 0, indistinguishable from an in-flight probe's old gen 0 —
+the stale probe would overwrite the fresh state's lastHTTPStatus/lastStatus
+(a config-edited target inheriting the old target's "HTTP 503" badge). A
+late ResetStatsFor (gen bump) landing between the write block and
+rememberStatus would resurrect a pre-clear lastStatus and still re-alert.
+Pointer identity + gen + liveness + ctx closes all four races.
+
+**Pinned by:** `TestDoProbeRespawnedStateNotOverwritten` (the pw.probe stub
+respawns the state mid-probe at gen 0 — the pointer check is the only
+detector; asserts the fresh state's lastHTTPStatus/lastStatus stay untouched),
+`TestDoProbeDeletedSensorLeavesNoTrace` (contract: a removed sensor leaves
+no probes/events/alertMem/state traces — holds whichever guard catches it),
+`TestStateUnchanged` (helper contract: catches a gen bump, a respawn pointer,
+a delete, and a cancelled loop; no false positive on untouched state).
+Sabotage-verified: v1 (pre-fix write block restored) and v3 (pointer
+condition dropped alone) → both `--- FAIL:
+TestDoProbeRespawnedStateNotOverwritten` ("respawned state carries
+lastHTTPStatus = 999"); tree MD5-verified restored. Note: in both vectors
+the lastStatus assertion stays green because the `stateUnchanged` gate — the
+second layer — still blocks `rememberStatus`; defense in depth working as
+designed. The two `stateUnchanged` call sites guard a microsecond window
+(no seam exists between the write block and rememberStatus) that no
+deterministic test can drive; the helper's contract is pinned by
+TestStateUnchanged and the write-block condition by the respawn pin.
+**Spec:** chat-pasted findings batch 2026-12-04 (findings m1–m5).
