@@ -339,6 +339,12 @@ func scheduleTLSRestart() {
 		tlsSettingsMu.Lock()
 		tlsSettingsMu.Unlock()
 		out := tlsRestartFn()
+		if !out.restarted {
+			// A restart that did NOT happen must re-arm the dedupe flag,
+			// or every later TLS change is silently dropped until the
+			// process dies. History: docs/DECISIONS.md → m3-tls-restart-state.
+			atomic.StoreInt32(&tlsRestartPending, 0)
+		}
 		if out.hint != "" {
 			log.Printf("TLS config applied but auto-restart unavailable: %s", out.hint)
 		}
@@ -434,6 +440,16 @@ func (s *Server) handleTLSSettingsPut(w http.ResponseWriter, r *http.Request) {
 	// PUT/DELETE (tlsSettingsMu) — see the mutex's doc comment.
 	tlsSettingsMu.Lock()
 	defer tlsSettingsMu.Unlock()
+
+	// Re-read the listener config INSIDE the lock: a concurrent PUT/DELETE
+	// that completed between the pre-lock load and now changed what is on
+	// disk, and the restart decision below must see the fresh state — a
+	// stale certPath reports and schedules a restart for a pair that no
+	// longer exists (or misses one that just appeared). The preflight bind
+	// above keeps the pre-lock snapshot on purpose: it is advisory.
+	// History: docs/DECISIONS.md → m3-tls-restart-state.
+	c = loadListenerCfg(s.db)
+	willRestart := c.certPath != "" || cert != ""
 
 	if cert != "" {
 		// What lands on disk: the FULL chain (leaf + every intermediate),
@@ -577,7 +593,7 @@ func (s *Server) handleTLSSettingsPut(w http.ResponseWriter, r *http.Request) {
 	// net/http time to write the response to the wire.
 	respondWithJSON(w, http.StatusOK, map[string]any{
 		"status":     "applied",
-		"restarting": autoRestarts(),
+		"restarting": willRestart && autoRestarts(),
 		"tls":        s.tlsPayload(),
 	})
 	if f, ok := w.(http.Flusher); ok {
@@ -588,8 +604,8 @@ func (s *Server) handleTLSSettingsPut(w http.ResponseWriter, r *http.Request) {
 	// the HTTPS port is unused — so a restart would only kick out
 	// in-memory sessions for no effect. Restart only when a TLS pair is
 	// involved (a new install, a replace, or an existing pair whose port
-	// moved).
-	if c.certPath != "" || cert != "" {
+	// moved). willRestart is computed from the IN-LOCK config re-read.
+	if willRestart {
 		scheduleTLSRestart()
 	}
 }

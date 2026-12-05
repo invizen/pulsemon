@@ -6327,3 +6327,50 @@ any quota), not a numeric value. Sabotage-verified: sizing reverted to
 `runtime.NumCPU()` → the pin FAILS ("capacity = 4, want 3" on the 4-CPU gate
 box); tree MD5-verified restored.
 **Spec:** chat-pasted findings batch 2026-12-04 (findings m1–m5).
+
+## m3-tls-restart-state (tls_settings.go, tls_restart_state_test.go, 2026-12-05)
+
+**Decision:** three fixes to the TLS restart state machine:
+1. `scheduleTLSRestart` re-arms `tlsRestartPending` when `tlsRestartFn()`
+   reports `!restarted` (systemd helper failed to start, re-exec failed).
+   Previously the dedupe flag was never reset in production — one failed
+   restart wedged it permanently and every later TLS change was silently
+   dropped until the process died. A restart that DID happen does not
+   re-arm (the process is being replaced; a duplicate schedule is what the
+   flag exists to prevent).
+2. The PUT response now reports `"restarting": willRestart && autoRestarts()`.
+   Previously it reported `autoRestarts()` unconditionally, so a port-only
+   change on a plain-HTTP listener — which touches no active listener and
+   schedules no restart — told the client the process was restarting.
+3. `handleTLSSettingsPut` re-reads the listener config INSIDE
+   `tlsSettingsMu` (`c = loadListenerCfg(s.db)` right after the lock) and
+   computes `willRestart` from the fresh read for BOTH the response and the
+   schedule gate. Previously the decision ran on a pre-lock config load: a
+   DELETE (or install) completing in between left a stale `certPath`, so
+   the PUT scheduled/reported a restart for a pair that no longer existed
+   (or missed one that just appeared). The preflight bind probe keeps the
+   pre-lock snapshot on purpose — it is advisory, and running it under the
+   lock would serialize installs against a socket probe.
+
+**Why:** the restart path is the only mechanism by which a TLS setting takes
+effect, and all three defects made it silently no-op or lie: one failed
+restart disabled every future restart (the operator changes TLS, sees 200
+"applied", and the old listener serves forever); the response could claim a
+restart that was not happening (the dashboard waits for a process that never
+comes back); and the decision could be made against a config a concurrent
+DELETE had already invalidated.
+
+**Pinned by:** `TestTLSRestartFailedReArms` (failure re-arms → two schedules
+→ two restart calls; success does not re-arm),
+`TestTLSRestartingFlagConsistency` (plain-HTTP port-only → restarting=false
+and no schedule; installed pair + port change → restarting=autoRestarts()
+and one schedule), `TestTLSPutUsesFreshCfgInsideLock` (a DELETE landing
+inside the PUT's preflight probe → the PUT reports restarting=false and
+does not schedule; the DELETE's own restart is the only call — the stub
+waits for it and re-arms the flag so a buggy PUT schedule would not be
+swallowed by dedupe). The existing `TestScheduleTLSRestartDeduplicates`
+stays green: all three rapid CAS attempts land before the winner's 200ms-
+delayed fn, so the re-arm cannot resurrect them. Sabotage-verified: each of
+the three vectors individually reverted → its pin FAILS with the defect
+message; tree MD5-verified restored.
+**Spec:** chat-pasted findings batch 2026-12-04 (findings m1–m5).
