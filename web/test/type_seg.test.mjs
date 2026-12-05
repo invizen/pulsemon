@@ -1,5 +1,5 @@
-// Sensor-type segmented-control regression pins (agy review 2026-12-05) —
-// run with:
+// agy review batch (2026-12-05) regression pins — type-seg + toolbar +
+// build-config — run with:
 //   node --test web/test/type_seg.test.mjs
 // (explicit file: Node 22's --test does not accept a directory argument)
 //
@@ -166,4 +166,116 @@ test('type-seg emits only classes defined in the compiled CSS', async () => {
   assert.ok(cssDefined('bg-surface-950'), 'scan sanity: container class must resolve');
   assert.ok(cssDefined('opacity-70'), 'scan sanity: the count class must resolve');
   assert.ok(!cssDefined('opacity-60'), 'scan sanity: the dead class must NOT resolve');
+});
+
+// ---------- agy#2: empty-fleet render must not clobber the saved type ----
+test('empty-fleet render does not clobber the persisted pulsemon_type', async () => {
+  const app = await makeApp();
+  // The exact agy#2 chain: session expires -> showAuthGate() sets
+  // SENSORS=[] and calls render(). tabs is then [], and the dead-segment
+  // fallback used to fire on the empty fleet and reset storage to 'all'.
+  app.set('SENSORS', []);
+  app.set('typeFilter', 'tcp');
+  app.get(`localStorage.setItem('pulsemon_type', 'tcp')`);
+  app.get('render()');
+  assert.equal(app.get(`localStorage.getItem('pulsemon_type')`), 'tcp',
+    'empty-fleet render() overwrote the persisted type filter back to all');
+  assert.equal(app.get('typeFilter'), 'tcp',
+    'in-memory typeFilter must survive the auth-gate render');
+  // Positive control: the ORIGINAL reset behavior still works once a fleet
+  // is loaded — a persisted type absent from the fleet must fall back to all.
+  app.set('SENSORS', [SENSOR('a', 'icmp')]);
+  app.get('render()');
+  assert.equal(app.get('typeFilter'), 'all',
+    'dead-segment fallback broken: a type absent from the loaded fleet must reset');
+  assert.equal(app.get(`localStorage.getItem('pulsemon_type')`), 'all',
+    'dead-segment fallback must also persist the reset');
+});
+
+// ---------- agy#3: toolbar wraps on narrow viewports, tag strip shrinks --
+test('toolbar controls wrap and the tag strip can shrink (agy#3)', () => {
+  // #tag-chips: flex-1 WITHOUT min-w-0 lets a long tag list push the
+  // right-hand controls instead of scrolling inside the strip (flex
+  // min-width:auto). The class must be on the element AND compiled.
+  const chips = INDEX_HTML.match(/<div id="tag-chips" class="([^"]*)"/);
+  assert.ok(chips, '#tag-chips must exist');
+  const chipsCls = chips[1].split(/\s+/);
+  assert.ok(chipsCls.includes('min-w-0'),
+    '#tag-chips needs min-w-0 so flex-1 can shrink below content width');
+  // Right-hand controls wrapper = the nearest <div class="..."> before
+  // #type-seg. It carries #type-seg + SORT + the view toggles; without
+  // flex-wrap the three controls cannot wrap below ~550px.
+  const segIdx = INDEX_HTML.indexOf('<div id="type-seg"');
+  assert.ok(segIdx > 0, 'type-seg must exist');
+  const wrapMatch = [...INDEX_HTML.slice(0, segIdx).matchAll(/<div class="([^"]*)"/g)].pop();
+  assert.ok(wrapMatch, 'right-hand wrapper div must exist');
+  const wrapCls = wrapMatch[1].split(/\s+/);
+  assert.ok(wrapCls.includes('flex-wrap'),
+    'toolbar controls wrapper needs flex-wrap for narrow viewports');
+  // agy suggested `flex-wrap sm:flex-nowrap` — sm:flex-nowrap is NOT
+  // compiled into vendor/tailwind.css, so plain flex-wrap is the fix
+  // (on wide screens everything fits one line and wrapping never kicks
+  // in). Every token on both elements must resolve in the shipped CSS —
+  // the agy#1 lesson: a source-only class renders unstyled.
+  for (const t of [...chipsCls, ...wrapCls]) {
+    assert.ok(cssDefined(t), `toolbar class not compiled into the shipped CSS: ${t}`);
+  }
+});
+
+// ---------- agy#4: scrollbar-none must actually be defined ---------------
+test('scrollbar-none is defined in styles.css (agy#4)', () => {
+  // The class is used on #tag-chips and #type-seg but was never defined in
+  // either stylesheet — the 6px custom scrollbar showed through on overflow.
+  assert.ok(/\.scrollbar-none\s*\{[^}]*scrollbar-width:\s*none/.test(STYLES_CSS),
+    '.scrollbar-none must set scrollbar-width:none in styles.css');
+  assert.ok(/\.scrollbar-none::-webkit-scrollbar\s*\{[^}]*display:\s*none/.test(STYLES_CSS),
+    '.scrollbar-none must hide the webkit scrollbar track');
+  // Non-vacuous: both usage sites still reference the class.
+  assert.ok(INDEX_HTML.includes('scrollbar-none'), '#tag-chips still uses scrollbar-none');
+  assert.ok(APP_JS.includes('scrollbar-none'), '#type-seg still uses scrollbar-none');
+});
+
+// ---------- agy#5: seg buttons expose aria-pressed -----------------------
+test('type-seg buttons expose aria-pressed matching the selection', async () => {
+  const app = await makeApp();
+  app.set('SENSORS', [SENSOR('a', 'icmp'), SENSOR('b', 'icmp'), SENSOR('c', 'http')]);
+  app.set('typeFilter', 'all');
+  app.get('render()');
+  const buttons = (html) => [...html.matchAll(/<button[^>]*>[\s\S]*?<\/button>/g)].map(m => m[0]);
+  let btns = buttons(app.doc.getElementById('type-seg').innerHTML);
+  assert.ok(btns.length >= 2, 'non-vacuous: control must render ALL + one segment');
+  for (const b of btns) {
+    assert.match(b, /aria-pressed="(true|false)"/,
+      'every type-seg button must carry aria-pressed');
+  }
+  let pressed = btns.filter(b => /aria-pressed="true"/.test(b));
+  assert.equal(pressed.length, 1, 'exactly one segment may be pressed');
+  assert.match(pressed[0], /ALL/, 'typeFilter=all -> the ALL segment is pressed');
+  // Select HTTP -> the pressed state must move with the filter.
+  app.set('typeFilter', 'http');
+  app.get('render()');
+  btns = buttons(app.doc.getElementById('type-seg').innerHTML);
+  pressed = btns.filter(b => /aria-pressed="true"/.test(b));
+  assert.equal(pressed.length, 1, 'exactly one segment pressed after setType');
+  assert.match(pressed[0], /HTTP/, 'typeFilter=http -> the HTTP segment is pressed');
+});
+
+// ---------- agy#6 (self-found): make css content globs must resolve ------
+test('tailwind config content globs resolve to real files (make css is not blind)', async () => {
+  // frontend/tailwind.config.js moved out of web/ in 9d8413c but its content
+  // globs still pointed at frontend/index.html + frontend/app.js — neither
+  // exists — so `make css` scanned NOTHING and would have written a
+  // nearly-unstyled stylesheet over the shipped one.
+  const { createRequire } = await import('node:module');
+  const req = createRequire(import.meta.url);
+  const cfg = req(path.join(here, '..', '..', 'frontend', 'tailwind.config.js'));
+  assert.ok(Array.isArray(cfg.content) && cfg.content.length >= 2,
+    'content must list the scanned sources');
+  for (const p of cfg.content) {
+    assert.ok(fs.existsSync(p),
+      `tailwind content path does not exist — make css would scan nothing: ${p}`);
+  }
+  // Positive controls: the scanned files really are the dashboard sources.
+  assert.ok(cfg.content.some(p => p.endsWith('/web/index.html')), 'must scan web/index.html');
+  assert.ok(cfg.content.some(p => p.endsWith('/web/app.js')), 'must scan web/app.js');
 });

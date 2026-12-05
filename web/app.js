@@ -546,7 +546,12 @@ function render() {
   // ALL instead of stranding the grid on a dead segment. Single-type
   // fleets hide the whole control.
   const tabs = typeTabs();
-  if (typeFilter !== 'all' && !tabs.some(tb => tb.type === typeFilter)) {
+  // agy#2: SENSORS=[] (auth gate, 401 re-auth, pre-first-poll) makes tabs=[]
+  // and this fallback used to fire, overwriting the persisted pulsemon_type
+  // back to 'all'. Only fall back when a fleet is actually loaded: a dead
+  // segment (its type vanished) still resets, an unloaded state must not
+  // clobber the saved selection.
+  if (SENSORS.length > 0 && typeFilter !== 'all' && !tabs.some(tb => tb.type === typeFilter)) {
     typeFilter = 'all';
     localStorage.setItem('pulsemon_type', typeFilter);
   }
@@ -558,9 +563,9 @@ function render() {
     const segOff = 'text-slate-400 hover:text-white';
     typeSeg.innerHTML =
       '<span class="text-slate-500 px-1.5 text-[10px] font-semibold tracking-wider shrink-0">TYPE</span>' +
-      '<button data-act="setType" ' + dataArgs('all') + ' class="' + segBtn + (typeFilter === 'all' ? segOn : segOff) + '">ALL <span class="opacity-70">' + SENSORS.length + '</span></button>' +
+      '<button data-act="setType" ' + dataArgs('all') + ' aria-pressed="' + (typeFilter === 'all') + '" class="' + segBtn + (typeFilter === 'all' ? segOn : segOff) + '">ALL <span class="opacity-70">' + SENSORS.length + '</span></button>' +
       tabs.map(tb =>
-        '<button data-act="setType" ' + dataArgs(tb.type) + ' class="' + segBtn + (typeFilter === tb.type ? segOn : segOff) + '">' + esc(tb.label) + ' <span class="opacity-70">' + tb.count + '</span></button>'
+        '<button data-act="setType" ' + dataArgs(tb.type) + ' aria-pressed="' + (typeFilter === tb.type) + '" class="' + segBtn + (typeFilter === tb.type ? segOn : segOff) + '">' + esc(tb.label) + ' <span class="opacity-70">' + tb.count + '</span></button>'
       ).join('');
   } else {
     typeSeg.className = 'hidden';

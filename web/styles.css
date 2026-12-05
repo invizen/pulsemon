@@ -39,6 +39,12 @@
     ::-webkit-scrollbar-thumb { background: #222f47; border-radius: 3px; }
     .light ::-webkit-scrollbar-track { background: #eef1f5; }
     .light ::-webkit-scrollbar-thumb { background: #b9c5d6; border-radius: 3px; }
+    /* agy#4: scrollbar-none was used on #tag-chips and #type-seg but was never
+       defined in either stylesheet, so the 6px custom scrollbar showed through
+       whenever either strip overflowed. Hide the scrollbar while keeping the
+       strip scrollable (wheel / trackpad / touch / keyboard). */
+    .scrollbar-none { scrollbar-width: none; -ms-overflow-style: none; }
+    .scrollbar-none::-webkit-scrollbar { display: none; }
     .glow-ok { box-shadow: 0 0 10px rgba(16, 185, 129, 0.45); }
     .glow-warn { box-shadow: 0 0 10px rgba(245, 158, 11, 0.45); }
     .glow-bad { box-shadow: 0 0 10px rgba(244, 63, 94, 0.55); }

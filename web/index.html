@@ -135,9 +135,9 @@
     </div>
 
     <!-- Tag Bar with visual indicator of scroll -->
-    <div id="tag-chips" class="flex items-center gap-1.5 overflow-x-auto text-[12px] font-mono py-0.5 flex-1 scrollbar-none"></div>
+    <div id="tag-chips" class="flex items-center gap-1.5 overflow-x-auto text-[12px] font-mono py-0.5 flex-1 min-w-0 scrollbar-none"></div>
 
-    <div class="flex items-center gap-2 shrink-0 justify-between lg:justify-end">
+    <div class="flex flex-wrap items-center gap-2 shrink-0 justify-between lg:justify-end">
       <!-- Sensor-type segmented control (ALL + one segment per type present,
            with fleet-wide counts). app.js renders it and hides the whole
            control for single-type fleets; it lives with SORT + the view

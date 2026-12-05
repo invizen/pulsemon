@@ -8,7 +8,7 @@
 // class in web/styles.css) keeps working with a single compiled stylesheet.
 //
 // Build: `make css` (see the Makefile) — runs the Tailwind CLI against
-// web/tailwind.input.css and writes web/vendor/tailwind.css. Regenerate
+// frontend/tailwind.input.css and writes web/vendor/tailwind.css. Regenerate
 // whenever you add or rename a Tailwind class in index.html / app.js.
 //
 // content: the files scanned for class names. index.html carries the markup;
@@ -16,11 +16,15 @@
 // The CLI scans raw source text, so full class literals in JS strings are
 // picked up; the safelist below is belt-and-suspenders for the status-color
 // utilities (ok/warn/bad, with /alpha variants) composed in app.js.
-// __dirname keeps the paths anchored to this config's folder (web/) no matter
-// where the CLI is invoked from (the Makefile runs it from the repo root).
+// __dirname keeps the paths anchored to this config's folder no matter where
+// the CLI is invoked from (the Makefile runs it from the repo root). The
+// scanned sources live in web/ — this config moved to frontend/ in 9d8413c
+// but the globs still pointed at frontend/index.html + frontend/app.js (which
+// do not exist), so `make css` scanned NOTHING and would have written a
+// nearly-unstyled stylesheet. Fixed with the agy review batch (2026-12-05).
 const path = require('path');
 module.exports = {
-  content: [path.resolve(__dirname, 'index.html'), path.resolve(__dirname, 'app.js')],
+  content: [path.resolve(__dirname, '..', 'web', 'index.html'), path.resolve(__dirname, '..', 'web', 'app.js')],
   theme: {
     extend: {
       fontFamily: {
