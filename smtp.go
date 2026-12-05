@@ -180,6 +180,15 @@ var smtpPostHandshakeHook func(budget context.Context, cancel context.CancelFunc
 // string prefix, so the classification survives rewording.
 var errSMTPNotConfigured = errors.New("smtp: not configured")
 
+// errSMTPPermanentConfig wraps LOCAL config verdicts that can never
+// succeed on retry (unknown tls_mode, plaintext mode with credentials,
+// control characters in stored addresses). sendSMTPWith checks them
+// BEFORE the sem queue, dial, TLS and AUTH, and sendSMTPWithRetry
+// classifies them like errSMTPNotConfigured (m17) — previously these
+// surfaced only mid-conversation and the retry loop burned 3 attempts
+// (+12s) on a config that could never work.
+var errSMTPPermanentConfig = errors.New("smtp: permanent config error")
+
 // smtpPermanent reports a permanent SMTP failure: a 5xx server reply
 // (535 auth failed, 550 mailbox unavailable, 554 transaction failed,
 // 501 syntax, ...). Retrying a 5xx cannot succeed and — for 535 —
@@ -277,6 +286,19 @@ func (pw *ProbeWorker) sendSMTPWith(ctx context.Context, cfg smtpConfig, subject
 	}
 	if cfg.To == "" {
 		return fmt.Errorf("%w: no recipient", errSMTPNotConfigured)
+	}
+	// m17: local config verdicts BEFORE the sem queue, dial, TLS and
+	// AUTH — none of these can succeed on retry.
+	switch cfg.TLS {
+	case "starttls", "auto", "none", "tls":
+	default:
+		return fmt.Errorf("%w: unknown tls_mode %q", errSMTPPermanentConfig, cfg.TLS)
+	}
+	if cfg.TLS == "none" && cfg.User != "" {
+		return fmt.Errorf("%w: tls_mode none is plaintext — refusing to send credentials over it; set tls_mode=starttls or remove the username/password", errSMTPPermanentConfig)
+	}
+	if strings.ContainsAny(cfg.From, "\r\n\x00") || strings.ContainsAny(cfg.To, "\r\n\x00") {
+		return fmt.Errorf("%w: stored address contains control characters — re-save it", errSMTPPermanentConfig)
 	}
 	addr := net.JoinHostPort(cfg.Host, strconv.Itoa(cfg.Port))
 	if ctx == nil {

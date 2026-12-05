@@ -84,9 +84,11 @@ type gzipResponseWriter struct {
 // Unwrap implements the http.ResponseWriter unwrapper contract.
 func (g *gzipResponseWriter) Unwrap() http.ResponseWriter { return g.ResponseWriter }
 
-// headerOnly reports statuses that must not carry a body.
+// headerOnly reports the bodyless FINAL statuses. 1xx informational
+// responses never reach it — WriteHeader gives them their own early
+// return (they must not record state; m17).
 func headerOnly(status int) bool {
-	return status == http.StatusNoContent || status == http.StatusNotModified || (status >= 100 && status < 200)
+	return status == http.StatusNoContent || status == http.StatusNotModified
 }
 
 // WriteHeader records the status. The FIRST final status (>= 200) wins:
@@ -95,11 +97,20 @@ func headerOnly(status int) bool {
 // would reset g.bypass/g.forwarded, and the next Write would re-emit the
 // headers with Content-Encoding: gzip on top of the already-sent 204 —
 // gzip bytes on a bodyless status, a protocol violation. A 1xx is
-// forwarded immediately (no Content-Encoding — there is no body to
-// decode); a later final status then defers as usual and clears the
-// bypass (1xx < 200, so it does not trip the guard).
+// forwarded as-is and records NOTHING (m17): the response continues
+// after an informational status, so a later implicit-200 Write must
+// still flush with Content-Encoding.
 func (g *gzipResponseWriter) WriteHeader(status int) {
 	if g.status >= 200 {
+		return
+	}
+	if status >= 100 && status < 200 {
+		// 1xx: forward as-is, record NOTHING. The old shape conflated
+		// these with 204/304 (bypass+forwarded), so an implicit-200
+		// Write after a 1xx discarded the entire body — the response
+		// continues after an informational status (m17).
+		g.ResponseWriter.Header().Del("Content-Encoding")
+		g.ResponseWriter.WriteHeader(status)
 		return
 	}
 	g.status = status

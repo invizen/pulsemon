@@ -100,7 +100,14 @@ var runICACLS = func(dir string, grants ...string) (string, error) {
 	for _, g := range grants {
 		args = append(args, "/grant", g)
 	}
-	out, err := exec.Command("icacls", args...).CombinedOutput()
+	// System32-resolved absolute path: PATH resolution could hand a
+	// writable-directory "icacls" (m17). The empty-SystemRoot fallback
+	// keeps the old PATH behavior for exotic environments.
+	icacls := "icacls"
+	if root := os.Getenv("SystemRoot"); root != "" {
+		icacls = filepath.Join(root, "System32", "icacls.exe")
+	}
+	out, err := exec.Command(icacls, args...).CombinedOutput()
 	return string(out), err
 }
 

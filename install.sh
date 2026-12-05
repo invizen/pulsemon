@@ -86,6 +86,8 @@ fi
 
 echo "pulsemon: installing ${VERSION} for user '$USER'"
 mkdir -p "$PREFIX" "$PREFIX/data"
+# m17: 0700 regardless of umask — the data dir holds the DB (secrets).
+chmod 700 "$PREFIX/data"
 
 # --- 1. download + verify -----------------------------------------------------
 # TMP and the EXIT trap are set up FIRST, and API_JSON lives UNDER TMP, so
@@ -103,7 +105,7 @@ if [ "$VERSION" = "latest" ]; then
   # How often it trips depends on whether the whole API response fits in
   # a single write before the pipe closes.
   API_JSON="$TMP/api.json"
-  curl -sf --proto '=https' --tlsv1.2 "https://api.github.com/repos/$REPO/releases/latest" -o "$API_JSON" || {
+  curl -sf --proto '=https' --proto-redir '=https' --tlsv1.2 "https://api.github.com/repos/$REPO/releases/latest" -o "$API_JSON" || {
     echo "pulsemon: could not reach the GitHub API (latest release lookup failed)" >&2
     exit 1; }
   VERSION="$(grep -m1 '"tag_name"' "$API_JSON" | sed 's/.*"tag_name": *"//;s/".*//')"
@@ -121,13 +123,19 @@ fi
 
 BASE="https://github.com/$REPO/releases/download/$VERSION"
 
-curl -sfL --proto '=https' --tlsv1.2 -o "$TMP/$ASSET" "$BASE/$ASSET"
-curl -sfL --proto '=https' --tlsv1.2 -o "$TMP/$ASSET.sha256" "$BASE/$ASSET.sha256" || {
+curl -sfL --proto '=https' --proto-redir '=https' --tlsv1.2 -o "$TMP/$ASSET" "$BASE/$ASSET"
+curl -sfL --proto '=https' --proto-redir '=https' --tlsv1.2 -o "$TMP/$ASSET.sha256" "$BASE/$ASSET.sha256" || {
   echo "pulsemon: release $VERSION has no published $ASSET.sha256 digest — refusing to install" >&2
   echo "        (an unverified binary is worse than no update; check github.com/$REPO/releases/$VERSION)" >&2
   exit 1; }
-( cd "$TMP" && sha256sum -c "$ASSET.sha256" ) || {
-  echo "pulsemon: SHA-256 verification FAILED — aborting" >&2; exit 1; }
+# m17: verify the BYTES, not the sidecar's filename — `sha256sum -c`
+# checks whatever name the sidecar line carries, so a sidecar published
+# for a DIFFERENT file would pass. Compare the sidecar's 64-hex token
+# (case-normalized) against the digest of the downloaded asset itself.
+EXPECTED_SHA="$(awk 'NR==1{print $1}' "$TMP/$ASSET.sha256" | tr 'A-F' 'a-f')"
+ACTUAL_SHA="$(sha256sum "$TMP/$ASSET" | cut -d' ' -f1)"
+if [ "${#EXPECTED_SHA}" -ne 64 ] || [ "$EXPECTED_SHA" != "$ACTUAL_SHA" ]; then
+  echo "pulsemon: SHA-256 verification FAILED — aborting" >&2; exit 1; fi
 echo "pulsemon: sha256 ok ($ASSET)"
 
 # --- 1b. release signature (exact parity with the in-app updater) -------------
@@ -190,7 +198,7 @@ esac
 curl -sfL $PUBKEYS_PROTO -o "$TMP/release_pubkeys" "$PUBKEYS_URL" || {
   echo "pulsemon: could not fetch release_pubkeys from main — refusing to install an unverifiable binary" >&2
   exit 1; }
-curl -sfL --proto '=https' --tlsv1.2 -o "$TMP/$ASSET.sig" "$BASE/$ASSET.sig" || {
+curl -sfL --proto '=https' --proto-redir '=https' --tlsv1.2 -o "$TMP/$ASSET.sig" "$BASE/$ASSET.sig" || {
   echo "pulsemon: release $VERSION has no published $ASSET.sig signature — refusing to install" >&2
   echo "        (the in-app updater requires it; a first install must not be weaker)" >&2
   exit 1; }
@@ -210,7 +218,9 @@ sha256sum "$TMP/$ASSET" | cut -d' ' -f1 |
 
 SIG_OK=0
 KEYS_SEEN=0
-while read -r key _; do
+# m17: `|| [ -n "$key" ]` also processes the LAST line when the file
+# lacks a trailing newline (a pubkey without one would be dropped).
+while read -r key _ || [ -n "$key" ]; do
   case "$key" in ''|'#'*) continue ;; esac
   case "$key" in *[!0-9a-fA-F]*) continue ;; esac
   [ "${#key}" -eq 64 ] || continue
@@ -239,7 +249,11 @@ fi
 echo "pulsemon: release signature ok ($VERSION / $ASSET)"
 
 # --- 2. install binary --------------------------------------------------------
-install -m 0755 "$TMP/$ASSET" "$BIN"
+# m17: atomic on re-runs — install to a temp name in the SAME directory
+# (atomic rename requirement) then mv over $BIN, so a concurrent exec
+# never sees a half-written binary.
+install -m 0755 "$TMP/$ASSET" "$BIN.tmp.$$"
+mv -f "$BIN.tmp.$$" "$BIN"
 echo "pulsemon: installed $BIN"
 
 # --- 3. systemd user service (only if absent) ---------------------------------

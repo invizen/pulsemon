@@ -9,6 +9,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"net/netip"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -208,7 +209,15 @@ var cgnetRange = func() *net.IPNet {
 //
 // An unparseable string is returned as-is.
 func throttleKey(ip string) string {
-	p := net.ParseIP(ip)
+	// netip accepts zone IDs (fe80::1%eth0); net.ParseIP does not — a
+	// zoned peer fell through to the as-is path and fragmented the /64
+	// bucket per interface (m17). Strip the zone, bucket normally.
+	var p net.IP
+	if addr, err := netip.ParseAddr(ip); err == nil {
+		p = net.IP(addr.WithZone("").AsSlice())
+	} else {
+		p = net.ParseIP(ip)
+	}
 	if p == nil {
 		return ip
 	}

@@ -540,17 +540,17 @@ func (pw *ProbeWorker) deliverOne(d dest, name, target, oldState, state string, 
 }
 
 // sendSMTPWithRetry delivers via sendSMTPWith, retrying transient failures
-// through the shared retry loop. A configuration gap and a permanent 5xx
-// refusal (535 auth, 550, 554) cannot succeed on retry — a 535 re-hit is a
-// fail2ban/lockout factory. SMTP has no Retry-After: 0 keeps the fixed
-// alertRetryDelays. Used by BOTH the single-sensor delivery path and the
-// coalesced storm summary (deliverStormSummary must not call sendSMTPWith
-// directly — it would, silently dropping the retry path and misreporting
-// storm-retry behavior).
+// through the shared retry loop. A configuration gap, a local config
+// verdict (m17), and a permanent 5xx refusal (535 auth, 550, 554) cannot
+// succeed on retry — a 535 re-hit is a fail2ban/lockout factory. SMTP has
+// no Retry-After: 0 keeps the fixed alertRetryDelays. Used by BOTH the
+// single-sensor delivery path and the coalesced storm summary
+// (deliverStormSummary must not call sendSMTPWith directly — it would,
+// silently dropping the retry path and misreporting storm-retry behavior).
 func (pw *ProbeWorker) sendSMTPWithRetry(cfg smtpConfig, url, subject, body string) bool {
 	err := pw.retryAlert(func() (bool, time.Duration, error) {
 		err := pw.sendSMTPWith(pw.stopCtx, cfg, subject, body)
-		if err != nil && (errors.Is(err, errSMTPNotConfigured) || smtpPermanent(err)) {
+		if err != nil && (errors.Is(err, errSMTPNotConfigured) || errors.Is(err, errSMTPPermanentConfig) || smtpPermanent(err)) {
 			return false, 0, err
 		}
 		return err != nil, 0, err

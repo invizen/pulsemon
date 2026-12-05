@@ -228,6 +228,9 @@ type AuthState struct {
 	// refreshEnabledNow so a last-admin promotion is visible on the very
 	// next request; the TTL bounds out-of-band CLI changes.
 	adminCache map[string]adminEntry
+	// adminCacheGen counts clears; an in-flight IsAdmin write-back that
+	// spans a clear is dropped instead of reviving a stale answer (m17).
+	adminCacheGen uint64
 
 	// enabledCache: whether auth is enabled (user count > 0), memoized for
 	// enabledTTL so the 5s dashboard poll doesn't pay a SELECT COUNT(*) on
@@ -469,6 +472,7 @@ func (a *AuthState) setEnabledLocked(v bool, at time.Time) {
 func (a *AuthState) refreshEnabledNow() {
 	a.mu.Lock()
 	a.adminCache = map[string]adminEntry{}
+	a.adminCacheGen++
 	a.mu.Unlock()
 	a.enabledMu.Lock()
 	defer a.enabledMu.Unlock()
@@ -739,6 +743,7 @@ func (a *AuthState) IsAdmin(username string) bool {
 		a.mu.Unlock()
 		return e.admin
 	}
+	gen := a.adminCacheGen
 	a.mu.Unlock()
 	var n int
 	if err := a.db.QueryRow("SELECT COUNT(*) FROM users WHERE username = ? AND is_admin = 1", username).Scan(&n); err != nil {
@@ -746,7 +751,9 @@ func (a *AuthState) IsAdmin(username string) bool {
 	}
 	admin := n > 0
 	a.mu.Lock()
-	a.adminCache[username] = adminEntry{at: time.Now(), admin: admin}
+	if a.adminCacheGen == gen { // a concurrent clear wins (m17)
+		a.adminCache[username] = adminEntry{at: time.Now(), admin: admin}
+	}
 	a.mu.Unlock()
 	return admin
 }
