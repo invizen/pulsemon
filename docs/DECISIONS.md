@@ -6459,3 +6459,45 @@ ctx.Err() != nil`). The m9 contract (a gen mismatch discards the stale
 status write) is unchanged — covered by the shape pin plus
 TestResetStatsForBumpsGen and the respawn pin.
 **Spec:** chat-pasted findings batch 2026-12-04 (findings m1–m5).
+
+## m6-migration-tx-recheck (internal/store/store.go, internal/store/m6_migration_tx_test.go, 2026-12-05)
+
+**Decision:** InitSchema refuses a negative PRAGMA user_version (corrupt-DB
+guard), and applyMigration re-checks user_version INSIDE each step's
+transaction (skip when already stamped) and retries SQLITE_BUSY_SNAPSHOT
+(517) up to 5 times with a 50ms×attempt backoff. The finding suggested
+running each migration in BEGIN IMMEDIATE; that mechanism is not adoptable
+here — see Why.
+
+**Why:** Both the server boot (main.go:807) and the CLI auth-user path
+(main.go:626) call InitSchema. On an unmigrated DB two concurrent migrators
+each take a DEFERRED-BEGIN read snapshot; the second one's first write fails
+with `database is locked (517)` — probe-verified on the gate box (modernc
+1.29.1): immediate (7µs elapsed), busy_timeout(15000) does NOT retry it. The
+in-tx re-check plus the retry converges both callers: the retried step
+re-reads the version and skips what the other process stamped. The suggested
+BEGIN IMMEDIATE needs conn-based transactions (the house immediateTx takes
+*sql.Conn) while all 15 migration bodies take *sql.Tx and the append-only
+rule forbids editing applied steps; modernc.org/sqlite has no TxOptions→
+IMMEDIATE support (driver grep: BEGIN IMMEDIATE appears only in testdata).
+Plain BUSY (5) is deliberately NOT retried: it already waited out the DSN's
+15s busy_timeout, and retrying stacks another 15s per attempt. Negative
+user_version: probe-verified that `PRAGMA user_version = -1` sticks and
+schemaVersion() returns -1; the old loop `for v := ver; …` indexed
+schemaMigrations[-1] → `panic: index out of range [-1]` at boot. The re-check
+is also what makes the replay-from-0 boot cheap: each step's guard read now
+doubles as the concurrency skip.
+
+**Pinned by:** `TestInitSchemaRejectsNegativeVersion` (refusal naming
+"negative" + a healthy-head positive control),
+`TestApplyMigrationConcurrentStampSkipsStep` (migrationConcurrentSeam stamps
+the step on a competing conn INSIDE the tx — after the re-check read, before
+the body: the body's write must roll back and the retry must skip; the
+discriminating assertion is body-write persistence n==0). Sabotage-verified:
+V1 (retry wrapper dropped, import reverted) → red on the convergence
+assertion (517 propagates); V2 (skip condition dropped alone) → red on the
+convergence assertion (the unguarded seam re-fires each attempt, so retries
+exhaust); V3 (negative guard dropped) → red on the ORIGINAL panic
+(`index out of range [-1]`); V4 (full old-shape revert, seam scaffolding
+kept) → red on body-write persistence (n=1). Tree MD5-verified restored.
+**Spec:** chat-pasted findings batch 2026-12-05 (findings m6–m10).

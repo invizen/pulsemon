@@ -14,7 +14,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
-	_ "modernc.org/sqlite"
+	sqlite "modernc.org/sqlite"
 )
 
 var (
@@ -296,6 +296,14 @@ func (db *Store) InitSchema() error {
 	ver, err := db.schemaVersion()
 	if err != nil {
 		return err
+	}
+	if ver < 0 {
+		// PRAGMA user_version is a signed 32-bit int: a corrupt or
+		// hand-edited negative version would index schemaMigrations
+		// below zero and panic the boot (probe-verified on the gate
+		// box: "index out of range [-1]"). Refuse with a clear error
+		// instead. History: docs/DECISIONS.md → m6-migration-tx-recheck
+		return fmt.Errorf("database schema version %d is negative (corrupt or hand-edited): refusing to start", ver)
 	}
 	if ver > schemaVersionHead {
 		// A DB stamped by a NEWER binary: this build's migration list
@@ -731,16 +739,72 @@ func (db *Store) schemaVersion() (int, error) {
 	return v, nil
 }
 
+// migrationBusyRetryAttempts bounds the BUSY_SNAPSHOT retry loop in
+// applyMigration. Two migrators (server boot + CLI auth-user) converging on
+// the same unmigrated DB conflict at most once per step, so a small bound
+// with a short backoff converges both.
+const migrationBusyRetryAttempts = 5
+
+// migrationConcurrentSeam is a test seam, called after the in-tx re-check and
+// before the step body — the exact window where a concurrent migrator's
+// commit stales our read snapshot. Nil in production; tests set it and MUST
+// restore it (warmListedSeam is the precedent).
+var migrationConcurrentSeam func(v int)
+
 // applyMigration runs one numbered step inside its own transaction and
 // stamps user_version inside the SAME transaction: the step and its
 // stamp commit atomically, so a crash mid-step replays the step whole on
 // the next boot (never a half-step, never a stamped half-step).
+//
+// A concurrent migrator can stale our snapshot mid-step: db.Begin() is a
+// DEFERRED transaction, and once the re-check read inside the tx
+// establishes the snapshot, a competing commit makes our next write fail
+// with BUSY_SNAPSHOT (517) IMMEDIATELY — busy_timeout does not retry it
+// (probe-verified on the gate box, modernc 1.29.1: "database is locked
+// (517)" after 7µs, not after the 15s busy_timeout). The retry re-enters a
+// fresh transaction whose re-check skips steps the other process already
+// stamped, so both callers converge on the head. Only 517 is retried: a
+// plain BUSY (5) already waited out the DSN's 15s busy_timeout, and
+// retrying that would stack another 15s wait per attempt.
+// History: docs/DECISIONS.md → m6-migration-tx-recheck
 func (db *Store) applyMigration(v int, m schemaMigration) error {
+	var lastErr error
+	for attempt := 0; attempt < migrationBusyRetryAttempts; attempt++ {
+		if attempt > 0 {
+			time.Sleep(time.Duration(attempt) * 50 * time.Millisecond)
+		}
+		lastErr = db.applyMigrationOnce(v, m)
+		if lastErr == nil {
+			return nil
+		}
+		var sqlErr *sqlite.Error
+		if !errors.As(lastErr, &sqlErr) || sqlErr.Code() != 517 {
+			return lastErr
+		}
+	}
+	return lastErr
+}
+
+func (db *Store) applyMigrationOnce(v int, m schemaMigration) error {
 	tx, err := db.Begin()
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback() // no-op after a successful Commit
+	// Re-check inside the tx: a concurrent migrator may have stamped this
+	// step between the boot loop's version read and this transaction (and
+	// the BUSY_SNAPSHOT retry re-enters here). Skipping on cur >= v is what
+	// makes the retry converge without re-running the step body.
+	var cur int
+	if err := tx.QueryRow(`PRAGMA user_version`).Scan(&cur); err != nil {
+		return err
+	}
+	if cur >= v {
+		return nil
+	}
+	if migrationConcurrentSeam != nil {
+		migrationConcurrentSeam(v)
+	}
 	if err := m.run(db, tx); err != nil {
 		return fmt.Errorf("schema migration %d (%s): %w", v, m.name, err)
 	}
