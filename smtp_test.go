@@ -295,9 +295,19 @@ func TestApplyProviderUpdateSMTPAddressValidation(t *testing.T) {
 		t.Fatalf("smtp_to = %q, want empty (injection attempt must not persist)", got)
 	}
 
-	// Empty from rejected (a missing sender is MAIL FROM:<> — a 501).
-	if err := srv2.applyProviderUpdate("smtp", strPtr("10.0.0.25"), nil, map[string]string{"from": "", "to": "a@x.com"}); err == nil {
-		t.Fatal("empty from should be rejected, got nil")
+	// Empty from CLEARS the stored sender — deliberate contract change at
+	// m14 (port/tls_mode already skip validation on empty; the send layer
+	// refuses a missing sender via smtpAddr("") = "required", so API
+	// validation must not). History: docs/DECISIONS.md →
+	// m14-maintenance-noop-and-smtp-clear.
+	if err := srv2.applyProviderUpdate("smtp", strPtr("10.0.0.25"), nil, map[string]string{"from": "a@x.com", "to": "a@x.com"}); err != nil {
+		t.Fatalf("valid from/to should be accepted: %v", err)
+	}
+	if err := srv2.applyProviderUpdate("smtp", strPtr("10.0.0.25"), nil, map[string]string{"from": "", "to": "a@x.com"}); err != nil {
+		t.Fatalf("empty from should clear the stored sender: %v", err)
+	}
+	if got := db2.GetSetting("smtp_from"); got != "" {
+		t.Fatalf("smtp_from = %q, want empty (empty from clears)", got)
 	}
 }
 
