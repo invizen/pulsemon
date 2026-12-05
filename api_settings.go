@@ -506,6 +506,12 @@ func (s *Server) applyMaintenanceTransition(w http.ResponseWriter, r *http.Reque
 					log.Printf("API: maintenance mode ON (no additional sensors paused — snapshot preserved)")
 				}
 			}
+		} else if !maintAlreadyOn {
+			// Already OFF: a no-op PUT (a GET-modify-PUT of unrelated
+			// settings carries maintenance_mode:false) must not run the
+			// leave path — ResetAlertStates would push every down
+			// sensor's re-alert timer a full realert_min cycle forward.
+			log.Printf("API: maintenance mode already OFF (no transition)")
 		} else {
 			// Leaving maintenance: reactivate exactly the snapshot set —
 			// sensors paused BEFORE maintenance (not in the snapshot) or
@@ -707,7 +713,9 @@ func validateProviderUpdateInternal(kind string, url *string, enabled *bool, ext
 				return fmt.Errorf("smtp tls_mode: %q (valid: auto, starttls, tls, none)", vv)
 			}
 		}
-		if kind == "smtp" && (k == "from" || k == "to") {
+		// Empty clears the stored address (the in-tx writer persists "");
+		// port and tls_mode skip validation the same way.
+		if kind == "smtp" && (k == "from" || k == "to") && vv != "" {
 			// Single RFC 5322 address, no CR/LF (the raw message headers
 			// are built by concatenation in sendSMTP). Store the BARE
 			// address: net/smtp wraps MAIL/RCPT arguments in <...>, so a
