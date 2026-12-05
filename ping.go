@@ -802,7 +802,10 @@ var defaultDNS = newDNSResolver()
 // immediately instead of blocking for the shared call's full 5s: a
 // 1s-timeout sensor must not stall 5s on a hung resolver, and shutdown
 // / remove must not wait out an in-flight lookup. The shared call keeps
-// running to completion for the other callers.
+// running to completion for the other callers — and caches its own
+// successful result (storeCache below), so an answer from a
+// slow-but-healthy resolver that outlives a caller's sub-budget is not
+// discarded. History: docs/DECISIONS.md → m11-dns-callback-cache
 func (d *dnsResolver) lookup(ctx context.Context, target string) (*net.IPAddr, error) {
 	// Capture the resolver once, before the shared goroutine is spawned: the
 	// shared call outlives this caller (tests and shutdown paths), so it must
@@ -811,7 +814,17 @@ func (d *dnsResolver) lookup(ctx context.Context, target string) (*net.IPAddr, e
 	ch := d.sf.DoChan(target, func() (any, error) {
 		lctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		return fn(lctx, target, 5*time.Second)
+		ip, err := fn(lctx, target, 5*time.Second)
+		if err == nil && ip != nil {
+			// Cache INSIDE the shared call: every waiting caller may
+			// have timed out on its sub-budget already (a 600ms-4s
+			// resolver outlives the 500ms stale-refresh budget), and a
+			// result cached only by a live caller would be discarded —
+			// re-stalling the next probe. One write also serves N
+			// coalesced callers.
+			d.storeCache(target, ip)
+		}
+		return ip, err
 	})
 	select {
 	case r := <-ch:
@@ -824,6 +837,42 @@ func (d *dnsResolver) lookup(ctx context.Context, target string) (*net.IPAddr, e
 	}
 }
 
+// storeCache records a successful resolution and runs the rate-limited
+// opportunistic sweep. It is called from INSIDE the singleflight callback,
+// not from resolveICMP after the wait: when every waiting caller has timed
+// out on its sub-budget (a slow-but-healthy resolver outlives 500ms), a
+// caller-side write never happens and the next probe repeats the stall for
+// the whole dnsStaleMaxAge window (m11). IPv4-only, per the resolveICMP
+// invariant: an IPv6-only answer is re-resolved next probe (caching it
+// would pin the loss for the TTL).
+// History: docs/DECISIONS.md → m11-dns-callback-cache
+func (d *dnsResolver) storeCache(target string, ip *net.IPAddr) {
+	v4 := ip.IP.To4()
+	if v4 == nil {
+		return
+	}
+	d.mu.Lock()
+	d.cache[target] = dnsCacheEntry{ip: v4, expires: time.Now().Add(d.ttl)}
+	// Opportunistic sweep so the map cannot grow unbounded as sensor
+	// targets churn: drop entries EXPIRED past the staleness window
+	// (an entry inside the window is still a live fallback for a
+	// failing re-resolution — sweeping it here would destroy it).
+	// Rate-limited by nextSweep (the auth-throttle idiom): once the
+	// cache passes 128 entries a per-lookup sweep is O(n) on the hot
+	// path, so it runs at most once per dnsSweepInterval.
+	if len(d.cache) > 128 && !time.Now().Before(d.nextSweep) {
+		now := time.Now()
+		cutoff := now.Add(-d.staleMax)
+		for k, e := range d.cache {
+			if cutoff.After(e.expires) {
+				delete(d.cache, k)
+			}
+		}
+		d.nextSweep = now.Add(dnsSweepInterval)
+	}
+	d.mu.Unlock()
+}
+
 // resolveICMP resolves target to an IPv4 address through the
 // short-TTL cache, with bounded staleness: when re-resolution FAILS,
 // the last good IP is served for up to dnsStaleMaxAge past the last
@@ -831,7 +880,9 @@ func (d *dnsResolver) lookup(ctx context.Context, target string) (*net.IPAddr, e
 // short-circuit (no cache, no DNS). Only successful IPv4 resolutions are
 // cached: an IPv6-only answer is re-resolved next probe (it is a loss path
 // for the IPv4-only engine anyway, and caching a nil would pin the loss
-// for the whole TTL). ctx bounds the lookup phase; the caller bounds the
+// for the whole TTL); the write happens inside the shared singleflight
+// call (storeCache), so a result that outlives a caller's sub-budget
+// still lands. ctx bounds the lookup phase; the caller bounds the
 // reply wait.
 func (d *dnsResolver) resolveICMP(ctx context.Context, target string) (net.IP, error) {
 	if ip := net.ParseIP(target); ip != nil {
@@ -880,26 +931,10 @@ func (d *dnsResolver) resolveICMP(ctx context.Context, target string) (net.IP, e
 		if v4 == nil {
 			return nil, fmt.Errorf("no IPv4 address found for %s", target)
 		}
-		d.mu.Lock()
-		d.cache[target] = dnsCacheEntry{ip: v4, expires: time.Now().Add(d.ttl)}
-		// Opportunistic sweep so the map cannot grow unbounded as sensor
-		// targets churn: drop entries EXPIRED past the staleness window
-		// (an entry inside the window is still a live fallback for a
-		// failing re-resolution — sweeping it here would destroy it).
-		// Rate-limited by nextSweep (the auth-throttle idiom): once the
-		// cache passes 128 entries a per-lookup sweep is O(n) on the hot
-		// path, so it runs at most once per dnsSweepInterval.
-		if len(d.cache) > 128 && !time.Now().Before(d.nextSweep) {
-			now := time.Now()
-			cutoff := now.Add(-d.staleMax)
-			for k, e := range d.cache {
-				if cutoff.After(e.expires) {
-					delete(d.cache, k)
-				}
-			}
-			d.nextSweep = now.Add(dnsSweepInterval)
-		}
-		d.mu.Unlock()
+		// The cache write (and the rate-limited sweep) happens INSIDE the
+		// singleflight callback (storeCache), before this caller's wait
+		// even ends — a successful background result is never discarded
+		// when every caller timed out on its sub-budget (m11).
 		return v4, nil
 	}
 	// Bounded staleness: re-resolution failed — serve the last good IP
