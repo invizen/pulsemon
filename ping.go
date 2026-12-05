@@ -288,6 +288,12 @@ type Engine struct {
 	// (set in the platform readDgram, cleared on return). Used by tests to
 	// detect the silent-exit regression.
 	readerAlive int32 // atomic
+
+	// readerGaveUp records that the reply reader quit for good after
+	// readerGiveUpStreak immediate failures (a broken socket). EngineDead()
+	// surfaces it to healthz — the same silent failure mode as a failed open:
+	// server up, healthz "ok", no pings.
+	readerGaveUp atomic.Bool
 }
 
 // retryOpenDgram runs open attempt after attempt with a growing backoff,
@@ -326,6 +332,12 @@ func NewEngine(ctx context.Context) (*Engine, error) {
 	if d, send, closeFn, err := openDgram(ctx); err == nil {
 		return &Engine{send: send, closeFn: closeFn, isDgram: true, mode: "unprivileged-datagram", dgram: d, done: make(chan struct{})}, nil
 	} else {
+		// A cancelled ctx (shutdown racing the boot retry) must NOT spin up
+		// the raw fallback: the caller is going away, and opening a raw
+		// socket during shutdown can only strand it.
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
 		fmt.Fprintf(os.Stderr, "pulsemon: datagram ICMP socket unavailable (%v); falling back to raw\n", err)
 	}
 	if t, err := newRawTransport(); err == nil {
@@ -422,31 +434,44 @@ func (e *Engine) run() {
 		}
 		return
 	}
+	runReaderSupervisor(e, "raw", e.readRaw)
+}
+
+// readerGiveUpStreak is how many near-immediate read failures in a row make
+// the supervisor declare the socket broken and stop restarting the reader.
+const readerGiveUpStreak = 5
+
+// runReaderSupervisor drives a blocking reader (readRaw, or a platform
+// readDgram) for the engine's lifetime, tracked by e.wg so Close() can wait
+// for it. After an unexpected stop it restarts the reader post-restartDelay;
+// a read that returns almost immediately means the socket is broken, so it
+// backs off on a streak and gives up for good after readerGiveUpStreak of
+// them (the old fixed-rate loop would spin forever and spam the log). The
+// give-up is recorded on the engine (readerGaveUp) so EngineDead() surfaces
+// it to healthz: an unsupervised dead reader is the silent failure mode —
+// server up, healthz "ok", no pings.
+//
+// The restart delay is captured BEFORE spawning: the repo's -race rule
+// forbids reading a package var (tests swap it) inside a spawned goroutine.
+func runReaderSupervisor(e *Engine, name string, read func()) {
 	e.wg.Add(1)
-	// Capture the restart delay BEFORE spawning: the repo's -race rule
-	// forbids reading a package var (tests swap it) inside a spawned
-	// goroutine — the reader outlives the test's restore, and the
-	// unsynchronized read/write is a data race the detector flags.
 	delay := readerRestartDelay
 	go func() {
 		defer e.wg.Done()
 		immStreak := 0
 		for {
 			start := time.Now()
-			e.readRaw()
-			select { // readRaw returns on done (clean) or an unexpected error
+			read()
+			select { // read returns on done (clean) or an unexpected error
 			case <-e.done:
 				return
 			default:
 			}
-			// a readRaw that returns almost immediately means the socket is
-			// broken; the old fixed 2x/sec restart loop would spin forever (and
-			// spam the log). Back off on a streak of immediate returns and stop
-			// after 5 — the engine is dead, no point hot-spinning.
 			if time.Since(start) < 100*time.Millisecond {
 				immStreak++
-				if immStreak >= 5 {
-					log.Printf("pulsemon: icmp reader (raw) gave up after %d immediate failures (socket broken)", immStreak)
+				if immStreak >= readerGiveUpStreak {
+					log.Printf("pulsemon: icmp reader (%s) gave up after %d immediate failures (socket broken)", name, immStreak)
+					e.readerGaveUp.Store(true)
 					return
 				}
 				select {
@@ -461,7 +486,7 @@ func (e *Engine) run() {
 			case <-e.done:
 				return
 			case <-time.After(delay):
-				log.Printf("pulsemon: icmp reader (raw) restarted after an unexpected stop")
+				log.Printf("pulsemon: icmp reader (%s) restarted after an unexpected stop", name)
 			}
 		}
 	}()
@@ -697,19 +722,21 @@ func EngineMode() string {
 	return ""
 }
 
-// EngineDead reports whether the shared ICMP engine was attempted and BOTH
-// transports failed (datagram: gid outside net.ipv4.ping_group_range; raw:
-// no CAP_NET_RAW / root). Once dead it stays dead for the process lifetime
-// (the open is memoized once), so healthz can surface it as a stable
-// condition instead of the silent failure mode of a server running,
-// healthz "ok", no pings. The probe worker warms the engine at startup
-// precisely so this is visible immediately, not after the first failed
-// probe tick. Read-lock only:
-// it must observe the state without participating in the one-shot init.
+// EngineDead reports whether the shared ICMP engine cannot probe: either the
+// one-shot open failed (BOTH transports: datagram — gid outside
+// net.ipv4.ping_group_range; raw → no CAP_NET_RAW / root) or the shared
+// engine's reply reader gave up after readerGiveUpStreak immediate failures
+// (a broken socket post-open). Once dead it stays dead for the process
+// lifetime (the open is memoized once; a gave-up reader is never restarted),
+// so healthz can surface it as a stable condition instead of the silent
+// failure mode of a server running, healthz "ok", no pings. The probe worker
+// warms the engine at startup precisely so this is visible immediately, not
+// after the first failed probe tick. Read-lock only: it must observe the
+// state without participating in the one-shot init.
 func EngineDead() bool {
 	sharedEngineMu.RLock()
 	defer sharedEngineMu.RUnlock()
-	return sharedEngineErr != nil
+	return sharedEngineErr != nil || (sharedEngineInst != nil && sharedEngineInst.readerGaveUp.Load())
 }
 
 // errNoIcmpTransport is the sentinel for "neither ICMP transport could open".

@@ -94,28 +94,13 @@ func (t *linuxDgram) close() error { return t.conn.Close() }
 // run starts the reader goroutine, tracked by the Engine's wg so Close()
 // can block until it has stopped.
 func (t *linuxDgram) run(e *Engine) {
-	e.wg.Add(1)
-	// Capture the restart delay BEFORE spawning: the repo's -race rule
-	// forbids reading a package var (tests swap it) inside a spawned
-	// goroutine — the reader outlives the test's restore, and the
-	// unsynchronized read/write is a data race the detector flags.
-	delay := readerRestartDelay
-	go func() {
-		defer e.wg.Done()
-		for {
-			t.readDgram(e)
-			// readDgram only returns on done (clean) or an unexpected
-			// error. An unsupervised exit would turn every later probe
-			// into a silent false loss, so come back after a short pause
-			// unless we are closing.
-			select {
-			case <-e.done:
-				return
-			case <-time.After(delay):
-				log.Printf("pulsemon: icmp reader (linux dgram) restarted after an unexpected stop")
-			}
-		}
-	}()
+	// Shared supervisor (ping.go): restart after an unexpected stop, back
+	// off + give up after readerGiveUpStreak immediate failures, and record
+	// the give-up (readerGaveUp → EngineDead). This loop had no
+	// immediate-failure cap — a permanently dead socket restarted the reader
+	// once per readerRestartDelay forever, spamming the log. The raw reader
+	// already had the cap; now all three share it.
+	runReaderSupervisor(e, "linux dgram", func() { t.readDgram(e) })
 }
 
 // stop closes the socket, which unblocks the reader's pending ReadFrom

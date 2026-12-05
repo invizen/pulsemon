@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"log"
 	"net"
 	"sync/atomic"
@@ -53,8 +54,15 @@ func (t *winDgram) send(dst net.IP, seq uint16) error {
 	copy(msg[8:], probePayload)
 	binary.BigEndian.PutUint16(msg[2:], icmpChecksum(msg))
 
+	v4 := dst.To4()
+	if v4 == nil {
+		// An IPv6 (or nil) destination would copy NOTHING into addr.Addr,
+		// silently sending the probe to 0.0.0.0. Refuse it: the caller
+		// treats a send error as a per-target loss (not a broken socket).
+		return fmt.Errorf("winDgram.send: destination %v is not IPv4", dst)
+	}
 	addr := &windows.SockaddrInet4{}
-	copy(addr.Addr[:], dst.To4())
+	copy(addr.Addr[:], v4)
 	return windows.Sendto(t.fd, msg, 0, addr)
 }
 
@@ -78,33 +86,13 @@ func isPlatformBrokenSendErr(err error) bool {
 // run starts the reader goroutine, tracked by the Engine's wg so Close() can
 // block until it has stopped.
 func (t *winDgram) run(e *Engine) {
-	e.wg.Add(1)
-	// Capture the restart delay BEFORE spawning: the repo's -race rule
-	// forbids reading a package var (tests swap it) inside a spawned
-	// goroutine — the reader outlives the test's restore, and the
-	// unsynchronized read/write is a data race the detector flags.
-	delay := readerRestartDelay
-	go func() {
-		defer e.wg.Done()
-		// Supervisor loop, mirroring the Linux dgram
-		// reader and the raw reader: readDgram returns on done (clean) or
-		// an unexpected Recvfrom error (WSAENOBUFS, a driver-raised
-		// WSAECONNRESET, ...). An unsupervised exit would turn EVERY later
-		// probe into a silent false loss — sensors all read down, healthz
-		// still reports unprivileged-datagram — until process restart.
-		// Come back after the shared restart delay unless we are closing;
-		// Engine.Close closes done BEFORE stop() and wg.Wait(), so a
-		// shutdown-stopped reader exits on the done case.
-		for {
-			t.readDgram(e)
-			select {
-			case <-e.done:
-				return
-			case <-time.After(delay):
-				log.Printf("pulsemon: icmp reader (win dgram) restarted after an unexpected stop")
-			}
-		}
-	}()
+	// Shared supervisor (ping.go): same restart + immediate-failure cap as
+	// the Linux dgram and raw readers. readDgram returns on done (clean) or
+	// an unexpected Recvfrom error (WSAENOBUFS, a driver-raised WSAECONNRESET,
+	// ...); the supervisor gives up after readerGiveUpStreak immediate
+	// failures and records it (readerGaveUp → EngineDead), so a dead reader
+	// is healthz-visible instead of a silent false-loss machine.
+	runReaderSupervisor(e, "win dgram", func() { t.readDgram(e) })
 }
 
 // stop closes the socket, which unblocks the reader's pending Recvfrom
@@ -140,7 +128,14 @@ func (t *winDgram) readDgram(e *Engine) {
 			log.Printf("pulsemon: icmp reader (win dgram): recvfrom: %v (reader stopping)", err)
 			return
 		}
-		if n >= 8 && buf[0] == 0 { // ICMPTypeEchoReply
+		// Echo reply (type 0), code 0, and OUR probe ID. The Windows driver
+		// demuxes by ID, so a foreign echo reply (another process's ping, a
+		// spoofed packet) is rejected here instead of being delivered as a
+		// probe success. The payload prefix is NOT checked: every probe sends
+		// the identical constant payload, so it cannot distinguish probes, and
+		// a driver that clips the payload would turn the check into false
+		// losses (unverifiable without a Windows host).
+		if n >= 8 && buf[0] == 0 && buf[1] == 0 && binary.BigEndian.Uint16(buf[4:]) == probeID {
 			seq := binary.BigEndian.Uint16(buf[6:])
 			if sa, ok := from.(*windows.SockaddrInet4); ok {
 				src := make(net.IP, 4)
@@ -189,6 +184,7 @@ func isFatalWinsockErr(err error) bool {
 	for _, fatal := range []syscall.Errno{
 		windows.WSAEACCES,
 		windows.WSAEPROTONOSUPPORT,
+		windows.WSAESOCKTNOSUPPORT,
 		windows.WSAEINVAL,
 		windows.WSAEAFNOSUPPORT,
 	} {
