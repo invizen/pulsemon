@@ -237,6 +237,36 @@ func retryJitter(base time.Duration) time.Duration {
 	return base + time.Duration(rand.Int63n(int64(base)/2))
 }
 
+// alertRetryMayFire is the UNIFIED fire-time gate for both delayed alert
+// retries (m12): the sensor must still be ACTIVE (not paused, not mid-
+// delete), still in newStatus (a flap-back means the newer transition
+// owns the chat), alerts must still be enabled (maintenance), and the
+// sensor's CURRENT tags must still be in routing scope (n9's check, now
+// symmetric across both directions — scheduleErrorRetry used to omit it).
+// The state+status check is ONE query so a paused or mid-delete sensor
+// cannot pass on a matching status alone (the old currentStatus read
+// neither state, and its in-memory fast path could not see state at all).
+// Fail-closed on a state/status read error (matches the old guard); the
+// tags read fails OPEN (a missed recovery is worse than a spurious one —
+// matches n9). History: docs/DECISIONS.md → m12-alert-retry-fire-gate
+func (pw *ProbeWorker) alertRetryMayFire(id, newStatus string) bool {
+	var state, status string
+	if err := pw.db.QueryRowContext(pw.stopCtx,
+		`SELECT state, status FROM sensors WHERE id = ?`, id).Scan(&state, &status); err != nil {
+		return false
+	}
+	if state != "active" || status != newStatus {
+		return false
+	}
+	if !pw.alertsEnabled() {
+		return false
+	}
+	if tags, err := pw.db.SensorTags(pw.stopCtx, id); err == nil && !pw.shouldAlert(id, tags) {
+		return false
+	}
+	return true
+}
+
 // scheduleRecoveryRetry re-offers a recovery / partial-recovery alert
 // (error -> up, error -> warning) whose first delivery failed — dropped on
 // a full per-sensor FIFO during provider degradation, or every provider
@@ -252,11 +282,11 @@ func retryJitter(base time.Duration) time.Duration {
 //     with-Wait case — same discipline as armStormFlushLocked.
 //   - The delay is watched on stopCtx, so StopAlerts aborts a pending
 //     retry immediately and DrainAlerts never waits out the full delay.
-//   - Guarded at FIRE time by currentStatus: a sensor that flapped back
-//     into error during the delay must not receive a stale "recovered"
-//     line after its fresh error alert (the per-sensor FIFO orders the
-//     queue, not the delayed re-entry); a deleted sensor reads as an
-//     error from currentStatus and is skipped the same way.
+//   - Guarded at FIRE time by alertRetryMayFire (the unified gate): a
+//     sensor that flapped back, was paused, is mid-delete, entered
+//     maintenance, or left routing scope during the delay must not
+//     receive a stale "recovered" line (the per-sensor FIFO orders the
+//     queue, not the delayed re-entry).
 //   - Exactly one retry. A second failure is logged: the sensor's state
 //     rows are correct, only the notification is lost, and an endless
 //     retry loop against a dead provider is worse.
@@ -275,18 +305,8 @@ func (pw *ProbeWorker) scheduleRecoveryRetry(id, name, target, oldStatus, newSta
 		case <-pw.stopCtx.Done():
 			return
 		}
-		if cur, err := pw.currentStatus(pw.stopCtx, id); err != nil || cur != newStatus {
-			return // flapped back (or deleted): the newer transition owns the chat
-		}
-		if !pw.alertsEnabled() {
-			return // maintenance began during the delay: stay silenced
-		}
-		// n9: re-check the routing rule at fire time with the sensor's CURRENT
-		// tags — tags (or the alert scope) may have changed during the delay,
-		// and a now-excluded sensor must not fire a stale recovery. On a DB
-		// error fail open (a missed recovery is worse than a spurious one).
-		if tags, err := pw.db.SensorTags(pw.stopCtx, id); err == nil && !pw.shouldAlert(id, tags) {
-			return
+		if !pw.alertRetryMayFire(id, newStatus) {
+			return // flapped back, paused, mid-delete, maintenance, or out of scope
 		}
 		if !pw.sendAlert(id, name, target, oldStatus, newStatus, rttMs) {
 			log.Printf("alert: recovery retry for sensor %s failed again; notification dropped (state rows are correct)", id)
@@ -300,9 +320,10 @@ func (pw *ProbeWorker) scheduleRecoveryRetry(id, name, target, oldStatus, newSta
 // direction routed through scheduleAlertRetry, which returns
 // immediately when realert_min==0 ("alert once only"), silently
 // losing the outage alert on any brief egress failure. Symmetric with
-// scheduleRecoveryRetry: check currentStatus == newStatus and
-// alertsEnabled at fire time, so a flap-back or a maintenance window
-// suppresses the stale line.
+// scheduleRecoveryRetry: BOTH run the unified alertRetryMayFire gate at
+// fire time (state=active, status==newStatus, alerts enabled, routing
+// scope — m12), so a flap-back, a pause, a mid-delete, a maintenance
+// window, or a routing change suppresses the stale line.
 func (pw *ProbeWorker) scheduleErrorRetry(id, name, target, oldStatus, newStatus string, rttMs float64) {
 	delay := retryJitter(recoveryRetryDelay)
 	pw.launchAlert(func() {
@@ -311,11 +332,8 @@ func (pw *ProbeWorker) scheduleErrorRetry(id, name, target, oldStatus, newStatus
 		case <-pw.stopCtx.Done():
 			return
 		}
-		if cur, err := pw.currentStatus(pw.stopCtx, id); err != nil || cur != newStatus {
-			return // flapped back (or deleted): the newer transition owns the chat
-		}
-		if !pw.alertsEnabled() {
-			return // maintenance began during the delay: stay silenced
+		if !pw.alertRetryMayFire(id, newStatus) {
+			return // flapped back, paused, mid-delete, maintenance, or out of scope
 		}
 		if !pw.sendAlert(id, name, target, oldStatus, newStatus, rttMs) {
 			log.Printf("alert: error retry for sensor %s failed again; notification dropped (state rows are correct)", id)
