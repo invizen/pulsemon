@@ -64,3 +64,24 @@
        gap + antialiasing keeps both slashes visible. Named class (not inline) so a
        future UI rewrite can't silently drop it -- restores f95386a, lost in v0.2.0. */
     .url-mono { font-weight: 600; letter-spacing: .03em; -webkit-font-smoothing: antialiased; text-rendering: optimizeLegibility; }
+
+    /* ── Card status rail + compact cards (2026-12-06, user-approved preview) ──
+       Pure-CSS overlay on the v0.2.4 card layout — markup/classes untouched, so
+       layoutSparklines() still finds .h-9.flex and bar pixel-widths keep working.
+       Rail color keys off the card's existing status icon (text-ok/warn/bad),
+       so it is theme-aware via --okc/--warnc/--badc and needs no JS change.
+       Revert = delete this block (pre-change copy: web-backups/styles.css.bak-precards-20261206).
+       Deliberately NOT included: the v1.1.3 p-1.5 footer-button hit targets are
+       preserved (the preview shrank them ~4px; not worth a tap-target regression).
+       Metric-number font left alone — the global +1px block above owns it with
+       !important, so the compacted look keeps 15px metric numbers, as previewed. */
+    #grid > div { border-left: 3px solid rgb(100 116 139); }               /* paused = slate */
+    #grid > div:has(> div > div.cursor-pointer > i.text-ok)   { border-left-color: rgb(var(--okc)); }
+    #grid > div:has(> div > div.cursor-pointer > i.text-warn) { border-left-color: rgb(var(--warnc)); }
+    #grid > div:has(> div > div.cursor-pointer > i.text-bad)  { border-left-color: rgb(var(--badc)); }
+    #grid > div { padding: 8px 10px 4px; gap: 6px; }
+    #grid [class*="min-h-"] { min-height: 1.375rem; }
+    #grid .grid.grid-cols-3 { padding: 5px 7px; }
+    #grid .h-9 { height: 26px; padding: 2px 4px; }
+    #grid [class*="mb-1"] { margin-bottom: 2px; }
+    #grid [class*="pt-1.5"] { padding-top: 5px; }
