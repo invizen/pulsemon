@@ -1,25 +1,18 @@
-# pulsemon v1.3.1
+# pulsemon v1.3.2
 
 ## What's new
 
-### Dashboard polish
-A batch of fixes around the v1.3.0 sensor-type control and toolbar —
-all client-side, with no backend, API, or schema changes, and the
-shipped stylesheet untouched.
+### Dashboard
+- Status rails: every sensor card now carries a 3px left edge in its
+  status color — green up, amber warning, red error, slate
+  paused/unknown — so fleet health reads at a glance.
+- Compact cards: tighter padding, tag row, and sparkline strip cut
+  card height ~17% (272px → 225px), fitting one more full row on
+  screen at common resolutions (8 → 12 cards at 1600×1000, 16 → 20
+  at 1440p).
+- Badges and tag chips render with their proper vertical padding —
+  a stale utility class had been silently compiling to zero.
+- The vendored Tailwind stylesheet is regenerated so the committed
+  CSS matches what the dashboard actually renders.
 
-- Type-segment counts render muted: the class they used was missing
-  from the precompiled stylesheet, so they showed at full opacity.
-- The saved type filter survives session expiry — an auth re-prompt
-  used to reset it back to ALL.
-- The toolbar behaves on narrow screens: the type segment, sort, and
-  view toggles wrap instead of overflowing, and a long tag list
-  scrolls inside its own strip instead of pushing the controls.
-- The tag strip and type segment now hide their overflow scrollbars as
-  intended (the class was referenced but never defined; scrolling
-  still works).
-- Type-segment buttons expose `aria-pressed`, so screen readers
-  announce the selected type.
-- `make css` build fix: the Tailwind config's content globs pointed at
-  files that no longer exist, so a regeneration would have produced an
-  unstyled dashboard. The globs are fixed; the shipped stylesheet is
-  unchanged in this release.
+Pure client-side — no backend, API, or database changes.
