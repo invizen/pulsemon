@@ -681,7 +681,10 @@ function cardHtml(s) {
   const j = jitterOf(s);
   const jit = paused ? '—' : (j != null ? '±' + fmtRtt(j) : '—');
   const cert = certNote(s);
-  const border = paused ? 'border-surface-700/80' : s.status === 'error' ? 'border-bad/40' : s.status === 'warning' ? 'border-warn/40' : 'border-surface-800';
+  // Status is carried by the left rail (v1.3.2, 8d7412c) — the full-perimeter
+  // border-bad/40 / border-warn/40 tint is removed so error/warn cards keep a
+  // neutral outline like UP cards; only the rail is colored (demo-approved 2026-12-06).
+  const border = paused ? 'border-surface-700/80' : 'border-surface-800';
   const badge = httpStatusBadge(s);
 
   return '<div class="bg-surface-900 border ' + border + ' rounded-xl p-2.5 pb-1 flex flex-col gap-2 transition hover:shadow-lg hover:shadow-black/20 ' + (paused ? 'opacity-70' : '') + '">' +
