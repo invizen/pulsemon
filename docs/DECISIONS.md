@@ -6770,3 +6770,20 @@ kept) → red on body-write persistence (n=1). Tree MD5-verified restored.
 **Why:** external review 2026-12-09, finding M3 (the drift cases; the finding's volume/pin-extension half was declined → comment-ratio-pin-scope-unchanged). A wrong comment is worse than none: the init-lock claim inverts the real mechanism (a reader assuming NewEngine runs lock-free would mis-reason about why concurrent SharedEngine callers serialize behind initMu for up to 22.5s), and the THREE-maps/1-MiB claim overstates the username-key growth vector the sweep trigger exists to bound.
 
 **Pinned by:** nothing — comments-only, no behavior to pin. Light gate: gofmt/vet/build on esthero-zentest + the diet pin TestDietedFilesStayBelowCommentRatioOne by name (auth_throttle.go is a dieted file; the reword is one line longer and the pin verifies beginAttempt's ratio stays in bounds). The two most error-prone claims this entry names: the init-lock claim and the 1 MiB username-key claim.
+
+
+## worker-command-queue-refactor-deferred (probe.go, 2026-12-09)
+
+**Decision:** DEFER the external review's reconciliation-refactor proposal — make ProbeWorker the single owner of runtime sensor state: API handlers commit to the DB then send an explicit worker command; one goroutine applies the commands; the 5s full-sync demotes to a low-frequency backstop; loops read the config through an atomic pointer the owner swaps, retiring the gen/origPS/wasPaused machinery piece by piece. No code change in this batch.
+
+**Why:** the finding is an accurate inventory of the mechanisms that exist today — all verified present: gens, the origPS pointer-identity re-checks, the wasPaused marker, the 'deleting' row state, syncSensorsGapHook, recordProbe's absent-from-BOTH-maps liveness rule, and the API-side mutators (SetPaused/Restart/Remove/ResetStatsFor) — but the review itself concedes the code is correct today, and the proposal is a multi-phase refactor: a design decision with its own rollout plan, not a batch item. House rule: refactor proposals get a dedicated entry when picked up. The M1-class member of this bug family (tag loss on a transient read failure) is closed at the symptom level by tag-read-failure-skip-reconcile.
+
+**Pinned by:** nothing — documentation-only verdict. The existing guard machinery remains pinned by the m1/m5/m9/m13 test families and the generation/reconcile pins they anchor.
+
+## comment-ratio-pin-scope-unchanged (maintainability_pin_test.go, 2026-12-09)
+
+**Decision:** DECLINE the external review's proposal to extend the comment-ratio diet pin to probe.go, stats.go, http.go, and ping.go — and decline its "drop the cap and rely on review" alternative. The pin stays scoped to the six dieted files (auth.go, auth_throttle.go, auth_session.go, auth_handlers.go, alerts.go, api_sensors.go).
+
+**Why:** (1) extending would red on ~7 functions today by approximate line counts (Run 44, PingNow 65, recordProbe 48, redirectTargetAllowed 49, probeDialTLS 51, verifyHTTPCert 84, probeHTTP 159 — comment vs code lines; the AST-based pin would confirm exact counts if extension were ever adopted); (2) three of those (probeDialTLS, verifyHTTPCert, redirectTargetAllowed) carry threat-model rationale that structure-and-comment-density (2026-11-11) explicitly ordered KEPT; (3) the review's volume argument (41.5% repo-wide comment ratio, 48 History back-references) re-litigates the same closed decision — the density is the deliberate trade, and the back-reference pointers are the comment convention's provenance mechanism. Dropping the cap would remove the diet's enforcement mechanism; the six dieted files would drift back.
+
+**Pinned by:** TestDietedFilesStayBelowCommentRatioOne (scope unchanged — the six files) + TestNoDateNamedNitTestFiles (feature-grouped test naming). Documentation-only verdict; no code change.
