@@ -293,13 +293,14 @@ func (a *AuthState) beginAttempt(ip string) (bool, time.Duration) {
 	// spray keeps every entry in-window, so a per-call sweep prunes nothing
 	// at O(n) cost.
 	//
-	// The trigger watches ALL THREE maps: userFails is keyed by the raw
-	// request username (up to the 1 MiB body limit), so a small IP pool
-	// rotating random usernames grows userFails while len(fails) stays tiny
-	// — and knownGood is the same class: loginSuccess DELETES from fails
-	// and INSERTS into knownGood, so successful logins from rotating source
-	// buckets grow knownGood while fails AND userFails hover near zero.
-	// Gating the sweep on the per-IP map alone left both unbounded.
+	// The trigger watches ALL FOUR maps: userFails is keyed by the
+	// lowercased username (capped at maxUsernameLen — overlong ones are
+	// rejected before any throttle map is touched), so a small IP pool
+	// rotating random usernames grows userFails while len(fails) stays
+	// tiny — and knownGood is the same class: loginSuccess DELETES from
+	// fails and INSERTS into knownGood, so successful logins from rotating
+	// source buckets grow knownGood while fails AND userFails hover near
+	// zero. Gating the sweep on the per-IP map alone left both unbounded.
 	if (len(a.loginThrottle.fails) > throttleSweepThreshold ||
 		len(a.loginThrottle.userFails) > throttleSweepThreshold ||
 		len(a.loginThrottle.userHour) > throttleSweepThreshold ||

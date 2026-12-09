@@ -670,8 +670,12 @@ func SharedEngine(ctx context.Context) (*Engine, error) {
 	if inst != nil || err != nil {
 		return inst, err
 	}
-	// NewEngine runs WITHOUT the init lock held: the Windows boot-retry
-	// loop sleeps up to 22.5s, and a healthz read must not wait on it.
+	// NewEngine runs WITH initMu held (taken above, released by defer):
+	// the lock serializes the one-shot open, and the RLock re-check above
+	// catches the instance the first opener published. The Windows
+	// boot-retry inside NewEngine can sleep up to 22.5s — healthz never
+	// waits on it, because EngineMode/EngineDead take only
+	// sharedEngineMu's read lock and never touch initMu.
 	e, err := NewEngine(ctx)
 	if err != nil {
 		// a CANCELLED caller ctx (a short-timeout sensor's PingNow at
