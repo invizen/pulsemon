@@ -634,8 +634,22 @@ func (e *Engine) Ping(ctx context.Context, dst net.IP, timeout time.Duration) Pi
 	case <-t.C:
 		return PingResult{Lost: true}
 	case <-ctx.Done():
-		// Caller is going away (shutdown / sensor removed or reconfigured):
-		// stop waiting for a reply that no one will record.
+		// Two shapes of ctx loss. pingHost wraps every probe ctx with
+		// WithTimeout(start+timeout) and the reply timer starts only
+		// after DNS + send, so the ctx deadline lands no later than the
+		// timer — in production THIS arm is the ordinary loss (the
+		// timer arm is the deadline-less callers' backstop, e.g.
+		// tests). A deadline expiry returns the timer arm's CLEAN
+		// shape: an ordinary loss carries no Error (callers read Error
+		// only under res.DNS). A CANCELED ctx IS caller-gone-away
+		// (shutdown / sensor removed or reconfigured) — keep its error
+		// so the caller can tell. ctx.Err() is this ctx's own cause (a
+		// parent cancel reports Canceled even on a deadline-carrying
+		// child), so no parent inspection is needed.
+		// History: docs/DECISIONS.md → ping-deadline-loss-is-clean-loss
+		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			return PingResult{Lost: true}
+		}
 		return PingResult{Lost: true, Error: ctx.Err()}
 	}
 }
