@@ -786,12 +786,16 @@ func (pw *ProbeWorker) syncSensors(ctx context.Context) {
 	}
 	tagMap, err := pw.db.SensorTagsFor(ctx, ids)
 	if err != nil {
-		// Background reconcile: keep the tradeoff (affected
-		// sensors route as untagged this pass; the next sync re-reads),
-		// now with the store-level log moved to the caller and the error
-		// no longer swallowed inside the store.
-		log.Printf("probe: sensor tag batch query failed for %d sensors (treated as untagged for alert routing): %v", len(ids), err)
-		tagMap = map[string][]string{}
+		// A spawn FREEZES its config (tags included) into the loop for the
+		// loop's life — alertGates routes off that copy, and a later pass
+		// re-reads tags but never re-applies them to a loop that already
+		// exists. Spawning after a failed tag read would strip alerts
+		// silently — permanently under alert_scope="tags" — until a restart
+		// or an edit, so skip the reconcile entirely: existing loops keep
+		// their correct spawn-time tags and the 5s ticker retries.
+		// History: docs/DECISIONS.md → tag-read-failure-skip-reconcile
+		log.Printf("probe: sensor tag batch query failed for %d sensors; skipping reconcile this pass: %v", len(ids), err)
+		return
 	}
 	for i := range configs {
 		configs[i].tags = tagMap[configs[i].id]
