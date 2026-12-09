@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"database/sql"
+	"database/sql/driver"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -1231,40 +1232,53 @@ func immediateTx(ctx context.Context, gdb *sql.DB, fn func(c *sql.Conn) error) e
 	if _, err := conn.ExecContext(ctx, "BEGIN IMMEDIATE"); err != nil {
 		return err
 	}
+	// rescueRollback runs the rescue ROLLBACK on a FRESH context: the
+	// caller's ctx may be canceled (client disconnect) and cleanup must
+	// still reach the driver. If the ROLLBACK ITSELF fails, the conn may
+	// hold an open tx — pooling it wedges every later BEGIN IMMEDIATE on
+	// it ("cannot start a transaction within a transaction", writes dead
+	// until restart), the same failure the panic guard defends against.
+	// Conn.Raw returning driver.ErrBadConn makes database/sql discard the
+	// conn instead of pooling it (probe-verified Go 1.27.4: the driver
+	// conn is closed, the next db.Conn fresh, and the deferred
+	// conn.Close() then no-ops with "already closed"); Raw returns the
+	// injected ErrBadConn on success, so only other errors are logged. A
+	// false discard is cheap: a failed COMMIT auto-rolls-back in SQLite,
+	// so the rescue errors "no transaction is active" on a clean conn and
+	// the pool just rebuilds one — a wedge is not.
+	// History: docs/DECISIONS.md → immediatetx-rollback-failure-discards-conn
+	rescueRollback := func(cause string) {
+		if _, err := conn.ExecContext(context.Background(), "ROLLBACK"); err != nil {
+			log.Printf("store: rescue ROLLBACK failed after %s: %v; discarding conn", cause, err)
+			if rerr := conn.Raw(func(any) error { return driver.ErrBadConn }); rerr != nil && !errors.Is(rerr, driver.ErrBadConn) {
+				log.Printf("store: conn discard after failed ROLLBACK (%s): %v", cause, rerr)
+			}
+		}
+	}
 	// A panic inside fn must not hand a conn with an OPEN transaction back
 	// to the pool: net/http recovers panics per-connection, the deferred
 	// conn.Close() still runs, and the next BEGIN IMMEDIATE on that pooled
 	// conn fails "cannot start a transaction within a transaction" —
-	// writes wedged until restart (same failure mode the
-	// ctx-canceled comment above defends against, via a different route).
-	// Registered AFTER the conn.Close defer so it runs BEFORE it (LIFO);
-	// the panic is re-raised for the HTTP layer to log.
+	// writes wedged until restart. Registered AFTER the conn.Close defer
+	// so it runs BEFORE it (LIFO); the panic is re-raised for the HTTP
+	// layer to log.
 	defer func() {
 		if r := recover(); r != nil {
-			_, _ = conn.ExecContext(context.Background(), "ROLLBACK")
+			rescueRollback("panic in tx function")
 			panic(r)
 		}
 	}()
 	if err := fn(conn); err != nil {
-		// Rollback on a fresh context: cleanup must reach the driver even
-		// when the caller's ctx is already canceled (client disconnect) —
-		// a canceled ctx makes ExecContext return before the ROLLBACK is
-		// sent, leaving the transaction open on a conn that defer
-		// conn.Close() would hand back to the pool, where the next
-		// BEGIN IMMEDIATE on it fails "cannot start a transaction within
-		// a transaction".
-		_, _ = conn.ExecContext(context.Background(), "ROLLBACK")
+		rescueRollback("tx function error")
 		return err
 	}
 	if _, err := conn.ExecContext(ctx, "COMMIT"); err != nil {
-		// Same hazard the rollback above defends against, COMMIT-side
-		//: a ctx canceled at the driver skips the
+		// COMMIT-side hazard: a ctx canceled at the driver skips the
 		// statement, and SQLITE_BUSY after busy_timeout leaves the
 		// transaction ACTIVE (SQLite semantics) — the conn would go back
 		// to the pool holding the write lock with database/sql unaware.
-		// Roll back on a fresh context (a no-op if the commit actually
-		// landed) before the deferred conn.Close() releases the conn.
-		_, _ = conn.ExecContext(context.Background(), "ROLLBACK")
+		// The rescue is a no-op if the commit actually landed.
+		rescueRollback("COMMIT failure")
 		return err
 	}
 	return nil

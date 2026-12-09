@@ -80,9 +80,11 @@ func TestImmediateTxPanicRollsBack(t *testing.T) {
 // ctx, so it never exercises the failure path. The real production triggers
 // — SQLITE_BUSY past busy_timeout, an I/O error at fsync — cannot be induced
 // in-process; the deferred-FK failure exercises the same rescue branch:
-// COMMIT returns error, rescue ROLLBACK runs (here against SQLite's own
-// auto-rollback, making its own error the documented swallow), conn is
-// released clean.)
+// COMMIT returns error, rescue ROLLBACK runs — here against SQLite's own
+// auto-rollback, so the ROLLBACK itself errors ("no transaction is
+// active"), which under the rollback-failure contract (pinned in
+// immediatetx_rollback_discard_test.go) DISCARDS the conn instead of
+// pooling it; the follow-up writer gets a fresh one.)
 func TestImmediateTxCommitFailureRescuesPool(t *testing.T) {
 	db := immediatetxFixture(t)
 
