@@ -12,7 +12,11 @@ package main
 //     auth_session.go / auth_handlers.go missing, or their anchor
 //     symbols moved away, or auth.go ballooning back),
 //  3. a nits_<date>_test.go file reappears (tests are grouped by feature,
-//     not by incident batch).
+//     not by incident batch — the ban targets the date-named dumping
+//     ground. Finding-ID-named files are grandfathered adjudication-ledger
+//     anchors: DECISIONS.md "Pinned by" lines reference them by name, so
+//     renaming them would orphan those references. New tests are
+//     feature-named.)
 //
 
 import (
