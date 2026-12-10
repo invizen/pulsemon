@@ -54,12 +54,113 @@ type Store struct {
 	// ProbeWriteTimeout. Probe-path writes run on it so a stalled writer
 	// parks a sensor loop for the cap, not the main pool's 15s.
 	probeDB *sql.DB
+	// hygieneCancel stops the periodic SQLite hygiene loop NewStore starts
+	// (PRAGMA optimize + wal_checkpoint(TRUNCATE) on a ticker; review-M5,
+	// 2026-12-10). nil for NewStoreForTest/NewStoreReadOnly stores — Close
+	// treats nil as "no loop". A CancelFunc rather than a done-channel wait:
+	// Close must not stall behind an in-flight tick — a tick interrupted by
+	// the closing handles fails best-effort (its errors are ignored).
+	hygieneCancel context.CancelFunc
 }
 
 // Close closes both handles. Shadows the embedded sql.DB.Close so callers
 // that only know about Store release the probe handle too.
 func (db *Store) Close() error {
+	if db.hygieneCancel != nil {
+		db.hygieneCancel()
+		// One last best-effort hygiene pass (review-M5): the graceful
+		// shutdown ordering in main.go (HTTP drained, probe workers stopped)
+		// makes this a quiet-DB moment for the long-running server, so the
+		// TRUNCATE usually succeeds here. It must never be able to stall the
+		// caller — see finalSQLiteHygiene.
+		db.finalSQLiteHygiene()
+	}
 	return errors.Join(db.DB.Close(), db.probeDB.Close())
+}
+
+// sqliteHygieneInterval is how often the Store's background loop runs
+// PRAGMA optimize + wal_checkpoint(TRUNCATE) (review-M5, 2026-12-10). A var,
+// not a const, so tests can shorten it; read when NewStore starts the loop.
+// 15 min: the WAL is already capped by journal_size_limit(67108864); the
+// tick resets the file to zero when long-running readers would otherwise
+// hold the passive autocheckpoint off, and refreshes planner stats — more
+// often buys nothing at homelab fleet sizes.
+var sqliteHygieneInterval = 15 * time.Minute
+
+// sqliteHygieneTimeout bounds one hygiene pass's pool/queue waits. The busy
+// handler itself is NOT preempted by a context deadline on modernc.org/sqlite
+// (see ProbeWriteTimeout), so a checkpoint parked on a write lock sleeps out
+// the DSN busy_timeout (15s) regardless; this only caps pool waits.
+const sqliteHygieneTimeout = 30 * time.Second
+
+// shutdownHygieneBusyMs is the busy_timeout the Close-path hygiene pass runs
+// under, on a dedicated connection: measured on the gate box 2026-12-10, a
+// TRUNCATE checkpoint against a held reader mark parked the FULL 15s DSN
+// busy_timeout before returning busy=1 (no error). The healthcheck and CLI
+// paths open and close Stores while the live server may be writing — an
+// unbounded final pass could stall those 15s per close. 2s bounds the
+// shutdown pass; a pass that cannot complete leaves the WAL for the next
+// tick or boot (best-effort by design).
+const shutdownHygieneBusyMs = 2000
+
+// runSQLiteHygieneLoop runs the periodic review-M5 hygiene pass until ctx is
+// done (Store.Close cancels it).
+func (db *Store) runSQLiteHygieneLoop(ctx context.Context) {
+	t := time.NewTicker(sqliteHygieneInterval)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+			db.sqliteHygienePass(ctx)
+		}
+	}
+}
+
+// sqliteHygienePass issues the review-M5 hygiene pragmas on the main pool,
+// best-effort: every error is deliberately ignored — a hygiene failure must
+// never fail the caller (the WAL stays bounded by journal_size_limit and
+// the next tick retries).
+func (db *Store) sqliteHygienePass(ctx context.Context) {
+	tctx, cancel := context.WithTimeout(ctx, sqliteHygieneTimeout)
+	defer cancel()
+	// PRAGMA optimize refreshes planner stats for tables written since the
+	// last pass. Probe-verified 2026-12-10 (gate box, modernc.org/sqlite
+	// v1.29.1): INERT in every tested scenario — it neither created
+	// sqlite_stat1 on a fresh db nor refreshed a 10x-stale stat1, and
+	// returned no error in any case. Kept per the review finding: it is the
+	// documented mechanism, costs ~nothing, and activates if a driver update
+	// makes it bite. See docs/DECISIONS.md → review-m5-store-hygiene.
+	db.DB.ExecContext(tctx, `PRAGMA optimize`)
+	// wal_checkpoint(TRUNCATE) resets the -wal file to zero bytes — the
+	// passive autocheckpoint journal_size_limit relies on can be held off by
+	// long-running readers; this reclaims the file when they are not.
+	// busy=1 (a reader or writer held the mark) is not an error: next tick.
+	var busy, walFrames, ckptFrames int
+	db.DB.QueryRowContext(tctx, `PRAGMA wal_checkpoint(TRUNCATE)`).Scan(&busy, &walFrames, &ckptFrames)
+}
+
+// finalSQLiteHygiene runs one last best-effort hygiene pass on a DEDICATED
+// connection with a short busy_timeout (shutdownHygieneBusyMs) so a contended
+// database cannot stall Close for the full 15s DSN busy_timeout. The
+// connection comes from the still-open pool; any failure here (closed pool,
+// lock held past the bound) is ignored — the WAL is left for the next tick
+// or boot.
+func (db *Store) finalSQLiteHygiene() {
+	ctx, cancel := context.WithTimeout(context.Background(), sqliteHygieneTimeout)
+	defer cancel()
+	conn, err := db.DB.Conn(ctx)
+	if err != nil {
+		return
+	}
+	defer conn.Close()
+	if _, err := conn.ExecContext(ctx, fmt.Sprintf(`PRAGMA busy_timeout=%d`, shutdownHygieneBusyMs)); err != nil {
+		return
+	}
+	conn.ExecContext(ctx, `PRAGMA optimize`)
+	var busy, walFrames, ckptFrames int
+	conn.QueryRowContext(ctx, `PRAGMA wal_checkpoint(TRUNCATE)`).Scan(&busy, &walFrames, &ckptFrames)
 }
 
 // NewStoreForTest wraps already-opened *sql.DB handles (main + probe
@@ -101,8 +202,10 @@ func NewStore(dsn string) (*Store, error) {
 	//   journal_size_limit  — the WAL is truncated to 64 MiB after checkpoints
 	//                         instead of staying at its post-purge high-water
 	//                         mark (hundreds of MB) for the process lifetime.
-	//   cache_size(-8000)   — 8 MiB page cache per connection (default 2 MiB
-	//                         churns on the warmStats 24h-window read).
+	//   cache_size          — parameterized by dsnWithPragmas (review-M5): the
+	//                         main handle keeps -8000 (8 MiB — the default 2 MiB
+	//                         churns on the warmStats 24h-window read); the
+	//                         write-only probe handle drops to -2000 (2 MiB).
 	//
 	// NOTE: the '?' is load-bearing. modernc.org/sqlite treats everything after
 	// it as query params; omit it and the whole string becomes a filename and
@@ -110,7 +213,7 @@ func NewStore(dsn string) (*Store, error) {
 	// where a missing '?' caused a fresh seed-Store to be created beside the real
 	// one). Verified against the live 22-sensor Store: all three path forms with
 	// the '?' return sensors=22, busy_timeout=15000, journal_mode=wal.
-	fullDSN := dsnWithPragmas(dsn, 15000)
+	fullDSN := dsnWithPragmas(dsn, 15000, -8000) // 8 MiB page cache (main reads)
 
 	db, err := sql.Open("sqlite", fullDSN)
 	if err != nil {
@@ -133,7 +236,15 @@ func NewStore(dsn string) (*Store, error) {
 	// and TestConcurrentProbeWritesDoNotBusy.
 	db.SetMaxOpenConns(10)
 	db.SetMaxIdleConns(4)
-	db.SetConnMaxIdleTime(0)
+	// Idle connections are reaped after 5 minutes (review-M5, 2026-12-10):
+	// every parked idle connection pins its cache_size (8 MiB) forever —
+	// the finding's math: 4 idle × 8 MiB + the probe handle = ~40 MiB of
+	// page cache pinned on an idle install. Reaping trades a reconnect (the
+	// DSN pragmas reapply; journal_mode(WAL) is a no-op on an existing WAL
+	// file) for the pin. The probe handle keeps ConnMaxIdleTime(0) below —
+	// a single always-hot write connection whose reaping would only add
+	// reconnect latency to every sensor loop.
+	db.SetConnMaxIdleTime(5 * time.Minute)
 	// Verify the store is reachable and the pragmas applied.
 	if _, err := db.Exec("SELECT 1"); err != nil {
 		// The pool above is real: a failed probe must not leave the
@@ -149,24 +260,37 @@ func NewStore(dsn string) (*Store, error) {
 	// ctx-aware — instead of parking in the driver's busy handler; shutdown
 	// cancel aborts a probe waiting to write, and the driver bounds one
 	// already parked.
-	probeDB, err := sql.Open("sqlite", dsnWithPragmas(dsn, int64(ProbeWriteTimeout/time.Millisecond)))
+	// -2000 = 2 MiB page cache (review-M5): the probe handle is write-only —
+	// 8 MiB of read cache there was pure overhead.
+	probeDB, err := sql.Open("sqlite", dsnWithPragmas(dsn, int64(ProbeWriteTimeout/time.Millisecond), -2000))
 	if err != nil {
 		db.Close()
 		return nil, err
 	}
 	probeDB.SetMaxOpenConns(1)
 	probeDB.SetMaxIdleConns(1)
-	probeDB.SetConnMaxIdleTime(0)
+	probeDB.SetConnMaxIdleTime(0) // always-hot single writer; reaping would add reconnect latency
 	if _, err := probeDB.Exec("SELECT 1"); err != nil {
 		db.Close()
 		probeDB.Close()
 		return nil, err
 	}
-	return &Store{DB: db, probeDB: probeDB}, nil
+	s := &Store{DB: db, probeDB: probeDB}
+	// Start the periodic SQLite hygiene loop (review-M5) for every NewStore
+	// consumer — server, CLI, updater. NewStoreForTest/NewStoreReadOnly do
+	// not start one (they build &Store{...} directly), so unit tests and the
+	// read-only healthcheck path stay untouched.
+	hctx, hcancel := context.WithCancel(context.Background())
+	s.hygieneCancel = hcancel
+	go s.runSQLiteHygieneLoop(hctx)
+	return s, nil
 }
 
 // dsnWithPragmas appends the per-connection pragmas to dsn with the given
-// busy_timeout in ms. The '?' semantics are the ones documented in NewStore.
+// busy_timeout in ms and page-cache size in KiB (review-M5, 2026-12-10:
+// parameterized so the write-only probe handle can carry a smaller cache
+// than the main handle). The '?' semantics are the ones documented in
+// NewStore.
 //
 // ORDER IS LOAD-BEARING: the driver executes _pragma params in the order
 // they appear, and journal_mode(WAL) is the ONLY one that writes (it flips
@@ -186,14 +310,16 @@ func NewStore(dsn string) (*Store, error) {
 //	                      multi-million-row purge) checkpoints into a WAL
 //	                      that stays hundreds of MB on disk forever; 64 MiB
 //	                      is the cap (0 = unlimited).
-//	cache_size(-8000)  — 8 MiB page cache per connection (negative = KiB,
-//	                      1 KiB pages); the default 2 MiB churns on the
-//	                      warmStats 24h-window read (~1.7M rows).
-func dsnWithPragmas(dsn string, busyMs int64) string {
+//	cache_size          — parameterized (review-M5): the main handle keeps
+//	                      -8000 (8 MiB page cache per connection, negative =
+//	                      KiB, 1 KiB pages — the default 2 MiB churns on the
+//	                      warmStats 24h-window read ~1.7M rows); the
+//	                      write-only probe handle drops to -2000 (2 MiB).
+func dsnWithPragmas(dsn string, busyMs int64, cacheKiB int64) string {
 	// NewStore rejects '?' in the path (its guard), so the first '?' in the
 	// returned DSN is always the query separator — the driver's query split
 	// can never truncate the filename.
-	q := fmt.Sprintf("_pragma=busy_timeout(%d)&_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=foreign_keys(1)&_pragma=temp_store(MEMORY)&_pragma=journal_size_limit(67108864)&_pragma=cache_size(-8000)", busyMs)
+	q := fmt.Sprintf("_pragma=busy_timeout(%d)&_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=foreign_keys(1)&_pragma=temp_store(MEMORY)&_pragma=journal_size_limit(67108864)&_pragma=cache_size(%d)", busyMs, cacheKiB)
 	return dsn + "?" + q
 }
 
