@@ -84,10 +84,25 @@ func TestMaintenanceOffTransitionStillResetsAlertState(t *testing.T) {
 		t.Fatal("enter did not reset alert_state — the control is broken")
 	}
 
+	// Stamp a clock-independent sentinel instead of diffing the leave
+	// reset against tsAfterEnter: the leave path writes time.Now(), and
+	// on a platform whose wall clock does not advance between two rapid
+	// resets (the Windows runner's coarse system-time tick — in run
+	// 48612317535 both resets formatted to the IDENTICAL stamp while the
+	// CI log shows "maintenance mode off (1 sensors resumed)", i.e. the
+	// leave path DID run) a string diff cannot see the reset. A
+	// past-dated sentinel is visible at ANY clock granularity: if the
+	// !maintAlreadyOn guard skips the leave path, last_ts stays the
+	// sentinel and this fails.
+	const sentinel = "2020-01-01T00:00:00Z"
+	if _, err := db.Exec(`UPDATE alert_state SET last_ts = ? WHERE sensor_id = 'm14b'`, sentinel); err != nil {
+		t.Fatalf("stamp sentinel: %v", err)
+	}
+
 	if code := m14PutSettings(t, srv.Mux(), `{"maintenance_mode":false}`); code != http.StatusOK {
 		t.Fatalf("leave PUT => %d, want 200", code)
 	}
-	if ts := m14LastTS(t, db, "m14b"); ts == tsAfterEnter {
+	if ts := m14LastTS(t, db, "m14b"); ts == sentinel {
 		t.Fatal("the off transition did not reset alert_state — the !maintAlreadyOn guard must not skip a REAL transition")
 	}
 	var state string
