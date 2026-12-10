@@ -6961,3 +6961,11 @@ kept) → red on body-write persistence (n=1). Tree MD5-verified restored.
 **Why:** userHashMatches (SELECT COUNT(*) ... WHERE username AND password_hash) strictly implies the user exists and fails CLOSED on a read error — the safe direction for a mint — so the back-to-back existence query was a redundant second post-KDF round trip on every login (and again on every re-anchor retry). Part of the m15 hot-path batch; the other m15 sub-items (computeSensorStats stack buckets, RWMutex caches, probeTCP keepalive) follow as their own entries.
 
 **Pinned by:** auth_createsession_lock_test.go — TestCreateSessionOneQueryPerLogin (exists=0, hash=1, and a deleted user is still rejected; sabotage-verified against HEAD: exists=1 hash=1). The four existing CreateSession seam tests now stub userHashMatchesQuery, the query the mint path actually runs.
+
+## m7-alert-gate-consumer-stop-drain (alerts.go, 2026-12-10)
+
+**Decision:** alertGateConsumer's stopCtx arm runs every queued job (non-blocking drain, per-job recover) BEFORE taking alertMu for its exit check.
+
+**Why:** Residual of m9-shutdown-drain-reap: once stopCtx cancels the Done arm is always ready, so select picks it at random even with jobs queued; the old arm locked alertMu, saw len(ch) > 0, unlocked and looped straight back, spinning on the lock (contending with enqueueAlert's send) until a random pick finally drained the queue. Queued jobs are still KEPT and run (they hold alertWG counts the cleanup drain joins) — the change is only the order: drain first, then the locked empty-check that preserves the idle-exit invariant. A producer that keeps enqueueing during shutdown can still loop, but each pass makes progress by running a job.
+
+**Pinned by:** alert_gate_stop_spin_test.go — TestAlertGateConsumerDrainsBeforeLockingOnStop (holds alertMu and requires the queued jobs to run anyway; 24 trials because the old shape parks on the lock with probability 1/2 per trial; sabotage-verified against HEAD: only 2/3 jobs ran).
