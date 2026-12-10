@@ -23,12 +23,11 @@ func TestFix_C3_PerTargetSendErrorsAreNotEngineFailures(t *testing.T) {
 			t.Errorf("%s classified as engine-broken; it is a per-target loss", name)
 		}
 	}
-	for name, err := range map[string]error{
-		"EBADF":         syscall.EBADF,
-		"ENOTSOCK":      syscall.ENOTSOCK,
-		"ErrClosed":     net.ErrClosed,
-		"wrapped EBADF": &os.SyscallError{Syscall: "sendto", Err: syscall.EBADF},
-	} {
+	positives := map[string]error{"ErrClosed": net.ErrClosed}
+	for name, err := range platformBrokenSendErrs() { // native errnos per platform (M12)
+		positives[name] = err
+	}
+	for name, err := range positives {
 		if !isBrokenSendErr(err) {
 			t.Errorf("%s should be engine-broken", name)
 		}
@@ -45,10 +44,10 @@ func TestFix_C3_PingPerTargetErrorDoesNotTouchGlobalCounter(t *testing.T) {
 	if n := probeErrCount.Load(); n != 0 {
 		t.Fatalf("probeErrCount = %d after a per-target send error, want 0", n)
 	}
-	e2 := &Engine{send: func(net.IP, uint16) error { return syscall.EBADF }}
+	e2 := &Engine{send: func(net.IP, uint16) error { return platformBrokenSendErr() }}
 	res = e2.Ping(context.Background(), net.ParseIP("10.255.255.2").To4(), 50*time.Millisecond)
 	if !res.Lost || !res.Broken || probeErrCount.Load() != 1 {
-		t.Fatalf("EBADF: res=%+v count=%d, want Lost && Broken && count 1", res, probeErrCount.Load())
+		t.Fatalf("engine-broken: res=%+v count=%d, want Lost && Broken && count 1", res, probeErrCount.Load())
 	}
 	probeErrCount.Store(0)
 }

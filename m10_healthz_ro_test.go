@@ -30,11 +30,14 @@ import (
 // constructor. Catches the exact M10 defect shape at the call site, where
 // the RW-vs-RO difference is otherwise unobservable after the fact.
 func TestM10OpenHealthzDBSourceIsReadOnlyConstructor(t *testing.T) {
-	src, err := os.ReadFile("update_install.go")
-	if err != nil {
-		t.Fatalf("read update_install.go: %v", err)
-	}
-	lines := strings.Split(string(src), "\n")
+	// readSource normalizes CRLF -> LF (7799210): the first real
+	// test-windows run reddened this pin with "var body never closed" —
+	// the Windows autocrlf checkout delivers update_install.go with \r\n,
+	// and the column-0 closing-brace match (lines[i] == "}") never hit a
+	// "}\r" line. Pins test the FILE's shape, not the checkout's
+	// line-ending policy.
+	src := readSource(t, "update_install.go")
+	lines := strings.Split(src, "\n")
 	start := -1
 	for i, ln := range lines {
 		if strings.HasPrefix(ln, "var openHealthzDB = func() *store.Store {") {

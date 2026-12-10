@@ -117,6 +117,7 @@ func TestDeriveStatusDBErrorNoAlert(t *testing.T) {
 	if err != nil {
 		t.Fatalf("store.NewStore: %v", err)
 	}
+	t.Cleanup(func() { db.Close() }) // Windows cannot delete an open DB file in TempDir
 	if err := db.InitSchema(); err != nil {
 		t.Fatalf("InitSchema: %v", err)
 	}

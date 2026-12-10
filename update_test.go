@@ -595,8 +595,16 @@ func TestTargetAssetNameWindowsExe(t *testing.T) {
 // ... asset".
 func TestSelectAssetsARM64(t *testing.T) {
 	t.Setenv("PULSEMON_UPDATE_ARCH", "arm64")
-	amdName := "pulsemon-" + runtime.GOOS + "-amd64"
-	armName := "pulsemon-" + runtime.GOOS + "-arm64"
+	// Windows release assets carry a .exe suffix (targetAssetName); the
+	// fixture must name them the way the release does, or the selection
+	// lookup misses on Windows and the pin reddens for the fixture, not
+	// the selection (first real test-windows run: assetURL = "").
+	exe := ""
+	if runtime.GOOS == "windows" {
+		exe = ".exe"
+	}
+	amdName := "pulsemon-" + runtime.GOOS + "-amd64" + exe
+	armName := "pulsemon-" + runtime.GOOS + "-arm64" + exe
 	rel := &ghRelease{TagName: "v9.9.9", Assets: []releaseAsset{
 		{Name: amdName, BrowserDownloadURL: "https://objects.githubusercontent.com/x/amd64", Digest: "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},
 		{Name: amdName + ".sha256", BrowserDownloadURL: "https://objects.githubusercontent.com/x/amd64.sha256"},
@@ -621,7 +629,12 @@ func TestSelectAssetsARM64(t *testing.T) {
 // surface a clear diagnostic instead of downloading the wrong binary.
 func TestSelectAssetsMissing(t *testing.T) {
 	t.Setenv("PULSEMON_UPDATE_ARCH", "arm64")
+	// .exe-suffixed like the real Windows release (see TestSelectAssetsARM64):
+	// the release carries the amd64 asset, the arm64 lookup must miss it.
 	amdName := "pulsemon-" + runtime.GOOS + "-amd64"
+	if runtime.GOOS == "windows" {
+		amdName += ".exe"
+	}
 	rel := &ghRelease{TagName: "v9.9.9", Assets: []releaseAsset{
 		{Name: amdName, BrowserDownloadURL: "https://objects.githubusercontent.com/x/amd64"},
 	}}

@@ -7054,3 +7054,49 @@ Review **[M15]** (container `-healthz`/`-healthz-http` opens SQLite read-write e
 
 ## r1-followup-api-405-adjudication — POST to an unmatched path answers 405 from the static gate; ACCEPTED (R1 nit, 2026-12-10)
 `POST /api/foo` matches the catch-all `/` route and `handleStatic` explicitly rejects non-GET/HEAD with 405 (api.go:223) before any file lookup. A 404 would be equally defensible REST-wise, but the distinction carries no security or UX value: the 405 is UNIFORM for every unmatched path (no existence oracle), and API clients never POST to unknown paths. Changing routing behavior for it is not worth the risk — recorded, not fixed.
+## windows-triage-wave-1 (test-windows triage — both lanes, 2026-12-10)
+
+The first real `test-windows` CI run (48612317535, `l-pulsemon-w1a` @ `ae5a328`) went `test` PASSED / `test-windows` FAILED: 37 failing test lines, 25 distinct tests incl. subtests — all pre-existing POSIX-assuming tests from main; none of the batch's new test files failed. Triage split by file ownership (linea: update/restart/watchdog/installer/store/healthz/source-pin/maintenance family = 16; claude: probe/db lane = 9, verdicts applied from his W-B patch, probe-don't-push). Verdict per test: **guard** (`t.Skip` naming the platform-correct seam), **fix the test** (platform-correct assertion), or **finding** (genuine Windows bug). **Findings: zero product bugs** — every failure traced to a test-side platform assumption. Branch: `l-pulsemon-w1a-win` (from `ae5a328`); merges into `l-pulsemon-w1a` only after R1 (t_5d015a6b) completes, orchestrator-handled.
+
+**Verdicts — linea lane (16):**
+
+| Test | Verdict | Reason |
+|---|---|---|
+| TestM10OpenHealthzDBSourceIsReadOnlyConstructor | fix | CRLF source-pin brittleness (same class 7799210 chased): direct `os.ReadFile` on update_install.go missed on autocrlf checkout; now reads via `readSource`. Confirmed per triage note — pin-parser hardening, not a Windows guard. |
+| TestVerifySensorsClosesDBBeforeRestoreInSource | fix | Same CRLF brittleness on update_watchdog.go; now via `readSource`. |
+| TestHealthzEnvDefault | fix | Asserted the Linux default DB path; Windows default is `%ProgramData%\Pulsemon\pulsemon.db` (main_windows.go `defaultDBPath`). Now asserts the platform default. |
+| TestHandleRestartNoRestartByDefault | fix | Restart-hint pin asserted the systemd wording; Windows' restart hint is the SCM hint (`restartServiceHint`, update_windows.go). Now platform-conditional. |
+| TestM8ApiUpdateRestartStaysNoBlock | fix | Asserted 202 `{restarting}`; the documented Windows contract is 200 `{installed, hint}` because `apiAutoRestart=false` there (the VSA cannot restart its own service — update_api.go). Test now pins the staged contract per platform. |
+| TestUpdateHappyPathRestart | fix | Same 200-vs-202 contract; Windows branch asserts 200 + zero restarts. |
+| TestHotReloadCertStatMemo | fix | Discriminator, not a product bug: fingerprint is (mtime,size); under coarse Windows filetime ticks two rapid rewrites can share a tick while ECDSA P-256 PEM sizes collide → post-window re-stat sees "no change". Replacement now stamps mtime forward (`os.Chtimes`), the pattern TestHotReloadCertSizeFingerprint already uses. |
+| TestMaintenanceOffTransitionStillResetsAlertState | fix | Discriminator, not a product bug: CI log shows the leave path ran ("API: maintenance mode off (1 sensors resumed)"); both `ResetAlertStates` stamps formatted identically within one coarse tick. Assertion now compares against a fixed sentinel (2020-01-01T00:00:00Z) stamped before the leave PUT; fails if unchanged. |
+| TestSelectAssetsARM64 | fix | Fixture built a bare asset name; `targetAssetName` appends `.exe` on Windows (update.go), so the URL pin missed. Fixture now carries the platform suffix. (TestSelectAssetsMissing aligned for consistency; it was not failing.) |
+| TestBackupBinaryLinuxHardlinks | guard | Hardlink backup is Linux semantics (update_linux.go); Windows backup is the rename path (update_windows.go). Skip names the seam; Linux gate still enforces. |
+| TestM8CliRestartWaitsForOldProcess | guard | POSIX systemctl fake bus (`#!/bin/sh` stub) does not exist on Windows; the SCM seam is pinned by windows_service_test.go source pins. |
+| TestM8CliRollbackRestartAlsoBlocking | guard | Same fake-bus dependency (2 subtests). |
+| TestM8RunRestartNoBlockFlagDrivesArgv | guard | Same fake-bus dependency + `systemctl` not on Windows PATH (4 subtests). |
+| TestRunRestartResetsFailedBeforeRestart | guard | Same fake-bus dependency (2 subtests). |
+| TestRunRestartResetFailedFailureIsBestEffort | guard | Same fake-bus dependency. |
+| TestServiceStateLinuxMapping | guard | Maps systemd unit states via the Linux unit file; Windows service state is the SCM seam (windows_service_test.go). 6 subtests skipped; Linux gate still enforces. |
+
+**Verdicts — claude lane (9; patch by claude, applied by linea):**
+
+| Test | Verdict | Reason |
+|---|---|---|
+| TestM12_BrokenSendErrPlatformSeam | fix | Go's `syscall.EBADF`/`ENOTSOCK` are synthetic on Windows — exactly the M12 defect; product code correctly matches `WSAENOTSOCK`/`WSAEBADF` (ping_windows.go), so the test's positive controls were Linux-only. New per-platform helpers `platformBrokenSendErrs()`/`platformBrokenSendErr()` (`platform_send_errs_{linux,windows}_test.go`); the test pulls its errnos from them. |
+| TestFix_C3_PerTargetSendErrorsAreNotEngineFailures | fix | Same root cause; same helper. Negative controls (ENETUNREACH etc.) already passed on Windows. |
+| TestFix_C3_PingPerTargetErrorDoesNotTouchGlobalCounter | fix | Send stub returned `syscall.EBADF` → `Broken:false` on Windows; stub now returns `platformBrokenSendErr()`. |
+| TestProbeTCPOpenPort | fix (not a bug) | Windows' clock ticks ~0.5–15ms; a microsecond loopback connect legitimately measures 0. The probe did NOT misclassify the dial (`Lost` false, IP 127.0.0.1 — those checks run first and passed), and loss is tracked as NULL/NaN (probe.go), never `rtt == 0`, so a 0 RTT cannot be read as loss. Predicate now `Elapsed < 0 \|\| (GOOS != "windows" && Elapsed == 0)` — still fails on negative elapsed. |
+| TestProbeTargetDispatchesTCP | fix (not a bug) | Same cause; same predicate. |
+| TestWarmStatsCursorDrains | fix | `Row.Err()` does NOT close the row → the pooled connection leaks past `db.Close()` → Windows cannot delete the TempDir. Measured on zentest: warmStats cursor itself is clean (`InUse:0 Idle:1`); the test's `QueryRow().Err()` leaves `InUse:1` (4 open fds on db/-wal/-shm after Close; 0 with Scan). `.Err()` → `.Scan(&n)`. |
+| TestConcurrentProbeWritesDoNotBusy | fix | Same `Row.Err()` leak (13 leaked fds on Linux, 0 with Scan); every behavioral assertion passed on Windows (zero write errors, all rows landed, pool drained) — SQLite busy behavior under Windows locking is fine. `.Err()` → `.Scan(&one)`. |
+| TestDeleteRowsBatchedArgSliceBuiltOnce | guard | Alloc threshold 6.5 is centered on the modernc/libc Linux per-statement baseline (~5.9); the Windows driver measures 195.60 allocs per extra batch (~33x), so a +1-alloc in-loop-append regression is invisible there. `deleteRowsBatched` has no platform-specific code; the Linux/-race run still enforces the invariant. Windows baseline is CI-reported only — claude cannot re-measure it. |
+| TestDeriveStatusDBErrorNoAlert | fix | The test never closed its Store at all (harmless on Linux); Windows TempDir cleanup failed on the open DB. Added `t.Cleanup(func(){ db.Close() })`. |
+
+**Observations (not bugs, no cards filed):** Windows TCP RTTs are quantized to the clock tick (sub-tick connects record 0.0 ms) — cosmetic; sparkline/avg for fast LAN targets will look coarser on Windows; a QPC-based timer would be the fix if the orchestrator wants a card. The modernc driver's ~195 allocs/statement on Windows vs ~5.9 on Linux is odd but unmeasurable without a Windows box — worth a look in the first Windows perf pass. Claude also flagged: other tests that open a Store without `Close` would fail on Windows at TempDir cleanup; none were in the 25, so not audited.
+
+**What the gate box cannot prove:** the gate box is Linux-only with no Windows runner. (1) None of the guards' skip branches have executed — the Linux gate proves every pin still fires THERE, not that the skips fire on Windows. (2) None of the fix-the-test assertions have run against real Windows semantics (SCM restart, filetime granularity, Winsock errnos, Windows file locking/TempDir cleanup, `.exe` asset resolution) — the `test-windows` CI job re-run on this branch is the discriminator. (3) The two discriminator verdicts (cert stat memo, maintenance off-transition) are inferred from failure signatures + code reading, not reproduced on Windows. (4) The 195.6 allocs/batch Windows baseline is CI-reported only.
+
+**Verification (gate box):** gofmt clean; `go vet ./...` clean on Linux and `GOOS=windows GOARCH=amd64`; all 25 triaged tests + TestSelectAssetsMissing pass on Linux (guards take the non-skip path there — the Linux gate still enforces every pin); Windows test binaries cross-compile for both packages; full `-race` suite green (pulsemon 560.9s, internal/store 6.5s, zero FAIL lines — the repo's only two Go packages).
+
+**Pinned by:** the tests themselves — each skip names its platform seam and states the Linux gate still enforces the pin; each fix asserts the platform-correct contract. Precedent: 7799210 (readSource CRLF normalization) and ae5a328 (`?`-DSN stat skip); job NOT weakened in either.

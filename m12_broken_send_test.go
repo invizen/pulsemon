@@ -26,13 +26,17 @@ import (
 func TestM12_BrokenSendErrPlatformSeam(t *testing.T) {
 	// Behavioral (this platform): the seam keeps classifying engine-level
 	// errors. Positive controls.
-	for name, err := range map[string]error{
-		"EBADF":         syscall.EBADF,
-		"ENOTSOCK":      syscall.ENOTSOCK,
-		"wrapped EBADF": &os.SyscallError{Syscall: "sendto", Err: syscall.EBADF},
-		"ErrClosed":     net.ErrClosed,
-		"OsErrClosed":   os.ErrClosed,
-	} {
+	positives := map[string]error{
+		"ErrClosed":   net.ErrClosed,
+		"OsErrClosed": os.ErrClosed,
+	}
+	// Platform errnos come from the per-platform helper: Go's EBADF/ENOTSOCK
+	// are synthetic on Windows (the very M12 defect), so the Windows build
+	// uses the native Winsock errnos instead.
+	for name, err := range platformBrokenSendErrs() {
+		positives[name] = err
+	}
+	for name, err := range positives {
 		if !isBrokenSendErr(err) {
 			t.Errorf("%s should be engine-broken", name)
 		}

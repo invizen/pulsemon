@@ -10,6 +10,7 @@ package main
 
 import (
 	"os"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -23,6 +24,9 @@ import (
 // unknown states, and a missing bus fail closed ("" + err) and NEVER read
 // as "stopped".
 func TestServiceStateLinuxMapping(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("Linux-only pin: this test maps the LINUX serviceStateFn's systemctl is-active output via the POSIX fake-systemctl stub. The Windows serviceStateFn queries the SCM (a real installed service); that shape is pinned at source level in windows_service_test.go. The Linux gate still enforces this pin.")
+	}
 	cases := []struct {
 		name    string
 		script  string

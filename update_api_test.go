@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -188,16 +189,36 @@ func TestUpdateHappyPathRestart(t *testing.T) {
 	t.Cleanup(func() { releaseBase, Version = oldBase, oldVer })
 
 	rec := postUpdate(t, srv, "")
-	if rec.Code != http.StatusAccepted {
-		t.Fatalf("code = %d, want 202: %s", rec.Code, rec.Body.String())
+	if runtime.GOOS == "windows" {
+		// Documented Windows contract (apiAutoRestart=false,
+		// update_windows.go): the service's VSA cannot restart its own
+		// service, so the in-dashboard update stages the verified binary
+		// and answers 200 {status:"installed", hint} — there is NO
+		// in-process restart on this platform. Pin the staged contract
+		// (the 202+restarting shape below is systemd-only).
+		if rec.Code != http.StatusOK {
+			t.Fatalf("code = %d, want 200 (Windows staged-update contract): %s", rec.Code, rec.Body.String())
+		}
+		res := decodeUpdate(t, rec)
+		if res.Status != "installed" || res.Target != "v9.9.9" {
+			t.Fatalf("res = %+v, want installed/v9.9.9", res)
+		}
+		if len(h.restarted) != 0 {
+			t.Fatalf("restarted = %v, want none — the Windows in-dashboard update must not attempt an in-process restart", h.restarted)
+		}
+	} else {
+		if rec.Code != http.StatusAccepted {
+			t.Fatalf("code = %d, want 202: %s", rec.Code, rec.Body.String())
+		}
+		res := decodeUpdate(t, rec)
+		if res.Status != "restarting" || res.Target != "v9.9.9" || res.Bus != "user" {
+			t.Fatalf("res = %+v, want restarting/v9.9.9/user", res)
+		}
+		if len(h.restarted) != 1 || h.restarted[0] != "user" {
+			t.Fatalf("restarted = %v, want [user]", h.restarted)
+		}
 	}
-	res := decodeUpdate(t, rec)
-	if res.Status != "restarting" || res.Target != "v9.9.9" || res.Bus != "user" {
-		t.Fatalf("res = %+v, want restarting/v9.9.9/user", res)
-	}
-	if len(h.restarted) != 1 || h.restarted[0] != "user" {
-		t.Fatalf("restarted = %v, want [user]", h.restarted)
-	}
+	// The binary swap itself is platform-independent.
 	got, err := os.ReadFile(h.exePath)
 	if err != nil || !bytes.Contains(got, []byte("fake pulsemon binary payload")) {
 		t.Fatalf("binary not swapped: %v %q", err, got)

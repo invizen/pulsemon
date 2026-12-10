@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strconv"
 	"strings"
 	"testing"
@@ -196,7 +197,16 @@ func TestHandleRestartNoRestartByDefault(t *testing.T) {
 	if len(h.restarted) != 0 {
 		t.Fatalf("default run restarted the service = %v, want none (hint only)", h.restarted)
 	}
-	if !strings.Contains(out, "restart with:") {
+	// The hint text adapts to the host (update_cli.go): systemd hosts get
+	// the systemctl line; everything else — the Windows runner, where
+	// /run/systemd/system does not exist — gets the process-restart
+	// warning. The first real test-windows run reddened the hardcoded
+	// systemd hint; pin the platform-appropriate one.
+	if runtime.GOOS == "windows" {
+		if !strings.Contains(out, "restart the pulsemon process to pick up the new binary.") {
+			t.Errorf("default run should print the Windows restart hint: %s", out)
+		}
+	} else if !strings.Contains(out, "restart with:") {
 		t.Errorf("default run should print the restart hint: %s", out)
 	}
 }

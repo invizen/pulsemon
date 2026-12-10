@@ -131,7 +131,13 @@ func TestConcurrentProbeWritesDoNotBusy(t *testing.T) {
 
 	// Pool drains: a query after the burst completes promptly.
 	done := make(chan error, 1)
-	go func() { done <- db.QueryRow("SELECT 1").Err() }()
+	go func() {
+		// Scan, not .Err(): Row.Err does NOT close the row, which leaks the
+		// pooled connection past db.Close() (the file stays open — Windows
+		// then cannot delete the TempDir).
+		var one int
+		done <- db.QueryRow("SELECT 1").Scan(&one)
+	}()
 	select {
 	case err := <-done:
 		if err != nil {
