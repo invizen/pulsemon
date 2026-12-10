@@ -1,6 +1,7 @@
 package main
 
 import (
+	"regexp"
 	"strings"
 	"testing"
 )
@@ -65,9 +66,19 @@ func TestC2ServiceBinPathCarriesInnerQuotes(t *testing.T) {
 // defaultDBPath() (os.Getenv("ProgramData")) — a hardcoded C:\ProgramData
 // disagrees on non-C: installs, and the installer would harden a dir the
 // service never uses.
+//
+// R1 blocker B1 (2026-12-10) strengthened this: DataDir must be a
+// FUNCTION. The old shape (var + `procedure Initialize` assigning it)
+// shipped DEAD — Inno Setup has no auto-called `Initialize`, so the var
+// stayed empty and every reader (CreateDataDir, the icacls hardening, the
+// .preupdate copy + cleanup) no-op'd against an empty path while this
+// grep-only pin stayed green. A function has no call-order to forget.
 func TestC2DataDirResolvesCommonAppData(t *testing.T) {
 	iss := readSource(t, "installer/pulsemon.iss")
-	if !strings.Contains(iss, `DataDir := ExpandConstant('{commonappdata}\Pulsemon');`) {
+	if !strings.Contains(iss, "function DataDir: string;") {
+		t.Error(`DataDir must be declared as function DataDir: string; — a var + initializer procedure never runs (Inno Setup has no auto-called Initialize; R1 B1)`)
+	}
+	if !strings.Contains(iss, `Result := ExpandConstant('{commonappdata}\Pulsemon');`) {
 		t.Error(`DataDir must resolve through ExpandConstant('{commonappdata}\Pulsemon') at runtime`)
 	}
 	if strings.Contains(iss, `'C:\ProgramData\Pulsemon'`) {
@@ -75,6 +86,74 @@ func TestC2DataDirResolvesCommonAppData(t *testing.T) {
 	}
 	if strings.Contains(iss, "MyDataDir") {
 		t.Error("the dead #define MyDataDir (hardcoded path) was removed as a drift hazard — do not re-add it")
+	}
+}
+
+// TestInstallerNoDefinedButUnreferencedCode pins R1 blocker B1's pin gap
+// (2026-12-10) at the class level: the grep-only DataDir pin passed while
+// `procedure Initialize` shipped dead. Every procedure/function DECLARED
+// in [Code] must be referenced somewhere else in [Code], unless it is a
+// documented Inno event entry point (the compiler calls those; the script
+// never does). Line comments are stripped before counting: a reference
+// in a comment does not make a declaration live — and this fix's own
+// comment names the dead `procedure Initialize` shape.
+//
+// Source-shape only by necessity: ISCC does not exist on the gate box
+// (compile-gated by the windows-release workflow), so this is the
+// strongest gate-side enforcement available.
+func TestInstallerNoDefinedButUnreferencedCode(t *testing.T) {
+	iss := readSource(t, "installer/pulsemon.iss")
+	i := strings.Index(iss, "\n[Code]")
+	if i < 0 {
+		t.Fatal("installer must have a [Code] section")
+	}
+	code := iss[i:]
+
+	// Inno's documented event entry points — called by the compiler,
+	// never by the script itself.
+	eventProcs := map[string]bool{
+		"InitializeSetup": true, "InitializeWizard": true,
+		"InitializeDone": true, "InitializeCompletion": true,
+		"ShouldSkipPage": true, "NeedRestart": true,
+		"UpdateReadyMemo": true, "UpdatePerUserSystemVariables": true,
+		"PrepareToInstall": true, "CurStepChanged": true,
+		"CurChangedDirChanged": true, "CurCleanTmpChanged": true,
+		"CurUninstallStepChanged": true, "CurUniqueIDChanged": true,
+		"DeinitializeSetup": true, "DeinitializeUninstall": true,
+	}
+
+	// Strip line comments (the two localhost URL strings in this file
+	// contain "://" — no declared name appears inside them, so the
+	// naive strip is safe here; a declared name in a URL would need
+	// string-aware stripping).
+	var stripped strings.Builder
+	for _, line := range strings.Split(code, "\n") {
+		if j := strings.Index(line, "//"); j >= 0 {
+			line = line[:j]
+		}
+		stripped.WriteString(line)
+		stripped.WriteString("\n")
+	}
+
+	// Collect declarations (column-0 `procedure Name` / `function Name`),
+	// removing the declaration prefix from the reference pool.
+	declRe := regexp.MustCompile(`(?m)^(?:procedure|function)\s+([A-Za-z_][A-Za-z0-9_]*)`)
+	var declared []string
+	pool := declRe.ReplaceAllStringFunc(stripped.String(), func(m string) string {
+		name := declRe.FindStringSubmatch(m)[1]
+		if !eventProcs[name] {
+			declared = append(declared, name)
+		}
+		return ""
+	})
+
+	if len(declared) == 0 {
+		t.Fatal("[Code] declares no procedures/functions — the audit parsed nothing (shape drift?)")
+	}
+	for _, name := range declared {
+		if !regexp.MustCompile(`\b` + regexp.QuoteMeta(name) + `\b`).MatchString(pool) {
+			t.Errorf("[Code] declares %s but never references it — Inno Setup only auto-calls its documented event entry points, so a declared-but-never-called procedure is dead code (the R1 B1 shape: `procedure Initialize` filling DataDir never ran)", name)
+		}
 	}
 }
 

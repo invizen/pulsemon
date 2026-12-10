@@ -41,28 +41,11 @@ func rollbackBinaryFile(prev, dst string) error {
 // exe path missing. The .old file is garbage-collected by
 // cleanupStaleBinary() on the next pulsemon boot.
 //
-// Win32 rename semantics are reasoned, not executed (no Windows runner
-// on the gate box): see docs/DECISIONS.md → review-M12-windows-rollback-self.
+// The body lives in the tagless rollbackSelfSetAside (R1 follow-up nit
+// on 8090b4f) so the prev→exe-fails path executes BEHAVIORALLY on the
+// Linux gate box via the renameFn seam; the Win32 rename semantics
+// themselves are reasoned, not executed (no Windows runner on the gate
+// box): see docs/DECISIONS.md → review-M12-windows-rollback-self.
 func rollbackSelf(exe string) error {
-	prev := exe + ".prev"
-	if _, err := os.Stat(prev); err != nil {
-		return fmt.Errorf("no previous binary at %s to roll back to", prev)
-	}
-	old := exe + ".old"
-	// A stale .old from a previous rollback must not block the set-aside
-	// rename (and its removal is best-effort: the rename below is the
-	// real check).
-	_ = os.Remove(old)
-	if err := os.Rename(exe, old); err != nil {
-		return fmt.Errorf("set aside current binary %s: %w", exe, err)
-	}
-	if err := os.Rename(prev, exe); err != nil {
-		// Put the set-aside image back so the rollback failure leaves
-		// the exe path intact.
-		if rerr := os.Rename(old, exe); rerr != nil {
-			return fmt.Errorf("restore previous binary over %s: %w (and could not restore %s: %v)", exe, err, old, rerr)
-		}
-		return fmt.Errorf("restore previous binary over %s: %w", exe, err)
-	}
-	return nil
+	return rollbackSelfSetAside(exe, os.Rename)
 }
