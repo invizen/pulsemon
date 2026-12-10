@@ -171,7 +171,7 @@ func TestFix_MaintenanceAndTagDeleteHonorRequestContext(t *testing.T) {
 	if n != 0 {
 		t.Error("EnterMaintenanceWithFreshSnapshot with a canceled ctx paused sensors")
 	}
-	if _, err := db.LeaveMaintenanceFromSnapshot(ctx); err == nil {
+	if _, _, err := db.LeaveMaintenanceFromSnapshot(ctx); err == nil {
 		t.Error("LeaveMaintenanceFromSnapshot with a canceled ctx: want an error (tx never ran)")
 	}
 
@@ -186,7 +186,7 @@ func TestFix_MaintenanceAndTagDeleteHonorRequestContext(t *testing.T) {
 	if got := db.GetSetting("maintenance_mode"); got != "1" {
 		t.Error("maintenance enable with live ctx did not set the mode flag")
 	}
-	if _, err := db.LeaveMaintenanceFromSnapshot(context.Background()); err != nil {
+	if _, _, err := db.LeaveMaintenanceFromSnapshot(context.Background()); err != nil {
 		t.Errorf("LeaveMaintenanceFromSnapshot with live ctx: %v", err)
 	}
 	if got := db.GetSetting("maintenance_mode"); got == "1" {

@@ -34,7 +34,7 @@ func TestLeaveMaintenanceDoesNotReviveDeletingSensor(t *testing.T) {
 		t.Fatalf("mark deleting: %v", err)
 	}
 
-	ids, err := db.LeaveMaintenanceFromSnapshot(context.Background())
+	ids, _, err := db.LeaveMaintenanceFromSnapshot(context.Background())
 	if err != nil {
 		t.Fatalf("leave maintenance: %v", err)
 	}

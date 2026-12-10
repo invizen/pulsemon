@@ -127,7 +127,7 @@ var enterMaintenance = func(db *store.Store, ctx context.Context) ([]string, err
 	return db.EnterMaintenanceWithFreshSnapshot(ctx)
 }
 
-var leaveMaintenance = func(db *store.Store, ctx context.Context) ([]string, error) {
+var leaveMaintenance = func(db *store.Store, ctx context.Context) ([]string, bool, error) {
 	return db.LeaveMaintenanceFromSnapshot(ctx)
 }
 
@@ -521,10 +521,20 @@ func (s *Server) applyMaintenanceTransition(w http.ResponseWriter, r *http.Reque
 			// (LeaveMaintenanceFromSnapshot): a failed read/decode 500s
 			// with mode still ON and the snapshot intact — banner up,
 			// alerts gated, the operator's retry can succeed.
-			ids, err := leaveMaintenance(s.db, r.Context())
+			ids, changed, err := leaveMaintenance(s.db, r.Context())
 			if err != nil {
 				respondInternal(w, "leave maintenance mode", err)
 				return false
+			}
+			if !changed {
+				// The in-tx mode re-check found maintenance already OFF:
+				// a concurrent leave committed between the maintAlreadyOn
+				// pre-read and this transition. The winner ran the resume
+				// + reset + reload — running them again would push every
+				// down sensor's re-alert timer a full realert_min cycle
+				// forward.
+				log.Printf("API: maintenance mode already OFF (concurrent leave won — no transition)")
+				return true
 			}
 			// Reset the alert state and swap the alert snapshot BEFORE
 			// the resume: SetPaused(false) kicks the loops, and a fast

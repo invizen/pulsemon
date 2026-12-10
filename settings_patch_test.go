@@ -210,8 +210,8 @@ func TestSettingsPutReloadsSnapshotWhenMaintenanceTxFails(t *testing.T) {
 		}
 		pw.reloadAlertSettings()
 		origLeave := leaveMaintenance
-		leaveMaintenance = func(db *store.Store, ctx context.Context) ([]string, error) {
-			return nil, errors.New("simulated maintenance tx failure")
+		leaveMaintenance = func(db *store.Store, ctx context.Context) ([]string, bool, error) {
+			return nil, false, errors.New("simulated maintenance tx failure")
 		}
 		defer func() { leaveMaintenance = origLeave }()
 
