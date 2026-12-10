@@ -74,6 +74,12 @@ func TestTLSRestartFailedReArms(t *testing.T) {
 	defer func() {
 		tlsRestartFn = oldFn
 		atomic.StoreInt32(&tlsRestartPending, 0)
+		// M8 added tlsRestarting: the "successful restart" arm below
+		// leaves it set (the process is being replaced), and later
+		// tests' PUT/DELETE would 503 on it. Clear it with the lock.
+		tlsSettingsMu.Lock()
+		tlsRestarting = false
+		tlsSettingsMu.Unlock()
 	}()
 
 	t.Run("failed restart re-arms", func(t *testing.T) {
