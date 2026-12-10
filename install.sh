@@ -25,6 +25,18 @@ VERSION="${1:-latest}"
 # PULSEMON_ADDR is a full "host:port" (e.g. ":9299", "127.0.0.1:9299"). The
 # default matches the binary's own default (all interfaces on 9299).
 PULSEMON_ADDR="${PULSEMON_ADDR:-:9299}"
+# [m17]#5: validate PULSEMON_ADDR before anything interpolates it — the
+# systemd unit's Environment= line below (unquoted heredoc) and the health
+# probe. The value must be a listen address: alphanumerics, dots, colons,
+# hyphens, underscores, IPv6 brackets. A quote or newline would break the
+# unit's quoting or inject unit directives; a `$`/backtick would run inside
+# the heredoc. grep -qzE matches the WHOLE string (a newline inside the
+# value cannot pass by matching one line of it). Hard error before any
+# file is written.
+if ! printf '%s' "$PULSEMON_ADDR" | grep -qzE '^[]0-9A-Za-z.:[-]+$'; then
+  echo "pulsemon: invalid PULSEMON_ADDR='$PULSEMON_ADDR' (expected ':PORT', 'HOST:PORT', '[v6]:PORT', or a bare PORT)" >&2
+  exit 1
+fi
 
 # Map the host's machine type to the release asset's Go arch name, so the
 # installer grabs the binary built for THIS machine instead of hardcoding
@@ -347,7 +359,14 @@ if curl -sf -g "http://$HOST:$PORT/api/healthz" >/dev/null 2>&1; then
   echo "pulsemon: healthy — open http://$HOST:$PORT"
   echo "pulsemon: fronting with a TLS-terminating reverse proxy (Caddy/nginx https->http)?"
   echo "       add PULSEMON_TRUSTED_PROXIES=<proxy-ip> or the dashboard 403s — README 'Behind a reverse proxy'"
+elif curl -sfk -g "https://$HOST:$PORT/api/healthz" >/dev/null 2>&1; then
+  # [m17]#5: the install may already run with TLS (PULSEMON_CERT/PULSEMON_KEY
+  # set, or a TLS-terminating proxy on the port) — an http-only probe
+  # false-warned "not answering" on those installs. -k: this is an
+  # install-time LIVENESS check, not a trust decision (a self-signed or
+  # vhost-mismatched cert must not read as a failed install).
+  echo "pulsemon: healthy — open https://$HOST:$PORT"
 else
-  echo "pulsemon: warning: service started but http://$HOST:$PORT is not answering yet."
+  echo "pulsemon: warning: service started but neither http://$HOST:$PORT nor https://$HOST:$PORT is answering yet."
   echo "       Check: journalctl --user -u pulsemon"
 fi

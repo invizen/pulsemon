@@ -550,16 +550,25 @@ func TestRunUpdateNewerPinCheck(t *testing.T) {
 // running platform (pulsemon-<GOOS>-<GOARCH>) instead of being hardcoded to
 // linux-amd64 — otherwise pulsemon update on an ARM SBC (Pi 4/5, RK3588) fails
 // with "release has no pulsemon-linux-amd64 asset" or, worse, would fetch the
-// wrong architecture. GOARCH is honored so a host can deliberately fetch a
-// different architecture's asset.
+// wrong architecture. The override is the DEDICATED PULSEMON_UPDATE_ARCH
+// ([m17]#2) — ambient GOARCH (a stray export in a server/CI shell) must NOT
+// redirect the asset.
 func TestTargetAssetFollowsRuntime(t *testing.T) {
-	t.Setenv("GOARCH", "")
+	t.Setenv("PULSEMON_UPDATE_ARCH", "")
 	if got, want := targetAsset(), targetAssetName(runtime.GOOS, runtime.GOARCH); got != want {
 		t.Fatalf("targetAsset() = %q, want %q", got, want)
 	}
-	t.Setenv("GOARCH", "arm64")
+	t.Setenv("PULSEMON_UPDATE_ARCH", "arm64")
 	if got, want := targetAsset(), targetAssetName(runtime.GOOS, "arm64"); got != want {
-		t.Fatalf("targetAsset() with GOARCH=arm64 = %q, want %q", got, want)
+		t.Fatalf("targetAsset() with PULSEMON_UPDATE_ARCH=arm64 = %q, want %q", got, want)
+	}
+	// [m17]#2: ambient GOARCH is IGNORED — only the dedicated var redirects
+	// the asset (a stray GOARCH in the server's env used to fetch and
+	// install a wrong-arch binary that passes the SHA check).
+	t.Setenv("PULSEMON_UPDATE_ARCH", "")
+	t.Setenv("GOARCH", "arm64")
+	if got, want := targetAsset(), targetAssetName(runtime.GOOS, runtime.GOARCH); got != want {
+		t.Fatalf("targetAsset() with ambient GOARCH=arm64 = %q, want the runtime asset %q (ambient GOARCH must not redirect)", got, want)
 	}
 }
 
@@ -579,12 +588,13 @@ func TestTargetAssetNameWindowsExe(t *testing.T) {
 }
 
 // TestSelectAssetsARM64 pins the end-to-end selection: with the release
-// publishing BOTH amd64 and arm64 assets, GOARCH=arm64 must select the arm64
-// binary AND arm64 sidecar — not the hardcoded amd64 ones. The old code
-// looked for "pulsemon-linux-amd64" unconditionally, so on an ARM SBC the
-// lookup missed and the update was refused with "release has no ... asset".
+// publishing BOTH amd64 and arm64 assets, PULSEMON_UPDATE_ARCH=arm64 must
+// select the arm64 binary AND arm64 sidecar — not the hardcoded amd64 ones.
+// The old code looked for "pulsemon-linux-amd64" unconditionally, so on an
+// ARM SBC the lookup missed and the update was refused with "release has no
+// ... asset".
 func TestSelectAssetsARM64(t *testing.T) {
-	t.Setenv("GOARCH", "arm64")
+	t.Setenv("PULSEMON_UPDATE_ARCH", "arm64")
 	amdName := "pulsemon-" + runtime.GOOS + "-amd64"
 	armName := "pulsemon-" + runtime.GOOS + "-arm64"
 	rel := &ghRelease{TagName: "v9.9.9", Assets: []releaseAsset{
@@ -610,7 +620,7 @@ func TestSelectAssetsARM64(t *testing.T) {
 // the release (e.g. an arm64 host and an amd64-only release) so runUpdate can
 // surface a clear diagnostic instead of downloading the wrong binary.
 func TestSelectAssetsMissing(t *testing.T) {
-	t.Setenv("GOARCH", "arm64")
+	t.Setenv("PULSEMON_UPDATE_ARCH", "arm64")
 	amdName := "pulsemon-" + runtime.GOOS + "-amd64"
 	rel := &ghRelease{TagName: "v9.9.9", Assets: []releaseAsset{
 		{Name: amdName, BrowserDownloadURL: "https://objects.githubusercontent.com/x/amd64"},
@@ -845,6 +855,7 @@ func TestRunUpdateUppercaseSidecarAccepted(t *testing.T) {
 // pulsemon unit's Environment= lines (user unit first), and shell env still
 // wins when set.
 func TestUnitEnvVarFakeUnit(t *testing.T) {
+	stubUnitEnvBus(t, "") // [m17]#1: full-scan fallback (deterministic under scoping)
 	home := t.TempDir()
 	t.Setenv("HOME", home)
 	t.Setenv("USERPROFILE", home) // Windows os.UserHomeDir source (M17 Windows CI job)

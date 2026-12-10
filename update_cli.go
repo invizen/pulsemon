@@ -318,22 +318,36 @@ func journalHint(bus string) string {
 	return "journalctl -u pulsemon"
 }
 
-// unitFileCandidates are the pulsemon systemd unit files the CLI consults
-// for unit-level environment: the user unit first (install.sh's default),
-// then the system unit, each followed by its .service.d/*.conf drop-ins
-// (systemd applies drop-ins after the main unit, so in unitEnvVar's
-// last-wins scan a drop-in overrides the unit it belongs to).
-func unitFileCandidates() []string {
+// userUnitCandidates / systemUnitCandidates are the pulsemon systemd unit
+// files per bus: the user unit (install.sh's default) then its drop-ins;
+// the system unit then its drop-ins. systemd applies drop-ins after the
+// main unit, so in the last-wins scan a drop-in overrides the unit it
+// belongs to.
+func userUnitCandidates() []string {
 	var out []string
 	if home, err := os.UserHomeDir(); err == nil {
 		base := filepath.Join(home, ".config/systemd/user")
 		out = append(out, filepath.Join(base, "pulsemon.service"))
 		out = append(out, sortedDropIns(filepath.Join(base, "pulsemon.service.d"))...)
 	}
-	sys := "/etc/systemd/system"
-	out = append(out, filepath.Join(sys, "pulsemon.service"))
-	out = append(out, sortedDropIns(filepath.Join(sys, "pulsemon.service.d"))...)
 	return out
+}
+
+// systemUnitDir is the system unit directory — a var so tests can inject a
+// temp dir (/etc/systemd/system is not writable in tests) [m17]#1.
+var systemUnitDir = "/etc/systemd/system"
+
+func systemUnitCandidates() []string {
+	var out []string
+	out = append(out, filepath.Join(systemUnitDir, "pulsemon.service"))
+	out = append(out, sortedDropIns(filepath.Join(systemUnitDir, "pulsemon.service.d"))...)
+	return out
+}
+
+// unitFileCandidates is the FULL scan order (used when no active bus is
+// detectable): user scope first, then system scope.
+func unitFileCandidates() []string {
+	return append(userUnitCandidates(), systemUnitCandidates()...)
 }
 
 // sortedDropIns returns the <unit>.service.d/*.conf drop-in files sorted by
@@ -348,18 +362,39 @@ func sortedDropIns(dir string) []string {
 }
 
 // unitEnvVar returns name's value from the pulsemon unit's Environment=
-// lines: `pulsemon update --restart` runs from the
-// operator's shell, which does NOT carry the unit's PULSEMON_ADDR /
-// PULSEMON_DB — the post-restart healthz poll and the DB lookup then fell
-// back to defaults, so a non-default-port install could never verify its
-// own update. Shell env wins (callers check it first); this is the
-// fallback. Parses systemd's Environment= shapes quote-aware (a value with
-// spaces survives intact) and is LAST-WINS across the main unit and its
-// drop-ins, matching systemd's override semantics.
+// lines: `pulsemon update --restart` runs from the operator's shell, which
+// does NOT carry the unit's PULSEMON_ADDR / PULSEMON_DB — the post-restart
+// healthz poll and the DB lookup then fell back to defaults, so a
+// non-default-port install could never verify its own update. Shell env
+// wins (callers check it first); this is the fallback. Parses systemd's
+// Environment= shapes quote-aware (a value with spaces survives intact).
+//
+// Scope (review [m17]#1): the scan stops at the ACTIVE unit's bus.
+// detectRestartSystemd prefers "user" (install.sh's default) over "system"
+// when both buses report a live pulsemon — a flat last-wins scan across
+// BOTH scopes let a system unit's Environment= silently override the user
+// unit the restart actually targets (the priority inversion n6's
+// last-wins change introduced). With no active service detectable
+// (detached run, non-systemd host, transitional state), the full
+// last-wins scan is the fallback (the pre-[m17] behavior). Within a scope,
+// last-wins across the main unit + its drop-ins matches systemd's override
+// semantics. EnvironmentFile= lines remain out of scope (recorded residual
+// in DECISIONS — the card's fix is the priority, not new parse surface).
 func unitEnvVar(name string) string {
+	switch detectRestart() {
+	case "user":
+		return unitEnvVarIn(name, userUnitCandidates())
+	case "system":
+		return unitEnvVarIn(name, systemUnitCandidates())
+	}
+	return unitEnvVarIn(name, unitFileCandidates())
+}
+
+// unitEnvVarIn is unitEnvVar's scan over an explicit candidate list.
+func unitEnvVarIn(name string, paths []string) string {
 	result := ""
 	found := false
-	for _, path := range unitFileCandidates() {
+	for _, path := range paths {
 		data, err := os.ReadFile(path)
 		if err != nil {
 			continue

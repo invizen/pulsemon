@@ -109,8 +109,20 @@ func TestHealthzPayloadOKRequiresSensors(t *testing.T) {
 
 // --- unitEnvVar helpers: isolated user unit dir under a temp HOME ---
 
+// stubUnitEnvBus pins the unit-env scope probe (the detectRestart var
+// convention — a unit test must NEVER run systemctl against the host it
+// runs on). "" = no active bus detectable = the full-scan fallback
+// ([m17]#1's deterministic shape for tests that plant fake unit files).
+func stubUnitEnvBus(t *testing.T, bus string) {
+	t.Helper()
+	old := detectRestart
+	detectRestart = func() string { return bus }
+	t.Cleanup(func() { detectRestart = old })
+}
+
 func writeTestUnit(t *testing.T, unitBody string) {
 	t.Helper()
+	stubUnitEnvBus(t, "") // [m17]#1: full-scan fallback (deterministic under scoping)
 	home := t.TempDir()
 	t.Setenv("HOME", home)
 	t.Setenv("USERPROFILE", home) // Windows os.UserHomeDir source (M17 Windows CI job)
@@ -138,6 +150,7 @@ func TestUnitEnvVarLastWins(t *testing.T) {
 }
 
 func TestUnitEnvVarDropInOverride(t *testing.T) {
+	stubUnitEnvBus(t, "") // [m17]#1: full-scan fallback (deterministic under scoping)
 	home := t.TempDir()
 	t.Setenv("HOME", home)
 	t.Setenv("USERPROFILE", home) // Windows os.UserHomeDir source (M17 Windows CI job)
