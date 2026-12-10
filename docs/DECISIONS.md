@@ -7017,3 +7017,11 @@ kept) → red on body-write persistence (n=1). Tree MD5-verified restored.
 **Why:** a renewal-due caller got two Set-Cookie headers for one name (renewed OLD token, then the rotated one) with client-dependent winner; an HTTP-minted session changing its password over HTTPS lost the ratchet-up invariant (cookieSecure false after rotation); a mint failure failed closed server-side but left the client holding a dead cookie with no log line.
 
 **Pinned by:** m6_pwchange_rotation_test.go — TestPasswordChangeSingleSetCookieWhenRenewalDue (sabotage = noRenew line removed → 2 cookies), TestPasswordChangeRatchetsSecureUp (sabotage = overwrite → pin false), TestPasswordChangeRotateFailureClearsCookie (sabotage = err ignored → no cookie), controls TestPasswordChangeKeepsSecurePin, TestNoRenewOnlyForOwnPasswordPath. Each of the three fixes was verified failing on the pre-fix tree and passing after (the fixes are independent, so the pre-fix run is the per-vector sabotage).
+
+## m7-stripdefaultport-keeps-ipv6-brackets (api_middleware.go, 2026-12-10)
+
+**Decision:** (review M7) stripDefaultPort re-wraps the host in [] when the stripped host contains ':' (an IPv6 literal), so "[2001:db8::1]:443" -> "[2001:db8::1]" — the same spelling the no-port form keeps.
+
+**Why:** net.SplitHostPort strips brackets, so the :443 spelling compared as "2001:db8::1" against the portless "[2001:db8::1]"; EqualFold failed and every state-changing call over IPv6 on :80/:443 behind a proxy 403'd 'cross-origin request blocked'. q7-csrf-default-port only tested host.example.
+
+**Pinned by:** m7_csrf_ipv6_test.go — TestCSRFDefaultPortNormalizationIPv6 (through the real authGate; three default-port cases failed before the fix, exact-match / :8443 / cross-origin controls stay), TestStripDefaultPortIPv6Brackets (unit). Sabotage: reverting the re-wrap fails both.

@@ -594,6 +594,12 @@ func stripDefaultPort(host, scheme string) string {
 		return host
 	}
 	if (scheme == "https" && p == "443") || (scheme == "http" && p == "80") {
+		// M7: SplitHostPort strips the IPv6 brackets; put them back so a
+		// default-port Host compares equal to the browser's portless
+		// Origin ("[2001:db8::1]" is what the no-port spelling keeps).
+		if strings.Contains(h, ":") {
+			return "[" + h + "]"
+		}
 		return h
 	}
 	return host
