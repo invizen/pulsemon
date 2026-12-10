@@ -7466,3 +7466,30 @@ bug → own finding):
   restore anchor, exit 0, live DB untouched) stays asserted on every platform.
 Not runnable on the integration box (Linux-only): these fixes are gated by the next
 batch-trial-merge CI run (test + test-windows jobs). Test-only changes; no product behavior moved.
+
+## nits-release-host-case-and-zone (update_verify.go, 2026-12-10)
+
+**Decision:** releaseHostAllowed now lowercases the host before matching, and the
+githubusercontent.com CDN zone is no longer admitted by dotted-suffix wildcard:
+the two asset hosts (objects.githubusercontent.com,
+release-assets.githubusercontent.com) are explicit entries in
+permittedReleaseHosts. The bare githubusercontent.com apex is refused.
+**Why:** DNS names are case-insensitive — the old case-sensitive map refused a
+legitimate mixed-case redirect (Objects.GitHubUserContent.com), failing an
+otherwise-valid update; the suffix rule admitted every *.githubusercontent.com
+subdomain, far beyond the two hosts that serve release assets. ed25519 signing
+still protects authenticity; this is defense in depth. Both the initial-URL path
+(releaseURLAllowed) and the redirect path (releaseCheckRedirect) share the one
+function, so the policies cannot drift.
+**Pinned by:** release_host_allowlist_test.go —
+TestReleaseHostAllowedCaseInsensitive (mixed-case allowed hosts accepted; reds
+if ToLower is removed), TestReleaseHostAllowedNoZoneWildcard (raw.githubusercontent.com,
+private-user-images…, apex, evilgithubusercontent.com lookalike, and suffix
+attacks refused; reds if the wildcard returns), TestReleaseURLAllowedCaseVariant
+(the initial-URL path carries both rules; positive controls: api.github.com
+accepted, cleartext refused). Existing pins unchanged and green:
+batch3_m5_m7_m9_test.go, update_transport_hardening_test.go (lookalike + scheme
+rules), m10_download_budget_test.go (downloadAsset shape).
+
+Sabotage-verified: S1a (remove ToLower → case pin reds), S1b (restore suffix
+wildcard → zone pin reds); tree MD5-verified restored; green-after re-run.

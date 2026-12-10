@@ -20,26 +20,30 @@ import (
 // permittedReleaseHosts is the https+GitHub-host allowlist shared by the
 // redirect guard and the initial-asset-URL validation (CheckRedirect does
 // NOT run on the first request, so the initial URL must be checked by hand).
+// The githubusercontent.com asset hosts are listed EXPLICITLY: the old
+// dotted-suffix rule admitted the whole CDN zone (any *.githubusercontent.com
+// subdomain), while only these two hosts actually serve release assets —
+// ed25519 still protects authenticity, this is defense in depth.
 var permittedReleaseHosts = map[string]bool{
-	"api.github.com":                true,
-	"github.com":                    true,
-	"objects.githubusercontent.com": true,
-	"codeload.github.com":           true,
+	"api.github.com":                       true,
+	"github.com":                           true,
+	"objects.githubusercontent.com":        true,
+	"release-assets.githubusercontent.com": true,
+	"codeload.github.com":                  true,
 }
 
-// releaseHostAllowed is the single host allowlist for every updater
-// path: the exact permittedReleaseHosts map plus the GitHub-owned
-// githubusercontent.com CDN zone (dotted-suffix match, so the lookalike
-// evilgithubusercontent.com is not admitted). releaseURLAllowed (the
-// initial asset URL) and releaseCheckRedirect (every redirect hop) both
-// use it, so a direct release-assets.githubusercontent.com
-// browser_download_url is accepted the same as a redirect to one — the
-// two policies can no longer drift.
+// releaseHostAllowed is the single host allowlist for every updater path:
+// the exact permittedReleaseHosts map (the two githubusercontent.com asset
+// hosts included — the CDN zone is NOT wildcarded). Hosts are lowercased
+// before matching: DNS names are case-insensitive, so a mixed-case redirect
+// to an allowed host IS that host — the old case-sensitive map refused it
+// (a legitimate update would fail), and the old suffix match additionally
+// admitted every other githubusercontent.com subdomain. releaseURLAllowed
+// (the initial asset URL) and releaseCheckRedirect (every redirect hop) both
+// use it, so the two policies can no longer drift.
+// History: docs/DECISIONS.md → nits-release-host-case-and-zone
 func releaseHostAllowed(host string) bool {
-	if permittedReleaseHosts[host] {
-		return true
-	}
-	return host == "githubusercontent.com" || strings.HasSuffix(host, ".githubusercontent.com")
+	return permittedReleaseHosts[strings.ToLower(host)]
 }
 
 // releaseURLAllowed reports whether u is a https URL on a permitted
