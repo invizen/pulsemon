@@ -173,10 +173,7 @@ func TestC2PreUpdateBackupCleanedAfterHealthyUpgrade(t *testing.T) {
 	if ci < 0 {
 		t.Fatal("installer must define CurStepChanged")
 	}
-	block := iss[ci:]
-	if e := strings.Index(block, "\nend;"); e >= 0 {
-		block = block[:e]
-	}
+	block := issBlockFailClosed(t, iss[ci:], "CurStepChanged")
 	startIdx := strings.Index(block, "StartService;")
 	cleanIdx := strings.Index(block, "CleanPreUpdateBackup;")
 	openIdx := strings.Index(block, "OpenDashboard;")
@@ -195,10 +192,7 @@ func TestC2PreUpdateBackupCleanedAfterHealthyUpgrade(t *testing.T) {
 	if pi < 0 {
 		t.Fatal("installer must define CleanPreUpdateBackup (nothing else removes the .preupdate copy on Windows — no watchdog)")
 	}
-	pbody := iss[pi:]
-	if e := strings.Index(pbody, "\nend;"); e >= 0 {
-		pbody = pbody[:e]
-	}
+	pbody := issBlockFailClosed(t, iss[pi:], "CleanPreUpdateBackup")
 	hzIdx := strings.Index(pbody, "HealthzAlive()")
 	guardIdx := strings.Index(pbody, "if not healthy then")
 	delIdx := strings.Index(pbody, "/C del")
@@ -220,11 +214,25 @@ func TestC2PreUpdateBackupCleanedAfterHealthyUpgrade(t *testing.T) {
 	if ui < 0 {
 		t.Fatal("installer must keep the usUninstall branch")
 	}
-	ublock := iss[ui:]
-	if e := strings.Index(ublock, "\nend;"); e >= 0 {
-		ublock = ublock[:e]
-	}
+	ublock := issBlockFailClosed(t, iss[ui:], "the usUninstall block")
 	if !strings.Contains(ublock, "BackupDatabasePreUpdate;") {
 		t.Error("the uninstall path must still make the final safety copy (documented contract)")
 	}
+}
+
+// issBlockFailClosed cuts text (which starts at the block of interest) at the
+// first column-0 "end;". Fail-closed: no terminator is an error, and so is a
+// slice that swallowed another procedure/function (this block's own "end;"
+// missed and a LATER one matched — the pin would then scan unrelated code).
+func issBlockFailClosed(t *testing.T, text, what string) string {
+	t.Helper()
+	e := strings.Index(text, "\nend;")
+	if e <= 0 {
+		t.Fatalf("end of %s not found — refusing to scan the rest of the script", what)
+	}
+	block := text[:e]
+	if strings.Contains(block[1:], "\nprocedure ") || strings.Contains(block[1:], "\nfunction ") {
+		t.Fatalf("%s: block spills into the next procedure/function — own end; missed", what)
+	}
+	return block
 }

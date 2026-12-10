@@ -27,9 +27,11 @@ func TestShutdownForciblyClosesOnDrainTimeout(t *testing.T) {
 	// The shutdown block runs from the Shutdown call to the baseCancel
 	// that follows it.
 	block := s[i:]
-	if j := strings.Index(block, "baseCancel()"); j >= 0 {
-		block = block[:j]
+	j := strings.Index(block, "baseCancel()")
+	if j < 0 {
+		t.Fatal("main.go: baseCancel() after the Shutdown call is gone — refusing to scan the rest of the file as the shutdown block")
 	}
+	block = block[:j]
 	if !strings.Contains(block, "srv.Close()") {
 		t.Fatal("the Shutdown timeout branch must srv.Close() the stragglers (Shutdown alone leaves active connections open past the drain budget)")
 	}
