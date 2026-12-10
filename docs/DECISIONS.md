@@ -6945,3 +6945,19 @@ kept) → red on body-write persistence (n=1). Tree MD5-verified restored.
 **Why:** Residual of m1-sync-gens-at-birth, which registered gens only when an ACTIVE state was born. POST /api/sensors creates every sensor paused, so create -> resume -> DELETE-in-the-gap saw genAtRead absent and bypassed the hadGen guard: a zombie loop probing, alerting and repopulating statsCache for a deleted sensor. A paused row deleted in the gap had wasPaused set AFTER Remove cleaned it, and the vanished pass (loops only) never swept it, permanently defeating recordProbe's ghost-series guard for the id. A plain recentlyRemoved set (the review's literal suggestion) would have blocked a sensor revived by the DELETE handler's restoreState forever, hence the sequence design. Limit: an id first created and resumed entirely between two sweeps is covered by the tombstone, not by gens; both mechanisms are pinned separately.
 
 **Pinned by:** probe_sync_paused_gap_test.go — TestSyncSensorsPausedCreateResumeGapDeleteNoZombie, TestSyncSensorsFirstSeenGapDeleteNoZombie, TestSyncSensorsPausedRowRemovedInGapNoWasPausedLeak, TestSyncSensorsSweepsStaleWasPaused (partial reads must not sweep is covered by the existing partial-sync suite), TestSyncSensorsRestoredSensorRespawns (control: tombstone must not block later passes). Sabotage-verified: HEAD probe.go fails the first four (zombie loop, leaked wasPaused/gens); disabling only the tombstone check fails the first-seen test.
+
+## m1-createsession-inline-expired-prune (auth_session.go, 2026-12-10)
+
+**Decision:** CreateSession's per-user cap loop deletes this user's EXPIRED sessions (lapsed sliding expiry or past authSessionMaxAge) inline before counting, with the same predicate as sweepExpiredSessions.
+
+**Why:** The opportunistic sweep only runs past 64 sessions, so below that threshold a user's idle-expired entries counted toward maxSessionsPerUser and the 'evict oldest-created' rule could drop a still-valid session (a 20-day-old one with a live sliding expiry) while 31 dead newer ones stayed — signing a live device out to make room for corpses.
+
+**Pinned by:** auth_createsession_lock_test.go — TestCreateSessionPrunesExpiredBeforeCap (sabotage-verified against HEAD). throttle_sweep_test.go's rate-limit test now seeds its expired entries under a bystander user: the inline prune is per-user by design and would otherwise mask the GLOBAL sweep's rate limit that test pins.
+
+## m15-createsession-one-query (auth_session.go, 2026-12-10)
+
+**Decision:** CreateSession's post-KDF liveness check (and the removeGen re-anchor re-verify) is a single userHashMatchesQuery; the preceding userExistsQuery is removed from the mint path (the seam stays for SessionUser/ValidSession).
+
+**Why:** userHashMatches (SELECT COUNT(*) ... WHERE username AND password_hash) strictly implies the user exists and fails CLOSED on a read error — the safe direction for a mint — so the back-to-back existence query was a redundant second post-KDF round trip on every login (and again on every re-anchor retry). Part of the m15 hot-path batch; the other m15 sub-items (computeSensorStats stack buckets, RWMutex caches, probeTCP keepalive) follow as their own entries.
+
+**Pinned by:** auth_createsession_lock_test.go — TestCreateSessionOneQueryPerLogin (exists=0, hash=1, and a deleted user is still rejected; sabotage-verified against HEAD: exists=1 hash=1). The four existing CreateSession seam tests now stub userHashMatchesQuery, the query the mint path actually runs.
