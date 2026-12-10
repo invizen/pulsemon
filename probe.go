@@ -1556,12 +1556,13 @@ func (pw *ProbeWorker) doProbe(ctx context.Context, c sensorConfig) {
 	// table + fresh series, or re-create the deleted sensor's stats entry
 	// (recordProbe's liveness guard is the second line; without this the
 	// DB row would still land).
-	pw.mu.Lock()
-	if ps, live := pw.sensors[c.id]; !live || ps.gen != gen {
-		pw.mu.Unlock()
+	// M10: the FULL stateUnchanged identity (pointer, gen, liveness, ctx) —
+	// a respawn mid-probe makes a fresh ProbeState whose gen 0 matches the
+	// captured gen 0, so the old gen-only check let the stale probe write
+	// its row and series entry into the new state.
+	if !pw.stateUnchanged(ctx, c.id, origPS, gen) {
 		return
 	}
-	pw.mu.Unlock()
 	// probes' INTEGER layout (migration 14): sk is the FK key, ts_ms is
 	// epoch milliseconds — exact ordering, no string compare. The
 	// in-memory entry below keeps epoch SECONDS (the series layer's
@@ -1617,10 +1618,9 @@ func (pw *ProbeWorker) doProbe(ctx context.Context, c sensorConfig) {
 		// The state may have moved since the write block (clear, respawn,
 		// delete, or shutdown): do not resurrect a pre-clear lastStatus or
 		// re-alert for state this probe no longer owns.
-		if !pw.stateUnchanged(ctx, c.id, origPS, gen) {
+		if !pw.rememberStatusIfUnchanged(ctx, c.id, origPS, gen, newStatus) {
 			return
 		}
-		pw.rememberStatus(c.id, newStatus)
 		// No transition: a sustained ERROR may be due for a re-alert.
 		// Warning is never re-alerted (loss flapping is dashboard noise).
 		if newStatus == "error" {
@@ -1659,10 +1659,11 @@ func (pw *ProbeWorker) doProbe(ctx context.Context, c sensorConfig) {
 	// this probe no longer owns. The next tick re-derives from the cleared/
 	// respawned state (empty lastStatus → DB fallback), or the sensor is gone
 	// and the loop exits.
-	if !pw.stateUnchanged(ctx, c.id, origPS, gen) {
+	// Only once the new status + event are durable — and check + write in ONE
+	// critical section (M10).
+	if !pw.rememberStatusIfUnchanged(ctx, c.id, origPS, gen, newStatus) {
 		return
 	}
-	pw.rememberStatus(c.id, newStatus) // only once the new status + event are durable
 
 	pw.setAlertState(ctx, c.id, newStatus, time.Now().UTC())
 	// Warning-only flapping is dashboard-only; everything involving error
@@ -1730,14 +1731,25 @@ func (pw *ProbeWorker) stateUnchanged(ctx context.Context, id string, origPS *Pr
 	return live && ps == origPS && ps.gen == gen && ctx.Err() == nil
 }
 
-// rememberStatus records the durable status in memory (no-op if the sensor was
-// removed or restarted meanwhile).
-func (pw *ProbeWorker) rememberStatus(id, status string) {
+// rememberStatusIfUnchanged records the durable status in memory iff the
+// sensor's state is still the one this probe captured (the stateUnchanged
+// identity: same pointer, same gen, live, ctx not cancelled) and reports
+// whether it did. The check and the write share ONE pw.mu critical section
+// (M10): as two sections (stateUnchanged, then an unconditional
+// rememberStatus) a history clear (ResetStatsFor/All) or a Restart respawn
+// landing in the unlock gap had its cleared lastStatus overwritten with the
+// stale pre-clear value — e.g. "error" — and the next good tick fired a
+// spurious recovery alert. History: docs/DECISIONS.md →
+// m10-remember-status-atomic
+func (pw *ProbeWorker) rememberStatusIfUnchanged(ctx context.Context, id string, origPS *ProbeState, gen uint64, status string) bool {
 	pw.mu.Lock()
-	if ps, ok := pw.sensors[id]; ok {
-		ps.lastStatus = status
+	defer pw.mu.Unlock()
+	ps, live := pw.sensors[id]
+	if !live || ps != origPS || ps.gen != gen || ctx.Err() != nil {
+		return false
 	}
-	pw.mu.Unlock()
+	ps.lastStatus = status
+	return true
 }
 
 // errorRetryIntervalNano is the probe cadence for a sensor while its status
