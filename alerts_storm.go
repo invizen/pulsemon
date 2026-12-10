@@ -105,9 +105,55 @@ func (pw *ProbeWorker) stormAdmitLocked(dir stormDir, e stormEntry) bool {
 		*count++
 		return true
 	}
-	*queue = append(*queue, e)
+	*queue = appendStormEntry(*queue, e)
 	pw.armStormFlushLocked(dir, now)
 	return false
+}
+
+// stormQueueMax bounds one direction's coalescing queue (m8). With the
+// per-sensor dedupe in appendStormEntry the queue is bounded by the
+// distinct-sensor count anyway; the cap is a backstop for fleets far
+// beyond design scale. A var for tests.
+var stormQueueMax = 2000
+
+// appendStormEntry adds e to the coalescing queue, keeping at most ONE
+// entry per sensor (m8): a flapping sensor re-queues every transition, and
+// flushStorm only ever renders the LATEST entry per id (first-seen order),
+// so replacing in place is behavior-identical to the old unbounded append
+// but keeps the queue O(distinct sensors) instead of O(transitions).
+func appendStormEntry(q []stormEntry, e stormEntry) []stormEntry {
+	for i := range q {
+		if q[i].id == e.id {
+			q[i] = e
+			return q
+		}
+	}
+	if len(q) >= stormQueueMax {
+		log.Printf("alert: storm queue full (%d sensors); %s omitted from the coalesced summary", len(q), logSafe(e.id))
+		return q
+	}
+	return append(q, e)
+}
+
+// stormEntryAlertable is the fire-time scope gate for a queued summary
+// line (m8; the storm analog of alertRetryMayFire): a sensor paused or
+// mid-delete during the 30s window + retry delay, or taken out of the
+// alert routing scope/filter, must not be named in the summary. A MISSING
+// sensor row is kept (flushStorm's contract: the operator should still see
+// the sensor the storm took down); read errors fail open for the same
+// reason a missed outage is worse than a spurious line.
+func (pw *ProbeWorker) stormEntryAlertable(id string) bool {
+	if pw.db == nil {
+		return true
+	}
+	var state string
+	if err := pw.db.QueryRowContext(pw.stopCtx, `SELECT state FROM sensors WHERE id = ?`, id).Scan(&state); err == nil && state != "active" {
+		return false
+	}
+	if tags, err := pw.db.SensorTags(pw.stopCtx, id); err == nil && !pw.shouldAlert(id, tags) {
+		return false
+	}
+	return true
 }
 
 // armStormFlushLocked schedules the one-shot flush of the coalesced queue
@@ -294,6 +340,12 @@ func (pw *ProbeWorker) deliverStormSummary(entries []stormEntry, dir stormDir, r
 	still := make([]stormEntry, 0, len(entries))
 	for _, e := range entries {
 		if s, err := pw.currentStatus(pw.stopCtx, e.id); err == nil && s != e.state {
+			continue
+		}
+		// m8: also drop sensors paused / mid-delete / out of routing scope
+		// since the entry was queued (the retry path re-enters here after
+		// a 60-90s delay).
+		if !pw.stormEntryAlertable(e.id) {
 			continue
 		}
 		still = append(still, e)
