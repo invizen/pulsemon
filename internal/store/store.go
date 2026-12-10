@@ -198,6 +198,32 @@ func dsnWithPragmas(dsn string, busyMs int64) string {
 }
 
 func (db *Store) InitSchema() error {
+	// M14: read and validate the schema version BEFORE the base DDL
+	// runs. An older binary against a DB migrated by a newer one must
+	// refuse WITHOUT mutating it: db.Exec(schema) below re-creates
+	// tables a future migration dropped (migration 14 dropped
+	// probes.ts), and a negative/corrupt user_version must never reach
+	// the migration loop. History: docs/DECISIONS.md -> m14-init-schema-guard-first
+	ver, err := db.schemaVersion()
+	if err != nil {
+		return err
+	}
+	if ver < 0 {
+		// PRAGMA user_version is a signed 32-bit int: a corrupt or
+		// hand-edited negative version would index schemaMigrations
+		// below zero and panic the boot (probe-verified on the gate
+		// box: "index out of range [-1]"). Refuse with a clear error
+		// instead. History: docs/DECISIONS.md → m6-migration-tx-recheck
+		return fmt.Errorf("database schema version %d is negative (corrupt or hand-edited): refusing to start", ver)
+	}
+	if ver > schemaVersionHead {
+		// A DB stamped by a NEWER binary: this build's migration list
+		// has no entry for the extra step(s), so the loop below would
+		// be a pure skip that accepts a schema this binary cannot fully
+		// read. Refuse to start — restore a backup or run the newer
+		// binary.
+		return fmt.Errorf("database schema version %d is newer than this binary's %d: refusing to start with a schema it cannot fully read", ver, schemaVersionHead)
+	}
 	schema := `
 	CREATE TABLE IF NOT EXISTS sensors (
 		id TEXT PRIMARY KEY,
@@ -279,7 +305,7 @@ func (db *Store) InitSchema() error {
 		is_admin INTEGER NOT NULL DEFAULT 0
 	);
 	`
-	_, err := db.Exec(schema)
+	_, err = db.Exec(schema)
 	if err != nil {
 		return err
 	}
@@ -294,26 +320,6 @@ func (db *Store) InitSchema() error {
 	// its pragma/data guards INSIDE the tx: they make every step a
 	// no-op on an already-migrated DB, which is what makes replay from
 	// 0 safe. Subsequent boots read the version and skip the list.
-	ver, err := db.schemaVersion()
-	if err != nil {
-		return err
-	}
-	if ver < 0 {
-		// PRAGMA user_version is a signed 32-bit int: a corrupt or
-		// hand-edited negative version would index schemaMigrations
-		// below zero and panic the boot (probe-verified on the gate
-		// box: "index out of range [-1]"). Refuse with a clear error
-		// instead. History: docs/DECISIONS.md → m6-migration-tx-recheck
-		return fmt.Errorf("database schema version %d is negative (corrupt or hand-edited): refusing to start", ver)
-	}
-	if ver > schemaVersionHead {
-		// A DB stamped by a NEWER binary: this build's migration list
-		// has no entry for the extra step(s), so the loop below would
-		// be a pure skip that accepts a schema this binary cannot fully
-		// read. Refuse to start — restore a backup or run the newer
-		// binary.
-		return fmt.Errorf("database schema version %d is newer than this binary's %d: refusing to start with a schema it cannot fully read", ver, schemaVersionHead)
-	}
 	for v := ver; v < len(schemaMigrations); v++ {
 		if err := db.applyMigration(v+1, schemaMigrations[v]); err != nil {
 			return err
