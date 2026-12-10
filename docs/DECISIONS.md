@@ -6985,3 +6985,11 @@ kept) → red on body-write persistence (n=1). Tree MD5-verified restored.
 **Why:** m8-warm-truncated-publish assumed LIMIT 60 is a superset of the 24h window; true only for slow sensors. For a 5s/60s sensor (1,440-17,280 probes/24h) it published 60 rows as the 24h window, corrupting uptime_24h and truncating the graph to 5min-1h. Retrying the same query fixes the common transient (SQLITE_BUSY); the fallback keeps the sensor visible but no longer claims completeness. Deviation from the review's 'retry rather than funnel through LIMIT 60': we keep LIMIT 60 as a last resort so a persistently failing chunk still yields an inspector tail.
 
 **Pinned by:** m6_warm_retry_test.go — TestWarmChunkFailureRetriedWith24hQuery (sabotage: no retry -> fails), TestWarmChunkDoubleFailureMarksPartial (sabotage: no mark -> fails), TestWarmNoFailureNotPartial (control); existing TestWarmChunkRowsErrRequeuesSensor still green.
+
+## m9-smtp-qp-starttls-seam-msgid-permanent (smtp.go, 2026-12-10)
+
+**Decision:** Bodies go out quoted-printable (mime/quotedprintable, CTE: quoted-printable) instead of 8bit; both c.StartTLS calls use smtpTLSConfigFn(cfg.Host); Message-ID domain = text after the LAST '@' of the sender, falling back to cfg.Host (smtpMsgIDDomain); auto-mode credentials over a non-STARTTLS relay, and a relay that advertises no AUTH PLAIN (AUTH LOGIN-only), are wrapped as errSMTPPermanentConfig (checked via c.Extension("AUTH") before attempting AUTH). The one existing end-to-end test that read the raw body now QP-decodes it.
+
+**Why:** 8bit embedded the up-to-2048-byte target on a single line, past RFC 5321's 998-octet cap (strict MTAs reject/truncate); the hardcoded StartTLS config bypassed the test/trust seam so STARTTLS+AUTH was never testable in-process; strings.Split(from,'@')!=2 produced '<hex@>'; and the two config-permanent cases burned 3 attempts (+12s per-sensor FIFO) before failing.
+
+**Pinned by:** smtp_m9_test.go — TestSMTPBodyQuotedPrintableLineCap, TestSMTPMessageIDDomain(+OnWire), TestSMTPStartTLSUsesConfigSeam (starttls+auto, closes the zero-e2e STARTTLS/AUTH PLAIN gap), TestSMTPCredsPlaintextAndAuthLoginOnlyArePermanentConfig; each sub-fix sabotage-verified separately (tls/dom/perm/qp).
