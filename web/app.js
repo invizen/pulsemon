@@ -1640,7 +1640,29 @@ function openChangePasswordDialog() {
   $('acc-modal').classList.remove('hidden'); $('acc-p0').focus();
 }
 
+// R1 follow-up (concern 6, 2026-12-10): no in-flight guard — a second
+// Enter/click before the first submit settled ran submitAccountModal
+// again: double-POST on create/password, and on the destructive confirm
+// path (removeUser/disableAuth) a double-DELETE carrying the same
+// current-password. The guard drops the second submit; the button
+// disable is the second layer (a disabled submit button ignores the
+// implicit Enter click). try/finally re-arms both on EVERY exit path,
+// including the validation returns inside submitAccountModalRun.
+let accSubmitBusy = false;
 async function submitAccountModal() {
+  if (accSubmitBusy) return;
+  accSubmitBusy = true;
+  const submitBtn = $('acc-submit-btn');
+  if (submitBtn) submitBtn.disabled = true;
+  try {
+    await submitAccountModalRun();
+  } finally {
+    accSubmitBusy = false;
+    if (submitBtn) submitBtn.disabled = false;
+  }
+}
+
+async function submitAccountModalRun() {
   const p0 = $('acc-p0').value;
   const p = $('acc-p').value;
   const p2 = $('acc-p2').value;

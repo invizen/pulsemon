@@ -38,6 +38,14 @@ COPY . .
 RUN V=$(cat VERSION 2>/dev/null | head -1 | tr -d '[:space:]'); \
     CGO_ENABLED=0 GOOS=linux GOARCH=${TARGETARCH:-amd64} \
     go build -trimpath -ldflags="-s -w -X main.Version=${V:-dev}" -o pulsemon .
+# Placeholder for the runtime /data directory (R1 follow-up, concern 6,
+# 2026-12-10): FROM scratch cannot mkdir, and a named volume mounted at
+# /data is initialized FROM THE IMAGE — with no /data in the image the
+# fresh volume would be root:root and USER 1000 would hit the same EACCES
+# the bind-mount comment warns about. Shipping the directory (ownership
+# applied at COPY below) makes the `pulsemon-data:/data` named-volume path
+# work with zero host steps. Bind mounts (./data) still need the host chown.
+RUN mkdir -p /app/empty-data
 
 FROM scratch
 # The binary is fully static (CGO_ENABLED=0, modernc.org/sqlite is pure Go):
@@ -56,7 +64,11 @@ EXPOSE 9299
 # Run unprivileged. The ICMP path uses the datagram ping socket, which is
 # gated by the host's ping_group_range (no CAP_NET_RAW / root needed). The
 # /data volume must be writable by uid 1000 (the SQLite WAL needs write
-# access to the directory, not just the file):  chown -R 1000:1000 <data dir>.
+# access to the directory, not just the file): the image SHIPS /data owned
+# 1000:1000 (placeholder copied with --chown below) so named volumes are
+# initialized correctly; a BIND mount (./data) is auto-created root:root on
+# the host and still needs `chown -R 1000:1000 <data dir>`.
+COPY --from=builder --chown=1000:1000 /app/empty-data /data
 #
 # NO /tmp and a non-writable / : anything that needs a temp file must use
 # memory, which the store's DSN enforces with temp_store(MEMORY)

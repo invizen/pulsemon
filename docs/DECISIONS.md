@@ -7395,3 +7395,49 @@ The first real `test-windows` CI run (48612317535, `l-pulsemon-w1a` @ `ae5a328`)
 **Fixes:** both passes now acquire a dedicated connection under `hygieneAcquireTimeout` (250ms) and SKIP when the pool is saturated (a skipped tick/pass is free — journal_size_limit bounds the WAL, the next tick or boot reclaims it); the pass itself runs under `shutdownHygieneBusyMs` (2s) via the shared `sqliteHygieneOnConn`, which RESTORES the connection's busy_timeout to `mainDSNBusyMs` (15000) before it returns to the pool — a leftover 2s timeout would degrade every later writer that lands on that connection.
 **New behavioral pin:** TestStoreCloseBoundedWithHeldReaders — 10 held read transactions saturate the pool (MaxOpenConns 10), Close must return < 5s (pre-fix shape: 30.0s parked). The source-shape pin now follows the seam: pass delegates to sqliteHygieneOnConn + bounded acquisition; the shared body carries both pragmas + the busy_timeout set/restore.
 **Gate-box honesty:** the 30.0s and SQLITE_BUSY reproductions are claude's (gate box, -race); the pin's red-under-saturation is verified at adoption. The 250ms acquisition budget is reasoned, not measured under load — at tick time the pool serves a homelab fleet, not peak burst; a skipped pass is free by design.
+## r1-followup-w4-compose-modal (R1 follow-up, concern 6, 2026-12-10)
+
+**compose.yaml named-volume remedy — FIXED (ship /data, not drop the suggestion).**
+R1: the "switch to a named volume" suggestion was WRONG while the image had no
+/data — FROM scratch cannot mkdir, and a fresh named volume would be root:root,
+hitting the same EACCES as the bind mount under USER 1000. Fix: the Dockerfile
+now ships the directory (builder placeholder + `COPY --from=builder
+--chown=1000:1000 /app/empty-data /data`), so Docker's named-volume init
+(includes image ownership) makes `pulsemon-data:/data` work with zero host
+steps; the bind-mount path still needs the host chown (comment updated, incl.
+the top-level `volumes:` declaration note). Gate-box honesty: docker build +
+`docker export` ownership inspection on zentest — see the commit run log;
+source-shape only if the build was unavailable.
+
+**submitAccountModal in-flight guard — FIXED.** No guard existed: a second
+Enter/click before the first submit settled re-ran the whole flow —
+double-POST on create/password, and on the destructive confirm path
+(removeUser/disableAuth) a double-DELETE carrying the same current-password.
+`submitAccountModal` is now a guard wrapper (module-level `accSubmitBusy` +
+submit-button disable; try/finally re-arms both on EVERY exit path incl. the
+validation returns) delegating to the unchanged `submitAccountModalRun` body.
+Behavioral pin: confirm mode, two un-awaited submits against a 25ms DELETE ->
+exactly 1 DELETE + button re-enabled + a third submit goes through (guard
+reset). Sabotage: guard line removed -> RED-OK (S8).
+
+**N2 loop-close pin — added (source-shape ceiling).** N2 was retracted (#98:
+implicit Enter was never broken) — the pin now asserts the wiring that makes
+it work exactly once: `<form id="acc-form">` + `#acc-submit-btn type=submit`
++ `data-act="submitAccountModal"` delegation + the form listener's
+preventDefault. Implicit Enter itself is browser behavior the vm cannot
+execute; source-shape is the honest ceiling here. Sabotage: data-act dropped
+-> RED-OK (S9).
+
+**Harness note.** makeApp's document stub gained `querySelector: () => null`
+(updateFavicon probes the favicon <link> via querySelector on authed boot
+polls; null keeps the path harmless — the vm cannot rasterize a favicon).
+Suite count is now 18 tests (the weak-spot declaration's "17" was a
+miscount; the suite was 16 before this card — nit recorded, no code).
+
+**reconcileKeyed nits — ADJUDICATED, no fix.** Duplicate keyed ids orphan
+nodes: sensor ids are server-generated uniques, so duplicates are unreachable
+from the API — a client-side dedupe would mask a server bug instead of
+surfacing it. Reorder blurs the focused card: server ordering is
+deterministic and the blur is cosmetic (no state loss — the focused sensor's
+data survives the reorder). Both recorded; revisit only if the API ever emits
+non-unique ids.
