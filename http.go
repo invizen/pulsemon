@@ -229,7 +229,11 @@ type probeTimeoutKey struct{}
 // without it still gets the probeDialBound ceiling from the child ctx and
 // the dialer's own Timeout.
 func dialWithProbeTimeout(ctx context.Context, addr string) (net.Conn, error) {
-	dctx, cancel := context.WithTimeout(ctx, probeDialBudget(ctx))
+	budget, err := probeDialBudget(ctx)
+	if err != nil {
+		return nil, err
+	}
+	dctx, cancel := context.WithTimeout(ctx, budget)
 	defer cancel()
 	return probeDialer.DialContext(dctx, "tcp", addr)
 }
@@ -253,14 +257,38 @@ func splitPinnedAddr(ctx context.Context, addr string) (host, port string, ips [
 	return host, port, ips, nil
 }
 
+// probeDeadlineKey carries the probe's ABSOLUTE deadline (start + timeout)
+// as a context VALUE, for the same reason probeTimeoutKey is a value: the
+// transport strips the request ctx's deadline from the dial context. A
+// duration (probeTimeoutKey) hands every dial — and every redirect hop's
+// dial — a FRESH budget; the absolute deadline makes the TCP dial and the
+// TLS handshake draw from ONE shared remaining budget (M2).
+type probeDeadlineKey struct{}
+
+// remainingProbeBudget returns min(capDur, time remaining until the probe's
+// absolute deadline). With no deadline on ctx it returns capDur. A budget
+// already spent returns context.DeadlineExceeded.
+func remainingProbeBudget(ctx context.Context, capDur time.Duration) (time.Duration, error) {
+	if dl, ok := ctx.Value(probeDeadlineKey{}).(time.Time); ok && !dl.IsZero() {
+		rem := time.Until(dl)
+		if rem <= 0 {
+			return 0, context.DeadlineExceeded
+		}
+		if rem < capDur {
+			return rem, nil
+		}
+	}
+	return capDur, nil
+}
+
 // probeDialBudget is dialWithProbeTimeout's bound: min(probeTimeout,
-// probeDialBound).
-func probeDialBudget(ctx context.Context) time.Duration {
+// probeDialBound, remaining absolute budget).
+func probeDialBudget(ctx context.Context) (time.Duration, error) {
 	d := probeDialBound
 	if pt, ok := ctx.Value(probeTimeoutKey{}).(time.Duration); ok && pt > 0 && pt < d {
 		d = pt
 	}
-	return d
+	return remainingProbeBudget(ctx, d)
 }
 
 // dialPinnedIPs dials a pinned redirect hop's checked IPs in order under
@@ -269,7 +297,11 @@ func probeDialBudget(ctx context.Context) time.Duration {
 // the one that works. Every address was blocklist-vetted by
 // redirectTargetAllowed; only vetted addresses are ever dialed.
 func dialPinnedIPs(ctx context.Context, port string, ips []net.IP) (net.Conn, error) {
-	dctx, cancel := context.WithTimeout(ctx, probeDialBudget(ctx))
+	budget, err := probeDialBudget(ctx)
+	if err != nil {
+		return nil, err
+	}
+	dctx, cancel := context.WithTimeout(ctx, budget)
 	defer cancel()
 	return dialIPsSlicedWith(dctx, probeDialer, "tcp", port, ips)
 }
@@ -338,7 +370,21 @@ func probeDialTLS(ctx context.Context, network, addr string) (net.Conn, error) {
 	if err != nil {
 		return nil, err
 	}
-	hsCtx, cancel := context.WithTimeout(ctx, probeTLSHandshakeTimeout)
+	// M2: the handshake draws from what is LEFT of the probe's absolute
+	// budget (capped at probeTLSHandshakeTimeout), not a fresh 10s per hop.
+	// Against a TCP-open / TLS-stalling endpoint the request returns on its
+	// own deadline, but net/http's dialConn goroutine stays inside this
+	// call: with a fixed 10s it held a socket and a MaxConnsPerHost slot
+	// ~10s per probe, piling up at short intervals and starving healthy
+	// sensors on the same host. HandshakeContext closes the conn when hsCtx
+	// expires, so bounding hsCtx by the remaining budget releases it.
+	// History: docs/DECISIONS.md → m2-probe-deadline-budget
+	hsBudget, err := remainingProbeBudget(ctx, probeTLSHandshakeTimeout)
+	if err != nil {
+		conn.Close()
+		return nil, err
+	}
+	hsCtx, cancel := context.WithTimeout(ctx, hsBudget)
 	defer cancel()
 	// ServerName sets the SNI. Without it the handshake sends NO SNI and
 	// SNI-dependent servers (Cloudflare-fronted hosts — most public sites)
@@ -897,6 +943,10 @@ func probeHTTP(ctx context.Context, target string, timeout time.Duration, cert *
 	// the strip, so this is how dialWithProbeTimeout bounds each dial to
 	// the probe's own budget (min(timeout, probeDialBound)).
 	ctx = context.WithValue(ctx, probeTimeoutKey{}, timeout)
+	// ...and the ABSOLUTE deadline too (M2): the duration alone gives every
+	// dial and redirect hop a fresh budget; this makes TCP dial + TLS
+	// handshake across the whole chain share one.
+	ctx = context.WithValue(ctx, probeDeadlineKey{}, time.Now().Add(timeout))
 
 	origScheme := ""
 	hasUserinfo := false
