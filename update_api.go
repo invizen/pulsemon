@@ -146,6 +146,23 @@ func (s *Server) handleUpdate(w http.ResponseWriter, r *http.Request) {
 	// It anchors to the executable's directory (see updateLockPath), the
 	// same location the CLI's `pulsemon update` locks, so the two processes
 	// serialize on the same file
+	//
+	// M11: the spawning server holds THIS FLOCK until its own death — the
+	// invariant update_watchdog.go's guard-order comment documents (the
+	// watchdog waits for this process to exit, then acquires the flock).
+	// A --no-block restart returns in milliseconds while this process is
+	// still serving: releasing the lock at handler return would let a
+	// concurrent `pulsemon update` (or a second POST /api/update)
+	// overwrite <exe>.prev — the unverified NEW binary — while the
+	// watchdog still needs it for rollback. keepLocks flips on a
+	// successful restart dispatch below; the OS releases the flock when
+	// this process dies. A FAILED restart keeps serving, so the lock must
+	// be released (and the safety copy dropped — see below). updateMu is
+	// deliberately NOT held across the dispatch: the flock already blocks
+	// every re-entry path (in-process retry and CLI), and a wedged
+	// in-process mutex would outlive a handler whose process is only "on
+	// its way out" (a failed restart's server keeps serving for real).
+	keepLocks := false
 	lockFile, err := acquireUpdateLock()
 	if err != nil {
 		if errors.Is(err, errUpdateLockHeld) {
@@ -155,7 +172,11 @@ func (s *Server) handleUpdate(w http.ResponseWriter, r *http.Request) {
 		respondInternal(w, "update lock", err)
 		return
 	}
-	defer lockFile.Close()
+	defer func() {
+		if !keepLocks {
+			lockFile.Close()
+		}
+	}()
 
 	version := "latest"
 	var body struct {
@@ -339,8 +360,11 @@ func (s *Server) handleUpdate(w http.ResponseWriter, r *http.Request) {
 		// it rather than strand a full DB copy (secrets included) and
 		// leave a stale baseline for a later update's watchdog. A
 		// SUCCESSFUL spawn keeps the backup — the watchdog owns its
-		// lifecycle (the healthy path removes it, the unhealthy path
-		// restores from it), including when performRestart below fails.
+		// lifecycle: the healthy path removes or restores it, the
+		// unhealthy path restores-or-drops it, and its early exits drop
+		// it (M11). The one case the watchdog CANNOT own is a failed
+		// performRestart below — this process never dies, the watchdog's
+		// old-PID wait times out, and no consumer ever runs.
 		removeStalePreUpdateBackup()
 	}
 	// noBlock=true — the ONLY caller that gets --no-block: this handler
@@ -351,5 +375,17 @@ func (s *Server) handleUpdate(w http.ResponseWriter, r *http.Request) {
 	if err := performRestart(d, true); err != nil {
 		// The response is already sent; the only audience left is the log.
 		fmt.Fprintf(os.Stderr, "pulsemon: update restart failed after install: %v (check: %s)\n", err, journalHint(d))
+		// M11: this server KEEPS serving, so it must give the locks back
+		// (keepLocks stays false — the deferred unlocks run) and drop the
+		// safety copy: a spawned watchdog waits for THIS process to exit,
+		// and it never will, so no consumer will ever run. A surviving
+		// .preupdate would strand a full plaintext DB copy and a stale
+		// baseline for the next update.
+		removeStalePreUpdateBackup()
+	} else {
+		// M11: the restart is queued and this process is on its way out —
+		// keep both locks until the OS releases the flock at process exit
+		// (the watchdog's guard order depends on it).
+		keepLocks = true
 	}
 }

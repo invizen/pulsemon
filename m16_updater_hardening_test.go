@@ -142,11 +142,16 @@ func TestPreUpdateBackupNotStrandedOnDeadEnds(t *testing.T) {
 	if iSpawn < 0 {
 		t.Fatal("spawn-failure branch not found")
 	}
-	if seg := api[iSpawn : iSpawn+600]; !strings.Contains(seg, "removeStalePreUpdateBackup()") {
+	if seg := api[iSpawn : iSpawn+800]; !strings.Contains(seg, "removeStalePreUpdateBackup()") {
 		t.Fatal("the spawn-failure branch does not remove the stranded pre-update backup (m16)")
 	}
-	if n := strings.Count(api, "removeStalePreUpdateBackup()"); n != 1 {
-		t.Fatalf("removeStalePreUpdateBackup appears %d times in update_api.go, want exactly 1 (spawn-failure branch only — a successful spawn keeps the backup for the watchdog)", n)
+	// M11 added the second call site: the performRestart-FAILURE branch
+	// (this server keeps serving — no watchdog can ever run against a
+	// process that never died — so the safety copy must not be
+	// stranded). Both sites are dead ends with no consumer; a successful
+	// spawn still keeps the backup for the watchdog.
+	if n := strings.Count(api, "removeStalePreUpdateBackup()"); n != 2 {
+		t.Fatalf("removeStalePreUpdateBackup appears %d times in update_api.go, want exactly 2 (spawn-failure + restart-failure branches — a successful spawn keeps the backup for the watchdog)", n)
 	}
 	wdb := readSource(t, "update_watchdog.go")
 	iWant := strings.Index(wdb, "nothing to verify")

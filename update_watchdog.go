@@ -22,8 +22,9 @@ import (
 // healthzPayloadOK), and on failure restores <prev> over <dst> and restarts
 // the service.
 //
-// Exit codes: 0 = the new binary is healthy, or a rollback was performed
-// successfully; 1 = the rollback itself failed (the box needs a human).
+// Exit codes: 0 = the new binary is healthy, or a rollback (and, when one
+// was owed, the pre-update DB restore) completed successfully; 1 = the
+// self-heal failed or could not complete (the box needs a human).
 func runWatchdog(prev, dst, bus string, timeout time.Duration, oldPid int) int {
 	if prev == "" || dst == "" {
 		uErr("watchdog: --prev and --dst are required")
@@ -42,6 +43,10 @@ func runWatchdog(prev, dst, bus string, timeout time.Duration, oldPid int) int {
 	if oldPid > 0 && !waitForProcessExit(oldPid, wdOldProcTimeout) {
 		uErr("watchdog: old server process " + strconv.Itoa(oldPid) +
 			" still alive after " + wdOldProcTimeout.String() + "; exiting without touching the binary (its health is not the new one's)")
+		// M11: early exit — the spawning server never died (its restart
+		// failed or hung), so no consumer will ever run: drop the safety
+		// copy instead of stranding a full plaintext DB copy on disk.
+		removeStalePreUpdateBackup()
 		return 1
 	}
 	lockDeadline := time.Now().Add(lockRetryBudget)
@@ -54,6 +59,12 @@ func runWatchdog(prev, dst, bus string, timeout time.Duration, oldPid int) int {
 		}
 		if !errors.Is(err, errUpdateLockHeld) || !time.Now().Before(lockDeadline) {
 			uErr("watchdog: update lock: " + err.Error())
+			// M11: same dead end as the old-PID timeout — this watchdog
+			// will not run, so the safety copy must not be stranded.
+			// (If a concurrent update holds the lock it writes its own
+			// backup atomically; the worst case here is a skipped later
+			// verification, never a wrong restore.)
+			removeStalePreUpdateBackup()
 			return 1
 		}
 		time.Sleep(200 * time.Millisecond)
@@ -68,12 +79,65 @@ func runWatchdog(prev, dst, bus string, timeout time.Duration, oldPid int) int {
 		// incident left a HEALTHY service with its sensors wiped. This
 		// is the belt-and-suspenders check (DB restore + binary rollback
 		// if the live sensor count dropped below the pre-update one).
-		verifySensorsIntactWatchdog(db, prev, dst, bus)
+		// M11: the verifier reports its own outcome — a restore or
+		// rollback failure exits 1 (the box needs a human) instead of
+		// a silent 0.
+		if !verifySensorsIntactWatchdog(db, prev, dst, bus) {
+			return 1
+		}
 		return 0
 	}
 	uErr("watchdog: service not healthy after restart (" + detail + "); restoring " + prev)
 	if db != nil {
 		db.Close()
+	}
+	// M11: the unhealthy path must not strand pulsemon.db.preupdate
+	// (a full plaintext copy of the DB secrets), and rolling the binary
+	// back over a DB the broken release migrated forward can crash-loop
+	// the rolled-back binary. When a backup exists, restore it under the
+	// same confirmed-stopped contract the verifier uses (stop if needed,
+	// then re-read the state — a restore under a live writer corrupts
+	// data). When the restore is impossible, the backup is DROPPED rather
+	// than stranded — except when restoreDatabaseFile itself failed,
+	// where the manual-restore message points at the KEPT copy. The
+	// binary rollback + restart below run in every case (the known-good
+	// binary is the best available state); an incomplete DB restore
+	// exits 1.
+	restoreIncomplete := false
+	bkp := preUpdateBackupPath()
+	if _, serr := os.Stat(bkp); serr == nil {
+		state, sErr := serviceStateFn(bus)
+		if state == "running" || state == "pending" {
+			// A live (or in-transition) process may hold the DB: stop
+			// it first. A denied stop falls into the confirmed-stopped
+			// re-check below (the Windows VSA lacks SERVICE_STOP).
+			_ = stopForRestoreFn(bus)
+			state, sErr = serviceStateFn(bus)
+		}
+		if state == "stopped" && sErr == nil {
+			if err := restoreDatabaseFile(bkp, healthzDBPath()); err != nil {
+				uErr("watchdog: DATABASE RESTORE FAILED — restore " + bkp + " over the data DB manually (the backup was kept for that)")
+				restoreIncomplete = true
+			} else {
+				uInfo("watchdog: pre-update database restored from " + bkp)
+				// The live DB now IS the backup's content: drop the
+				// redundant plaintext-secrets copy. (The verifier keeps
+				// its copy as a manual re-restore anchor; here the
+				// restore SUCCEEDED and the known-good pair is live.)
+				if rerr := os.Remove(bkp); rerr != nil && !errors.Is(rerr, os.ErrNotExist) {
+					uWarn("watchdog: restored pre-update backup " + bkp + " could not be removed: " + rerr.Error())
+				}
+			}
+		} else {
+			why := "state=" + strconv.Quote(state)
+			if sErr != nil {
+				why += ", err=" + sErr.Error()
+			}
+			uErr("watchdog: cannot confirm the service is stopped (" + why + ") — dropping the pre-update backup " + bkp + " instead of restoring under a live writer")
+			if rerr := os.Remove(bkp); rerr != nil && !errors.Is(rerr, os.ErrNotExist) {
+				uWarn("watchdog: could not drop the unusable pre-update backup " + bkp + ": " + rerr.Error())
+			}
+		}
 	}
 	if err := rollbackBinaryFile(prev, dst); err != nil {
 		uErr("watchdog: rollback failed: " + err.Error())
@@ -102,6 +166,11 @@ func runWatchdog(prev, dst, bus string, timeout time.Duration, oldPid int) int {
 			return 1
 		}
 		uInfo("watchdog: service restarted with the previous binary")
+	}
+	if restoreIncomplete {
+		// M11: the DB restore was owed and failed — the box needs a
+		// human (the binary rollback still ran; see the message above).
+		return 1
 	}
 	return 0
 }
@@ -302,7 +371,13 @@ func restoreDatabaseFile(backup, live string) error {
 // The watchdog is detached (no console, no inherited pipes), so uInfo/uErr
 // would vanish: every finding also goes to pulsemon-watchdog.log next to
 // the DB — the operator's only post-mortem record.
-func verifySensorsIntactWatchdog(db *store.Store, prevBin, dstBin, bus string) {
+//
+// M11: the return value is the self-heal's outcome — false when a DB
+// restore or binary rollback FAILED or could not proceed (stop denied,
+// state unconfirmed): runWatchdog then exits 1 (the box needs a human).
+// Clean skips (no backup, empty baseline, intact sensors, unverifiable
+// live count) and completed self-heals return true.
+func verifySensorsIntactWatchdog(db *store.Store, prevBin, dstBin, bus string) bool {
 	// Close the live handle on every exit path (the healthy path's restore
 	// closes it even earlier, right after the live count is in hand, so the
 	// -wal/-shm deletion and rename are not blocked by a live handle).
@@ -328,7 +403,7 @@ func verifySensorsIntactWatchdog(db *store.Store, prevBin, dstBin, bus string) {
 
 	if _, err := os.Stat(backup); err != nil {
 		logLine("no pre-update backup at %s — sensor verification skipped", backup)
-		return
+		return true
 	}
 	// Read-only: the verifier must never write to the safety copy, and a
 	// read-write open would set journal_mode(WAL) and strand -wal/-shm
@@ -336,13 +411,13 @@ func verifySensorsIntactWatchdog(db *store.Store, prevBin, dstBin, bus string) {
 	bst, err := store.NewStoreReadOnly(backup)
 	if err != nil {
 		logLine("cannot open pre-update backup (%v) — sensor verification skipped", err)
-		return
+		return true
 	}
 	want, err := bst.SensorCount()
 	bst.Close()
 	if err != nil {
 		logLine("cannot count sensors in pre-update backup (%v) — sensor verification skipped", err)
-		return
+		return true
 	}
 	if want == 0 {
 		logLine("no sensors in the pre-update backup — nothing to verify")
@@ -352,13 +427,13 @@ func verifySensorsIntactWatchdog(db *store.Store, prevBin, dstBin, bus string) {
 		if err := os.Remove(backup); err != nil && !errors.Is(err, os.ErrNotExist) {
 			logLine("note: unused pre-update backup %s could not be removed (%v)", backup, err)
 		}
-		return
+		return true
 	}
 
 	live, ok, detail := restartSensorWait(db, restartSensorWaitTimeout)
 	if !ok {
 		logLine("live sensor count unavailable (%s) — the watchdog's unhealthy path owns a service that will not answer; leaving data as-is", detail)
-		return
+		return true
 	}
 	// Close the live handle before the service can be stopped and the
 	// staged backup renamed over the live path: a live handle makes the
@@ -380,7 +455,7 @@ func verifySensorsIntactWatchdog(db *store.Store, prevBin, dstBin, bus string) {
 		if err := os.Remove(backup); err != nil {
 			logLine("note: verified pre-update backup %s could not be removed (%v) — the next update replaces it atomically", backup, err)
 		}
-		return
+		return true
 	}
 	logLine("DATA LOSS after update: %s — restoring the pre-update DB and the previous binary", reason)
 
@@ -394,7 +469,7 @@ func verifySensorsIntactWatchdog(db *store.Store, prevBin, dstBin, bus string) {
 			// it first.
 			if err := stopForRestoreFn(bus); err != nil {
 				logLine("cannot stop the running service to restore the database (%v) — MANUAL ACTION REQUIRED: stop the pulsemon service, replace the data DB with the backup at %s, replace the service binary with %s, then start the service", err, backup, prevBin)
-				return
+				return false
 			}
 		}
 		// After a stop (or on any non-stopped state, undeterminable
@@ -405,18 +480,18 @@ func verifySensorsIntactWatchdog(db *store.Store, prevBin, dstBin, bus string) {
 		state, sErr = serviceStateFn(bus)
 		if sErr != nil || state != "stopped" {
 			logLine("refusing DB restore: service state=%q err=%v — a live service would hold the DB open, so nothing was restored; check the pulsemon service, then restore the DB from %s and the binary from %s if needed", state, sErr, backup, prevBin)
-			return
+			return false
 		}
 	}
 	// state == "stopped" (confirmed): no live writer; safe to restore.
 	if err := restoreDatabaseFile(backup, dbPath); err != nil {
 		logLine("DATABASE RESTORE FAILED: %v — restore %s over the data DB manually", err, backup)
-		return
+		return false
 	}
 	logLine("pre-update database restored from %s", backup)
 	if err := rollbackBinaryFile(prevBin, dstBin); err != nil {
 		logLine("BINARY ROLLBACK FAILED: %v — replace the service binary with %s manually", err, prevBin)
-		return
+		return false
 	}
 	logLine("previous binary restored to %s", dstBin)
 	// The SPAWN-TIME bus is authoritative here too: the service was just
@@ -429,16 +504,17 @@ func verifySensorsIntactWatchdog(db *store.Store, prevBin, dstBin, bus string) {
 	}
 	if restartBus == "" {
 		logLine("no service bus known (none passed and none detected) — if the service's recovery action is configured it will start the service on the restored pair by itself; otherwise start the pulsemon service manually")
-		return
+		return true
 	}
 	// Blocking restart: external process — the restart is confirmed
 	// complete before the watchdog exits (and before the flock drops).
 	// History: docs/DECISIONS.md → m8-noblock-only-in-process.
 	if err := performRestart(restartBus, false); err != nil {
 		logLine("restart after restore: %v — if the service's SCM recovery action is configured it will start the service on the restored pair by itself; otherwise start the pulsemon service manually", err)
-		return
+		return true
 	}
 	logLine("service restarted on the restored database and previous binary")
+	return true
 }
 
 // wdOldProcTimeout bounds the watchdog's wait for the SPAWNING server
