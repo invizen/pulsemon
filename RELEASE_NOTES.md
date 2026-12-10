@@ -1,71 +1,35 @@
-# pulsemon v1.3.5
+# pulsemon v1.3.6
 
 ## What's new
 
-This release ships a 38-finding external code-review batch (2 critical,
-18 major, 18 minor, plus nit groups) across the updater, probing,
-alerting, auth/API, TLS/settings, storage and frontend surfaces, verified
-with regression tests on every fix and a first fully green Windows test
-run in CI.
+A small follow-up release: six review nits deferred from the v1.3.5
+hardening batch, each fixed with a regression pin and verified against
+deliberate sabotage before landing.
 
-### Security & installer (Windows)
-- The Windows installer now resolves its data directory through a
-  function instead of an initialization procedure that Inno Setup never
-  calls — the directory-ACL hardening, service binPath quoting and
-  pre-update backup cleanup were silently no-ops against an empty path
-  and now actually run. A dead-code audit pin fails the build if any
-  installer routine is defined but never referenced.
-- Watchdog respawn now passes its full environment explicitly and
-  rejects systemd-run scopes that would not honor it; the update
-  rollback self-test and backup put-back paths gained behavioral pins.
-- Self-update keeps the `.preupdate` backup (mode 0600) when a restore
-  is impossible instead of dropping it, so a refused newer schema can
-  still be recovered; the SCM/WaitHint contract on Windows is asserted
-  per platform.
+### Self-update
+- Release-host allowlist matching is now case-insensitive, so a
+  legitimate mixed-case download redirect is no longer refused, and
+  the CDN zone rule admits exactly the published asset hosts instead
+  of any subdomain of the zone.
 
-### Probes & alerting
-- Probe HTTP/ICMP/TCP paths enforce an absolute per-target deadline
-  across all resolved IPs (no per-IP reset), with connection reuse and
-  bounded reader supervision; delivery retries use a single retry gate
-  with jittered backoff, and alert state transitions are context-aware
-  end to end.
-- Per-target send errors no longer touch the global engine counters;
-  webhook and SMTP delivery carry structured diagnostics and budget
-  ordering (budget check before semaphore acquisition) proven by
-  sabotage-verified pins.
+### API & health
+- The health/sensor count no longer includes sensors that are
+  mid-deletion, so the dashboard badge and the sensor list always
+  agree.
 
-### Auth / API / settings
-- Session validation and password changes are single-query and
-  context-threaded; a cancelled client context can no longer stamp or
-  extend the auth success cache. Settings saves commit
-  atomically with maintenance state, TLS port changes roll back
-  cleanly, and TLS restart requests are 503-guarded with a time-bounded
-  flag so a failed restart can no longer lock the endpoint forever.
-- TLS certificate uploads walk full PEM chains up front and validate
-  HTTP protocol details (HEAD/If-None-Match/JSON 404, Vary, gzip
-  q-trim, SMTP credential masking parity).
+### Probing
+- The stale-IP cache log prints the true remaining TTL instead of a
+  negative duration when an entry has already expired.
+- Target validation handles punycode hostnames and trailing dots
+  correctly, with the TLD shape bounded by an explicit pattern.
 
-### Storage & maintenance
-- Request-path database calls are context-threaded across store,
-  settings and auth; the schema-init migration carries the v14
-  rollover guard; the 15-minute hygiene loop (PRAGMA optimize, WAL
-  checkpoint) uses a dedicated connection with bounded acquisition so
-  it can no longer block writers or park Close for 30s, with a
-  behavioral Close-under-load pin.
-
-### Windows compatibility
-- The test suite now runs green on Windows in CI — the first time —
-  after triaging 29 platform assumptions (CRLF-normalized source pins,
-  per-platform errno shaping, Windows path/service contracts). All 29
-  were test-side; no product bugs.
-
-### Frontend & CI
-- Account modal guards against double-submit, the container image ships
-  its data directory with the correct ownership, and a 700-line
-  frontend robustness suite is now registered in CI (58 pins).
-- CI gates every push with race tests, govulncheck and the Windows
-  suite; the Windows release workflow keeps its build-only, offline
-  signing model.
+### CLI & internals
+- `pulsemon` usage text is generated from one shared string that
+  lists every command (including `restart` and `sign`); a pin fails
+  the build if a dispatched command is ever missing from it.
+- Dead write-deadline guards removed at all eight response-handler
+  sites, and the test suite's source pins were hardened to read files
+  through a CRLF-safe helper with fail-closed trimming.
 
 No API, database-schema, or configuration changes are required to
 upgrade; existing installs self-update through the normal channel.
