@@ -48,6 +48,17 @@ func TestM13ServiceStartupWaitHintAndCheckpoints(t *testing.T) {
 		t.Error("Execute never emits a svc.Status CheckPoint during startup — a startup longer than WaitHint is killed even while progressing")
 	}
 
+	// 2b. EVERY StartPending status carries the hint (R1 follow-up,
+	// 2026-12-10): the 5s checkpoint tick posted a bare status whose
+	// implicit WaitHint 0 overwrote the 30000 hint after the first
+	// tick — the same 1053 failure one tick late. Count-matched:
+	// every "State: svc.StartPending" literal must be the hinted form.
+	nStart := strings.Count(body, "State: svc.StartPending")
+	nHinted := strings.Count(body, "State: svc.StartPending, WaitHint: 30000")
+	if nStart != nHinted {
+		t.Errorf("Execute posts %d StartPending statuses but only %d carry WaitHint: 30000 — an unhinted StartPending (e.g. a checkpoint tick without the hint) resets the SCM startup window", nStart, nHinted)
+	}
+
 	// 3. The startup region (StartPending post -> Running post) keeps the
 	// ready gate, consumes change requests, and its Stop arm closes stop +
 	// posts StopPending.

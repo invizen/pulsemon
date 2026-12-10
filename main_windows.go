@@ -258,7 +258,14 @@ func (h *pulsemonHandler) Execute(args []string, r <-chan svc.ChangeRequest, s c
 		case <-tick.C:
 			if !stopRequested {
 				checkpoint++
-				s <- svc.Status{State: svc.StartPending, CheckPoint: checkpoint}
+				// R1 follow-up (m13): the checkpoint tick must RE-ARM
+				// the wait hint, not reset it — x/sys/svc copies
+				// WaitHint verbatim, so a bare status here wrote 0
+				// over the 30000 hint after the first tick and the
+				// SCM's default window then killed a slow-but-
+				// progressing startup (Error 1053 — the exact m13
+				// failure, one tick late).
+				s <- svc.Status{State: svc.StartPending, WaitHint: 30000, CheckPoint: checkpoint}
 			}
 		}
 	}
