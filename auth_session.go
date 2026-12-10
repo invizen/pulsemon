@@ -193,7 +193,7 @@ func (a *AuthState) sweepExpiredSessions(now time.Time) {
 
 // sessionWithinMaxAge reports whether the session is still within the
 // absolute authSessionMaxAge cap from its login time (s.created). Unlike
-// s.expiry — which ValidSession and SessionUser slide forward on every live
+// s.expiry — which SessionUser/SessionUserAndRenewal slide forward on every live
 // hit — created is fixed at login, so this is what bounds the total lifetime
 // of a continuously-active session. A session past the cap is rejected and
 // deleted by the caller even if its sliding expiry is still in the future.
@@ -204,7 +204,7 @@ func (a *AuthState) sessionWithinMaxAge(s authSession) bool {
 
 // SessionUser returns the username a live session belongs to, validating
 // the expiry (deleting the entry if lapsed) so the result is safe to use
-// as an authorization check on its own. Like ValidSession it re-checks the
+// as an authorization check on its own. It re-checks the
 // owner against the users table (TTL-cached) — the in-memory map alone
 // cannot see an out-of-band account deletion — and slides the expiry on a
 // live hit: this is the validation path for the gate-exempt
@@ -353,7 +353,7 @@ func (a *AuthState) dropUserSessionsExcept(username, keepTok string) {
 // user may survive.
 // History: docs/DECISIONS.md → m11-password-change-session-rotation
 func (a *AuthState) RotateUserSessions(username string, cookieSecure bool) (string, error) {
-	tok, err := newSessionToken()
+	tok, err := newSessionTokenFn()
 	if err != nil {
 		a.dropUserSessionsExcept(username, "")
 		return "", err
@@ -382,6 +382,10 @@ func (a *AuthState) SessionCookieSecure(tok string) bool {
 	s, ok := a.sessions[tok]
 	return ok && s.cookieSecure
 }
+
+// newSessionTokenFn is the token-mint seam (tests force a mint failure to
+// pin RotateUserSessions' fail-closed path through the handler).
+var newSessionTokenFn = newSessionToken
 
 // newSessionToken returns an opaque random session id (base64url, 192 bits
 // of entropy — it lives only in the cookie and the in-memory map).

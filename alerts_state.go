@@ -20,7 +20,7 @@ import (
 // log (the current warning -> up row is already committed by the caller,
 // so the row before it is the previous transition), which keeps the
 // distinction across a process restart between the two transitions.
-func (pw *ProbeWorker) finalRecoveryFromWarning(id, oldStatus, newStatus string) bool {
+func (pw *ProbeWorker) finalRecoveryFromWarning(ctx context.Context, id, oldStatus, newStatus string) bool {
 	if oldStatus != "warning" || newStatus != "up" {
 		return false
 	}
@@ -29,7 +29,7 @@ func (pw *ProbeWorker) finalRecoveryFromWarning(id, oldStatus, newStatus string)
 	// inverts ts ordering and OFFSET 1 picks the wrong row — the rowid is
 	// monotonic for an append-only log. History: docs/DECISIONS.md →
 	// n2-clockstep-and-ctx-hygiene.
-	err := pw.db.QueryRow(`SELECT from_status, to_status FROM events
+	err := pw.db.QueryRowContext(ctx, `SELECT from_status, to_status FROM events
 		WHERE sensor_id = ? ORDER BY id DESC LIMIT 1 OFFSET 1`, id).Scan(&from, &to)
 	if err != nil {
 		return false // no prior event (fresh sensor, 24h-purged history): no evidence of an alerted outage
@@ -46,9 +46,9 @@ type alertMemEntry struct {
 
 // alertStateSelect reads a sensor's durable alert_state row. Seam: tests
 // count lookups to pin the in-memory cache in front of it.
-var alertStateSelect = func(db *store.Store, id string) (string, string, error) {
+var alertStateSelect = func(ctx context.Context, db *store.Store, id string) (string, string, error) {
 	var status, ts string
-	err := db.QueryRow("SELECT status, last_ts FROM alert_state WHERE sensor_id = ?", id).Scan(&status, &ts)
+	err := db.QueryRowContext(ctx, "SELECT status, last_ts FROM alert_state WHERE sensor_id = ?", id).Scan(&status, &ts)
 	return status, ts, err
 }
 
@@ -70,7 +70,7 @@ func (pw *ProbeWorker) maybeRealert(ctx context.Context, c sensorConfig, status 
 	if inMem {
 		lastStatus, lastTs = mem.status, store.FormatTS(mem.ts)
 	} else {
-		ls, lt, err := alertStateSelect(pw.db, c.id)
+		ls, lt, err := alertStateSelect(ctx, pw.db, c.id)
 		if err != nil {
 			// Only a genuinely MISSING row (sql.ErrNoRows) seeds: there is
 			// no durable state for this sensor, and stamping "now" is the
@@ -231,15 +231,23 @@ func (pw *ProbeWorker) scheduleAlertRetry(id, status string) {
 	// guards against, and the context aborts it too.
 	res, err := pw.db.ExecContext(pw.stopCtx, `UPDATE alert_state SET last_ts = ? WHERE sensor_id = ? AND status = ?`,
 		store.FormatTS(backdated), id, status)
-	if err == nil {
-		if n, _ := res.RowsAffected(); n > 0 {
-			pw.alertMemMu.Lock()
-			if cur, ok := pw.alertMem[id]; ok && cur.status == status {
-				cur.ts = backdated
-				pw.alertMem[id] = cur
-			}
-			pw.alertMemMu.Unlock()
+	if err != nil {
+		// m11#4: a swallowed write error leaves the sensor on the full
+		// re-alert interval with nothing in the log to say why (setAlertState
+		// logs its own). A shutdown abort (stopCtx cancelling the statement)
+		// is the expected n9 path, not a fault — stay quiet for it.
+		if pw.stopCtx.Err() == nil {
+			log.Printf("alert: failed to schedule retry for %s: %v", id, err)
 		}
+		return
+	}
+	if n, _ := res.RowsAffected(); n > 0 {
+		pw.alertMemMu.Lock()
+		if cur, ok := pw.alertMem[id]; ok && cur.status == status {
+			cur.ts = backdated
+			pw.alertMem[id] = cur
+		}
+		pw.alertMemMu.Unlock()
 	}
 }
 

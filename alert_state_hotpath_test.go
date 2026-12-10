@@ -122,9 +122,9 @@ func TestMaybeRealertPopulatesAlertMemOnCacheMiss(t *testing.T) {
 	lookups := 0
 	orig := alertStateSelect
 	t.Cleanup(func() { alertStateSelect = orig })
-	alertStateSelect = func(db *store.Store, id string) (string, string, error) {
+	alertStateSelect = func(ctx context.Context, db *store.Store, id string) (string, string, error) {
 		lookups++
-		return orig(db, id)
+		return orig(ctx, db, id)
 	}
 
 	c := sensorConfig{id: id, name: "coldmem"}
@@ -159,7 +159,7 @@ func TestMaybeRealertTransientDBErrorDoesNotSeed(t *testing.T) {
 
 	orig := alertStateSelect
 	t.Cleanup(func() { alertStateSelect = orig })
-	alertStateSelect = func(db *store.Store, id string) (string, string, error) {
+	alertStateSelect = func(ctx context.Context, db *store.Store, id string) (string, string, error) {
 		return "", "", errors.New("SQLITE_BUSY (transient)")
 	}
 	c := sensorConfig{id: id, name: "transient"}

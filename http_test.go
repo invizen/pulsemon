@@ -644,9 +644,11 @@ func TestVerifyHTTPCert(t *testing.T) {
 	if err := verifyHTTPCert([]*x509.Certificate{expLeaf}, "127.0.0.1", nil, false); err == nil {
 		t.Error("expired self-signed accepted, want reject")
 	}
-	// No presented certs (plain HTTP) -> nothing to verify, accepted.
-	if err := verifyHTTPCert(nil, "127.0.0.1", nil, false); err != nil {
-		t.Errorf("empty presented certs rejected: %v", err)
+	// No presented certs: verifyHTTPCert runs only inside the TLS dial, so
+	// zero peer certs is a handshake that proved nothing -> fail closed
+	// (m3, W2-A; was accepted as "plain HTTP").
+	if err := verifyHTTPCert(nil, "127.0.0.1", nil, false); err == nil {
+		t.Error("empty presented certs accepted, want fail-closed")
 	}
 	// Wrong host -> rejected.
 	if err := verifyHTTPCert([]*x509.Certificate{leaf}, "10.9.9.9", nil, false); err == nil {
@@ -692,23 +694,23 @@ func TestVerifyHTTPCertSelfSignedExactMatchOnly(t *testing.T) {
 	bareCert := certFor("example.com")
 
 	// Exact match still works (no fallback needed).
-	if err := verifyHTTPCert([]*x509.Certificate{wwwCert}, "www.example.com", nil, false); err != nil {
+	if err := verifyHTTPCert([]*x509.Certificate{wwwCert}, "www.example.com", lanPeer, false); err != nil {
 		t.Errorf("exact match rejected: %v", err)
 	}
-	if err := verifyHTTPCert([]*x509.Certificate{bareCert}, "example.com", nil, false); err != nil {
+	if err := verifyHTTPCert([]*x509.Certificate{bareCert}, "example.com", lanPeer, false); err != nil {
 		t.Errorf("exact match rejected: %v", err)
 	}
 	// www-variant SAN vs bare target -> now REJECTED on the self-signed path
 	// (the www fallback is system-trusted-only).
-	if err := verifyHTTPCert([]*x509.Certificate{wwwCert}, "example.com", nil, false); err == nil {
+	if err := verifyHTTPCert([]*x509.Certificate{wwwCert}, "example.com", lanPeer, false); err == nil {
 		t.Error("bare target vs www SAN accepted, want reject (no www fallback on self-signed)")
 	}
 	// bare SAN vs www target -> now REJECTED on the self-signed path.
-	if err := verifyHTTPCert([]*x509.Certificate{bareCert}, "www.example.com", nil, false); err == nil {
+	if err := verifyHTTPCert([]*x509.Certificate{bareCert}, "www.example.com", lanPeer, false); err == nil {
 		t.Error("www target vs bare SAN accepted, want reject (no www fallback on self-signed)")
 	}
 	// A different domain must NOT be accepted.
-	if err := verifyHTTPCert([]*x509.Certificate{wwwCert}, "other.com", nil, false); err == nil {
+	if err := verifyHTTPCert([]*x509.Certificate{wwwCert}, "other.com", lanPeer, false); err == nil {
 		t.Error("unrelated host accepted, want reject")
 	}
 }
@@ -731,19 +733,19 @@ func TestVerifyHTTPCertNoWWWVariant(t *testing.T) {
 	bareOnly := selfSignedWithSANs(t, nil, []string{"example.com"})
 
 	// Control: exact match is accepted.
-	if err := verifyHTTPCert([]*x509.Certificate{wwwOnly}, "www.example.com", nil, false); err != nil {
+	if err := verifyHTTPCert([]*x509.Certificate{wwwOnly}, "www.example.com", lanPeer, false); err != nil {
 		t.Errorf("exact www match rejected: %v", err)
 	}
-	if err := verifyHTTPCert([]*x509.Certificate{bareOnly}, "example.com", nil, false); err != nil {
+	if err := verifyHTTPCert([]*x509.Certificate{bareOnly}, "example.com", lanPeer, false); err != nil {
 		t.Errorf("exact bare match rejected: %v", err)
 	}
 	// F13: www-only cert vs bare target -> REJECTED (was accepted pre-F13 on
 	// the system-trusted branch).
-	if err := verifyHTTPCert([]*x509.Certificate{wwwOnly}, "example.com", nil, false); err == nil {
+	if err := verifyHTTPCert([]*x509.Certificate{wwwOnly}, "example.com", lanPeer, false); err == nil {
 		t.Error("www-only cert accepted for bare target, want reject (F13: no www variant fallback)")
 	}
 	// F13: bare-only cert vs www target -> REJECTED.
-	if err := verifyHTTPCert([]*x509.Certificate{bareOnly}, "www.example.com", nil, false); err == nil {
+	if err := verifyHTTPCert([]*x509.Certificate{bareOnly}, "www.example.com", lanPeer, false); err == nil {
 		t.Error("bare-only cert accepted for www target, want reject (F13: no www variant fallback)")
 	}
 }

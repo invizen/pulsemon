@@ -34,9 +34,9 @@ func TestRealertUsesAlertMemCache(t *testing.T) {
 	lookups := 0
 	orig := alertStateSelect
 	t.Cleanup(func() { alertStateSelect = orig })
-	alertStateSelect = func(db *store.Store, id string) (string, string, error) {
+	alertStateSelect = func(ctx context.Context, db *store.Store, id string) (string, string, error) {
 		lookups++
-		return orig(db, id)
+		return orig(ctx, db, id)
 	}
 
 	// Cold cache: one lookup seeds via the miss path (row absent ->

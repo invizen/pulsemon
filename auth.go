@@ -38,7 +38,8 @@ import (
 const (
 	authSessionName = "pulsemon_session"
 	// authSessionTTL is the SLIDING inactivity window: a session lapses if it
-	// goes unused for this long. ValidSession and SessionUser move expiry
+	// goes unused for this long. SessionUser and SessionUserAndRenewal move
+	// expiry
 	// forward on every live hit, so an active operator stays logged in while
 	// an idle session dies after a week. It is deliberately SHORTER than
 	// authSessionMaxAge (see below): with the two equal the sliding machinery
@@ -145,7 +146,7 @@ type authSession struct {
 	user   string
 	expiry time.Time
 	// created is the login time, kept for the absolute authSessionMaxAge cap.
-	// Unlike expiry — which ValidSession and SessionUser slide forward on every
+	// Unlike expiry — which SessionUser/SessionUserAndRenewal slide forward on every
 	// live hit — created is fixed at login and never moved, so it bounds the
 	// total lifetime of a continuously-active session. The sliding TTL alone
 	// can't do that: activity keeps pushing expiry out, so without this field
@@ -154,7 +155,7 @@ type authSession struct {
 	// cookieIssued is when the browser cookie for this session was last
 	// (re)issued. The cookie carries a fixed Max-Age=authSessionTTL set at
 	// login, so without re-issuance the browser deletes it exactly TTL
-	// after login even though ValidSession slides the in-memory expiry on
+	// after login even though SessionUser slides the in-memory expiry on
 	// every use — the sliding-session design was defeated by the cookie's
 	// fixed expiry. authGate re-issues the
 	// same token once the cookie ages past half the TTL, keeping an

@@ -19,24 +19,13 @@ import (
 	"unicode/utf8"
 )
 
-// resolveDestinationsFromDB resolves the active, URL-configured providers
-// (with the Telegram chat_id) from the DB — the single place that turns
-// raw provider settings into delivery destinations, run at snapshot-load
-// time so the hot path reads the result lock-free. Every key — Enabled,
-// HasURL, URL, chat_id — is evaluated fail-loud from ONE bulk settings
-// read (getAllSettings): a real read failure aborts the load (the caller
-// keeps the previous snapshot), for EVERY key. Swallowing Enabled/HasURL
-// (GetSetting) let a transient lock silently DROP a provider from an
-// installed snapshot — alerts for it stopped until the next settings
-// save: the exact half-read state the snapshot design forbids.
-func resolveDestinationsFromDB(db *store.Store) ([]dest, error) {
-	m, err := getAllSettings(db)
-	if err != nil {
-		return nil, err
-	}
-	return resolveDestsGet(func(k string) (string, error) { return m[k], nil })
-}
-
+// resolveDestsGet turns raw provider settings into delivery destinations
+// (Enabled/HasURL/URL/chat_id), every key evaluated fail-loud through get:
+// a real read failure aborts the load and the caller keeps the previous
+// snapshot — swallowing one key let a transient lock silently DROP a
+// provider from an installed snapshot (the half-read state the snapshot
+// design forbids). (The old resolveDestinationsFromDB wrapper had no
+// callers and was removed — W2-A N2.)
 func resolveDestsGet(get settingGet) ([]dest, error) {
 	var dests []dest
 	for _, p := range providerList {
@@ -619,7 +608,7 @@ func (pw *ProbeWorker) deliverOne(d dest, name, target, oldState, state string, 
 			body = smtpBodyRe(state, name, target, rttMs)
 		}
 		if d.smtp == nil {
-			log.Printf("smtp alert to %s: dest carries no resolved config", url)
+			log.Printf("smtp alert to %s: dest carries no resolved config", logSafe(url))
 			return deliveryPermanent
 		}
 		return pw.sendSMTPWithRetry(*d.smtp, url, subject, body)
@@ -646,7 +635,7 @@ func (pw *ProbeWorker) sendSMTPWithRetry(cfg smtpConfig, url, subject, body stri
 		return err != nil, 0, err
 	})
 	if err != nil {
-		log.Printf("smtp alert to %s: %v", url, logSafe(err.Error())) // n9: log-forging guard
+		log.Printf("smtp alert to %s: %v", logSafe(url), logSafe(err.Error())) // n9: log-forging guard
 		if permanent {
 			return deliveryPermanent
 		}
@@ -747,7 +736,7 @@ func (pw *ProbeWorker) TestWebhook(ctx context.Context, kind string) (bool, stri
 		}
 		return true, "test email sent via " + p.Label + " (SMTP 250 OK)"
 	} else {
-		body = map[string]any{"text": "✅ *pulsemon: test alert*\n*Sensor*: settings\n*Target*: webhook-verify\n*State*: **test** — this message confirms your " + p.Label + " webhook works."}
+		body = map[string]any{"text": "✅ *pulsemon: test alert*\n*Sensor*: settings\n*Target*: webhook-verify\n*State*: *test* — this message confirms your " + p.Label + " webhook works."}
 	}
 	// Single transport seam with postJSON (doWebhookPost): the shared
 	// hardened client, the capped drain, and the URL redaction live there.
@@ -960,10 +949,11 @@ func webhookStatusErr(code int, body []byte) error {
 	return fmt.Errorf("endpoint returned %d", code)
 }
 
-// parseRetryAfter parses a Retry-After header value — integer seconds or an
-// HTTP-date (relative to now) — into a duration. Unparseable, empty, or
-// past values yield 0 (fall back to the fixed schedule). retryAlert applies
-// the maxAlertRetryAfter cap.
+// parseRetryAfter parses a Retry-After header value — integer seconds, a
+// plain fractional decimal (Discord sends "1.5"), or an HTTP-date (relative
+// to now) — into a duration. Unparseable, empty, or past values yield 0
+// (fall back to the fixed schedule). retryAlert applies the
+// maxAlertRetryAfter cap.
 func parseRetryAfter(v string, now time.Time) time.Duration {
 	v = strings.TrimSpace(v)
 	if v == "" {
@@ -977,6 +967,16 @@ func parseRetryAfter(v string, now time.Time) time.Duration {
 			return maxAlertRetryAfter
 		}
 		return time.Duration(secs) * time.Second
+	}
+	// Fractional seconds: digits and ONE dot only — ParseFloat alone would
+	// also take NaN/Inf/1e3/0x1p4, none of which is a Retry-After.
+	if strings.Contains(v, ".") && strings.Trim(v, "0123456789.") == "" {
+		if f, err := strconv.ParseFloat(v, 64); err == nil && f > 0 {
+			if f >= maxAlertRetryAfter.Seconds() {
+				return maxAlertRetryAfter
+			}
+			return time.Duration(f * float64(time.Second))
+		}
 	}
 	if t, err := http.ParseTime(v); err == nil {
 		if d := t.Sub(now); d > 0 {

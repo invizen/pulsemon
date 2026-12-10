@@ -31,7 +31,7 @@ type probeEntry struct {
 	tsMS int64
 	// rtt is the reply time in ms; NaN = lost probe (matches SQL
 	// rtt_ms IS NULL). A value — not *float64 — so the series is
-	// pointer-free: 16-byte entries, no per-reply heap float for the GC to
+	// pointer-free: 24-byte entries, no per-reply heap float for the GC to
 	// scan (at 100 sensors x 24h x 5s that is ~1.7M entries — a pointer
 	// layout would be tens of MB of heap pointers).
 	rtt float32
@@ -125,7 +125,7 @@ type minuteBucket struct {
 // age out of the raw window are folded into a minute bucket (each entry is
 // folded exactly once), and minute buckets older than 24h are evicted
 // (decrementing the 24h counters). This bounds memory at ~max(1h,60) raw
-// entries + 1440 minute buckets per sensor — ~57 KB at a 5s interval — instead
+// entries + 1440 minute buckets per sensor — ~63 KB live at a 5s interval (720 raw × 24 B + 1440 buckets × 32 B; up to ~100 KB with append slack) — instead
 // of a full 24h of raw probes (17,280 entries ≈ 276 KB, up to ~2× with slice
 // slack). Slow-interval sensors (whose last-60 window already spans >1h) fold
 // nothing and stay at ~60 raw entries + no buckets, as before.
@@ -577,7 +577,7 @@ func (pw *ProbeWorker) warmStats(ctx context.Context) {
 func (pw *ProbeWorker) recordProbe(id string, e probeEntry) {
 	// Refuse to create a series for a sensor that no longer EXISTS: an
 	// in-flight probe (doProbe/PingNow) can complete after Remove deleted
-	// the state, and creating here would pin a ~57 KB ghost series the
+	// the state, and creating here would pin a ~63-100 KB ghost series the
 	// vanished pass never sweeps (it iterates pw.loops). "No longer exists"
 	// means absent from BOTH pw.sensors AND pw.wasPaused: syncSensors
 	// empties pw.sensors for every PAUSED sensor (and new sensors start

@@ -28,7 +28,7 @@ func TestFinalRecoveryOrdersByIdNotTs(t *testing.T) {
 	fcSensor(t, db, "s1", "s1", "active")
 	mustExecN2(t, db, `INSERT INTO events (sensor_id, ts, from_status, to_status) VALUES ('s1', ?, 'error', 'warning')`, store.FormatTS(time.Now().Add(time.Hour)))
 	mustExecN2(t, db, `INSERT INTO events (sensor_id, ts, from_status, to_status) VALUES ('s1', ?, 'warning', 'up')`, store.FormatTS(time.Now().Add(-time.Hour)))
-	if !pw.finalRecoveryFromWarning("s1", "warning", "up") {
+	if !pw.finalRecoveryFromWarning(context.Background(), "s1", "warning", "up") {
 		t.Fatal("ts-inverted fixture: ORDER BY id must still see the error->warning row (N2)")
 	}
 	// Control: a monotonic fixture answers the same under either ordering —
@@ -36,7 +36,7 @@ func TestFinalRecoveryOrdersByIdNotTs(t *testing.T) {
 	fcSensor(t, db, "s2", "s2", "active")
 	mustExecN2(t, db, `INSERT INTO events (sensor_id, ts, from_status, to_status) VALUES ('s2', ?, 'error', 'warning')`, store.FormatTS(time.Now().Add(-2*time.Hour)))
 	mustExecN2(t, db, `INSERT INTO events (sensor_id, ts, from_status, to_status) VALUES ('s2', ?, 'warning', 'up')`, store.FormatTS(time.Now().Add(-time.Hour)))
-	if !pw.finalRecoveryFromWarning("s2", "warning", "up") {
+	if !pw.finalRecoveryFromWarning(context.Background(), "s2", "warning", "up") {
 		t.Fatal("control: monotonic fixture must detect the final recovery")
 	}
 	// Control: up->warning->up flapping stays silent (the documented
@@ -44,7 +44,7 @@ func TestFinalRecoveryOrdersByIdNotTs(t *testing.T) {
 	fcSensor(t, db, "s3", "s3", "active")
 	mustExecN2(t, db, `INSERT INTO events (sensor_id, ts, from_status, to_status) VALUES ('s3', ?, 'up', 'warning')`, store.FormatTS(time.Now().Add(-2*time.Hour)))
 	mustExecN2(t, db, `INSERT INTO events (sensor_id, ts, from_status, to_status) VALUES ('s3', ?, 'warning', 'up')`, store.FormatTS(time.Now().Add(-time.Hour)))
-	if pw.finalRecoveryFromWarning("s3", "warning", "up") {
+	if pw.finalRecoveryFromWarning(context.Background(), "s3", "warning", "up") {
 		t.Fatal("control: up->warning->up flapping must stay silent")
 	}
 }

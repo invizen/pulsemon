@@ -148,7 +148,14 @@ func splitHostPortLenient(v string) (host, port string, hasPort bool) {
 			if strings.HasPrefix(rest, ":") {
 				return host, rest[1:], true
 			}
-			return host, "", false
+			if rest == "" {
+				return host, "", false
+			}
+			// Trailing text after ']' ("[::1].evil.com") is not a
+			// bracketed literal: do NOT clip it down to the bare
+			// host (that turned it into the IP literal ::1 and
+			// sailed past setupHostSafe/hostAllowed). Fall through
+			// and return the whole value, which matches nothing.
 		}
 	}
 	if h, p, err := net.SplitHostPort(v); err == nil {
@@ -522,6 +529,17 @@ func (s *Server) authGate() http.Handler {
 						noRenew = true
 					}
 				}
+				// M6: the password change is the fourth session-ender: the
+				// handler rotates (old token dropped, ONE new Set-Cookie).
+				// A renewal here would emit a second Set-Cookie carrying
+				// the dying token ahead of the rotated one.
+				if !noRenew && r.Method == http.MethodPost {
+					if rest, ok := strings.CutPrefix(r.URL.Path, "/api/auth/users/"); ok {
+						if name, ok := strings.CutSuffix(rest, "/password"); ok && strings.ToLower(name) == user {
+							noRenew = true
+						}
+					}
+				}
 				if due && !noRenew {
 					s.setAuthCookieLifetime(w, r, tok, pinSecure, renewAge)
 					s.auth.stampCookieIssued(tok)
@@ -583,6 +601,12 @@ func stripDefaultPort(host, scheme string) string {
 		return host
 	}
 	if (scheme == "https" && p == "443") || (scheme == "http" && p == "80") {
+		// M7: SplitHostPort strips the IPv6 brackets; put them back so a
+		// default-port Host compares equal to the browser's portless
+		// Origin ("[2001:db8::1]" is what the no-port spelling keeps).
+		if strings.Contains(h, ":") {
+			return "[" + h + "]"
+		}
 		return h
 	}
 	return host

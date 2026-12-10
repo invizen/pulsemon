@@ -742,11 +742,15 @@ func initProbeCA() error {
 //
 // host is the target's hostname (e.g. "10.0.0.5" or "router.local"). An IP
 // literal is normalized so x509 matches it against IP SANs, not DNS names.
-// A nil/empty presented slice (plain HTTP, or no certs) is accepted — there
-// is nothing to verify.
+// An empty presented slice FAILS CLOSED (m3): this runs only inside the TLS
+// dial, where zero peer certificates means the handshake proved nothing.
 func verifyHTTPCert(presented []*x509.Certificate, host string, peerIP net.IP, hasUserinfo bool) error {
 	if len(presented) == 0 {
-		return nil
+		// m3 (W2-A): the only caller is probeDialTLS, which ALWAYS ran a
+		// TLS handshake — zero peer certificates there is not "plain
+		// HTTP, nothing to verify", it is a handshake that proved
+		// nothing. Fail closed.
+		return &certVerifyError{err: errors.New("TLS handshake presented no peer certificate")}
 	}
 	if host == "" {
 		return errors.New("pulsemon: no target host to verify TLS certificate against")
@@ -760,8 +764,19 @@ func verifyHTTPCert(presented []*x509.Certificate, host string, peerIP net.IP, h
 	// routable IP on a public hostname would otherwise slip through branch
 	// (b). An IP-literal host is judged as before.
 	effHost := host
-	if net.ParseIP(host) == nil && peerIP != nil && len(peerIP) > 0 {
-		effHost = peerIP.String()
+	// m3 (W2-A): a HOSTNAME target whose peer address is unknown (a
+	// non-TCP RemoteAddr) cannot be judged public/private at all —
+	// isPublicProbeIP(hostname) is false, which used to fail OPEN into the
+	// homelab self-signed acceptance. Unknown peer = no self-signed
+	// acceptance (branch (b) below); a CA-trusted cert (branch (a)) is
+	// judged by its chain, not by the peer, and still passes.
+	peerUnknown := false
+	if net.ParseIP(host) == nil {
+		if len(peerIP) > 0 {
+			effHost = peerIP.String()
+		} else {
+			peerUnknown = true
+		}
 	}
 	leaf := presented[0]
 
@@ -814,7 +829,7 @@ func verifyHTTPCert(presented []*x509.Certificate, host string, peerIP net.IP, h
 	// cert would harvest the Basic auth header) and no public IP literal
 	// (a self-signed cert on a globally routable IP is not an operator's
 	// device — pin it via PULSEMON_CA_FILE instead).
-	if selfSigned && !hasUserinfo && !isPublicProbeIP(effHost) {
+	if selfSigned && !hasUserinfo && !peerUnknown && !isPublicProbeIP(effHost) {
 		roots := x509.NewCertPool()
 		roots.AddCert(leaf)
 		optsB := x509.VerifyOptions{Roots: roots, Intermediates: inter, KeyUsages: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}}
@@ -829,6 +844,8 @@ func verifyHTTPCert(presented []*x509.Certificate, host string, peerIP net.IP, h
 	switch {
 	case selfSigned && hasUserinfo:
 		reason = "TLS certificate is self-signed, but the target carries credentials (user:pass@) — self-signed certs are refused for credential-bearing targets (an on-path attacker minting a matching cert would harvest the Basic auth header); install a CA-signed cert or pin the issuing CA via PULSEMON_CA_FILE"
+	case selfSigned && peerUnknown:
+		reason = "TLS certificate is self-signed and the peer address is unknown — refused (cannot tell a homelab device from a public host); pin the exact cert or its issuing CA via PULSEMON_CA_FILE"
 	case selfSigned && isPublicProbeIP(effHost):
 		reason = "TLS certificate is self-signed for a public IP — refused; pin the exact cert (CA:TRUE) or its issuing CA via PULSEMON_CA_FILE"
 	default:
@@ -847,14 +864,22 @@ func verifyHTTPCert(presented []*x509.Certificate, host string, peerIP net.IP, h
 // (the tailnet is the operator's extended LAN) — the same opt-out the
 // webhook cleartext gates share via isPrivateOrAllowedCGNAT. An
 // IPv4-mapped IPv6 address (::ffff:a.b.c.d) is judged as the embedded
-// IPv4. Hostname targets return false: self-signed acceptance is keyed on
-// the operator-controlled name (router.local), and the IP behind it is not
-// visible at cert-verify time (per-hop pins are a redirect-chain concern,
-// not a trust-store one).
+// IPv4. Hostname targets return false here: verifyHTTPCert resolves a
+// hostname to the dialed PEER address (conn.RemoteAddr) and judges THAT, and
+// refuses the self-signed branch when the peer is unknown.
 func isPublicProbeIP(host string) bool {
 	ip := net.ParseIP(host)
 	if ip == nil {
 		return false
+	}
+	// m3 (W2-A): the cloud metadata services are never "private homelab
+	// devices", whatever range they sit in — the Alibaba one is inside
+	// CGNAT (private under PULSEMON_ALLOW_CGNAT) and the AWS IPv6 one
+	// inside ULA. Judge them public BEFORE those exemptions so no
+	// self-signed cert is ever accepted from them (webhook.go keeps the
+	// same two entries hard-blocked under the opt-out).
+	if ip.Equal(imdsAlibabaV4) || ip.Equal(imdsAWSV6) {
+		return true
 	}
 	if ip4 := ip.To4(); ip4 != nil {
 		switch {
@@ -879,6 +904,19 @@ func isPublicProbeIP(host string) bool {
 	}
 	return true
 }
+
+// Cloud instance-metadata addresses that sit inside otherwise-private
+// ranges (see isPublicProbeIP and webhook.go blockedSubnets). Same two
+// entries webhook.go hard-blocks.
+var (
+	imdsAlibabaV4 = net.ParseIP(imdsAlibabaV4Lit)
+	imdsAWSV6     = net.ParseIP(imdsAWSV6Lit)
+)
+
+const (
+	imdsAlibabaV4Lit = "100.100.100" + ".200"
+	imdsAWSV6Lit     = "fd00:ec2::" + "254"
+)
 
 // drainBodyCap bounds how much of a response body probeHTTP will read so
 // the transport can reuse the keep-alive connection. An UNREAD body makes

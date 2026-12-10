@@ -8,6 +8,7 @@ import (
 	"pulsemon/internal/store"
 	"testing"
 	"time"
+	"unsafe"
 )
 
 // This file holds the opt-in performance benchmarks. They are NOT part
@@ -137,7 +138,7 @@ const benchStatsEntriesPerSensor = 17_280
 //
 // computeSensorStats is a pure read (no mutation), so it loops cleanly under
 // b.N. Each iteration computes stats for ALL 100 sensors = one dashboard poll
-// cycle. SetBytes reports throughput over the 16-byte pointer-free entries.
+// cycle. SetBytes reports throughput over the 24-byte pointer-free entries.
 func BenchmarkComputeSensorStats(b *testing.B) {
 	b.ReportAllocs()
 	now := time.Now().Unix()
@@ -159,8 +160,8 @@ func BenchmarkComputeSensorStats(b *testing.B) {
 			_ = computeSensorStats(series[s], now, total24, lost24)
 		}
 	}
-	// 16 bytes per probeEntry (8 ts + 4 rtt + 1 manual + 3 padding).
-	b.SetBytes(int64(benchStatsSensors * benchStatsEntriesPerSensor * 16))
+	// 24 bytes per probeEntry (8 ts + 8 tsMS + 4 rtt + 1 manual + 3 padding).
+	b.SetBytes(int64(benchStatsSensors * benchStatsEntriesPerSensor * int(unsafe.Sizeof(probeEntry{}))))
 }
 
 // makeBenchSeries builds a ts-sorted (oldest-first) slice of n entries at a
