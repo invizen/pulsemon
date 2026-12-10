@@ -172,7 +172,11 @@ type ProbeRow struct {
 
 // cachedSensorCount returns the sensor count, re-querying only when the cached
 // value is older than ~2s (see handleHealthz for the why). A query error is
-// NOT cached, so a transient DB blip is retried on the next call.
+// NOT cached, so a transient DB blip is retried on the next call. The count
+// EXCLUDES 'deleting' rows — the same filter fetchSensors applies — so the
+// healthz count matches what GET /api/sensors shows; counting the in-flight
+// deletions would over-report by exactly the sensors mid-deletion.
+// History: docs/DECISIONS.md → nits-sensor-count-deleting-rows
 func (s *Server) cachedSensorCount(ctx context.Context) (int, error) {
 	s.sensorCountMu.Lock()
 	if time.Since(s.sensorCountAt) < 2*time.Second {
@@ -183,7 +187,7 @@ func (s *Server) cachedSensorCount(ctx context.Context) (int, error) {
 	s.sensorCountMu.Unlock()
 
 	var n int
-	if err := s.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM sensors").Scan(&n); err != nil {
+	if err := s.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM sensors WHERE state <> 'deleting'").Scan(&n); err != nil {
 		return 0, err
 	}
 	s.sensorCountMu.Lock()

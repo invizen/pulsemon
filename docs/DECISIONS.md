@@ -7493,3 +7493,21 @@ rules), m10_download_budget_test.go (downloadAsset shape).
 
 Sabotage-verified: S1a (remove ToLower → case pin reds), S1b (restore suffix
 wildcard → zone pin reds); tree MD5-verified restored; green-after re-run.
+
+## nits-sensor-count-deleting-rows (api_sensors.go, 2026-12-10)
+
+**Decision:** cachedSensorCount (the healthz sensor count behind the 2s cache)
+now excludes in-flight 'deleting' rows — `SELECT COUNT(*) FROM sensors WHERE
+state <> 'deleting'` — the same filter fetchSensors applies.
+**Why:** the old bare COUNT(*) counted rows mid-deletion that fetchSensors
+hides, so /api/healthz over-reported by exactly the sensors being deleted and
+disagreed with GET /api/sensors for as long as the cache held the stale number.
+**Pinned by:** sensor_count_deleting_test.go —
+TestCachedSensorCountExcludesDeletingRows (active+active baseline 2; mark one
+'deleting' → 1; seed a 'paused' → 2 again (paused is live — the filter is
+specific to 'deleting'); the healthz "sensors" field carries the filtered
+count). Reds if the WHERE clause is removed. Existing pins green: m13,
+sensor_history_single_query (handleSensorHistory untouched), healthz suite.
+
+Sabotage-verified: S2 (drop the WHERE clause → pin reds); tree MD5-verified
+restored; green-after re-run.
