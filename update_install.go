@@ -157,9 +157,11 @@ func rollbackBinary(exe string) error {
 	// image fails with a sharing violation (ERROR_USER_MAPPED_FILE).
 	// Consequences: (a) the watchdog's rollback is fine — it runs after
 	// the broken new binary has exited, so its image is no longer mapped;
-	// (b) a MANUAL `pulsemon update rollback` while the service still runs
-	// the image will FAIL here — fails safe (the running binary is
-	// untouched), but the operator must stop the service first on Windows.
+	// (b) the MANUAL `pulsemon update rollback` must NOT come through
+	// here — the CLI process has exe mapped as its own image, so a plain
+	// prev→exe rename always fails on Windows; update.go routes that
+	// path through rollbackSelf (update_rollback_windows.go), which
+	// sets the mapped image aside as .old first (review-M12).
 	if err := os.Rename(prev, exe); err != nil {
 		return fmt.Errorf("restore previous binary over %s: %w", exe, err)
 	}

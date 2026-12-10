@@ -396,7 +396,10 @@ func runUpdate(args []string) int {
 			return 1
 		}
 		defer lockFile.Close()
-		if err := rollbackBinary(exe); err != nil {
+		// rollbackSelf (review-M12): the platform seam for the MANUAL
+		// rollback — the CLI process has exe mapped as its own image,
+		// which a plain prev→exe rename cannot overwrite on Windows.
+		if err := rollbackSelf(exe); err != nil {
 			uErr("rollback: " + err.Error())
 			return 1
 		}
