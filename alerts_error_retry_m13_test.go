@@ -37,7 +37,7 @@ func TestDroppedErrorAlertIsRetriedAtZeroRealertMin(t *testing.T) {
 			setRealertMin(t, db, pw, 0) // the M13 trap: "alert once only"
 
 			release := fillGateFull(t, pw)
-			if pw.sendAlert("s1", "s1", "127.0.0.1", "up", "error", 1.0) {
+			if pw.sendAlert("s1", "s1", "127.0.0.1", "up", "error", 1.0) == deliveryOK {
 				t.Fatal("error sendAlert must report failure on a full FIFO")
 			}
 

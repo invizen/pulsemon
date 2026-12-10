@@ -4,7 +4,6 @@ import (
 	"fmt"
 	"log"
 	"sync"
-	"sync/atomic"
 	"time"
 )
 
@@ -326,43 +325,60 @@ func (pw *ProbeWorker) deliverStormSummary(entries []stormEntry, dir stormDir, r
 	subject := fmt.Sprintf("pulsemon: %s storm — %d sensors %s", kind, len(entries), stormSummaryCountNoun(dir))
 	body := stormSummaryPlain(entries, 0, dir)
 	var wg sync.WaitGroup
-	var delivered atomic.Bool
-	for _, d := range dests {
+	// Pre-filled Retryable: a provider goroutine that panics never writes
+	// its slot (same convention as sendWebhookDeliver).
+	outs := make([]deliveryOutcome, len(dests))
+	for i := range outs {
+		outs[i] = deliveryRetryable
+	}
+	for i, d := range dests {
 		wg.Add(1)
-		go func(d dest) {
+		go func(i int, d dest) {
 			defer wg.Done()
 			defer alertPanicRecovered("deliver-" + d.p.Kind)
-			var ok bool
 			switch d.p.Kind {
 			case "google_chat":
-				ok = pw.postJSON(d.url, map[string]any{"text": mdChat}) == nil
+				outs[i] = outcomeOfPost(pw.postJSON(d.url, map[string]any{"text": mdChat}))
 			case "discord":
-				ok = pw.postJSON(d.url, map[string]any{
+				outs[i] = outcomeOfPost(pw.postJSON(d.url, map[string]any{
 					"content":          mdDiscord,
 					"allowed_mentions": map[string]any{"parse": []string{}},
-				}) == nil
+				}))
 			case "telegram":
 				// d.chatID was resolved up front in resolveDestinations
 				// (see dest) — never a live re-read here.
-				ok = pw.postJSON(d.url, map[string]any{
+				outs[i] = outcomeOfPost(pw.postJSON(d.url, map[string]any{
 					"chat_id":    d.chatID,
 					"text":       stormSummaryHTML(entries, telegramTextMax, dir),
 					"parse_mode": "HTML",
-				}) == nil
+				}))
 			case "smtp":
-				ok = d.smtp != nil && pw.sendSMTPWithRetry(*d.smtp, d.url, subject, body)
+				if d.smtp == nil {
+					outs[i] = deliveryPermanent
+				} else {
+					outs[i] = pw.sendSMTPWithRetry(*d.smtp, d.url, subject, body)
+				}
+			default:
+				outs[i] = deliveryPermanent
 			}
-			if ok {
-				delivered.Store(true)
-			}
-		}(d)
+		}(i, d)
 	}
 	wg.Wait()
-	if len(dests) > 0 && !delivered.Load() {
-		// Every provider failed (a brief WAN outage takes out the targets
-		// AND the egress together). Retry the COALESCED SUMMARY as a single
-		// batch — NOT N per-entry goroutines that each re-enter sendAlert
-		// and stormAdmit (N goroutines, ceil(N/10) cascading waves — ~1.5
+	switch out := combineOutcomes(outs); {
+	case out == deliveryOK:
+		return
+	case !pw.shouldRetryDelivery(out):
+		// M3: Permanent (every provider refused for good — a retry would
+		// re-hit the credential) or shutting down (a retry goroutine would
+		// only hold alertWG): log and drop. State rows are correct; only
+		// the notification is lost.
+		log.Printf("alert: storm summary (%d sensors) failed on all %d providers (%s); not retrying", len(entries), len(dests), out)
+	default:
+		// Every provider failed with at least one transient error (a
+		// brief WAN outage takes out the targets AND the egress
+		// together). Retry the COALESCED SUMMARY as a single batch — NOT
+		// N per-entry goroutines that each re-enter sendAlert and
+		// stormAdmit (N goroutines, ceil(N/10) cascading waves — ~1.5
 		// hours for 500 sensors). At most one retry (retried guard): a
 		// second total failure is logged and dropped — the state rows are
 		// correct, only the notification is lost, and an endless loop

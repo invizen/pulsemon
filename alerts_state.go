@@ -130,8 +130,15 @@ func (pw *ProbeWorker) maybeRealert(ctx context.Context, c sensorConfig, status 
 	// not a transition); only the maintenance + routing gates apply.
 	if pw.alertGates(c) {
 		pw.launchAlert(func() {
-			if !pw.sendRealert(c.id, c.name, c.target, status, rttMs) {
-				pw.scheduleAlertRetry(c.id, status) // all providers failed: try again soon, not in 30 min
+			switch out := pw.sendRealert(c.id, c.name, c.target, status, rttMs); {
+			case pw.shouldRetryDelivery(out):
+				pw.scheduleAlertRetry(c.id, status) // transient failure everywhere: try again soon, not in 30 min
+			case out == deliveryPermanent:
+				// M3: every provider refused permanently (535 bad
+				// credentials, 401/403/404, ...). Backdating the stamp
+				// would re-send it every ~minute; the stamp already
+				// written above keeps it on the realert_min cadence.
+				log.Printf("alert: re-alert for sensor %s failed permanently on every provider; not retrying until the next re-alert interval", logSafe(c.id))
 			}
 		})
 	}
@@ -328,8 +335,8 @@ func (pw *ProbeWorker) scheduleRecoveryRetry(id, name, target, oldStatus, newSta
 		if !pw.alertRetryMayFire(id, newStatus) {
 			return // flapped back, paused, mid-delete, maintenance, or out of scope
 		}
-		if !pw.sendAlert(id, name, target, oldStatus, newStatus, rttMs) {
-			log.Printf("alert: recovery retry for sensor %s failed again; notification dropped (state rows are correct)", id)
+		if out := pw.sendAlert(id, name, target, oldStatus, newStatus, rttMs); out != deliveryOK {
+			log.Printf("alert: recovery retry for sensor %s failed again (%s); notification dropped (state rows are correct)", id, out)
 		}
 	})
 }
@@ -355,8 +362,8 @@ func (pw *ProbeWorker) scheduleErrorRetry(id, name, target, oldStatus, newStatus
 		if !pw.alertRetryMayFire(id, newStatus) {
 			return // flapped back, paused, mid-delete, maintenance, or out of scope
 		}
-		if !pw.sendAlert(id, name, target, oldStatus, newStatus, rttMs) {
-			log.Printf("alert: error retry for sensor %s failed again; notification dropped (state rows are correct)", id)
+		if out := pw.sendAlert(id, name, target, oldStatus, newStatus, rttMs); out != deliveryOK {
+			log.Printf("alert: error retry for sensor %s failed again (%s); notification dropped (state rows are correct)", id, out)
 		}
 	})
 }

@@ -1673,10 +1673,17 @@ func (pw *ProbeWorker) doProbe(ctx context.Context, c sensorConfig) {
 	// recovery" on a sensor that is fully up.
 	if pw.alertGates(c) && (alertableTransition(oldStatus, newStatus) || pw.finalRecoveryFromWarning(c.id, oldStatus, newStatus)) {
 		pw.launchAlert(func() {
-			if pw.sendAlert(c.id, c.name, c.target, oldStatus, newStatus, rttMs) {
-				return
+			out := pw.sendAlert(c.id, c.name, c.target, oldStatus, newStatus, rttMs)
+			if out == deliveryPermanent {
+				// M3: a permanent refusal (535 / 401 / 403 / 404 on every
+				// provider) cannot succeed on a delayed re-offer — it
+				// would only re-hit the credential.
+				log.Printf("alert: %s alert for sensor %s failed permanently on every provider; not retrying", newStatus, logSafe(c.id))
 			}
-			// Every provider failed (or the FIFO dropped the job): give
+			if !pw.shouldRetryDelivery(out) {
+				return // delivered, permanent, or shutting down
+			}
+			// Every provider failed transiently (or the FIFO dropped the job): give
 			// BOTH directions a second chance via a dedicated delayed
 			// re-offer. The error direction used to route through
 			// scheduleAlertRetry, which no-ops when realert_min==0

@@ -407,13 +407,13 @@ func shutdownAlerts(pw *ProbeWorker) {
 }
 
 // sendAlert dispatches a state-transition alert to every active provider.
-func (pw *ProbeWorker) sendAlert(id, name, target, oldState, state string, rttMs float64) bool {
+func (pw *ProbeWorker) sendAlert(id, name, target, oldState, state string, rttMs float64) deliveryOutcome {
 	return pw.sendWebhook(id, name, target, oldState, state, rttMs, false)
 }
 
 // sendRealert notifies that a sensor has stayed in the same non-up state.
 // oldState == state (the re-alert is not a transition; the card just says
 // "still <state>").
-func (pw *ProbeWorker) sendRealert(id, name, target, state string, rttMs float64) bool {
+func (pw *ProbeWorker) sendRealert(id, name, target, state string, rttMs float64) deliveryOutcome {
 	return pw.sendWebhook(id, name, target, state, state, rttMs, true)
 }

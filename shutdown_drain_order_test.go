@@ -38,7 +38,7 @@ func TestShutdownAlertsPreDrainLetsFastDeliveryLand(t *testing.T) {
 		})
 
 		// The final-tick delivery, in flight (launchAlert = the doProbe shape).
-		delivered := make(chan bool, 1)
+		delivered := make(chan deliveryOutcome, 1)
 		pw.launchAlert(func() {
 			delivered <- pw.sendAlert("s1", "svc", "192.0.2.1", "error", "up", 0)
 		})
@@ -47,7 +47,7 @@ func TestShutdownAlertsPreDrainLetsFastDeliveryLand(t *testing.T) {
 		shutdownAlerts(pw)
 		elapsed := time.Since(start)
 
-		if got := <-delivered; !got {
+		if got := <-delivered; got != deliveryOK {
 			t.Fatal("final-tick delivery reported NOT delivered across shutdown — the pre-abort drain must let it land before stopCtx cancels")
 		}
 		if hits.Load() != 1 {
