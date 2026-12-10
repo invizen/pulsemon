@@ -7562,3 +7562,30 @@ carries the deadline), write_deadline_pins.
 Sabotage-verified: S4a (dead guard restored → reds), S4b (deadline extension
 dropped → reds), S4c (best-effort comment stripped → reds); tree MD5-verified
 restored; green-after re-run.
+
+## nits-raw-read-pin-sweep-verdicts (docs, 2026-12-10)
+
+**Decision:** recorded wave-1 verdicts for the raw-read source pins (pins that
+os.ReadFile a source file and assert on its shape) — NO conversion work, per
+the standing "don't convert the lucky ones" call. Enumerated:
+doc_comment_pin (main.go), install_proto_pin (install.sh, Contains-only →
+CRLF-resistant), internal/store db_test (store.go, funcBody "\nfunc " slice →
+fail-closed), m10_download_budget (update_verify.go, downloadAsset slice →
+fail-closed), m13_deleting_filter + sensor_history_single_query (api_sensors.go,
+"\nfunc " slice → fail-closed), m6_dead_filter_status (api_settings.go,
+Contains-only → CRLF-resistant), maintainability_pin (auth.go → fail-closed),
+probe_remember_status (probe.go, absence pin, needle newline-free → CRLF can't
+vacuously pass), shutdown_close (main.go block slice → fail-closed),
+smtp_budget_m8 (smtp.go, alerts_state.go "\n}\n" slice → fail-closed; corner:
+CRLF scope-degradation of the alerts_state slice, but needle
+retryJitter(alertRetryAfter) occurs exactly once → no practical fail-open;
+file owned by the nits-A lane), windows_service (pulsemon.iss, natively CRLF +
+readSource normalizes), update_rollback_self/restore (rollback + watchdog
+sources → fail-closed). store_hygiene's storeFuncBody was already converted to
+readSource in wave-1.
+**Why:** every pin is either fail-closed (slice miss → t.Fatal, loud) or
+CRLF-resistant (single-line Contains / newline-free needle). Zero fail-open
+trim/index defects → zero conversions. Converting green pins is unverifiable
+and a future pin edit could make a lucky one brittle (standing call).
+**Pinned by:** n/a — verdict record; the pins themselves stay as-is and were
+re-run green in this batch's gate (35 pin+targeted tests).
