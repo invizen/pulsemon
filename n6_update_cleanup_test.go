@@ -113,6 +113,7 @@ func writeTestUnit(t *testing.T, unitBody string) {
 	t.Helper()
 	home := t.TempDir()
 	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home) // Windows os.UserHomeDir source (M17 Windows CI job)
 	u := filepath.Join(home, ".config/systemd/user")
 	if err := os.MkdirAll(u, 0o755); err != nil {
 		t.Fatal(err)
@@ -139,6 +140,7 @@ func TestUnitEnvVarLastWins(t *testing.T) {
 func TestUnitEnvVarDropInOverride(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home) // Windows os.UserHomeDir source (M17 Windows CI job)
 	u := filepath.Join(home, ".config/systemd/user")
 	d := filepath.Join(u, "pulsemon.service.d")
 	if err := os.MkdirAll(d, 0o755); err != nil {

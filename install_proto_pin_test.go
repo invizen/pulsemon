@@ -1,3 +1,10 @@
+//go:build !windows
+
+// The harness below executes install.sh's blocks under bash (stub curl /
+// heredoc render) — bash is a Linux-only dependency of these pins, and
+// install.sh itself never runs on Windows (the .iss installer does).
+// Tagged for the M17 Windows CI job so the suite stays runnable there.
+
 package main
 
 import (
@@ -21,6 +28,12 @@ import (
 // URL scheme (the PULSEMON_PUBKEYS_URL test hook serves file:// fixtures,
 // which a hardcoded =https restriction would break), and the curl must
 // consume it.
+//
+// M17: the pin also carries --proto-redir =https — this curl runs with
+// -L, and without --proto-redir a pre-7.85 curl (RHEL 8) follows an
+// http:// redirect despite --proto, weakening the signing trust root.
+// The argv pin below is the failing-first proof: the old three-token
+// shape lacks the redirect tokens.
 func TestInstallPubkeysProtoPin(t *testing.T) {
 	b, err := os.ReadFile("install.sh")
 	if err != nil {
@@ -31,8 +44,8 @@ func TestInstallPubkeysProtoPin(t *testing.T) {
 	// Structural: the https case arm sets the QUOTE-FREE token string and
 	// the curl consumes it; the old broken shape (embedded single quotes)
 	// must be absent.
-	if !strings.Contains(s, `https://*) PUBKEYS_PROTO="--proto =https --tlsv1.2"`) {
-		t.Error("install.sh: the https case arm no longer sets the proto pin")
+	if !strings.Contains(s, `https://*) PUBKEYS_PROTO="--proto =https --proto-redir =https --tlsv1.2"`) {
+		t.Error("install.sh: the https case arm no longer sets the proto pin (with --proto-redir, M17)")
 	}
 	if strings.Contains(s, `PUBKEYS_PROTO="--proto '=https' --tlsv1.2"`) {
 		t.Error("install.sh: the proto pin value carries shell quotes — the unquoted $PUBKEYS_PROTO expansion passes them to curl verbatim")
@@ -52,7 +65,7 @@ func TestInstallPubkeysProtoPin(t *testing.T) {
 	t.Run("https-argv", func(t *testing.T) {
 		const url = "https://raw.githubusercontent.com/invizen/pulsemon/main/release_pubkeys"
 		args, dir := protoArgv(t, block, url)
-		want := []string{"-sfL", "--proto", "=https", "--tlsv1.2", "-o", filepath.Join(dir, "release_pubkeys"), url}
+		want := []string{"-sfL", "--proto", "=https", "--proto-redir", "=https", "--tlsv1.2", "-o", filepath.Join(dir, "release_pubkeys"), url}
 		if !reflect.DeepEqual(args, want) {
 			t.Fatalf("https URL curl argv = %q, want %q", args, want)
 		}

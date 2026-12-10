@@ -110,3 +110,85 @@ func TestInnoSetupHashPinned(t *testing.T) {
 		t.Errorf("order must be download (idx %d) -> Get-FileHash (idx %d) -> Start-Process (idx %d): verify BEFORE executing", dl, gh, sp)
 	}
 }
+
+// workflowJobBlock extracts one job's block from a workflow file: from
+// its two-space-indented `  <name>:` line up to the next sibling job (or
+// EOF). Used by the M17 pin so job-scoped assertions don't match text in
+// OTHER jobs.
+func workflowJobBlock(t *testing.T, src, job string) string {
+	t.Helper()
+	lines := strings.Split(src, "\n")
+	start := -1
+	for i, l := range lines {
+		if l == "  "+job+":" {
+			start = i
+			break
+		}
+	}
+	if start < 0 {
+		t.Fatalf("workflow has no job %q", job)
+	}
+	end := len(lines)
+	for i := start + 1; i < len(lines); i++ {
+		l := lines[i]
+		if l == "" {
+			continue
+		}
+		if !strings.HasPrefix(l, " ") && !strings.HasPrefix(l, "	") {
+			end = i // top-level key (e.g. the next jobs: section or EOF marker)
+			break
+		}
+		if strings.HasPrefix(l, "  ") && !strings.HasPrefix(l, "   ") && strings.HasSuffix(l, ":") {
+			end = i // next sibling job
+			break
+		}
+	}
+	return strings.Join(lines[start:end], "\n")
+}
+
+// TestCIWindowsRuntimeTestJob pins M17#2 + M17#3: the Windows runtime
+// test gate. Before M17 the only CI coverage of *_windows.go was
+// `GOOS=windows go vet` (compile-only), windows-release.yml ran ZERO tests
+// and built tag-labeled binaries without checking out the ref it names (a
+// workflow_dispatch backfill built main's HEAD under an arbitrary VER),
+// and neither job had a timeout cap. Every pin here fails on the old
+// shape. (M17#3 closes only on CI's first real windows run — see the
+// task's checkpoint; this pin is the source-level half.)
+func TestCIWindowsRuntimeTestJob(t *testing.T) {
+	ci := readSource(t, ".github/workflows/ci.yml")
+	wr := readSource(t, ".github/workflows/windows-release.yml")
+
+	// ci.yml: the test-windows job must exist on windows-2022, run the
+	// full suite, and carry a job cap.
+	winJob := workflowJobBlock(t, ci, "test-windows")
+	if !strings.Contains(winJob, "runs-on: windows-2022") {
+		t.Error("ci.yml test-windows: must run on windows-2022 (the runner that actually executes *_windows.go)")
+	}
+	if !strings.Contains(winJob, "timeout-minutes: 30") {
+		t.Error("ci.yml test-windows: missing job timeout cap — a hung step would pin a runner for GitHub's 6h default")
+	}
+	if !strings.Contains(winJob, "go test -count=1 -timeout 25m ./...") {
+		t.Error("ci.yml test-windows: missing the full-suite go test run (M17#3 — zero windows test execution was the gap)")
+	}
+
+	// windows-release.yml: job cap, checkout the requested ref (not the
+	// default branch), and run the suite before building tag-labeled
+	// binaries.
+	relJob := workflowJobBlock(t, wr, "windows")
+	if !strings.Contains(relJob, "timeout-minutes: 30") {
+		t.Error("windows-release.yml windows: missing job timeout cap (M17)")
+	}
+	if !strings.Contains(relJob, "ref: ${{ github.event.inputs.version || github.ref }}") {
+		t.Error("windows-release.yml windows: checkout must build the tag it names (workflow_dispatch backfill was building main's HEAD under an arbitrary VER)")
+	}
+	if !strings.Contains(relJob, "go test -count=1 -timeout 25m ./...") {
+		t.Error("windows-release.yml windows: must run the test suite before building release artifacts (M17)")
+	}
+	// The test step must come BEFORE the build step — a release pipeline
+	// that builds first only discovers test failures after the artifacts.
+	testIdx := strings.Index(relJob, "go test -count=1")
+	buildIdx := strings.Index(relJob, "go build -trimpath")
+	if testIdx < 0 || buildIdx < 0 || testIdx > buildIdx {
+		t.Errorf("windows-release.yml: go test (idx %d) must precede go build (idx %d)", testIdx, buildIdx)
+	}
+}

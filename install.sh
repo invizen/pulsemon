@@ -189,11 +189,17 @@ hex2bin() {
 # results). The old shape "--proto '=https' --tlsv1.2" made curl receive
 # the arg '=https' and exit 2 — aborting every production install.
 # =https carries no glob or shell metacharacters, so the unquoted
-# expansion splits into exactly the three intended argv tokens.
+# expansion splits into exactly the five intended argv tokens.
+# M17: --proto-redir =https closes the redirect-downgrade hole on the
+# signing trust root — this curl runs with -L, and a pre-7.85 curl
+# (RHEL 8) follows an http:// redirect despite --proto, which would
+# serve release_pubkeys over cleartext. The other four curls in this
+# script already carry --proto-redir '=https' (quoted form: they are
+# inline argv, not an expansion scalar).
 # History: docs/DECISIONS.md → install-pubkeys-proto-argv
 PUBKEYS_PROTO=""
 case "$PUBKEYS_URL" in
-	https://*) PUBKEYS_PROTO="--proto =https --tlsv1.2" ;;
+	https://*) PUBKEYS_PROTO="--proto =https --proto-redir =https --tlsv1.2" ;;
 esac
 curl -sfL $PUBKEYS_PROTO -o "$TMP/release_pubkeys" "$PUBKEYS_URL" || {
   echo "pulsemon: could not fetch release_pubkeys from main — refusing to install an unverifiable binary" >&2

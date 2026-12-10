@@ -30,17 +30,40 @@ permissions:
 jobs:
   windows:
     runs-on: windows-2022
+    # M17: a hung job previously pinned a runner indefinitely (no cap).
+    timeout-minutes: 30
     env:
       # Tag push -> the tag name; manual run -> the provided version.
       VER: ${{ github.event.inputs.version || github.ref_name }}
     steps:
       - name: Check out source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # M17: a workflow_dispatch backfill must build the tag it names,
+          # not the default branch's HEAD — otherwise VER can label a
+          # binary built from different code (supply-chain drift). On a
+          # tag push github.ref IS the tag, so this is a no-op there.
+          # workflow_dispatch requires repo write access, so the input is
+          # trusted, and checkout consumes `ref:` as a git ref — it is
+          # never interpolated into a shell (a bad value fails the fetch).
+          ref: ${{ github.event.inputs.version || github.ref }}
 
       - name: Set up Go
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: '1.27.4'
+
+      # M17: the windows surface (main_windows.go, update_windows.go,
+      # listener_windows.go, ping_windows.go) previously had ZERO test
+      # execution in CI — the linux job's GOOS=windows vet only proves the
+      # files compile, which is how [C2] and [M12] shipped. Run the suite
+      # here so tag pushes are gated on the same runtime coverage as the
+      # ci.yml test-windows job.
+      - name: Run Windows tests
+        shell: pwsh
+        run: |
+          go test -count=1 -timeout 25m ./...
+          if ($LASTEXITCODE -ne 0) { throw "go test failed" }
 
       - name: Embed Windows icon + version (go-winres)
         shell: pwsh
