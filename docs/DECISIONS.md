@@ -6889,3 +6889,11 @@ kept) → red on body-write persistence (n=1). Tree MD5-verified restored.
 **Why:** Residual of n4-reader-supervisor-and-windows-parity: that work wired readerGaveUp into EngineDead()/healthz but not Ping. A dead reader with a working send path returned an ordinary loss (Broken=false), so deriveStatus treated every ICMP sensor as real packet loss — a fleet-wide false-outage alert storm and a cleared broken-probe banner. Broken=true routes through the existing probeBroken hold/degrade-to-warning contract.
 
 **Pinned by:** ping_reader_dead_test.go — TestPingReaderGaveUpIsBroken (sabotage-verified: without the gate Ping waits the full 2s timeout and returns Broken=false), TestPingReaderAliveNotBroken.
+
+## m4-realert-persist-before-send (alerts_state.go, 2026-12-10)
+
+**Decision:** setAlertState returns bool (true iff err == nil && rowsAffected > 0); maybeRealert's periodic re-alert stamps first and returns without sending when the stamp did not persist, retrying on the next tick.
+
+**Why:** A failed stamp (SQLITE_BUSY, disk full, read-only FS) left last_ts stale yet the re-alert still fired: a duplicate on the next tick after a transient error, and a per-tick flood ignoring realert_min under a sustained one. The same guard covers a sensor deleted mid-tick (rowsAffected 0). Only the periodic re-alert path is gated; the status-transition seeding paths keep their fire-and-forget stamp (they send nothing).
+
+**Pinned by:** realert_persist_gate_test.go — TestMaybeRealertSkipsSendWhenStampNotPersisted (sabotage-verified: ungated code delivers 4 alerts across 1 + 3 failing ticks), TestSetAlertStateReportsPersistence.

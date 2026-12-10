@@ -116,7 +116,16 @@ func (pw *ProbeWorker) maybeRealert(ctx context.Context, c sensorConfig, status 
 	if now.Sub(t) < time.Duration(pw.realertMin())*time.Minute {
 		return
 	}
-	pw.setAlertState(ctx, c.id, status, now)
+	// M4: stamp BEFORE sending and only send when the stamp persisted. A
+	// failed write (SQLITE_BUSY, disk full, read-only FS) leaves last_ts
+	// stale, so sending anyway re-alerts again on the very next tick
+	// (duplicate on a transient error, a per-tick flood on a sustained
+	// one — realert_min ignored). Bail and retry next tick instead; also
+	// covers a sensor deleted mid-tick (rowsAffected == 0).
+	// History: docs/DECISIONS.md -> m4-realert-persist-before-send
+	if !pw.setAlertState(ctx, c.id, status, now) {
+		return
+	}
 	// A sustained error re-alerts on its own schedule (error -> error is
 	// not a transition); only the maintenance + routing gates apply.
 	if pw.alertGates(c) {
@@ -151,20 +160,23 @@ func (pw *ProbeWorker) maybeRealert(ctx context.Context, c sensorConfig, status 
 // leave a ghost alertMem entry. For a live sensor the SELECT yields
 // exactly one row (identical to a plain upsert), and the statement is
 // atomic, so there is no delete/upsert TOCTOU.
-func (pw *ProbeWorker) setAlertState(ctx context.Context, id, status string, ts time.Time) {
+//
+// Returns true iff the row was durably written (err == nil && rowsAffected
+// > 0); maybeRealert gates the re-alert send on it (M4).
+func (pw *ProbeWorker) setAlertState(ctx context.Context, id, status string, ts time.Time) bool {
 	res, err := pw.db.ProbeExecContext(ctx, `INSERT INTO alert_state (sensor_id, status, last_ts)
 		SELECT id, ?, ? FROM sensors WHERE id = ?
 		ON CONFLICT(sensor_id) DO UPDATE SET status = excluded.status, last_ts = excluded.last_ts`,
 		status, store.FormatTS(ts), id)
 	if err != nil {
 		log.Printf("alert: failed to persist alert_state for %s: %v", id, err)
-		return
+		return false
 	}
 	n, err := res.RowsAffected()
 	if err != nil || n == 0 {
 		// The guard matched no sensor row (concurrent delete): nothing
 		// was written, so no in-memory copy is stamped either.
-		return
+		return false
 	}
 	// Write-through so the in-memory copy mirrors the durable row (it is
 	// seeded from writes, re-read from the DB only on miss).
@@ -174,6 +186,7 @@ func (pw *ProbeWorker) setAlertState(ctx context.Context, id, status string, ts 
 	}
 	pw.alertMem[id] = alertMemEntry{status: status, ts: ts}
 	pw.alertMemMu.Unlock()
+	return true
 }
 
 // alertRetryAfter is how soon a re-alert is retried after every provider
