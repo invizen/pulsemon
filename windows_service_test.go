@@ -18,7 +18,13 @@ func readSource(t *testing.T, path string) string {
 	if err != nil {
 		t.Fatalf("read %s: %v", path, err)
 	}
-	return string(b)
+	// Normalize CRLF -> LF: a Windows checkout (git autocrlf) delivers
+	// working-tree files with \r\n, and every line-based source pin below
+	// splits on "\n" — a trailing \r silently breaks exact-line and
+	// HasSuffix(":") matches (the first real test-windows CI run reddened
+	// exactly these). Pins must test the FILE's shape, not the checkout's
+	// line-ending policy. No-op on LF checkouts.
+	return strings.ReplaceAll(string(b), "\r\n", "\n")
 }
 
 // stripGoComments removes // line and /* */ block comments, tracking string
