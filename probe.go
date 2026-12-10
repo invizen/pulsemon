@@ -2036,7 +2036,15 @@ func hasProbesOlderThan(ctx context.Context, db *store.Store, sk int64, cutoffMS
 	return minTS.Valid && minTS.Int64 < cutoffMS, nil
 }
 
-var targetRe = regexp.MustCompile(`^([a-zA-Z0-9]([a-zA-Z0-9\-]{0,61}[a-zA-Z0-9])?\.)+[a-zA-Z]{2,}$`)
+// targetRe: one or more RFC 1123 labels, then a TLD, then an optional single
+// trailing dot (the absolute-FQDN form "example.com."). The TLD is either
+// 2-63 letters or an IDN punycode A-label (xn-- + 1-59 label chars, alnum at
+// both ends, total <= 63): "example.xn--p1ai" is a real TLD that an
+// alphabetic-only class rejected. The letter-run is bounded at 63 like every
+// other label (it was open-ended). A trailing dot is accepted ONLY after a
+// full dotted name; "nas." / "." / "a.com.." stay rejected.
+// History: docs/DECISIONS.md → target-regex-punycode-trailing-dot
+var targetRe = regexp.MustCompile(`^([a-zA-Z0-9]([a-zA-Z0-9\-]{0,61}[a-zA-Z0-9])?\.)+([a-zA-Z]{2,63}|[xX][nN]--[a-zA-Z0-9]([a-zA-Z0-9\-]{0,57}[a-zA-Z0-9])?)\.?$`)
 
 // singleLabelRe is one RFC 1123 label with no dot: length 1-63,
 // alphanumeric ends, hyphens inside. validSingleLabel additionally

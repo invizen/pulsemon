@@ -7466,3 +7466,48 @@ bug → own finding):
   restore anchor, exit 0, live DB untouched) stays asserted on every platform.
 Not runnable on the integration box (Linux-only): these fixes are gated by the next
 batch-trial-merge CI run (test + test-windows jobs). Test-only changes; no product behavior moved.
+
+## ping-stale-log-remaining (ping.go, 2026-12-10)
+
+**Decision:** The `dns: … serving stale IP … for up to %s more` line now logs `d.staleMax - time.Since(stale.expires)` instead of `time.Until(stale.expires)`. This is the same arithmetic as the `staleFresh` gate a few lines up (`time.Since(stale.expires) < d.staleMax`). The stale branch only runs for an entry that has already EXPIRED, so `stale.expires` is always in the past and `time.Until` was always ≤ 0.
+
+**Why:** Operators saw `serving stale IP 10.0.0.5 for up to -3m0s more` (real output) during a resolver outage — a negative "remaining" reads as a bug in the very line meant to explain the fallback. Log-only; no behavior change to which IP is served or for how long.
+
+**Pinned by:** `TestStaleIPLogReportsRemainingBudgetNotNegative` (ping_stale_log_test.go; NON-parallel — it swaps the process-wide standard logger). Seeds an entry expired 3m ago under a dead resolver, asserts the line was actually emitted (positive control, so the negative check cannot pass vacuously), never contains `up to -`, and that the parsed remaining is ≈ staleMax−3m (7m, not just "non-negative").
+Sabotage-verified: reverting to the `time.Until(stale.expires)` form → pin red (`-3m0s`-shaped output); tree MD5-verified restored.
+
+## target-regex-punycode-trailing-dot (probe.go, 2026-12-10)
+
+**Decision:** `targetRe` (dotted-hostname branch of `validTarget`, shared by ICMP/TCP/HTTP hosts) now accepts (a) an IDN punycode A-label TLD (`xn--` + 1–59 alnum/hyphen chars, alnum at both ends, ≤63 total, case-insensitive) and (b) ONE optional trailing dot after a full dotted name (absolute FQDN form). The alphabetic TLD run is bounded to 2–63 letters (it was `{2,}`, open-ended, so an overlong TLD slipped past the 63-char label rule; only the 253 total cap stopped it).
+Inputs that mis-parsed before (rejected, now accepted): `example.xn--p1ai`, `xn--bcher-kva.xn--p1ai`, `EXAMPLE.XN--P1AI`, `example.com.`, `sub.example.xn--p1ai.`, `router.local.`. Mis-parse the other way (accepted, now rejected): `a.` + 64 letters.
+Deliberately still rejected: `example.com..`, `example..com`, `.example.com`, `.`, `..`, `nas.` (trailing dot on a SINGLE label — not widened), `1.2.3.4.`, `example.xn--`, `example.xn---a`, `example.xn--a-`, `example.xn--a_b`, numeric/digit-bearing non-xn-- TLDs (`example.123`, `example.c0m`), whitespace/junk after the dot, `host.:80`, and >253 chars total.
+
+**Why:** A punycode-TLD or FQDN-with-dot target saved fine in other tools was refused with "invalid target" at sensor-save time. Widening a validator is the risky direction, so the pin asserts the old rejections (empty/leading/double dots, edge hyphens, overlong labels, total cap) alongside the new accepts. Note the 253 cap counts the trailing dot (RFC 1035's 253 excludes it) — a 253-char name plus a dot is rejected; harmless strictness, left as is.
+
+**Pinned by:** `TestValidTargetPunycodeTLDAndTrailingDot` (target_regex_test.go) — new accepts, positive controls (`xn--` in a non-TLD label, plain names), and the rejection matrix above. Existing `TestValidTarget` still covers the pre-existing rejections.
+Sabotage-verified: reverting `targetRe` to the old `[a-zA-Z]{2,}$` form → pin red on the new accepts and on the 64-letter-TLD reject; tree MD5-verified restored.
+
+## smtp-budget-m8-pin-readsource (smtp_budget_m8_test.go, 2026-12-10)
+
+**Decision:** Both raw `os.ReadFile` source reads in `smtp_budget_m8_test.go` — `smtp.go` (:19, `TestSMTPBudgetPrecedesSemaphore`) and `alerts_state.go` (:38, `TestScheduleAlertRetryBackdateUsesJitter`) — now go through `readSource` (CRLF-normalizing). The :38 body isolation uses the new `mustFuncBody`/`funcBodyFailClosed` helper (source_pin_helpers_test.go): a missing signature, a missing `\n}\n` terminator, or an empty body is a test FAILURE.
+
+**Why:** Under a CRLF (autocrlf) checkout `strings.Index(body, "\n}\n")` never matched, the old `if end > 0` trim silently no-opped, and the jitter pin degraded to "retryJitter appears anywhere in the rest of alerts_state.go" — so any later occurrence of the needle — a comment, a sibling retry helper adopting `retryJitter(alertRetryAfter)` — kept it green on Windows while testing nothing about scheduleAlertRetry. (Today the needle is unique in alerts_state.go, so the old pin was fail-open in SHAPE, not yet in effect; the sabotage below makes it effective.) Fail-open on a miss is a pin defect independent of CRLF, hence the fail-closed helper rather than only the normalization.
+
+**Pinned by:** the two converted pins themselves plus `TestFuncBodyFailClosed` (helper contract: isolates one function and excludes the next; unnormalized CRLF input is an ERROR, normalized input works; a function whose OWN closing brace is not at column 0 — so the next function's end would match — is an ERROR via the spill guard; missing signature / truncated file are errors).
+Sabotage-verified (zentest): (V1) drop `retryJitter(...)` from scheduleAlertRetry while later functions keep theirs → jitter pin red; (V2) jitter removed from scheduleAlertRetry + a later `// retryJitter(alertRetryAfter)` at EOF + CRLF line endings → NEW pin red, OLD pin (c5aa956) GREEN (false pass — run on both trees); (V3) swap smtpSem acquire before the budget → budget pin red; tree MD5-verified restored.
+Not converted (recorded, per wave-1 verdicts): other raw-read source pins stay raw unless their trim fails open (see `source-pin-fail-closed-trims`).
+
+## source-pin-fail-closed-trims (n2/n3/m4/shutdown_close/c2 pins, 2026-12-10)
+
+**Decision:** Sweep of every source-shape pin that isolates a function/block by slicing at its terminator. Seven trim sites FAILED OPEN — on a missed terminator they kept the rest of the file and carried on — and are now fail-closed (the miss is a `t.Fatal`). This is a PIN fix, not a CRLF conversion; the raw-vs-readSource status of these files is unchanged.
+- `n2_clockstep_ctx_test.go` `TestScheduleAlertRetryWriteIsStopCtxBound` — `if end > 0 { trim }` → `mustFuncBody`.
+- `n3_small_edges_test.go` `TestActiveSensorIDsScanErrorReturnsNil` — same idiom → `mustFuncBody`. (The rest-of-file fallback would also have made the *negative* `return ids, err` check scan unrelated functions.)
+- `m4_windgram_pin_test.go` `m4FuncBody` — returned `rest` on a missed terminator and `""` on a missed signature (a `""` body trivially passes every `!Contains` check) → delegates to `mustFuncBody`.
+- `shutdown_close_test.go` `TestShutdownForciblyClosesOnDrainTimeout` — raw read kept; a missing `baseCancel()` is now fatal (was: `block` = rest of main.go, so any later `srv.Close()` satisfied it).
+- `c2_installer_hardening_test.go` `TestC2PreUpdateBackupCleanedAfterHealthyUpgrade` — three `\nend;` trims (CurStepChanged, CleanPreUpdateBackup, usUninstall block) now go through `issBlockFailClosed`: no terminator is fatal, and so is a slice that swallowed another procedure/function.
+Checked and already fail-closed (no change): `m13_service_startup_test.go`, `windows_service_test.go` `funcBody` and the Execute slice, `update_restore_test.go`, `update_watchdog_restore_order_test.go`, `update_watchdog_verify_test.go`, `internal/store/store_hygiene_test.go` `storeFuncBody`. Other raw-read source pins are NOT converted (wave-1 verdict); the ones with trims fail closed, so a CRLF miss is a loud red, not a silent pass.
+
+**Why:** A fail-open trim turns "the anchor moved / the file has CRLF / the function was renamed" into a green test scanning unrelated code; the pin keeps passing exactly when it has stopped protecting anything.
+
+**Pinned by:** the repaired pins themselves, plus `TestFuncBodyFailClosed` for the shared helper.
+Sabotage-verified (zentest): each pin's terminator was made to MISS in a compiling way (trailing space on the closing `}` of the pinned function so the NEXT function's end would match / `baseCancel()` → `(baseCancel)()` / `end;` indented in the .iss) — note that for a function-end miss the old idiom's fail-open mode is a SPILL into the next declaration, which the helper's spill guard now rejects → every repaired pin goes red, while the same sabotage on the base tree (c5aa956 pins) stays GREEN (proves the old shape failed open); tree MD5-verified restored.

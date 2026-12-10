@@ -63,14 +63,7 @@ func mustExecN2(t *testing.T, db *store.Store, query string, args ...any) {
 // paths.
 func TestScheduleAlertRetryWriteIsStopCtxBound(t *testing.T) {
 	src := readSource(t, "alerts_state.go")
-	fnIdx := strings.Index(src, "func (pw *ProbeWorker) scheduleAlertRetry(")
-	if fnIdx < 0 {
-		t.Fatal("scheduleAlertRetry not found in alerts_state.go")
-	}
-	body := src[fnIdx:]
-	if end := strings.Index(body, "\n}\n"); end > 0 {
-		body = body[:end]
-	}
+	body := mustFuncBody(t, src, "func (pw *ProbeWorker) scheduleAlertRetry(")
 	if !strings.Contains(body, "ExecContext(pw.stopCtx") {
 		t.Fatal("scheduleAlertRetry must write through ExecContext(pw.stopCtx) (N2)")
 	}

@@ -1011,8 +1011,13 @@ func (d *dnsResolver) resolveICMP(ctx context.Context, target string) (net.IP, e
 				d.cache[target] = e
 				// Log the REMAINING staleness budget, not the total —
 				// "up to 10m0s more" was wrong after the first minutes
-				// of a stale window (N2).
-				log.Printf("dns: %s: re-resolution failed (%v); serving stale IP %s for up to %s more", target, err, stale.ip, time.Until(stale.expires))
+				// of a stale window (N2). stale.expires is in the PAST (the
+				// entry is expired — that is why we are here), so the
+				// remaining budget is staleMax minus the time since expiry,
+				// the same arithmetic as staleFresh above; time.Until here
+				// logged "up to -3m0s more".
+				// History: docs/DECISIONS.md → ping-stale-log-remaining
+				log.Printf("dns: %s: re-resolution failed (%v); serving stale IP %s for up to %s more", target, err, stale.ip, d.staleMax-time.Since(stale.expires))
 			}
 		}
 		d.mu.Unlock()

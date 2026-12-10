@@ -5,7 +5,6 @@
 package main
 
 import (
-	"os"
 	"strings"
 	"testing"
 )
@@ -16,11 +15,9 @@ import (
 // on the queue wait (ctx may be Background) — an unbounded stall that broke
 // the alert-retry-budget invariant.
 func TestSMTPBudgetPrecedesSemaphore(t *testing.T) {
-	src, err := os.ReadFile("smtp.go")
-	if err != nil {
-		t.Fatal(err)
-	}
-	s := string(src)
+	// readSource normalizes CRLF (a Windows autocrlf checkout) — see
+	// windows_service_test.go.
+	s := readSource(t, "smtp.go")
 	budgetIdx := strings.Index(s, "context.WithTimeout(ctx, smtpConnDeadline)")
 	semIdx := strings.Index(s, "smtpSem <- struct{}{}")
 	if budgetIdx < 0 || semIdx < 0 {
@@ -35,20 +32,11 @@ func TestSMTPBudgetPrecedesSemaphore(t *testing.T) {
 // sensors that fail at once do not all re-alert at the same instant (the
 // zero-jitter herd).
 func TestScheduleAlertRetryBackdateUsesJitter(t *testing.T) {
-	src, err := os.ReadFile("alerts_state.go")
-	if err != nil {
-		t.Fatal(err)
-	}
-	s := string(src)
-	// Isolate the scheduleAlertRetry body.
-	fnIdx := strings.Index(s, "func (pw *ProbeWorker) scheduleAlertRetry(")
-	if fnIdx < 0 {
-		t.Fatal("scheduleAlertRetry not found")
-	}
-	body := s[fnIdx:]
-	if end := strings.Index(body, "\n}\n"); end > 0 {
-		body = body[:end]
-	}
+	s := readSource(t, "alerts_state.go")
+	// Isolate the scheduleAlertRetry body. Fail-closed: a missed anchor or
+	// terminator is a test failure, never a silent rest-of-file scan (the
+	// retryJitter calls in the later recovery functions would satisfy it).
+	body := mustFuncBody(t, s, "func (pw *ProbeWorker) scheduleAlertRetry(")
 	if !strings.Contains(body, "retryJitter(alertRetryAfter)") {
 		t.Fatalf("scheduleAlertRetry does not jitter its backdate \u2014 a mass failure re-alerts in lockstep (M8 #2)")
 	}

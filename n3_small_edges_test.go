@@ -160,14 +160,7 @@ func TestSetUserPasswordWrapsErrUserNotFound(t *testing.T) {
 // back a PARTIAL id set — resume restores exactly the snapshot.
 func TestActiveSensorIDsScanErrorReturnsNil(t *testing.T) {
 	src := readSource(t, "internal/store/store.go")
-	i := strings.Index(src, "func (db *Store) ActiveSensorIDs(")
-	if i < 0 {
-		t.Fatal("ActiveSensorIDs not found")
-	}
-	body := src[i:]
-	if end := strings.Index(body, "\n}\n"); end > 0 {
-		body = body[:end]
-	}
+	body := mustFuncBody(t, src, "func (db *Store) ActiveSensorIDs(")
 	if strings.Contains(body, "return ids, err") {
 		t.Fatal("ActiveSensorIDs must return nil (not a partial set) on a scan error (N3)")
 	}

@@ -31,21 +31,21 @@ func TestM4_WinDgramSynchronizesFdAndUsesPerEngineEchoID(t *testing.T) {
 	if !regexp.MustCompile(`type winDgram struct \{[^}]*sync\.RWMutex[^}]*closed\s+bool`).MatchString(src) {
 		t.Error("winDgram must carry a sync.RWMutex and a closed flag")
 	}
-	send := m4FuncBody(src, "func (t *winDgram) send(")
+	send := m4FuncBody(t, src, "func (t *winDgram) send(")
 	if !strings.Contains(send, "t.mu.RLock()") || !strings.Contains(send, "t.closed") {
 		t.Error("winDgram.send must hold t.mu.RLock across Sendto and refuse when closed")
 	}
 	if i, j := strings.Index(send, "t.mu.RLock()"), strings.Index(send, "windows.Sendto("); i < 0 || j < 0 || i > j {
 		t.Error("winDgram.send must take the RLock BEFORE windows.Sendto")
 	}
-	cl := m4FuncBody(src, "func (t *winDgram) close()")
+	cl := m4FuncBody(t, src, "func (t *winDgram) close()")
 	if !strings.Contains(cl, "t.mu.Lock()") || !strings.Contains(cl, "t.closed = true") {
 		t.Error("winDgram.close must take the write lock and set closed")
 	}
 	if i, j := strings.Index(cl, "t.closed = true"), strings.Index(cl, "windows.Closesocket("); i < 0 || j < 0 || i > j {
 		t.Error("winDgram.close must set closed BEFORE windows.Closesocket")
 	}
-	rd := m4FuncBody(src, "func (t *winDgram) readDgram(")
+	rd := m4FuncBody(t, src, "func (t *winDgram) readDgram(")
 	if strings.Contains(rd, "Recvfrom(t.fd") {
 		t.Error("readDgram must not read t.fd unguarded: snapshot it under RLock")
 	}
@@ -54,16 +54,10 @@ func TestM4_WinDgramSynchronizesFdAndUsesPerEngineEchoID(t *testing.T) {
 	}
 }
 
-// funcBody returns the source from the line starting with sig to the next
-// top-level "\n}\n".
-func m4FuncBody(src, sig string) string {
-	i := strings.Index(src, sig)
-	if i < 0 {
-		return ""
-	}
-	rest := src[i:]
-	if j := strings.Index(rest, "\n}\n"); j >= 0 {
-		return rest[:j]
-	}
-	return rest
+// m4FuncBody returns the source from the line starting with sig to the next
+// top-level "\n}\n". Fail-closed: a missed signature or terminator fails
+// the test instead of returning ""/the rest of the file.
+func m4FuncBody(t *testing.T, src, sig string) string {
+	t.Helper()
+	return mustFuncBody(t, src, sig)
 }
