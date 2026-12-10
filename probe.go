@@ -1945,16 +1945,6 @@ const purgeBatchSize = 5000
 // lets shutdown stop the sweep between batches: a context-free loop would
 // run minutes of DELETEs uninterruptibly on a large retention backlog,
 // past the shutdown drain budget.
-// hasProbesOlderThan reports whether sensor sk has any probe row strictly
-// older than cutoffMS. MIN(ts_ms) on (sk, ts_ms) is a single index probe.
-func hasProbesOlderThan(ctx context.Context, db *store.Store, sk int64, cutoffMS int64) (bool, error) {
-	var minTS sql.NullInt64
-	if err := db.QueryRowContext(ctx, `SELECT MIN(ts_ms) FROM probes WHERE sk = ?`, sk).Scan(&minTS); err != nil {
-		return false, err
-	}
-	return minTS.Valid && minTS.Int64 < cutoffMS, nil
-}
-
 func (pw *ProbeWorker) purgeOld(ctx context.Context) {
 	// One instant, two cutoffs: probes compare epoch-ms integers,
 	// events compare fixed-width TEXT (store.FormatTS).
@@ -2034,6 +2024,16 @@ func (pw *ProbeWorker) purgeOld(ctx context.Context) {
 	if total > 0 {
 		log.Printf("retention: purged %d rows from events", total)
 	}
+}
+
+// hasProbesOlderThan reports whether sensor sk has any probe row strictly
+// older than cutoffMS. MIN(ts_ms) on (sk, ts_ms) is a single index probe.
+func hasProbesOlderThan(ctx context.Context, db *store.Store, sk int64, cutoffMS int64) (bool, error) {
+	var minTS sql.NullInt64
+	if err := db.QueryRowContext(ctx, `SELECT MIN(ts_ms) FROM probes WHERE sk = ?`, sk).Scan(&minTS); err != nil {
+		return false, err
+	}
+	return minTS.Valid && minTS.Int64 < cutoffMS, nil
 }
 
 var targetRe = regexp.MustCompile(`^([a-zA-Z0-9]([a-zA-Z0-9\-]{0,61}[a-zA-Z0-9])?\.)+[a-zA-Z]{2,}$`)
