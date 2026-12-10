@@ -18,6 +18,7 @@ import (
 	"os"
 	"path/filepath"
 	"pulsemon/internal/store"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -109,7 +110,8 @@ func TestInstallBinaryPreservesModeAndNeverLosesDst(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if fi.Mode().Perm() != 0750 {
+	// Windows stat carries no permission bits (M17 Windows CI job).
+	if runtime.GOOS != "windows" && fi.Mode().Perm() != 0750 {
 		t.Errorf("dst mode = %o, want preserved 0750 (review nit: forced 0755 widened perms)", fi.Mode().Perm())
 	}
 	b, _ := os.ReadFile(dst)
@@ -149,7 +151,8 @@ func TestInstallBinaryFreshInstallDefaultsExecutable(t *testing.T) {
 		t.Fatal(err)
 	}
 	fi, _ := os.Stat(dst)
-	if fi.Mode().Perm()&0100 == 0 {
+	// Windows stat carries no permission bits (M17 Windows CI job).
+	if runtime.GOOS != "windows" && fi.Mode().Perm()&0100 == 0 {
 		t.Errorf("fresh install dst mode = %o, want owner-executable default", fi.Mode().Perm())
 	}
 }

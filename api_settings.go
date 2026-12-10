@@ -38,14 +38,16 @@ func webhookMasked(raw string) string {
 // written back as the operator's intent, overwriting the real settings.
 // A read failure is now an error: the handlers 500 and the UI shows
 // "Failed to load settings" instead of an editable form of fabrications.
-func (s *Server) settingsPayload() (map[string]any, error) {
+// m14: ctx threads the request context — the GET and the PUT-echo reads
+// fail fast on a client disconnect instead of completing on Background.
+func (s *Server) settingsPayload(ctx context.Context) (map[string]any, error) {
 	// ONE settings snapshot, not six: each GetSettingErr was its own
 	// query on its own pool connection, so a concurrent PUT
 	// /api/settings could land between reads and mix pre- and
 	// post-update values in one payload (e.g. alert_scope "tagged"
 	// beside a stale empty alert_filter). GetAllSettings is a single
 	// statement — one consistent row-set, one round trip.
-	settings, err := s.db.GetAllSettings()
+	settings, err := s.db.GetAllSettingsCtx(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("read settings: %w", err)
 	}
@@ -110,7 +112,7 @@ func (s *Server) handleSettingsGet(w http.ResponseWriter, r *http.Request) {
 		respondWithError(w, http.StatusMethodNotAllowed, "method not allowed")
 		return
 	}
-	payload, err := s.settingsPayload()
+	payload, err := s.settingsPayload(r.Context())
 	if err != nil {
 		respondInternal(w, "settings payload", err)
 		return
@@ -118,17 +120,18 @@ func (s *Server) handleSettingsGet(w http.ResponseWriter, r *http.Request) {
 	respondWithJSON(w, http.StatusOK, payload)
 }
 
-// enterMaintenance / leaveMaintenance: the two maintenance-mode store calls
-// as vars so a test can force the post-commit failure path:
-// settings tx committed, maintenance tx failed → the
-// alert snapshot must still reload. Production is a plain method call
-// (same seam pattern as deliverDestinations in alerts.go).
-var enterMaintenance = func(db *store.Store, ctx context.Context) ([]string, error) {
-	return db.EnterMaintenanceWithFreshSnapshot(ctx)
+// enterMaintenanceInTx / leaveMaintenanceInTx: the two maintenance-mode
+// store transitions as vars so a test can force the in-tx failure path
+// (M16: the transitions run INSIDE applySettingsTx's transaction — a
+// failure rolls the whole save back, so a 400/500 never leaves a partial
+// commit). Production is a plain store call (same seam pattern as
+// deliverDestinations in alerts.go).
+var enterMaintenanceInTx = func(ctx context.Context, tx *sql.Tx) ([]string, error) {
+	return store.EnterMaintenanceInTx(ctx, tx)
 }
 
-var leaveMaintenance = func(db *store.Store, ctx context.Context) ([]string, error) {
-	return db.LeaveMaintenanceFromSnapshot(ctx)
+var leaveMaintenanceInTx = func(ctx context.Context, tx *sql.Tx) ([]string, bool, error) {
+	return store.LeaveMaintenanceInTx(ctx, tx)
 }
 
 // settingsPutProvider is one provider entry in the PUT /api/settings body.
@@ -231,7 +234,10 @@ func (s *Server) validateSettingsPut(w http.ResponseWriter, r *http.Request, req
 	// FRESH snapshot, replacing the entry-time restore set. The bulk read
 	// also keeps every pre-check on a single commit of the settings
 	// table (same reason as the snapshot/statuses reads in alerts.go).
-	pre, err := getAllSettings(s.db)
+	// m14: the pre-flight read is request-scoped (the getAllSettings seam
+	// keeps its Background shape for the probe-worker callers — claude's
+	// alerts_transport.go owns that seam), so a disconnect aborts here.
+	pre, err := s.db.GetAllSettingsCtx(r.Context())
 	if err != nil {
 		respondInternal(w, "read current settings", err)
 		return nil, nil, false
@@ -307,24 +313,33 @@ func (s *Server) validateSettingsPut(w http.ResponseWriter, r *http.Request, req
 
 // applySettingsTx writes the validated settings in ONE transaction
 // (provider writes first, then only the routing fields that were sent;
-// nil means keep, so a partial save no longer resets routing) and
-// commits. It pins the write lock before any read so a concurrent PUT
+// nil means keep, so a partial save no longer resets routing) AND the
+// maintenance-mode transition (M16), then commits — settings +
+// maintenance commit or roll back together, so a refused or failed
+// transition can never leave the other fields committed. It pins the
+// write lock before any read so a concurrent PUT
 // serializes (wait-then-400) instead of failing with a spurious
 // SQLITE_BUSY_SNAPSHOT 500. Returns false after 400/500ing w; the
 // deferred rollback leaves the store untouched on any error path.
-func (s *Server) applySettingsTx(w http.ResponseWriter, r *http.Request, req *settingsPutReq, storedExtras []map[string]string) bool {
+// maintAlreadyOn is the pre-flight mode read (validateSettingsPut's
+// snapshot); the in-tx mode re-checks inside the transitions remain
+// authoritative.
+func (s *Server) applySettingsTx(w http.ResponseWriter, r *http.Request, req *settingsPutReq, storedExtras []map[string]string, maintAlreadyOn bool) (maintenanceOutcome, bool) {
 	// All valid: apply. Provider writes first (the dashboard saves them
 	// alongside the routing fields), then ONLY the routing fields that were
 	// sent — nil means keep, so a partial save no longer resets routing.
 	// The whole apply phase is ONE transaction: validation can't rule out a
 	// mid-sequence write failure (disk full, SQLITE_BUSY), and the old
-	// autocommit writes left a partial save behind a 500. Maintenance mode below stays outside — each transition has its own atomic
-	// snapshot transaction (EnterMaintenanceWithFreshSnapshot /
-	// LeaveMaintenanceFromSnapshot).
+	// autocommit writes left a partial save behind a 500. The maintenance
+	// transition joins the SAME transaction (M16): the old shape committed
+	// settings first and ran the transition afterwards, so a transition
+	// that 400'd (stale pre-check: the last active sensor paused/deleted
+	// in between) or 500'd left the other fields committed — violating the
+	// "a 400 leaves the store exactly as it was" contract.
 	tx, err := s.db.BeginTx(r.Context(), nil)
 	if err != nil {
 		respondInternal(w, "begin settings update", err)
-		return false
+		return maintenanceOutcome{}, false
 	}
 	defer tx.Rollback() // no-op after Commit succeeds
 	// Pin the write lock BEFORE anything reads: a
@@ -339,7 +354,7 @@ func (s *Server) applySettingsTx(w http.ResponseWriter, r *http.Request, req *se
 	// committed state — wait-then-400 instead of 500.
 	if _, err := tx.ExecContext(r.Context(), "UPDATE settings SET value = value WHERE setting_key = ?", "\x00pulsemon-txlock"); err != nil {
 		respondInternal(w, "lock settings", err)
-		return false
+		return maintenanceOutcome{}, false
 	}
 	for i, prov := range req.Providers {
 		if err := applyProviderUpdateInTx(r.Context(), tx, prov.Kind, prov.URL, prov.Enabled, prov.Extra, storedExtras[i]); err != nil {
@@ -350,37 +365,37 @@ func (s *Server) applySettingsTx(w http.ResponseWriter, r *http.Request, req *se
 				// complete violates the rule. 400; deferred rollback leaves
 				// the store untouched.
 				respondWithError(w, http.StatusBadRequest, err.Error())
-				return false
+				return maintenanceOutcome{}, false
 			}
 			// Other validation errors stay unreachable after the pass
 			// above; a 500 covers write failures.
 			respondInternal(w, "apply provider "+prov.Kind, err)
-			return false
+			return maintenanceOutcome{}, false
 		}
 	}
 	if req.WebhookURL != nil {
 		if err := applyProviderUpdateInTx(r.Context(), tx, "google_chat", req.WebhookURL, nil, nil, nil); err != nil {
 			respondInternal(w, "apply provider google_chat", err)
-			return false
+			return maintenanceOutcome{}, false
 		}
 	}
 	if req.RealertMin != nil {
 		if err := store.SetSettingInTx(r.Context(), tx, "realert_min", strconv.Itoa(*req.RealertMin)); err != nil {
 			respondInternal(w, "save setting realert_min", err)
-			return false
+			return maintenanceOutcome{}, false
 		}
 	}
 	if req.AlertScope != nil {
 		if err := store.SetSettingInTx(r.Context(), tx, "alert_scope", *req.AlertScope); err != nil {
 			respondInternal(w, "save setting alert_scope", err)
-			return false
+			return maintenanceOutcome{}, false
 		}
 	}
 	if req.AlertFilter != nil {
 		filterJSON, _ := json.Marshal(*req.AlertFilter)
 		if err := store.SetSettingInTx(r.Context(), tx, "alert_filter", string(filterJSON)); err != nil {
 			respondInternal(w, "save setting alert_filter", err)
-			return false
+			return maintenanceOutcome{}, false
 		}
 	}
 	if req.AlertScope != nil || req.AlertFilter != nil {
@@ -397,7 +412,7 @@ func (s *Server) applySettingsTx(w http.ResponseWriter, r *http.Request, req *se
 				// with the invariant text — the same sentinel split
 				// the SMTP guard's provider loop above uses.
 				respondWithError(w, http.StatusBadRequest, err.Error())
-				return false
+				return maintenanceOutcome{}, false
 			}
 			// Everything else the guard can return (a settings-read
 			// failure under lock/I-O pressure, a corrupt stored
@@ -406,7 +421,7 @@ func (s *Server) applySettingsTx(w http.ResponseWriter, r *http.Request, req *se
 			// going unlogged. respondInternal logs the detail and
 			// answers a generic 500.
 			respondInternal(w, "check alert_filter", err)
-			return false
+			return maintenanceOutcome{}, false
 		}
 	}
 	if req.AllowUnauth != nil {
@@ -420,11 +435,11 @@ func (s *Server) applySettingsTx(w http.ResponseWriter, r *http.Request, req *se
 		var userCount int
 		if err := tx.QueryRowContext(r.Context(), "SELECT COUNT(*) FROM users").Scan(&userCount); err != nil {
 			respondInternal(w, "check user count", err)
-			return false
+			return maintenanceOutcome{}, false
 		}
 		if userCount == 0 {
 			respondWithError(w, http.StatusForbidden, "allow_unauth_update can only be changed while authentication is enabled")
-			return false
+			return maintenanceOutcome{}, false
 		}
 		val := "0"
 		if *req.AllowUnauth {
@@ -432,119 +447,122 @@ func (s *Server) applySettingsTx(w http.ResponseWriter, r *http.Request, req *se
 		}
 		if err := store.SetSettingInTx(r.Context(), tx, "allow_unauth_update", val); err != nil {
 			respondInternal(w, "save setting allow_unauth_update", err)
-			return false
+			return maintenanceOutcome{}, false
+		}
+	}
+	// M16: the maintenance transition runs in THIS transaction — settings
+	// and maintenance commit or roll back together. The write lock is
+	// already pinned above, so the InTx transitions don't re-pin; their
+	// in-tx mode re-checks are authoritative over the pre-flight read.
+	var maintRes maintenanceOutcome
+	if req.MaintMode != nil && *req.MaintMode && !maintAlreadyOn {
+		// Entering (off→on): pause + snapshot + mode flag, in-tx.
+		ids, err := enterMaintenanceInTx(r.Context(), tx)
+		if err != nil {
+			if errors.Is(err, store.ErrNoActiveSensors) {
+				// The authoritative in-tx snapshot was 0 sensors (the
+				// pre-tx read was stale) — the same 400 the pre-check
+				// raises, now with the WHOLE save rolled back.
+				respondWithError(w, http.StatusBadRequest, "no active sensors to pause")
+				return maintenanceOutcome{}, false
+			}
+			respondInternal(w, "enter maintenance mode", err)
+			return maintenanceOutcome{}, false
+		}
+		if ids == nil {
+			// In-tx mode re-check: a concurrent enter committed first —
+			// this save no-ops on maintenance; the winner's snapshot
+			// stands and its post-commit effects cover the transition.
+			log.Printf("API: maintenance mode already ON (snapshot preserved)")
+		} else {
+			maintRes = maintenanceOutcome{ran: true, entering: true, ids: ids}
+		}
+	} else if req.MaintMode != nil && !*req.MaintMode && maintAlreadyOn {
+		// Leaving (on→off): resume exactly the snapshot set, in-tx.
+		ids, changed, err := leaveMaintenanceInTx(r.Context(), tx)
+		if err != nil {
+			respondInternal(w, "leave maintenance mode", err)
+			return maintenanceOutcome{}, false
+		}
+		if !changed {
+			// In-tx mode re-check found maintenance already OFF: a
+			// concurrent leave committed between the maintAlreadyOn
+			// pre-read and this tx — the winner ran the resume and its
+			// effects.
+			log.Printf("API: maintenance mode already OFF (concurrent leave won — no transition)")
+		} else {
+			maintRes = maintenanceOutcome{ran: true, ids: ids}
 		}
 	}
 	if err := tx.Commit(); err != nil {
 		respondInternal(w, "commit settings update", err)
-		return false
+		return maintenanceOutcome{}, false
 	}
-	return true
+	return maintRes, true
 }
 
-// applyMaintenanceTransition runs the maintenance-mode transition AFTER the
-// settings tx commits. It takes the pre-check inputs (maintAlreadyOn and the
-// pre-snapshot maintIDs) and 500s w on a failed maintenance tx (the settings
-// save already committed). Returns false after responding; the caller returns
-// so the echo/read-back is skipped.
-func (s *Server) applyMaintenanceTransition(w http.ResponseWriter, r *http.Request, maintMode *bool, maintAlreadyOn bool, maintIDs []string) bool {
-	if maintMode != nil {
-		if *maintMode {
-			if maintAlreadyOn {
-				// Already in maintenance: keep the ORIGINAL snapshot and
-				// the existing pause set (re-snapshotting would drop the
-				// sensors resumed during maintenance from the restore
-				// set). Nothing to write.
-				log.Printf("API: maintenance mode already ON (snapshot preserved)")
-			} else {
-				// Entering maintenance (off→on): pause + snapshot + mode
-				// flag in ONE transaction
-				// (EnterMaintenanceWithFreshSnapshot). The snapshot is read
-				// INSIDE the tx, so a sensor activated between the
-				// pre-check above and the pause cannot escape it and keep
-				// probing under mode=ON; a crash cannot leave sensors
-				// paused without the mode flag (or vice versa).
-				ids, err := enterMaintenance(s.db, r.Context())
-				if err != nil {
-					// the authoritative in-tx snapshot was 0 sensors (the
-					// pre-tx read was stale) — the same 400 the pre-check raises,
-					// not a 500.
-					if errors.Is(err, store.ErrNoActiveSensors) {
-						respondWithError(w, http.StatusBadRequest, "no active sensors to pause")
-						return false
-					}
-					respondInternal(w, "enter maintenance mode", err)
-					return false
-				}
-				maintIDs = ids
-				// Swap the alert snapshot BEFORE the pause is visible to the
-				// loops: in-flight probes that finish after the swap read
-				// maintenance:true from the fresh snapshot and stay silent.
-				// A handler-exit-defer-only reload would leave
-				// those probes firing under a stale maintenance:false — an
-				// alert during a maintenance the operator just asked for.
-				s.probeWorker.reloadAlertSettings()
-				// Flip the in-memory pause flag immediately — the same
-				// SetPaused fast path the single-sensor PATCH uses: without
-				// it, each sensor lands up to one extra probe row (and a
-				// possible transition event) in the window before the next
-				// 5s syncSensors tick, breaking "paused = no packets, no
-				// rows, no alerts" (probe.go sensorLoop).
-				for _, id := range maintIDs {
-					s.probeWorker.SetPaused(id, true)
-				}
-				// Paused sensors don't probe, so their alert state can't
-				// drift; reset it now so resume doesn't instantly re-alert
-				// on a stale bad state.
-				s.probeWorker.ResetAlertStates()
-				if len(maintIDs) > 0 {
-					log.Printf("API: maintenance mode ON (%d sensors paused)", len(maintIDs))
-				} else {
-					// A concurrent enter already took the snapshot (the
-					// in-tx mode re-check no-op'd this one), or no sensors
-					// were active — the existing snapshot stands.
-					log.Printf("API: maintenance mode ON (no additional sensors paused — snapshot preserved)")
-				}
-			}
-		} else if !maintAlreadyOn {
-			// Already OFF: a no-op PUT (a GET-modify-PUT of unrelated
-			// settings carries maintenance_mode:false) must not run the
-			// leave path — ResetAlertStates would push every down
-			// sensor's re-alert timer a full realert_min cycle forward.
-			log.Printf("API: maintenance mode already OFF (no transition)")
-		} else {
-			// Leaving maintenance: reactivate exactly the snapshot set —
-			// sensors paused BEFORE maintenance (not in the snapshot) or
-			// added during it stay paused, and a snapshot sensor the user
-			// paused DURING maintenance is resumed with the rest. The
-			// snapshot is read INSIDE the resume tx
-			// (LeaveMaintenanceFromSnapshot): a failed read/decode 500s
-			// with mode still ON and the snapshot intact — banner up,
-			// alerts gated, the operator's retry can succeed.
-			ids, err := leaveMaintenance(s.db, r.Context())
-			if err != nil {
-				respondInternal(w, "leave maintenance mode", err)
-				return false
-			}
-			// Reset the alert state and swap the alert snapshot BEFORE
-			// the resume: SetPaused(false) kicks the loops, and a fast
-			// sensor recovering in that window (between the resume
-			// and the handler-exit deferred reload) would read a stale
-			// maintenance:true from the snapshot and drop its
-			// recovery alert permanently. The sensors are still paused
-			// here, so nothing can recover before the gate opens.
-			s.probeWorker.ResetAlertStates()
-			s.probeWorker.reloadAlertSettings()
-			// Flip the in-memory unpause immediately (symmetric fast path, see
-			// the enable side above): without this the resumed sensors wait up
-			// to 5s for syncSensors before their next probe.
-			for _, id := range ids {
-				s.probeWorker.SetPaused(id, false)
-			}
-			log.Printf("API: maintenance mode off (%d sensors resumed)", len(ids))
-		}
+// maintenanceOutcome is what the in-tx maintenance transition COMMITTED
+// inside applySettingsTx (M16) — the post-commit effects run on it once
+// the tx is durable. ran=false covers the no-op shapes: an in-tx mode
+// re-check finding the winner already transitioned (concurrent
+// double-click), and PUTs that don't touch the mode flag.
+type maintenanceOutcome struct {
+	ran      bool     // a transition actually ran (enter paused ids, or leave resumed ids)
+	entering bool     // true = off→on (effect order differs: swap → pause → reset)
+	ids      []string // sensors paused/resumed by the transition
+}
+
+// applyMaintenanceEffects runs the post-commit maintenance effects — the
+// in-memory mirror of the transition applySettingsTx committed atomically
+// with the settings (M16). Ordering is the transition's contract:
+//
+// ENTERING swaps the alert-settings snapshot BEFORE the pauses are
+// visible — the probe worker's in-flight HTTP probes call
+// maintenanceMode() and skip alerts under it, and a snapshot swap after
+// the flag flips would leave a window where an in-flight probe reads the
+// stale maintenance:false and fires an alert during maintenance. Then the
+// pause flags (the SetPaused fast path the single-sensor PATCH uses —
+// without it each sensor lands up to one extra probe row in the window
+// before the next 5s syncSensors tick), then the alert-state reset (the
+// snapshot must be current so the reset re-arms against the right window;
+// paused sensors don't probe, so their state can't drift while paused).
+//
+// LEAVING resets + swaps BEFORE the resume: a fast sensor recovering in
+// the window between the resume and the snapshot swap would read a stale
+// maintenance:true and drop its recovery alert permanently. The sensors
+// are still paused when reset+swap run, so nothing can recover before the
+// gate opens; the resume flags then flip in memory (same fast path,
+// symmetric).
+//
+// Nothing here needs a response path: reloadAlertSettings keeps the last
+// good snapshot on a read failure, SetPaused/ResetAlertStates are
+// in-memory. The pre-M16 shape answered a failed maintenance tx with its
+// own 500/400 here — after the settings had already committed; now a
+// transition failure rolls the whole save back inside applySettingsTx, so
+// there is no committed state to reconcile.
+func (s *Server) applyMaintenanceEffects(m maintenanceOutcome) {
+	if !m.ran {
+		return // no-op shapes: concurrent winner already transitioned, or the PUT didn't change the mode
 	}
-	return true
+	if m.entering {
+		s.probeWorker.reloadAlertSettings()
+		for _, id := range m.ids {
+			s.probeWorker.SetPaused(id, true)
+		}
+		s.probeWorker.ResetAlertStates()
+		if len(m.ids) > 0 {
+			log.Printf("API: maintenance mode ON (%d sensors paused)", len(m.ids))
+		} else {
+			log.Printf("API: maintenance mode ON (no additional sensors paused — snapshot preserved)")
+		}
+		return
+	}
+	s.probeWorker.ResetAlertStates()
+	s.probeWorker.reloadAlertSettings()
+	for _, id := range m.ids {
+		s.probeWorker.SetPaused(id, false)
+	}
+	log.Printf("API: maintenance mode off (%d sensors resumed)", len(m.ids))
 }
 
 func (s *Server) handleSettingsPut(w http.ResponseWriter, r *http.Request) {
@@ -567,10 +585,12 @@ func (s *Server) handleSettingsPut(w http.ResponseWriter, r *http.Request) {
 	}
 	// Maintenance-mode entry validation runs BEFORE the settings tx
 	// opens: "no active sensors to pause" is a derived check, and a 400
-	// must leave the store exactly as it was — a commit-first order would
-	// apply the other settings, then 400 on the empty snapshot. The ids
-	// read here are the 400 pre-check only; the authoritative snapshot
-	// is taken inside the pause tx below.
+	// must leave the store exactly as it was. The ids read here are a
+	// UX pre-check only; the authoritative snapshot is taken inside
+	// applySettingsTx's transaction (M16), where a stale pre-check
+	// (the last active sensor paused/deleted in between) 400s WITH the
+	// whole save rolled back — settings and maintenance commit or roll
+	// back together.
 	//
 	// Re-enable (mode already ON) takes NO new snapshot: a fresh snapshot
 	// would capture the currently-ACTIVE set, which excludes any sensor
@@ -578,7 +598,6 @@ func (s *Server) handleSettingsPut(w http.ResponseWriter, r *http.Request) {
 	// be stranded paused forever, because resume restores only the
 	// snapshot.
 	maintAlreadyOn := pre["maintenance_mode"] == "1"
-	var maintIDs []string
 	if req.MaintMode != nil && *req.MaintMode && !maintAlreadyOn {
 		ids, err := s.db.ActiveSensorIDs(r.Context())
 		if err != nil {
@@ -589,31 +608,29 @@ func (s *Server) handleSettingsPut(w http.ResponseWriter, r *http.Request) {
 			respondWithError(w, http.StatusBadRequest, "no active sensors to pause")
 			return
 		}
-		maintIDs = ids
 	}
 
-	if !s.applySettingsTx(w, r, &req, storedExtras) {
+	maintRes, ok := s.applySettingsTx(w, r, &req, storedExtras, maintAlreadyOn)
+	if !ok {
 		return
 	}
-	// Swap the alert settings snapshot on EVERY path past the commit —
-	// including the two maintenance-tx 500 returns below, so a PUT that
-	// committed provider/routing/realert_min changes but failed on the
-	// maintenance tx never leaves pw.alertCfg stale until the next
-	// successful save. The alert hot path (alertsEnabled, shouldAlert,
-	// realertMin, resolveDestinations) reads this snapshot lock-free;
+	// Swap the alert settings snapshot on EVERY committed path — the
+	// alert hot path (alertsEnabled, shouldAlert, realertMin,
+	// resolveDestinations) reads this snapshot lock-free;
 	// reloadAlertSettings keeps the last good snapshot on a read error,
 	// so a hiccup here leaves the previous snapshot in place rather than
-	// installing a half-read state.
-	// The maintenance transitions below ALSO reload explicitly at the
-	// point their pause/resume ordering requires it; this defer is then
-	// an idempotent re-read of the same committed state.
+	// installing a half-read state. A failed maintenance transition
+	// never reaches this point — it rolls the whole tx back inside
+	// applySettingsTx, so nothing committed needs reconciling. The
+	// maintenance effects below ALSO reload explicitly at the point their
+	// pause/resume ordering requires it; this defer is then an idempotent
+	// re-read of the same committed state.
 	defer s.probeWorker.reloadAlertSettings()
-	if !s.applyMaintenanceTransition(w, r, req.MaintMode, maintAlreadyOn, maintIDs) {
-		return
-	}
-	// (The alert settings snapshot was already reloaded by the defer after
-	// the settings tx committed — see there.)
-	echo, err := s.settingsPayload()
+	// Post-commit in-memory effects of the maintenance transition that
+	// committed atomically with the settings (M16) — snapshot swap,
+	// pause flags, alert-state reset, in the transition's order.
+	s.applyMaintenanceEffects(maintRes)
+	echo, err := s.settingsPayload(r.Context())
 	if err != nil {
 		// The save committed; only the read-back echo failed. Say so with
 		// a 500 (the write IS durable) rather than echoing fabricated
@@ -703,6 +720,10 @@ func validateProviderUpdateInternal(ctx context.Context, kind string, url *strin
 			return fmt.Errorf("unknown field %q for %s", k, kind)
 		}
 		vv := strings.TrimSpace(v)
+		// m10: bound the free-text provider fields (chat id, SMTP creds).
+		if (k == "chat_id" || k == "username" || k == "password") && len(vv) > maxProviderFieldLen {
+			return fmt.Errorf("%s %s: too long (max %d bytes)", kind, k, maxProviderFieldLen)
+		}
 		if kind == "smtp" && k == "port" && vv != "" {
 			if _, err := smtpPort(vv); err != nil {
 				return fmt.Errorf("smtp %s: %s", k, err.Error())
@@ -730,9 +751,12 @@ func validateProviderUpdateInternal(ctx context.Context, kind string, url *strin
 	// tls_mode=none cannot carry credentials: with
 	// no TLS the AUTH exchange would ride the wire in plaintext — the
 	// transport fails clearly at send time, so the SAVE must fail clearly
-	// too, not store a config that can only ever fail per-alert. (The UI's
-	// "••••••••" mask counts as a present password: clearing the field is
-	// the deliberate act that makes tls_mode=none valid.)
+	// too, not store a config that can only ever fail per-alert. (The
+	// UI's "••••••••" mask means "keep the stored value" — parity with
+	// guardSMTPNoCredsOverTLSInTx and the write path: a masked password
+	// with nothing stored is NO credential and must not 400 a save the
+	// in-tx guard would pass. Clearing the field to "" is the deliberate
+	// act that stores no password.)
 	//
 	// The check runs on the EFFECTIVE state, not just the incoming map
 	// omitted extra keys keep their stored
@@ -751,8 +775,17 @@ func validateProviderUpdateInternal(ctx context.Context, kind string, url *strin
 		// still a credential and must block tls_mode=none. (eff stays
 		// trimmed — it also reads tls_mode, which is format-validated in
 		// trimmed form.)
+		// m14: the UI's password mask ("••••••••") means "keep the
+		// stored value" — parity with guardSMTPNoCredsOverTLSInTx and
+		// the write path (applyProviderUpdateInTx skips a masked value).
+		// The old shape read the mask LITERALLY as a credential, so a
+		// tls_mode=none save with nothing stored 400'd here while the
+		// in-tx guard would have passed the same state.
 		cred := func(k string) string {
 			if v, ok := extra[k]; ok {
+				if k == "password" && v == "••••••••" {
+					return storedExtra["password"]
+				}
 				return v
 			}
 			return storedExtra[k]
@@ -1054,6 +1087,9 @@ func applyProviderUpdateInTx(ctx context.Context, tx *sql.Tx, kind string, url *
 	}
 	return nil
 }
+
+// maxProviderFieldLen caps telegram chat_id / smtp username / password (m10).
+const maxProviderFieldLen = 256
 
 // extraFields maps a provider kind to the non-URL settings keys it accepts.
 // chat_id is free-form (a numeric user/group ID or an @channel name); no URL

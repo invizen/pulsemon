@@ -19,8 +19,8 @@ import (
 func TestCreateSessionUserExistsRunsOutsideMu(t *testing.T) {
 	a, _ := newAuthSessionFixture(t)
 
-	restored := userExistsQuery
-	userExistsQuery = func(st *AuthState, u string) bool {
+	restored := userHashMatchesQuery
+	userHashMatchesQuery = func(st *AuthState, ctx context.Context, u, h string) bool {
 		done := make(chan struct{})
 		go func() {
 			st.mu.Lock()
@@ -34,7 +34,7 @@ func TestCreateSessionUserExistsRunsOutsideMu(t *testing.T) {
 		}
 		return true
 	}
-	t.Cleanup(func() { userExistsQuery = restored })
+	t.Cleanup(func() { userHashMatchesQuery = restored })
 
 	if _, ok, _ := a.CreateSession(context.Background(), "admin", "secretpw", false); !ok {
 		t.Fatal("CreateSession failed with the stubbed (positive) existence check")
@@ -46,9 +46,9 @@ func TestCreateSessionUserExistsRunsOutsideMu(t *testing.T) {
 func TestCreateSessionUserGoneRejected(t *testing.T) {
 	a, _ := newAuthSessionFixture(t)
 
-	restored := userExistsQuery
-	userExistsQuery = func(st *AuthState, u string) bool { return false }
-	t.Cleanup(func() { userExistsQuery = restored })
+	restored := userHashMatchesQuery
+	userHashMatchesQuery = func(st *AuthState, ctx context.Context, u, h string) bool { return false }
+	t.Cleanup(func() { userHashMatchesQuery = restored })
 
 	tok, ok, _ := a.CreateSession(context.Background(), "admin", "secretpw", false)
 	if ok || tok != "" {
@@ -68,9 +68,9 @@ func TestCreateSessionUserGoneRejected(t *testing.T) {
 func TestCreateSessionRemoveDuringQueryRejected(t *testing.T) {
 	a, _ := newAuthSessionFixture(t)
 
-	restored := userExistsQuery
+	restored := userHashMatchesQuery
 	calls := 0
-	userExistsQuery = func(st *AuthState, u string) bool {
+	userHashMatchesQuery = func(st *AuthState, ctx context.Context, u, h string) bool {
 		calls++
 		if calls == 1 {
 			st.dropUserSessions("admin") // the removal lands during the check
@@ -78,7 +78,7 @@ func TestCreateSessionRemoveDuringQueryRejected(t *testing.T) {
 		}
 		return false // re-check: the user is gone
 	}
-	t.Cleanup(func() { userExistsQuery = restored })
+	t.Cleanup(func() { userHashMatchesQuery = restored })
 
 	tok, ok, _ := a.CreateSession(context.Background(), "admin", "secretpw", false)
 	if ok || tok != "" {
@@ -102,7 +102,7 @@ func TestCreateSessionReanchorReverifiesAfterOtherRemoval(t *testing.T) {
 
 	realHash := userHashMatchesQuery
 	hashCalls := 0
-	userHashMatchesQuery = func(st *AuthState, u, h string) bool {
+	userHashMatchesQuery = func(st *AuthState, ctx context.Context, u, h string) bool {
 		hashCalls++
 		if hashCalls == 1 {
 			if _, err := st.db.Exec("DELETE FROM users WHERE username = 'admin'"); err != nil {
@@ -111,7 +111,7 @@ func TestCreateSessionReanchorReverifiesAfterOtherRemoval(t *testing.T) {
 			st.dropUserSessions("helper") // bumps removeGen; admin's credGen untouched
 			return true                   // the stale pre-loop answer — the loop must re-verify
 		}
-		return realHash(st, u, h)
+		return realHash(st, ctx, u, h)
 	}
 	t.Cleanup(func() { userHashMatchesQuery = realHash })
 
@@ -127,18 +127,87 @@ func TestCreateSessionReanchorReverifiesAfterOtherRemoval(t *testing.T) {
 func TestCreateSessionNoRemoveOneCheck(t *testing.T) {
 	a, _ := newAuthSessionFixture(t)
 
-	restored := userExistsQuery
+	restored := userHashMatchesQuery
 	calls := 0
-	userExistsQuery = func(st *AuthState, u string) bool {
+	userHashMatchesQuery = func(st *AuthState, ctx context.Context, u, h string) bool {
 		calls++
 		return true
 	}
-	t.Cleanup(func() { userExistsQuery = restored })
+	t.Cleanup(func() { userHashMatchesQuery = restored })
 
 	if _, ok, _ := a.CreateSession(context.Background(), "admin", "secretpw", false); !ok {
 		t.Fatal("CreateSession failed")
 	}
 	if calls != 1 {
-		t.Fatalf("userExistsQuery called %d times; want 1 on the no-removal path", calls)
+		t.Fatalf("userHashMatchesQuery called %d times; want 1 on the no-removal path", calls)
+	}
+}
+
+// TestCreateSessionOneQueryPerLogin pins m15: the post-KDF liveness check is
+// ONE query (the hash re-check, which implies existence) — the separate
+// existence query is gone from the mint path.
+func TestCreateSessionOneQueryPerLogin(t *testing.T) {
+	a, _ := newAuthSessionFixture(t)
+
+	realExists, realHash := userExistsQuery, userHashMatchesQuery
+	var exists, hash int
+	userExistsQuery = func(st *AuthState, ctx context.Context, u string) bool { exists++; return realExists(st, ctx, u) }
+	userHashMatchesQuery = func(st *AuthState, ctx context.Context, u, h string) bool { hash++; return realHash(st, ctx, u, h) }
+	t.Cleanup(func() { userExistsQuery, userHashMatchesQuery = realExists, realHash })
+
+	if _, ok, _ := a.CreateSession(context.Background(), "admin", "secretpw", false); !ok {
+		t.Fatal("CreateSession failed")
+	}
+	if exists != 0 || hash != 1 {
+		t.Fatalf("post-KDF queries: exists=%d hash=%d; want exactly one (hash=1, exists=0)", exists, hash)
+	}
+
+	// A deleted user is still rejected by the single query.
+	if _, err := a.db.Exec("DELETE FROM users WHERE username = 'admin'"); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok, _ := a.CreateSession(context.Background(), "admin", "secretpw", false); ok {
+		t.Fatal("deleted user must not get a session")
+	}
+}
+
+// TestCreateSessionPrunesExpiredBeforeCap pins m1: with the map at or below
+// the 64-entry sweep threshold, the per-user cap counted this user's EXPIRED
+// sessions and evicted the oldest-created entry — a still-valid 20-day-old
+// session — while maxSessionsPerUser-1 idle-expired newer ones stayed.
+func TestCreateSessionPrunesExpiredBeforeCap(t *testing.T) {
+	a, _ := newAuthSessionFixture(t)
+	a.mu.Lock()
+	for k := range a.sessions { // start from a clean map
+		delete(a.sessions, k)
+	}
+	now := time.Now()
+	a.sessions["old-but-live"] = authSession{user: "admin", created: now.Add(-20 * 24 * time.Hour), expiry: now.Add(time.Hour)}
+	for i := 0; i < maxSessionsPerUser-1; i++ {
+		a.sessions["idle-"+string(rune('a'+i%26))+string(rune('A'+i/26))] = authSession{
+			user: "admin", created: now.Add(-time.Duration(i+1) * time.Hour), expiry: now.Add(-time.Minute),
+		}
+	}
+	if len(a.sessions) > 64 {
+		t.Fatalf("setup: %d sessions would trigger the sweep and mask the bug", len(a.sessions))
+	}
+	a.mu.Unlock()
+
+	tok, ok, _ := a.CreateSession(context.Background(), "admin", "secretpw", false)
+	if !ok {
+		t.Fatal("CreateSession failed")
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if _, live := a.sessions["old-but-live"]; !live {
+		t.Fatal("a still-valid session was evicted by the cap while expired sessions were kept")
+	}
+	if _, live := a.sessions[tok]; !live {
+		t.Fatal("the new session is missing")
+	}
+	for k, s := range a.sessions {
+		if k != "old-but-live" && k != tok && now.After(s.expiry) {
+			t.Fatalf("expired session %q survived the inline prune", k)
+		}
 	}
 }

@@ -25,6 +25,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -39,6 +40,9 @@ import (
 // flag genuinely drives the argv — blocking is not hardcoded, and the
 // deadlock-avoiding shape was not deleted.
 func TestM8RunRestartNoBlockFlagDrivesArgv(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("systemd restart pin: fakeSystemctl is a POSIX sh stub and systemctl is the Linux service bus — the flag→argv mapping only exists for the systemd restart path. Windows restarts go through the SCM (that shape is pinned at source level in windows_service_test.go). The Linux gate still enforces this pin.")
+	}
 	cases := []struct {
 		name    string
 		bus     string
@@ -80,6 +84,9 @@ func TestM8RunRestartNoBlockFlagDrivesArgv(t *testing.T) {
 // still drained and waitHealthy read ITS healthz as success, so the CLI
 // exited 0 over a crash-looping new binary and the rollback never fired.
 func TestM8CliRestartWaitsForOldProcess(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("systemd restart pin: fakeSystemctl is a POSIX sh stub and systemctl is the Linux service bus — this end-to-end pin drives the systemd restart seam. Windows restarts go through the SCM (that shape is pinned at source level in windows_service_test.go). The Linux gate still enforces this pin.")
+	}
 	log := fakeSystemctl(t, "echo \"$@\" >> LOG\nexit 0\n")
 
 	oD := detectRestart
@@ -129,6 +136,9 @@ func TestM8CliRestartWaitsForOldProcess(t *testing.T) {
 // new binary still draining, and the "rolled back and healthy" report is a
 // lie (or the failure goes unseen entirely).
 func TestM8CliRollbackRestartAlsoBlocking(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("systemd restart pin: fakeSystemctl is a POSIX sh stub and systemctl is the Linux service bus — this end-to-end pin drives the systemd restart seam. Windows restarts go through the SCM (that shape is pinned at source level in windows_service_test.go). The Linux gate still enforces this pin.")
+	}
 	log := fakeSystemctl(t, "echo \"$@\" >> LOG\nexit 0\n")
 
 	dir := t.TempDir()
@@ -200,6 +210,21 @@ func TestM8ApiUpdateRestartStaysNoBlock(t *testing.T) {
 	t.Cleanup(func() { releaseBase, Version = oldBase, oldVer })
 
 	rec := postUpdate(t, srv, "")
+	if runtime.GOOS == "windows" {
+		// Windows contract (apiAutoRestart=false, update_windows.go): the
+		// service's VSA cannot restart its own service, so the in-dashboard
+		// update stages the binary and answers 200 {status:"installed",
+		// hint} — there is NO in-process restart, so the M8 noBlock rule
+		// (which only drives the systemd restart argv) has nothing to pin
+		// on this platform. Pin the staged contract instead.
+		if rec.Code != http.StatusOK {
+			t.Fatalf("code = %d, want 200 (Windows staged-update contract): %s", rec.Code, rec.Body.String())
+		}
+		if len(h.restarted) != 0 {
+			t.Fatalf("restarted = %v, want none — the Windows in-dashboard update must not attempt an in-process restart", h.restarted)
+		}
+		return
+	}
 	if rec.Code != http.StatusAccepted {
 		t.Fatalf("code = %d, want 202: %s", rec.Code, rec.Body.String())
 	}

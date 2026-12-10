@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"pulsemon/internal/store"
 	"testing"
@@ -33,9 +34,9 @@ func TestRealertUsesAlertMemCache(t *testing.T) {
 	lookups := 0
 	orig := alertStateSelect
 	t.Cleanup(func() { alertStateSelect = orig })
-	alertStateSelect = func(db *store.Store, id string) (string, string, error) {
+	alertStateSelect = func(ctx context.Context, db *store.Store, id string) (string, string, error) {
 		lookups++
-		return orig(db, id)
+		return orig(ctx, db, id)
 	}
 
 	// Cold cache: one lookup seeds via the miss path (row absent ->
@@ -76,7 +77,7 @@ func TestHotReloadCertStatMemo(t *testing.T) {
 	t.Cleanup(func() { certStatMemo = old })
 
 	certStatMemo = 50 * time.Second // memo effectively frozen
-	get := hotReloadCert(certPath, keyPath)
+	get := hotReloadCert(certPath, keyPath, nil)
 	c1, err := get(nil)
 	if err != nil {
 		t.Fatalf("initial load: %v", err)
@@ -86,6 +87,17 @@ func TestHotReloadCertStatMemo(t *testing.T) {
 	// re-taken, so the cached pair is served (the memo must be what
 	// suppresses the reload — not the loader).
 	writeTestCertPEM(t, certPath, keyPath)
+	// Make the replacement's fingerprint change deterministic: the
+	// fingerprint is (mtime, size), and on a platform with coarse clock
+	// granularity (the Windows runner's system-time tick) two rapid
+	// rewrites can share one filetime tick while ECDSA P-256 PEM sizes
+	// collide — the post-window re-stat would then see "no change" and
+	// this pin would test the clock, not the memo (run 48612317535).
+	// Stamp the replacement's mtime forward — the pattern
+	// TestHotReloadCertSizeFingerprint already uses.
+	if err := os.Chtimes(certPath, time.Now(), time.Now().Add(time.Hour)); err != nil {
+		t.Fatalf("chtimes replacement: %v", err)
+	}
 	c2, err := get(nil)
 	if err != nil {
 		t.Fatalf("memo-window call: %v", err)

@@ -105,6 +105,26 @@ func (pw *ProbeWorker) alertGateConsumer(id string, ch chan func(), idleDur time
 			// alertMu — the same lock enqueueAlert holds across its send —
 			// so len(ch) == 0 here means no job is queued AND no send is
 			// in flight (the idle-exit invariant, same lock).
+			//
+			// m7: run the queued jobs BEFORE taking alertMu. With the
+			// stopCtx arm permanently ready, `select` picks it at random
+			// even while jobs are queued; locking alertMu, seeing
+			// len(ch) > 0 and looping straight back spun on the lock (and
+			// contended with enqueueAlert's send) until the random choice
+			// happened to drain the queue. Draining non-blockingly first
+			// makes the locked check see an empty queue in the normal case
+			// and leaves a spin only for a producer that keeps enqueueing.
+			for drained := false; !drained; {
+				select {
+				case job := <-ch:
+					func() {
+						defer alertPanicRecovered("alert-gate " + id)
+						job()
+					}()
+				default:
+					drained = true
+				}
+			}
 			pw.alertMu.Lock()
 			if len(ch) == 0 {
 				if pw.alertOrderGates[id] == ch {
@@ -407,13 +427,13 @@ func shutdownAlerts(pw *ProbeWorker) {
 }
 
 // sendAlert dispatches a state-transition alert to every active provider.
-func (pw *ProbeWorker) sendAlert(id, name, target, oldState, state string, rttMs float64) bool {
+func (pw *ProbeWorker) sendAlert(id, name, target, oldState, state string, rttMs float64) deliveryOutcome {
 	return pw.sendWebhook(id, name, target, oldState, state, rttMs, false)
 }
 
 // sendRealert notifies that a sensor has stayed in the same non-up state.
 // oldState == state (the re-alert is not a transition; the card just says
 // "still <state>").
-func (pw *ProbeWorker) sendRealert(id, name, target, state string, rttMs float64) bool {
+func (pw *ProbeWorker) sendRealert(id, name, target, state string, rttMs float64) deliveryOutcome {
 	return pw.sendWebhook(id, name, target, state, state, rttMs, true)
 }

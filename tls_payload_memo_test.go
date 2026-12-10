@@ -121,8 +121,12 @@ func TestTlsPayloadMemoizesOnMtime(t *testing.T) {
 	}
 
 	// Advance the mtime (what an upload does) → the cache must be
-	// invalidated and the new cert served.
-	if err := os.Chtimes(certPath, time.Now(), time.Now()); err != nil {
+	// invalidated and the new cert served. Forward-stamp well clear of
+	// origMTime: Windows filetime ticks are coarse enough that time.Now()
+	// can land in the same bucket (the 2afc62c class for
+	// TestHotReloadCertStatMemo — windows-triage-wave-2).
+	stamp := time.Now().Add(10 * time.Second)
+	if err := os.Chtimes(certPath, stamp, stamp); err != nil {
 		t.Fatal(err)
 	}
 	if info := srv.tlsPayload(); info.Subject != "bravo.lan" {

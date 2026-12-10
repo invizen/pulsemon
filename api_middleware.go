@@ -148,7 +148,14 @@ func splitHostPortLenient(v string) (host, port string, hasPort bool) {
 			if strings.HasPrefix(rest, ":") {
 				return host, rest[1:], true
 			}
-			return host, "", false
+			if rest == "" {
+				return host, "", false
+			}
+			// Trailing text after ']' ("[::1].evil.com") is not a
+			// bracketed literal: do NOT clip it down to the bare
+			// host (that turned it into the IP literal ::1 and
+			// sailed past setupHostSafe/hostAllowed). Fall through
+			// and return the whole value, which matches nothing.
 		}
 	}
 	if h, p, err := net.SplitHostPort(v); err == nil {
@@ -304,14 +311,23 @@ func (s *Server) authGate() http.Handler {
 		// gzip Close can write the trailer — a truncated gzip stream breaks
 		// the client's decode (ERR_CONTENT_DECODING_FAILED) on the 202. The
 		// update responses are a few hundred bytes; compression buys nothing.
-		if strings.HasPrefix(r.URL.Path, "/api/") && r.URL.Path != "/api/update" &&
-			r.Method != http.MethodHead && acceptsGzip(r) {
-			// The body now depends on Accept-Encoding: caches must not
-			// serve the gzip variant to an identity client (or vice versa).
+		if strings.HasPrefix(r.URL.Path, "/api/") && r.URL.Path != "/api/update" {
+			// The body MAY depend on Accept-Encoding (the gzip wrap
+			// below): caches must not serve one variant to a client of
+			// the other. Vary goes on EVERY /api/ response — m14: the
+			// old shape only tagged the gzip arm, so an identity
+			// response (a client without Accept-Encoding: gzip)
+			// carried no Vary and a cache could key it independently
+			// of the gzip variant. HEAD is included (its cached
+			// headers feed the same variant keys); /api/update stays
+			// excluded WITH the wrap — its response never compresses,
+			// so nothing varies there.
 			w.Header().Add("Vary", "Accept-Encoding")
-			gzw := &gzipResponseWriter{ResponseWriter: w}
-			defer gzw.Close()
-			w = gzw
+			if r.Method != http.MethodHead && acceptsGzip(r) {
+				gzw := &gzipResponseWriter{ResponseWriter: w}
+				defer gzw.Close()
+				w = gzw
+			}
 		}
 		// Cross-port CSRF gate (RFC 6265bis): the session cookie is
 		// SameSite=Strict, but "same-site" is scheme+host — the PORT is
@@ -490,7 +506,7 @@ func (s *Server) authGate() http.Handler {
 			// A shadowing first cookie (sessionCookieValues) fails the
 			// lookup and the loop moves on to the valid one.
 			// session-cookie-shadowing.
-			if user, ok, due, pinSecure, renewAge := s.auth.SessionUserAndRenewal(tok, true); ok {
+			if user, ok, due, pinSecure, renewAge := s.auth.SessionUserAndRenewal(r.Context(), tok, true); ok {
 				r = r.WithContext(context.WithValue(r.Context(), authUserCtxKeyVal, user))
 				// Sliding cookie: the login cookie carries a fixed
 				// Max-Age=authSessionTTL (7d), so without a re-issue
@@ -520,6 +536,17 @@ func (s *Server) authGate() http.Handler {
 				if !noRenew && r.Method == http.MethodDelete {
 					if name, ok := strings.CutPrefix(r.URL.Path, "/api/auth/users/"); ok && strings.ToLower(name) == user {
 						noRenew = true
+					}
+				}
+				// M6: the password change is the fourth session-ender: the
+				// handler rotates (old token dropped, ONE new Set-Cookie).
+				// A renewal here would emit a second Set-Cookie carrying
+				// the dying token ahead of the rotated one.
+				if !noRenew && r.Method == http.MethodPost {
+					if rest, ok := strings.CutPrefix(r.URL.Path, "/api/auth/users/"); ok {
+						if name, ok := strings.CutSuffix(rest, "/password"); ok && strings.ToLower(name) == user {
+							noRenew = true
+						}
 					}
 				}
 				if due && !noRenew {
@@ -583,6 +610,12 @@ func stripDefaultPort(host, scheme string) string {
 		return host
 	}
 	if (scheme == "https" && p == "443") || (scheme == "http" && p == "80") {
+		// M7: SplitHostPort strips the IPv6 brackets; put them back so a
+		// default-port Host compares equal to the browser's portless
+		// Origin ("[2001:db8::1]" is what the no-port spelling keeps).
+		if strings.Contains(h, ":") {
+			return "[" + h + "]"
+		}
 		return h
 	}
 	return host

@@ -163,7 +163,7 @@ function makeLayoutApp() {
     querySelectorAll(sel) {
       if (!active) return [];
       if (sel === '[data-h]') return bars;
-      if (sel === '.h-9.flex') return cards;
+      if (sel === '[data-sparkline]') return cards;
       return [];
     },
     createElement(tag) { return makeEl('dyn-' + tag); },

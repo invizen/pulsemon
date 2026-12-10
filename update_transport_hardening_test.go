@@ -5,6 +5,7 @@ package main
 // the /tmp lock fallback and the watchdog log.
 
 import (
+	"context"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -85,7 +86,7 @@ func TestDownloadAssetStagesInTargetDir(t *testing.T) {
 	defer srv.Close()
 
 	dir := t.TempDir()
-	got, err := downloadAsset(srv.URL+"/asset", dir)
+	got, err := downloadAsset(context.Background(), srv.URL+"/asset", dir)
 	if err != nil {
 		t.Fatal(err)
 	}

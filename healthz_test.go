@@ -3,7 +3,9 @@ package main
 import (
 	"context"
 	"database/sql"
+	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -157,11 +159,20 @@ func TestHealthzPragmaParity(t *testing.T) {
 }
 
 // TestHealthzEnvDefault pins the db path resolution shared by -healthz and the
-// server: PULSEMON_DB wins, the Docker default otherwise.
+// server: PULSEMON_DB wins, the platform default otherwise.
 func TestHealthzEnvDefault(t *testing.T) {
 	t.Setenv("PULSEMON_DB", "")
-	if got := dbPathFromEnv(); got != "/data/pulsemon.db" {
-		t.Fatalf("default path = %q, want /data/pulsemon.db", got)
+	// The default is platform-shaped: /data/pulsemon.db on Linux (the
+	// Docker layout, main_linux.go) vs %ProgramData%\Pulsemon\pulsemon.db
+	// on Windows (the machine-wide service store, main_windows.go). The
+	// first real test-windows run reddened the hardcoded Linux path; the
+	// pin is the per-platform default, not one platform's.
+	want := "/data/pulsemon.db"
+	if runtime.GOOS == "windows" {
+		want = filepath.Join(os.Getenv("ProgramData"), "Pulsemon", "pulsemon.db")
+	}
+	if got := dbPathFromEnv(); got != want {
+		t.Fatalf("default path = %q, want %q", got, want)
 	}
 	t.Setenv("PULSEMON_DB", "/tmp/elsewhere.db")
 	if got := dbPathFromEnv(); got != "/tmp/elsewhere.db" {

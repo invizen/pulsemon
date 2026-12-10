@@ -3,6 +3,15 @@ let activeTags = new Set(), searchQ = '', inspectId = null, graphRange = '1h';
 let formTagsCache = [];
 let accountModalMode = 'create';
 
+// m16 (2026-12-10 review): unguarded localStorage THROWS SecurityError in
+// privacy modes / blocked-storage contexts. The top-level reads below ran
+// at script load, so one throw killed the whole script before boot() ever
+// ran — a blank dashboard with no error UI. Every access goes through
+// these helpers now; a blocked store degrades to defaults instead.
+function lsGet(k, d) { try { const v = localStorage.getItem(k); return v === null ? d : v; } catch (_) { return d; } }
+function lsSet(k, v) { try { localStorage.setItem(k, v); } catch (_) {} }
+function lsDel(k) { try { localStorage.removeItem(k); } catch (_) {} }
+
 function syncThemeIcon() {
   const icon = $('theme-icon');
   if (!icon) return;
@@ -12,7 +21,7 @@ function syncThemeIcon() {
 
 function toggleTheme() {
   const light = document.documentElement.classList.toggle('light');
-  localStorage.setItem('pulsemon_theme', light ? 'light' : 'dark');
+  lsSet('pulsemon_theme', light ? 'light' : 'dark');
   // 2026-11-26 QA B5: blackout transitions for one frame — the cards'
   // `transition` classes used to crossfade every card through dark over
   // ~150 ms, so a toggle to light painted dark cards on a light page
@@ -22,10 +31,10 @@ function toggleTheme() {
   syncThemeIcon();
 }
 
-let viewMode = localStorage.getItem('pulsemon_view') || 'cards';
+let viewMode = lsGet('pulsemon_view', 'cards');
 // Sensor-type tab filter: 'all' or a raw sensor type ('icmp', 'http',
 // 'tcp', ...). Persisted like viewMode; the tabs derive from the live fleet.
-let typeFilter = localStorage.getItem('pulsemon_type') || 'all';
+let typeFilter = lsGet('pulsemon_type', 'all');
 const $ = id => document.getElementById(id);
 
 // ---------- CSP-safe click dispatch (replaces inline onclick) ----------
@@ -67,8 +76,8 @@ document.addEventListener('click', e => {
 function hideAccModal() { const m = $('acc-modal'); if (m) m.classList.add('hidden'); }
 function setGraphRange(range) { graphRange = range; loadInspector(); }
 function copyCmd(cmd) { navigator.clipboard.writeText(cmd).then(() => setMsg('command copied', 'ok')).catch(() => setMsg('copy failed', 'bad')); }
-function undismissUpdate(running, latest) { localStorage.removeItem('pulsemon_update_dismissed'); renderUpdateUI({ running: running, latest: latest, available: true }); }
-function dismissUpdate(running, latest) { localStorage.setItem('pulsemon_update_dismissed', latest); renderUpdateUI({ running: running, latest: latest, available: false }); }
+function undismissUpdate(running, latest) { lsDel('pulsemon_update_dismissed'); renderUpdateUI({ running: running, latest: latest, available: true }); }
+function dismissUpdate(running, latest) { lsSet('pulsemon_update_dismissed', latest); renderUpdateUI({ running: running, latest: latest, available: false }); }
 
 syncThemeIcon();
 
@@ -223,6 +232,13 @@ $('auth-form').addEventListener('submit', e => {
   doLogin($('auth-username').value, $('auth-password').value);
 });
 
+// N2 (2026-12-10 review): #acc-modal is a real <form> now — Enter in a
+// password/account field implicitly submits by clicking #acc-submit-btn
+// (whose data-act delegation runs submitAccountModal exactly once). All
+// this listener does is cancel the form's default navigation; the CSP
+// blocks inline onsubmit, so it is bound here like every other control.
+$('acc-form').addEventListener('submit', e => e.preventDefault());
+
 async function api(path, opts) {
   const r = await fetch(path, opts);
   if (r.status === 401) {
@@ -266,6 +282,17 @@ document.addEventListener('mouseleave', e => {
   // don't stay deferred forever
   if (e.buttons === 0 && mouseButtonsDown > 0) { mouseButtonsDown = 0; flushDeferredRender(); }
 });
+// m16 (2026-12-10 review): the counter above only reset on mouseup /
+// mouseleave. Three ways to strand it > 0 and freeze every 5s poll until
+// the next mousedown+mouseup pair: a right-click (the native menu swallows
+// the mouseup), a drag that ends outside the window (dragend, not
+// mouseleave), or an alt-TAB / window blur mid-press. Reset on all three.
+function resetMouseButtons() {
+  if (mouseButtonsDown > 0) { mouseButtonsDown = 0; flushDeferredRender(); }
+}
+window.addEventListener('blur', resetMouseButtons);
+document.addEventListener('contextmenu', resetMouseButtons);
+document.addEventListener('dragend', resetMouseButtons);
 function pollRender() {
   if (mouseButtonsDown > 0) { renderDeferred = true; return; }
   render();
@@ -513,6 +540,61 @@ function sparklineBars(hour, spikeMult) {
   }).join('');
 }
 
+// ---------- Keyed list reconciliation (review M18, 2026-12-10) ----------
+// The 5s poll used to replace #grid / #table-body wholesale via innerHTML:
+// ~40k DOM nodes destroyed and rebuilt at 500 sensors every 5s, wiping
+// hover/focus/selection mid-interaction and forcing layoutSparklines() to
+// re-measure and re-style every bar from scratch. Entries are now keyed by
+// sensor id: an entry whose rendered HTML is unchanged keeps its DOM node
+// untouched (zero writes — hover and focus survive the poll), a changed
+// entry is replaced in place, new ids are appended, gone ids are removed,
+// and the order is enforced only when the sequence actually differs. The
+// signatures live in a WeakMap keyed on the element: no DOM bloat, and the
+// entries die with the node.
+const domSigs = new WeakMap();
+function elFromHtml(html) {
+  const t = document.createElement('template');
+  t.innerHTML = html;
+  return t.content.firstElementChild;
+}
+function reconcileKeyed(container, items, htmlFor) {
+  const kids = container.children;
+  if (!kids || !container.replaceChild) {
+    // Container without child-node support (the vm test shim): plain
+    // replacement — the shipped fallback shape.
+    container.innerHTML = items.map(htmlFor).join('');
+    return;
+  }
+  const byKey = new Map();
+  for (const el of Array.from(kids)) {
+    if (el.dataset && el.dataset.sid) byKey.set(el.dataset.sid, el);
+  }
+  const ordered = [];
+  for (const it of items) {
+    const key = String(it.id);
+    const html = htmlFor(it);
+    let el = byKey.get(key) || null;
+    byKey.delete(key);
+    if (!el) {
+      el = elFromHtml(html);
+      domSigs.set(el, html);
+      container.appendChild(el);
+    } else if (domSigs.get(el) !== html) {
+      const nu = elFromHtml(html);
+      domSigs.set(nu, html);
+      container.replaceChild(nu, el);
+      el = nu;
+    }
+    ordered.push(el);
+  }
+  for (const el of byKey.values()) el.remove();
+  // Order pass: insertBefore only when a slot actually differs — sort
+  // changes are rare, and a correct-position node is never touched.
+  for (let i = 0; i < ordered.length; i++) {
+    if (container.children[i] !== ordered[i]) container.insertBefore(ordered[i], container.children[i] || null);
+  }
+}
+
 function render() {
   const up = SENSORS.filter(s => s.state === 'active' && s.status === 'up').length;
   const warn = SENSORS.filter(s => s.state === 'active' && s.status === 'warning').length;
@@ -553,7 +635,7 @@ function render() {
   // clobber the saved selection.
   if (SENSORS.length > 0 && typeFilter !== 'all' && !tabs.some(tb => tb.type === typeFilter)) {
     typeFilter = 'all';
-    localStorage.setItem('pulsemon_type', typeFilter);
+    lsSet('pulsemon_type', typeFilter);
   }
   const typeSeg = $('type-seg');
   if (tabs.length >= 2) {
@@ -613,7 +695,9 @@ function render() {
       renderTable(list);
     } else {
       tableWrap.classList.add('hidden');
-      grid.innerHTML = list.map(cardHtml).join('');
+      // M18: keyed reconcile — unchanged cards keep their DOM nodes across
+      // the 5s poll instead of a full innerHTML teardown.
+      reconcileKeyed(grid, list, cardHtml);
     }
   }
 
@@ -646,10 +730,18 @@ function layoutSparklines() {
   // — N full layouts per render with 100+ sensors (visible jank). Gathering
   // every container's width up front collapses that to a single reflow; the
   // write pass below then runs with no interleaved reads.
+  //
+  // m16/M18 (2026-12-10 review): the container selector is [data-sparkline],
+  // not .h-9.flex — the class pair also matched the header logo (and any
+  // future h-9+flex element), so the scan depended on a styling coincidence.
+  // The write pass is change-GUARDED: bars keep their inline styles across
+  // polls, so the ~90k style writes a 500-sensor poll used to emit collapse
+  // to only the bars whose geometry actually changed (reconciled-in-place
+  // cards write nothing at all).
   const dpr = window.devicePixelRatio || 1;
   const gap = 2;
   const plans = [];
-  document.querySelectorAll('.h-9.flex').forEach(c => {
+  document.querySelectorAll('[data-sparkline]').forEach(c => {
     const bars = c.querySelectorAll('.spark-bar');
     if (bars.length !== 60) return;
     const cs = getComputedStyle(c);
@@ -665,9 +757,16 @@ function layoutSparklines() {
   });
   // CSP-safe: bar heights live in data-h (no inline style attribute, which the
   // strict Content-Security-Policy blocks). Apply them via the style property.
-  // Every write happens here, strictly after every read above.
-  document.querySelectorAll('[data-h]').forEach(b => { b.style.height = b.dataset.h; });
-  plans.forEach(p => { p.bars.forEach(b => { b.style.flex = 'none'; b.style.width = p.w + 'px'; }); });
+  // Every write happens here, strictly after every read above — and only when
+  // the value actually differs from what is already set.
+  document.querySelectorAll('[data-h]').forEach(b => { if (b.style.height !== b.dataset.h) b.style.height = b.dataset.h; });
+  plans.forEach(p => {
+    const w = p.w + 'px';
+    p.bars.forEach(b => {
+      if (b.style.flex !== 'none') b.style.flex = 'none';
+      if (b.style.width !== w) b.style.width = w;
+    });
+  });
 }
 
 function cardHtml(s) {
@@ -687,7 +786,7 @@ function cardHtml(s) {
   const border = paused ? 'border-surface-700/80' : 'border-surface-800';
   const badge = httpStatusBadge(s);
 
-  return '<div class="bg-surface-900 border ' + border + ' rounded-xl p-2.5 pb-1 flex flex-col gap-2 transition hover:shadow-lg hover:shadow-black/20 ' + (paused ? 'opacity-70' : '') + '">' +
+  return '<div data-sid="' + esc(String(s.id)) + '" class="bg-surface-900 border ' + border + ' rounded-xl p-2.5 pb-1 flex flex-col gap-2 transition hover:shadow-lg hover:shadow-black/20 ' + (paused ? 'opacity-70' : '') + '">' +
     '<div class="flex items-start justify-between gap-2">' +
       '<div class="flex items-start gap-2 min-w-0 cursor-pointer" data-act="openInspector" ' + dataArgs(s.id) + '>' +
         '<i class="ph-bold ' + m.icon + ' text-[16px] shrink-0 mt-px ' + (m.label === 'PAUSED' ? 'text-slate-500' : m.label === 'UP' ? 'text-ok' : m.label === 'WARN' ? 'text-warn' : 'text-bad') + '"></i>' +
@@ -727,7 +826,7 @@ function cardHtml(s) {
         '<span>past 1h</span>' +
         (!paused && st && st.total ? '<span>uptime 24h: ' + st.uptime_24h.toFixed(2) + '%' + '</span>' : '') +
       '</div>' +
-      '<div class="h-9 flex ' + (paused || !(st && st.hour) ? 'items-center justify-center' : 'items-end justify-center') + ' gap-[2px] p-1 overflow-hidden bg-surface-950/70 border border-surface-800/80 rounded">' +
+      '<div data-sparkline class="h-9 flex ' + (paused || !(st && st.hour) ? 'items-center justify-center' : 'items-end justify-center') + ' gap-[2px] p-1 overflow-hidden bg-surface-950/70 border border-surface-800/80 rounded">' +
         (paused ? '<span class="text-[11px] text-slate-600 font-mono">paused</span>'
           : (st && st.hour ? sparklineBars(st.hour, s.spike_mult) : '<span class="text-[11px] text-slate-600 font-mono">collecting…</span>')) +
       '</div>' +
@@ -763,20 +862,19 @@ function miniSpark(recent) {
   }).join('');
 }
 
-function renderTable(list) {
-  $('table-body').innerHTML = list.map(s => {
-    const m = statusMeta(s);
-    const st = s.stats;
-    const paused = s.state === 'paused';
-    const rtt = paused ? '—' : (st && st.rtt_last != null ? fmtRtt(st.rtt_last) : '—');
-    const j = jitterOf(s);
-    const jit = paused ? '—' : (j != null ? '±' + fmtRtt(j) : '—');
-    const loss = paused ? '—' : (st ? st.hour_loss_pct.toFixed(1) + '%' : '—');
-    const up24 = paused ? '—' : (st && st.total ? st.uptime_24h.toFixed(2) + '%' : '—');
-    const cert = s.type === 'http' ? (certNote(s) ? ' <span class="text-warn text-[10px]">⚠ cert</span>' : '') : '';
-    const badge = httpStatusBadge(s);
+function rowHtml(s) {
+  const m = statusMeta(s);
+  const st = s.stats;
+  const paused = s.state === 'paused';
+  const rtt = paused ? '—' : (st && st.rtt_last != null ? fmtRtt(st.rtt_last) : '—');
+  const j = jitterOf(s);
+  const jit = paused ? '—' : (j != null ? '±' + fmtRtt(j) : '—');
+  const loss = paused ? '—' : (st ? st.hour_loss_pct.toFixed(1) + '%' : '—');
+  const up24 = paused ? '—' : (st && st.total ? st.uptime_24h.toFixed(2) + '%' : '—');
+  const cert = s.type === 'http' ? (certNote(s) ? ' <span class="text-warn text-[10px]">⚠ cert</span>' : '') : '';
+  const badge = httpStatusBadge(s);
 
-    return '<tr class="hover:bg-surface-850/50 transition-colors">' +
+  return '<tr data-sid="' + esc(String(s.id)) + '" class="hover:bg-surface-850/50 transition-colors">' +
       '<td class="py-2 px-3.5"><span class="inline-flex items-center gap-1.5 ' + m.cls.split(' ')[0] + ' font-semibold"><span class="w-2 h-2 rounded-full ' + m.dot + '"></span>' + m.label + '</span></td>' +
       '<td class="py-2 px-3.5 font-semibold text-slate-200"><span class="hover:text-ok cursor-pointer" data-act="openInspector" ' + dataArgs(s.id) + '>' + esc(s.name) + '</span><span class="ml-1.5 px-1 py-0.5 rounded text-[10px] font-mono border ' + (s.type === 'http' ? 'bg-jit/10 border-jit/30 text-jit' : 'bg-surface-800 border-surface-700 text-slate-500') + '">' + typeLabel(s) + '</span></td>' +
       '<td class="url-mono py-2 px-3.5 text-slate-500 text-[12px] hidden md:table-cell max-w-[200px] truncate">' + esc(s.target) + '</td>' +
@@ -795,7 +893,12 @@ function renderTable(list) {
         '<button data-act="cloneSensor" ' + dataArgs(s.id) + ' title="Clone" class="p-1.5 rounded text-slate-500 hover:text-jit"><i class="ph-bold ph-copy"></i></button>' +
         '<button data-act="confirmInlineDelete" ' + dataArgs(s.id, s.name) + ' title="Delete" class="p-1.5 rounded text-slate-500 hover:text-bad" data-del="' + esc(s.id) + '"><i class="ph-bold ph-trash"></i></button>' : '') +
       '</div></td></tr>';
-  }).join('');
+}
+
+function renderTable(list) {
+  // M18: keyed reconcile — same as the card grid: unchanged rows keep their
+  // DOM nodes across the 5s poll instead of a full innerHTML teardown.
+  reconcileKeyed($('table-body'), list, rowHtml);
 }
 
 document.addEventListener('input', e => {
@@ -835,7 +938,7 @@ function setTag(t) {
 
 function setType(t) {
   typeFilter = t;
-  localStorage.setItem('pulsemon_type', t);
+  lsSet('pulsemon_type', t);
   render();
 }
 
@@ -844,7 +947,7 @@ function clearFilters() {
   searchQ = '';
   activeTags.clear();
   typeFilter = 'all';
-  localStorage.setItem('pulsemon_type', 'all');
+  lsSet('pulsemon_type', 'all');
   const q = $('q');
   if (q) q.value = '';
   render();
@@ -852,7 +955,7 @@ function clearFilters() {
 
 function setViewMode(m) {
   viewMode = m;
-  localStorage.setItem('pulsemon_view', m);
+  lsSet('pulsemon_view', m);
   $('view-cards-btn').className = 'p-1.5 rounded transition ' + (m === 'cards' ? 'text-white bg-surface-800' : 'text-slate-400 hover:text-white');
   $('view-table-btn').className = 'p-1.5 rounded transition ' + (m === 'table' ? 'text-white bg-surface-800' : 'text-slate-400 hover:text-white');
   render();
@@ -922,54 +1025,53 @@ document.addEventListener('click', e => {
   render();
 });
 
+// m16 (2026-12-10 review): the two-click confirm buttons shared one flaw
+// pattern — an UNTRACKED disarm timeout (a stale timer from an earlier arm
+// could disarm a freshly re-armed button mid-confirm: arm → consume →
+// re-arm → the first timer fires and yanks the CONFIRM label away) and
+// textContent writes that ERASED the button's icon. One arm/disarm pair
+// fixes all of them: the timer is tracked ON the button and cleared on
+// re-arm/consume/disarm, and the original innerHTML (icon included) is
+// saved on arm and restored on disarm.
+function armConfirmBtn(btn, label) {
+  btn.dataset.confirming = "true";
+  if (btn._confirmTimer) clearTimeout(btn._confirmTimer);
+  btn.dataset.originalHtml = btn.innerHTML;
+  btn.innerHTML = '<span class="text-bad font-semibold">' + label + '</span>';
+  btn._confirmTimer = setTimeout(() => disarmConfirmBtn(btn), 3000);
+}
+function disarmConfirmBtn(btn) {
+  if (btn._confirmTimer) { clearTimeout(btn._confirmTimer); btn._confirmTimer = null; }
+  btn.dataset.confirming = "false";
+  if (btn.dataset.originalHtml) btn.innerHTML = btn.dataset.originalHtml;
+}
+
 function confirmClearActivity(btn) {
   if (!EVENTS.length) { toast('activity log is already empty', 'ok'); return; }
   if (btn.dataset.confirming === "true") {
+    disarmConfirmBtn(btn);
     clearActivity();
-    btn.textContent = "Clear";
-    btn.dataset.confirming = "false";
     return;
   }
-  btn.dataset.confirming = "true";
-  btn.textContent = "Confirm Wipe?";
-  btn.classList.add("text-bad");
-  setTimeout(() => {
-    btn.dataset.confirming = "false";
-    btn.textContent = "Clear";
-    btn.classList.remove("text-bad");
-  }, 3000);
+  armConfirmBtn(btn, 'Confirm Wipe?');
 }
 
 function confirmClearHistory(btn) {
   if (btn.dataset.confirming === "true") {
+    disarmConfirmBtn(btn);
     clearHistory();
-    btn.innerHTML = '<i class="ph ph-trash"></i> Clear History';
-    btn.dataset.confirming = "false";
     return;
   }
-  btn.dataset.confirming = "true";
-  btn.innerHTML = '<span class="text-bad font-semibold">Confirm Purge?</span>';
-  setTimeout(() => {
-    btn.dataset.confirming = "false";
-    btn.innerHTML = '<i class="ph ph-trash"></i> Clear History';
-  }, 3000);
+  armConfirmBtn(btn, 'Confirm Purge?');
 }
 
 function confirmRemoveTLSCert(btn) {
   if (btn.dataset.confirming === "true") {
+    disarmConfirmBtn(btn);
     removeTLSCert();
-    btn.textContent = "Remove Cert";
-    btn.dataset.confirming = "false";
     return;
   }
-  btn.dataset.confirming = "true";
-  btn.textContent = "Confirm Removal?";
-  btn.classList.add("text-bad");
-  setTimeout(() => {
-    btn.dataset.confirming = "false";
-    btn.textContent = "Remove Cert";
-    btn.classList.remove("text-bad");
-  }, 3000);
+  armConfirmBtn(btn, 'Confirm Removal?');
 }
 
 // openConfirmModal re-uses the account modal as a CURRENT-PASSWORD gate
@@ -1000,17 +1102,11 @@ async function confirmDisableAuth(btn) {
   if (btn.dataset.confirming === "true") {
     // Second click: the two-click arm is spent — collect the current
     // password before the destructive call.
-    btn.textContent = "Disable Auth";
-    btn.dataset.confirming = "false";
+    disarmConfirmBtn(btn);
     openConfirmModal('Disable authentication?', { type: 'disableAuth' });
     return;
   }
-  btn.dataset.confirming = "true";
-  btn.textContent = "Confirm Disable?";
-  setTimeout(() => {
-    btn.dataset.confirming = "false";
-    btn.textContent = "Disable Auth";
-  }, 3000);
+  armConfirmBtn(btn, 'Confirm Disable?');
 }
 
 let echoBusy = false;
@@ -1268,7 +1364,7 @@ function renderUpdateUI(r) {
   // Without the meIsAdmin check, this call — fired by the 10-minute
   // update poll — re-showed the pill to viewers (review 2026-11-19 F16).
   const pill = $('update-pill');
-  const dismissed = localStorage.getItem('pulsemon_update_dismissed') === r.latest;
+  const dismissed = lsGet('pulsemon_update_dismissed', '') === r.latest;
   if (r.available && !dismissed && meIsAdmin) {
     $('update-pill-ver').textContent = r.latest;
     pill.classList.remove('hidden');
@@ -1285,7 +1381,7 @@ function renderUpdateUI(r) {
       // NOT a javascript:/data: scheme. Safe with the built-in GitHub URL,
       // but a future custom/proxied update source must not become XSS.
       '<a href="' + (/^https:\/\//i.test(r.url) ? esc(r.url) : '#') + '" target="_blank" rel="noopener" class="text-ok hover:underline">release notes</a>' +
-        (localStorage.getItem('pulsemon_update_dismissed') === r.latest ? '<button data-act="undismissUpdate" ' + dataArgs(r.running, r.latest) + ' class="text-slate-400 hover:text-white">undo</button>'
+        (lsGet('pulsemon_update_dismissed', '') === r.latest ? '<button data-act="undismissUpdate" ' + dataArgs(r.running, r.latest) + ' class="text-slate-400 hover:text-white">undo</button>'
           : '<button data-act="dismissUpdate" ' + dataArgs(r.running, r.latest) + ' class="text-slate-500 hover:text-white">dismiss</button>') +
       '</span>';
   } else {
@@ -1315,14 +1411,17 @@ async function startUpdate(btn) {
     btn.dataset.originalHtml = btn.innerHTML;
     btn.innerHTML = '<span class="font-bold">confirm ' + esc(target) + '?</span>';
     btn.classList.add('bg-ok/20');
-    btn.title = 'Click again to download, verify, and install ' + esc(target) +
+    btn.title = 'Click again to download, verify, and install ' + target +
       '. The service may restart (the dashboard goes briefly unavailable).';
     if (updateConfirmTimer) clearTimeout(updateConfirmTimer);
     updateConfirmTimer = setTimeout(() => {
       btn.dataset.confirming = "false";
       if (btn.dataset.originalHtml) btn.innerHTML = btn.dataset.originalHtml;
       btn.classList.remove('bg-ok/20');
-      btn.title = 'Download and install ' + esc(target) + ' now';
+      // m16 (2026-12-10 review): .title is a PLAIN-TEXT property — esc()
+      // here double-escaped it (a target with & would read "&amp;" in the
+      // tooltip). Raw value; the browser renders it literally.
+      btn.title = 'Download and install ' + target + ' now';
     }, 8000);
     return;
   }
@@ -1449,7 +1548,18 @@ async function renderAuthPanel() {
   const badge = $('auth-badge');
   const onBox = $('auth-enabled-box');
   const offBox = $('auth-off-box');
-  const status = await api('/api/auth/status').catch(() => ({ enabled: false, authed: false }));
+  // M18 (2026-12-10 review): FAIL CLOSED on a status-fetch error. The old
+  // .catch(() => ({ enabled: false, authed: false })) overwrote the GLOBAL
+  // authState on a transient 5xx/network blip — undoing checkAuth()'s
+  // fail-closed guard and unlocking the dashboard on one bad fetch. Keep
+  // the existing state and surface the error in the settings panel instead.
+  let status;
+  try {
+    status = await api('/api/auth/status');
+  } catch (e) {
+    setMsg('Could not load auth status: ' + (e.message || e), 'bad');
+    return;
+  }
   authState = status;
   if (status.enabled && status.authed) {
     badge.textContent = 'on';
@@ -1457,9 +1567,13 @@ async function renderAuthPanel() {
     onBox.classList.remove('hidden');
     offBox.classList.add('hidden');
     $('auth-me').textContent = status.user || '…';
+    // M18: the status payload IS the authority for the admin flag (same
+    // source checkAuth()/refreshAdminState() already trust — the server
+    // answers is_admin in the very response above). The old
+    // /api/auth/users round-trip hid the ENTIRE admin UI on a transient
+    // users-fetch failure; the list below still degrades to empty.
+    meIsAdmin = !!status.is_admin;
     const users = await api('/api/auth/users').catch(() => []);
-    const me = users.find(u => u.username === status.user);
-    meIsAdmin = !!(me && me.is_admin);
     // Admin-only surface: user management, alerts, maintenance, TLS and
     // self-update are gated server-side (403 for non-admin sessions);
     // the UI just hides the controls a regular account can't use.
@@ -1526,7 +1640,29 @@ function openChangePasswordDialog() {
   $('acc-modal').classList.remove('hidden'); $('acc-p0').focus();
 }
 
+// R1 follow-up (concern 6, 2026-12-10): no in-flight guard — a second
+// Enter/click before the first submit settled ran submitAccountModal
+// again: double-POST on create/password, and on the destructive confirm
+// path (removeUser/disableAuth) a double-DELETE carrying the same
+// current-password. The guard drops the second submit; the button
+// disable is the second layer (a disabled submit button ignores the
+// implicit Enter click). try/finally re-arms both on EVERY exit path,
+// including the validation returns inside submitAccountModalRun.
+let accSubmitBusy = false;
 async function submitAccountModal() {
+  if (accSubmitBusy) return;
+  accSubmitBusy = true;
+  const submitBtn = $('acc-submit-btn');
+  if (submitBtn) submitBtn.disabled = true;
+  try {
+    await submitAccountModalRun();
+  } finally {
+    accSubmitBusy = false;
+    if (submitBtn) submitBtn.disabled = false;
+  }
+}
+
+async function submitAccountModalRun() {
   const p0 = $('acc-p0').value;
   const p = $('acc-p').value;
   const p2 = $('acc-p2').value;
@@ -1612,17 +1748,35 @@ async function applyTLSCert() {
     const cert = await certF.text();
     const key = await keyF.text();
     const r = await api('/api/settings/tls', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ cert, key, port }) });
+    // m16 (2026-12-10 review): branch on r.restarting. Linux (restarting:
+    // true) re-execs onto the HTTPS port ~200ms after the response flushes
+    // — this page's origin is about to die, so claiming "running on port X"
+    // is false and polling this origin just fails: point at the new URL
+    // instead. Windows (restarting: false — no auto-restart there) keeps
+    // serving until a manual service restart; say exactly that.
+    if (r.restarting) {
+      const p = (r.tls && r.tls.port) || port;
+      setMsg('cert applied — the service is restarting on HTTPS; open https://' + location.hostname + (p === 443 ? '' : ':' + p) + ' in a moment', 'ok');
+      return;
+    }
     renderTLSStatus(r.tls);
-    setMsg('cert applied — running on port ' + r.tls.port, 'ok');
+    setMsg('cert installed — restart the pulsemon service to serve HTTPS on port ' + ((r.tls && r.tls.port) || port), 'ok');
   } catch (e) { setMsg('apply failed: ' + e.message, 'bad'); }
 }
 
 async function removeTLSCert() {
   setMsg('removing certificate…', 'ok');
   try {
-    await api('/api/settings/tls', { method: 'DELETE' });
+    const r = await api('/api/settings/tls', { method: 'DELETE' });
+    // m16: same restarting branch — Linux re-execs back to plain HTTP (this
+    // HTTPS origin dies with the restart); Windows keeps serving HTTPS
+    // until a manual service restart.
+    if (r.restarting) {
+      setMsg('certificate removed — the service is restarting on plain HTTP; reopen the dashboard at its HTTP address in a moment', 'ok');
+      return;
+    }
     renderTLSStatus({ enabled: false, http_addr: location.hostname + ':' + (location.port || '80') });
-    setMsg('certificate removed', 'ok');
+    setMsg('certificate removed — restart the pulsemon service to stop serving HTTPS', 'ok');
   } catch (e) { setMsg('remove failed: ' + e.message, 'bad'); }
 }
 
@@ -1800,13 +1954,13 @@ function renderProviderList(providers) {
     row.innerHTML = `
       <div class="flex items-center justify-between mb-1.5">
         <span class="text-[12px] font-semibold text-slate-200 flex items-center gap-1.5">${meta.icon} ${esc(meta.name)}</span>
-        <button type="button" data-act="toggleProvider" data-args='["${p.kind}"]' class="px-2 py-0.5 rounded text-[11px] font-mono border transition ${p.enabled ? 'bg-ok/15 border-ok/40 text-ok' : 'bg-surface-800 border-surface-700 text-slate-400'}">
+        <button type="button" data-act="toggleProvider" ${dataArgs(p.kind)} class="px-2 py-0.5 rounded text-[11px] font-mono border transition ${p.enabled ? 'bg-ok/15 border-ok/40 text-ok' : 'bg-surface-800 border-surface-700 text-slate-400'}">
           ${p.enabled ? 'Enabled' : 'Disabled'}
         </button>
       </div>
       <div class="flex items-center gap-2">
         <input id="prov-url-${esc(p.kind)}" type="text" placeholder="${urlPlaceholder}" value="${esc(urlVal)}" class="flex-1 bg-surface-950 border border-surface-800 rounded px-2 py-1 text-[12px] font-mono text-slate-200 focus:outline-none focus:border-ok/60" autocomplete="off">
-        <button type="button" data-act="testWebhook" data-args='["${p.kind}"]' class="px-2.5 py-1 rounded bg-jit/10 border border-jit/30 text-jit hover:bg-jit/20 text-[11px] font-semibold whitespace-nowrap">Test</button>
+        <button type="button" data-act="testWebhook" ${dataArgs(p.kind)} class="px-2.5 py-1 rounded bg-jit/10 border border-jit/30 text-jit hover:bg-jit/20 text-[11px] font-semibold whitespace-nowrap">Test</button>
       </div>
       ${extraRow}`;
     box.appendChild(row);
@@ -1845,7 +1999,11 @@ async function saveAlerts() {
   // is omitted from the payload — the server's nil-url "keep stored"
   // semantic — while a typed value replaces it.
   body.providers = (SETTINGS.providers || []).map(p => {
-    const urlBox = $('prov-url-' + esc(p.kind));
+    // m16 (2026-12-10 review): the id attribute is esc()'d in the markup but
+    // the PARSER decodes it back — getElementById wants the raw kind. The
+    // esc() here double-escaped the lookup key (a kind with & would miss
+    // its own URL box and silently drop the edit).
+    const urlBox = $('prov-url-' + p.kind);
     const url = urlBox ? urlBox.value.trim() : '';
     const pb = { kind: p.kind };
     if (url !== '') pb.url = url;
@@ -1981,8 +2139,15 @@ function renderGraph(el, data) {
 
 async function loadInspector() {
   if (!inspectId) return;
+  // M18 (2026-12-10 review): capture the request identity BEFORE awaiting.
+  // A slower earlier response must not overwrite the modal after the user
+  // switched sensor (inspectId) or range (graphRange) mid-flight — without
+  // the guard below, the stale response's sensor/graph land on top of the
+  // newer one and the modal shows the wrong sensor's data.
+  const reqId = inspectId, reqRange = graphRange;
   try {
-    const [s, g] = await Promise.all([api('/api/sensors/' + inspectId), api('/api/sensors/' + inspectId + '/graph?range=' + graphRange)]);
+    const [s, g] = await Promise.all([api('/api/sensors/' + reqId), api('/api/sensors/' + reqId + '/graph?range=' + reqRange)]);
+    if (inspectId !== reqId || graphRange !== reqRange) return; // stale — a newer request owns the modal
     const m = statusMeta(s);
     $('insp-icon').className = 'ph-bold ' + m.icon + ' text-[20px] shrink-0 mt-0.5 ' + (m.label === 'PAUSED' ? 'text-slate-500' : m.label === 'UP' ? 'text-ok' : m.label === 'WARN' ? 'text-warn' : 'text-bad');
     $('insp-name').textContent = s.name;
@@ -2082,10 +2247,11 @@ function startPolling() {
   // directly doubled every inspector request (2x / 5s) for no reason — removed.
   let _sparkRt; window.addEventListener('resize', () => { clearTimeout(_sparkRt); _sparkRt = setTimeout(layoutSparklines, 120); });
   document.addEventListener('visibilitychange', () => {
-    if (document.visibilityState === 'visible') {
-      refresh();
-      if (inspectId) loadInspector();
-    }
+    // M18 (2026-12-10 review): refresh() ALONE — its pollRender() already
+    // drives loadInspector() for an open inspector. The extra direct call
+    // (the sibling of the removed 2x interval noted above) doubled every
+    // inspector fetch on tab-return.
+    if (document.visibilityState === 'visible') refresh();
   });
   checkUpdate(false);                    // initial update check
   setInterval(() => checkUpdate(false), 10 * 60 * 1000);  // re-check every 10 min (backend caches 30)

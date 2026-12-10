@@ -176,7 +176,7 @@ func TestWinDgramParityPins(t *testing.T) {
 		"v4 := dst.To4()",
 		"if v4 == nil {",
 		"destination %v is not IPv4",
-		"buf[0] == 0 && buf[1] == 0 && binary.BigEndian.Uint16(buf[4:]) == probeID",
+		"buf[0] == 0 && buf[1] == 0 && binary.BigEndian.Uint16(buf[4:]) == t.id", // m4: per-engine echo ID, not the shared constant
 	} {
 		if !strings.Contains(wx, needle) {
 			t.Fatalf("ping_windows.go missing %q", needle)

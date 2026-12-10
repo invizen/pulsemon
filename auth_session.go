@@ -64,20 +64,21 @@ func (a *AuthState) CreateSession(ctx context.Context, username, password string
 		return "", false, true
 	}
 	now := time.Now()
-	// Unconditional existence check, OUTSIDE a.mu: the common path, and the
-	// backstop that a deleted user never gets a session. userExists is a
-	// live SQLite query and a.mu is taken on every authenticated request in
-	// authGate — under write contention (15s busy_timeout) one login would
-	// stall the whole API, so the query runs with the lock released.
-	if !userExistsQuery(a, user) {
-		return "", false, true
-	}
-	// hash re-check (OUTSIDE a.mu, same IsPattern): the row must
-	// STILL carry the hash the KDF matched — a delete+recreate mid-KDF
-	// passes userExists and the generation gates (credGen was deleted
-	// back to 0), but bcrypt's random salt guarantees the new row's
-	// hash differs. History: docs/DECISIONS.md → c2-login-recreate-hash-recheck
-	if !userHashMatchesQuery(a, user, matchedHash) {
+	// Existence + hash re-check in ONE query, OUTSIDE a.mu: the row must
+	// STILL carry the hash the KDF matched. A deleted user has no row, and
+	// a delete+recreate mid-KDF passes the generation gates (credGen was
+	// deleted back to 0) but not this check — bcrypt's random salt
+	// guarantees the new row's hash differs. userHashMatches strictly
+	// implies userExists (and fails CLOSED on a read error, the safe
+	// direction for a mint), so the separate existence query that used to
+	// precede it was a redundant second post-KDF round trip per login
+	// (m15). The query is live SQLite (ctx-threaded per m14b) and a.mu is
+	// taken on every authenticated request in authGate — under write
+	// contention (15s busy_timeout) one login would stall the whole API,
+	// so it runs with the lock released.
+	// History: docs/DECISIONS.md → c2-login-recreate-hash-recheck,
+	// m15-hot-path-allocations, m14b-request-context-threading
+	if !userHashMatchesQuery(a, ctx, user, matchedHash) {
 		return "", false, true
 	}
 	// Generation gate: loop while removeGen changed since the capture,
@@ -99,13 +100,10 @@ func (a *AuthState) CreateSession(ctx context.Context, username, password string
 			break // stable: proceed to mint, still under the lock
 		}
 		gen = a.removeGen // re-anchor under the lock
-		a.mu.Unlock()     // release before the existence re-verify
-		if !userExistsQuery(a, user) {
-			return "", false, true
-		}
-		// re-verify the hash too — a recreate landing in this gap
-		// passes existence but not the matched hash.
-		if !userHashMatchesQuery(a, user, matchedHash) {
+		a.mu.Unlock()     // release before the re-verify
+		// One query re-verifies existence AND the matched hash — a
+		// recreate landing in this gap passes existence but not the hash.
+		if !userHashMatchesQuery(a, ctx, user, matchedHash) {
 			return "", false, true
 		}
 	}
@@ -133,6 +131,17 @@ func (a *AuthState) CreateSession(ctx context.Context, username, password string
 		oldest := time.Time{}
 		for k, s := range a.sessions {
 			if s.user != user {
+				continue
+			}
+			// m1: prune this user's EXPIRED sessions inline before counting.
+			// The opportunistic sweep only runs past 64 sessions, so below
+			// that a user's idle-expired entries still counted toward the
+			// cap and the "oldest" eviction could take a still-valid
+			// session (e.g. a 20-day-old one with a live sliding expiry)
+			// while 31 dead newer ones stayed. Same predicate as
+			// sweepExpiredSessions / the presentation-time checks.
+			if now.After(s.expiry) || now.After(s.created.Add(authSessionMaxAge)) {
+				delete(a.sessions, k)
 				continue
 			}
 			userCount++
@@ -184,7 +193,7 @@ func (a *AuthState) sweepExpiredSessions(now time.Time) {
 
 // sessionWithinMaxAge reports whether the session is still within the
 // absolute authSessionMaxAge cap from its login time (s.created). Unlike
-// s.expiry — which ValidSession and SessionUser slide forward on every live
+// s.expiry — which SessionUser/SessionUserAndRenewal slide forward on every live
 // hit — created is fixed at login, so this is what bounds the total lifetime
 // of a continuously-active session. A session past the cap is rejected and
 // deleted by the caller even if its sliding expiry is still in the future.
@@ -195,7 +204,7 @@ func (a *AuthState) sessionWithinMaxAge(s authSession) bool {
 
 // SessionUser returns the username a live session belongs to, validating
 // the expiry (deleting the entry if lapsed) so the result is safe to use
-// as an authorization check on its own. Like ValidSession it re-checks the
+// as an authorization check on its own. It re-checks the
 // owner against the users table (TTL-cached) — the in-memory map alone
 // cannot see an out-of-band account deletion — and slides the expiry on a
 // live hit: this is the validation path for the gate-exempt
@@ -208,8 +217,8 @@ func (a *AuthState) sessionWithinMaxAge(s authSession) bool {
 // users-table query runs with NO a.mu held (IsAdmin pattern) — running it
 // under the lock would stall every concurrent authenticated request for the
 // query's duration under a 15s busy_timeout.
-func (a *AuthState) SessionUser(tok string) (string, bool) {
-	u, ok, _, _, _ := a.SessionUserAndRenewal(tok, false)
+func (a *AuthState) SessionUser(ctx context.Context, tok string) (string, bool) {
+	u, ok, _, _, _ := a.SessionUserAndRenewal(ctx, tok, false)
 	return u, ok
 }
 
@@ -221,7 +230,7 @@ func (a *AuthState) SessionUser(tok string) (string, bool) {
 // held (IsAdmin pattern); the session is re-validated after the query so a
 // logout/remove landing in the I/O window still wins. On a cache hit the
 // whole check is a single lock acquisition.
-func (a *AuthState) SessionUserAndRenewal(tok string, renew bool) (user string, ok, due, pinSecure bool, maxAge time.Duration) {
+func (a *AuthState) SessionUserAndRenewal(ctx context.Context, tok string, renew bool) (user string, ok, due, pinSecure bool, maxAge time.Duration) {
 	a.mu.Lock()
 	s, live := a.sessions[tok]
 	if !live || !time.Now().Before(s.expiry) || !a.sessionWithinMaxAge(s) {
@@ -234,11 +243,26 @@ func (a *AuthState) SessionUserAndRenewal(tok string, renew bool) (user string, 
 	queried := false
 	if t, fresh := a.userOKCache[s.user]; !fresh || time.Since(t) >= userOKTTL {
 		a.mu.Unlock()
-		exists := userExistsQuery(a, s.user)
+		exists := userExistsQuery(a, ctx, s.user)
 		a.mu.Lock()
 		queried = true
 		if !exists {
 			delete(a.sessions, tok)
+			a.mu.Unlock()
+			return "", false, false, false, 0
+		}
+		if ctx.Err() != nil {
+			// R1-followup2 concern 7: the request ctx died (client
+			// disconnect, or pre-cancelled) and userExists FAILED OPEN
+			// on the resulting read error. That fail-open is a
+			// DB-hiccup tradeoff for a LIVE session, not a validation
+			// verdict for a dead request: stamping userOKCache (or
+			// sliding the session) on it would extend the tradeoff to
+			// ordinary client disconnects. Fail THIS request closed —
+			// no stamp, no slide, no delete; the next live validation
+			// re-queries. The !exists arm stays first: a reliable
+			// negative (query completed before the cancel landed)
+			// still drops the session.
 			a.mu.Unlock()
 			return "", false, false, false, 0
 		}
@@ -344,7 +368,7 @@ func (a *AuthState) dropUserSessionsExcept(username, keepTok string) {
 // user may survive.
 // History: docs/DECISIONS.md → m11-password-change-session-rotation
 func (a *AuthState) RotateUserSessions(username string, cookieSecure bool) (string, error) {
-	tok, err := newSessionToken()
+	tok, err := newSessionTokenFn()
 	if err != nil {
 		a.dropUserSessionsExcept(username, "")
 		return "", err
@@ -373,6 +397,10 @@ func (a *AuthState) SessionCookieSecure(tok string) bool {
 	s, ok := a.sessions[tok]
 	return ok && s.cookieSecure
 }
+
+// newSessionTokenFn is the token-mint seam (tests force a mint failure to
+// pin RotateUserSessions' fail-closed path through the handler).
+var newSessionTokenFn = newSessionToken
 
 // newSessionToken returns an opaque random session id (base64url, 192 bits
 // of entropy — it lives only in the cookie and the in-memory map).

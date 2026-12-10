@@ -196,7 +196,7 @@ func TestDisablePurgesAllUserThrottle(t *testing.T) {
 	a.loginThrottle.knownGood[knownGoodKey("admin", "10.1.1.5")] = now
 	a.loginThrottle.knownGood[knownGoodKey("second", "10.1.1.6")] = now
 
-	if err := a.Disable(); err != nil {
+	if err := a.Disable(context.Background()); err != nil {
 		t.Fatal(err)
 	}
 	a.loginThrottle.Lock()

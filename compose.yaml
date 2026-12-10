@@ -5,6 +5,16 @@ services:
     ports:
       - "9299:9299"
     volumes:
+      # N2 (2026-12-10 review): a fresh `docker compose up` auto-creates
+      # ./data owned by root:root, but the container runs as USER 1000:1000
+      # — the DB open then fails with EACCES. Either `chown 1000:1000 data`
+      # once on the host, or switch to a named volume (`pulsemon-data:/data`
+      # plus a top-level `volumes: pulsemon-data:` declaration) — the image
+      # ships /data owned 1000:1000 and Docker initializes named volumes
+      # from the image, so that path needs no host steps. (R1 follow-up,
+      # concern 6: the earlier named-volume suggestion was WRONG while the
+      # image had no /data — a fresh volume would be root:root, same
+      # EACCES. The Dockerfile now ships the directory.)
       - ./data:/data
     environment:
       - PULSEMON_DB=/data/pulsemon.db

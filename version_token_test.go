@@ -4,6 +4,7 @@ package main
 // and whitespace/control junk fail (and fetchRelease surfaces a clean error).
 
 import (
+	"context"
 	"net/http"
 	"strings"
 	"testing"
@@ -34,9 +35,9 @@ func TestValidVersionToken(t *testing.T) {
 func TestFetchReleaseRejectsBadVersion(t *testing.T) {
 	cases := []string{"v../evil", "v0.2 2", "v\n"}
 	for _, v := range cases {
-		rel, err := fetchRelease(http.DefaultClient, v)
+		rel, err := fetchRelease(context.Background(), http.DefaultClient, v)
 		if err == nil {
-			t.Errorf("fetchRelease(%q) = %+v, want error", v, rel)
+			t.Errorf("fetchRelease(context.Background(), %q) = %+v, want error", v, rel)
 		}
 	}
 }

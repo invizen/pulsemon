@@ -488,8 +488,14 @@
 </div>
 
 <!-- ============ MODAL: ACCOUNT CREATION (replaces window.prompt) ============ -->
+<!-- N2 (2026-12-10 review): a real <form> — pressing Enter in a password /
+     account field implicitly submits (clicking #acc-submit-btn, whose
+     data-act delegation runs submitAccountModal exactly once; the submit
+     event's default navigation is cancelled in app.js, CSP-safe). The
+     Cancel button carries type="button" explicitly: a <button> inside a
+     form defaults to type="submit" and would submit on Cancel. -->
 <div id="acc-modal" class="hidden fixed inset-0 z-50 bg-black/70 backdrop-blur-sm modal-backdrop flex items-center justify-center p-4">
-  <div class="bg-surface-900 border border-surface-700 w-full max-w-sm rounded-xl p-5 space-y-3">
+  <form id="acc-form" class="bg-surface-900 border border-surface-700 w-full max-w-sm rounded-xl p-5 space-y-3">
     <h3 id="acc-modal-title" class="text-[14px] font-bold text-white">Create Admin Account</h3>
     <div id="acc-modal-user-wrap">
       <label class="text-[11px] font-mono text-slate-400">Username</label>
@@ -509,10 +515,10 @@
     </div>
     <div id="acc-err" class="hidden text-[11px] font-mono text-bad"></div>
     <div class="flex justify-end gap-2 pt-2">
-      <button data-act="hideAccModal" class="px-3 py-1 rounded bg-surface-800 text-slate-300 text-[12px] font-mono">Cancel</button>
-      <button id="acc-submit-btn" data-act="submitAccountModal" class="px-3 py-1 rounded bg-ok/15 border border-ok/40 text-ok text-[12px] font-semibold">Submit</button>
+      <button type="button" data-act="hideAccModal" class="px-3 py-1 rounded bg-surface-800 text-slate-300 text-[12px] font-mono">Cancel</button>
+      <button type="submit" id="acc-submit-btn" data-act="submitAccountModal" class="px-3 py-1 rounded bg-ok/15 border border-ok/40 text-ok text-[12px] font-semibold">Submit</button>
     </div>
-  </div>
+  </form>
 </div>
 
 <!-- ============ INSPECTOR MODAL ============ -->

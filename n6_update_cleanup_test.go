@@ -18,10 +18,10 @@ import (
 
 func TestDownloadAssetNoDeadClientParam(t *testing.T) {
 	src := readSource(t, "update_verify.go")
-	if !strings.Contains(src, "func downloadAsset(url, dir string)") {
+	if !strings.Contains(src, "func downloadAsset(ctx context.Context, url, dir string)") {
 		t.Fatal("downloadAsset signature should be (url, dir string) — the dead client param was removed")
 	}
-	if strings.Contains(src, "func downloadAsset(client") {
+	if strings.Contains(src, "func downloadAsset(ctx context.Context, client") {
 		t.Fatal("downloadAsset still carries a client param")
 	}
 }
@@ -109,10 +109,23 @@ func TestHealthzPayloadOKRequiresSensors(t *testing.T) {
 
 // --- unitEnvVar helpers: isolated user unit dir under a temp HOME ---
 
+// stubUnitEnvBus pins the unit-env scope probe (the detectRestart var
+// convention — a unit test must NEVER run systemctl against the host it
+// runs on). "" = no active bus detectable = the full-scan fallback
+// ([m17]#1's deterministic shape for tests that plant fake unit files).
+func stubUnitEnvBus(t *testing.T, bus string) {
+	t.Helper()
+	old := detectRestart
+	detectRestart = func() string { return bus }
+	t.Cleanup(func() { detectRestart = old })
+}
+
 func writeTestUnit(t *testing.T, unitBody string) {
 	t.Helper()
+	stubUnitEnvBus(t, "") // [m17]#1: full-scan fallback (deterministic under scoping)
 	home := t.TempDir()
 	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home) // Windows os.UserHomeDir source (M17 Windows CI job)
 	u := filepath.Join(home, ".config/systemd/user")
 	if err := os.MkdirAll(u, 0o755); err != nil {
 		t.Fatal(err)
@@ -137,8 +150,10 @@ func TestUnitEnvVarLastWins(t *testing.T) {
 }
 
 func TestUnitEnvVarDropInOverride(t *testing.T) {
+	stubUnitEnvBus(t, "") // [m17]#1: full-scan fallback (deterministic under scoping)
 	home := t.TempDir()
 	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home) // Windows os.UserHomeDir source (M17 Windows CI job)
 	u := filepath.Join(home, ".config/systemd/user")
 	d := filepath.Join(u, "pulsemon.service.d")
 	if err := os.MkdirAll(d, 0o755); err != nil {

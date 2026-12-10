@@ -5,6 +5,7 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"net/http"
 
@@ -27,7 +28,7 @@ func TestFetchReleaseBodyLimitRejected(t *testing.T) {
 	releaseBase = srv.URL + "/releases"
 	t.Cleanup(func() { releaseBase = oldBase })
 	client := newUpdaterClient(30 * time.Second)
-	_, err := fetchRelease(client, "latest")
+	_, err := fetchRelease(context.Background(), client, "latest")
 	if err == nil {
 		t.Fatal("fetchRelease accepted a 3 MiB release payload — body must be capped (2 MiB)")
 	}
@@ -41,7 +42,7 @@ func TestDownloadAssetErrorLeavesNoTempFile(t *testing.T) {
 	}))
 	defer srv.Close()
 	dir := t.TempDir()
-	_, err := downloadAsset(srv.URL+"/asset", dir)
+	_, err := downloadAsset(context.Background(), srv.URL+"/asset", dir)
 	if err == nil {
 		t.Fatal("downloadAsset must fail on the Content-Length mismatch")
 	}
@@ -62,7 +63,7 @@ func TestDownloadAssetCreatesStagedFile(t *testing.T) {
 	}))
 	defer srv.Close()
 	dir := t.TempDir()
-	got, err := downloadAsset(srv.URL+"/asset", dir)
+	got, err := downloadAsset(context.Background(), srv.URL+"/asset", dir)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -84,7 +85,7 @@ func TestDownloadAssetClosesBeforeRemove_SourceShape(t *testing.T) {
 		t.Fatal(err)
 	}
 	text := string(src)
-	start := strings.Index(text, "func downloadAsset(")
+	start := strings.Index(text, "func downloadAsset(ctx context.Context, ")
 	end := strings.Index(text[start:], "\nfunc ")
 	if start < 0 || end < 0 {
 		t.Fatal("downloadAsset not found")

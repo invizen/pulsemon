@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"crypto/ed25519"
 	"crypto/sha256"
 	"encoding/hex"
@@ -38,7 +39,7 @@ func binSHA(binBytes []byte) string {
 func TestVerifyReleaseSignature_ManifestValid(t *testing.T) {
 	_, priv, binBytes := sigTestSetup(t)
 	srv := serveSig(t, signManifest(t, priv, "v0.4.5", "pulsemon-linux-amd64", binBytes))
-	if err := verifyReleaseSignature(srv.Client(), manifestSel("v0.4.5", "pulsemon-linux-amd64", srv.URL), binSHA(binBytes)); err != nil {
+	if err := verifyReleaseSignature(context.Background(), srv.Client(), manifestSel("v0.4.5", "pulsemon-linux-amd64", srv.URL), binSHA(binBytes)); err != nil {
 		t.Fatalf("valid manifest signature rejected: %v", err)
 	}
 }
@@ -50,7 +51,7 @@ func TestVerifyReleaseSignature_ManifestValid(t *testing.T) {
 func TestVerifyReleaseSignature_ManifestReplayWrongTag(t *testing.T) {
 	_, priv, binBytes := sigTestSetup(t)
 	srv := serveSig(t, signManifest(t, priv, "v0.3.11", "pulsemon-linux-amd64", binBytes))
-	if err := verifyReleaseSignature(srv.Client(), manifestSel("v9.9.9", "pulsemon-linux-amd64", srv.URL), binSHA(binBytes)); err == nil {
+	if err := verifyReleaseSignature(context.Background(), srv.Client(), manifestSel("v9.9.9", "pulsemon-linux-amd64", srv.URL), binSHA(binBytes)); err == nil {
 		t.Fatal("a v0.3.11 manifest signature was accepted for a v9.9.9 release")
 	}
 }
@@ -61,7 +62,7 @@ func TestVerifyReleaseSignature_ManifestReplayWrongTag(t *testing.T) {
 func TestVerifyReleaseSignature_ManifestWrongAsset(t *testing.T) {
 	_, priv, binBytes := sigTestSetup(t)
 	srv := serveSig(t, signManifest(t, priv, "v0.4.5", "pulsemon-linux-amd64", binBytes))
-	if err := verifyReleaseSignature(srv.Client(), manifestSel("v0.4.5", "pulsemon-linux-arm64", srv.URL), binSHA(binBytes)); err == nil {
+	if err := verifyReleaseSignature(context.Background(), srv.Client(), manifestSel("v0.4.5", "pulsemon-linux-arm64", srv.URL), binSHA(binBytes)); err == nil {
 		t.Fatal("an amd64 manifest signature was accepted for the arm64 asset")
 	}
 }
@@ -73,7 +74,7 @@ func TestVerifyReleaseSignature_ManifestWrongSHA(t *testing.T) {
 	_, priv, binBytes := sigTestSetup(t)
 	srv := serveSig(t, signManifest(t, priv, "v0.4.5", "pulsemon-linux-amd64", binBytes))
 	other := []byte("different binary bytes — same tag, same asset, different sha")
-	if err := verifyReleaseSignature(srv.Client(), manifestSel("v0.4.5", "pulsemon-linux-amd64", srv.URL), binSHA(other)); err == nil {
+	if err := verifyReleaseSignature(context.Background(), srv.Client(), manifestSel("v0.4.5", "pulsemon-linux-amd64", srv.URL), binSHA(other)); err == nil {
 		t.Fatal("a manifest signature verified against bytes with a different sha256")
 	}
 }
@@ -92,7 +93,7 @@ func TestVerifyReleaseSignature_RawBytesReplayRejected(t *testing.T) {
 	_, priv, binBytes := sigTestSetup(t)
 	// A raw-bytes signature: valid for the bytes, bound to no tag/asset.
 	srv := serveSig(t, ed25519.Sign(priv, binBytes))
-	if err := verifyReleaseSignature(srv.Client(), manifestSel("v9.9.9", "pulsemon-linux-amd64", srv.URL), binSHA(binBytes)); err == nil {
+	if err := verifyReleaseSignature(context.Background(), srv.Client(), manifestSel("v9.9.9", "pulsemon-linux-amd64", srv.URL), binSHA(binBytes)); err == nil {
 		t.Fatal("a raw-bytes (pre-manifest) signature was accepted for a tagged release — replay hole not closed")
 	}
 }
@@ -104,7 +105,7 @@ func TestVerifyReleaseSignature_RawBytesReplayRejected(t *testing.T) {
 func TestVerifyReleaseSignature_MissingBindingRefused(t *testing.T) {
 	_, priv, binBytes := sigTestSetup(t)
 	srv := serveSig(t, signManifest(t, priv, "v0.4.5", "pulsemon-linux-amd64", binBytes))
-	if err := verifyReleaseSignature(srv.Client(), releaseSelection{sigURL: srv.URL}, binSHA(binBytes)); err == nil {
+	if err := verifyReleaseSignature(context.Background(), srv.Client(), releaseSelection{sigURL: srv.URL}, binSHA(binBytes)); err == nil {
 		t.Fatal("a signature was accepted with no tag/asset to bind it to")
 	}
 }
@@ -134,7 +135,7 @@ func TestVerifyDownloadedAsset_ManifestReplay(t *testing.T) {
 		t.Fatal(err)
 	}
 	sel := releaseSelection{sigURL: srv.URL, sha: shaHex, tag: "v9.9.9", asset: targetAsset()}
-	if _, err := verifyDownloadedAsset(srv.Client(), sel, tmp); err == nil {
+	if _, err := verifyDownloadedAsset(context.Background(), srv.Client(), sel, tmp); err == nil {
 		t.Fatal("an old release's binary (manifest-signed for v0.3.11) was installed as v9.9.9")
 	}
 }

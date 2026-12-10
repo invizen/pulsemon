@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 )
 
@@ -48,8 +49,11 @@ func TestFix_M4_InstallKeepsPrev(t *testing.T) {
 	} else if !bytes.Equal(b, oldBytes) {
 		t.Errorf(".prev after install = %q, want the OLD bytes", b)
 	}
-	if st, err := os.Stat(prev); err == nil && st.Mode().Perm() != 0o755 {
-		t.Errorf(".prev mode = %o, want 0755 (preserved from the original)", st.Mode().Perm())
+	// Windows stat carries no permission bits (M17 Windows CI job).
+	if runtime.GOOS != "windows" {
+		if st, err := os.Stat(prev); err == nil && st.Mode().Perm() != 0o755 {
+			t.Errorf(".prev mode = %o, want 0755 (preserved from the original)", st.Mode().Perm())
+		}
 	}
 
 	// A second install overwrites the stale .prev with the first new bytes.

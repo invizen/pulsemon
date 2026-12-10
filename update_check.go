@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"log"
 	"net/http"
 	"net/url"
@@ -143,7 +144,7 @@ func (s *Server) handleUpdateCheck(w http.ResponseWriter, r *http.Request) {
 		updateCheckMu.Unlock()
 
 		client := newUpdaterClient(10 * time.Second)
-		rel, err := fetchRelease(client, "latest")
+		rel, err := fetchRelease(context.Background(), client, "latest")
 
 		updateCheckMu.Lock()
 		defer updateCheckMu.Unlock()

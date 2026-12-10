@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"crypto/ed25519"
 	"crypto/sha256"
 	"encoding/hex"
@@ -88,7 +89,7 @@ func newUpdaterClient(timeout time.Duration) *http.Client {
 	return &http.Client{Timeout: timeout, CheckRedirect: releaseCheckRedirect}
 }
 
-func fetchRelease(client *http.Client, version string) (*ghRelease, error) {
+func fetchRelease(ctx context.Context, client *http.Client, version string) (*ghRelease, error) {
 	url := releaseBase + "/latest"
 	if version != "latest" {
 		if !strings.HasPrefix(version, "v") {
@@ -99,7 +100,7 @@ func fetchRelease(client *http.Client, version string) (*ghRelease, error) {
 		}
 		url = releaseBase + "/tags/" + version
 	}
-	req, err := http.NewRequest("GET", url, nil)
+	req, err := http.NewRequestWithContext(ctx, "GET", url, nil)
 	if err != nil {
 		return nil, fmt.Errorf("invalid request for %q: %v", url, err)
 	}
@@ -187,8 +188,8 @@ func selectAssets(rel *ghRelease) releaseSelection {
 // returns the bare 64-hex digest, normalized to lowercase (uppercase hex
 // from checksum tools is accepted). Accepts both "sha256sum" format
 // ("<hex>  <name>") and a bare hex line.
-func fetchChecksumSidecar(client *http.Client, url string) (string, error) {
-	req, err := http.NewRequest("GET", url, nil)
+func fetchChecksumSidecar(ctx context.Context, client *http.Client, url string) (string, error) {
+	req, err := http.NewRequestWithContext(ctx, "GET", url, nil)
 	if err != nil {
 		return "", err
 	}
@@ -234,7 +235,7 @@ func fetchChecksumSidecar(client *http.Client, url string) (string, error) {
 	return hexd, nil
 }
 
-func downloadAsset(url, dir string) (string, error) {
+func downloadAsset(ctx context.Context, url, dir string) (string, error) {
 	// gets its own 90s budget (with ResponseHeaderTimeout) separate from the
 	// short fetchRelease client: handleUpdate's write deadline is 90s, and a
 	// 30s client timeout would cut off a slow WAN transfer despite that.
@@ -251,7 +252,7 @@ func downloadAsset(url, dir string) (string, error) {
 		Transport:     dlTransport,
 	}
 	defer downloadClient.CloseIdleConnections()
-	req, err := http.NewRequest("GET", url, nil)
+	req, err := http.NewRequestWithContext(ctx, "GET", url, nil)
 	if err != nil {
 		return "", err
 	}
@@ -358,7 +359,7 @@ var errReleaseFetch = errors.New("release asset fetch failed")
 //
 // Shared by the CLI (runUpdate) and the dashboard endpoint (handleUpdate) so
 // the verification contract lives in one place. Returns the verified digest.
-func verifyDownloadedAsset(client *http.Client, sel releaseSelection, tmp string) (string, error) {
+func verifyDownloadedAsset(ctx context.Context, client *http.Client, sel releaseSelection, tmp string) (string, error) {
 	// Stream the digest ONCE: the asset is up to 512 MiB (maxAssetBytes)
 	// and a low-RAM SBC must not page the whole binary in just to hash it.
 	// Both gates below consume this one digest.
@@ -368,7 +369,7 @@ func verifyDownloadedAsset(client *http.Client, sel releaseSelection, tmp string
 	}
 
 	// Gate 1: authenticity. Fail-closed — see verifyReleaseSignature.
-	if err := verifyReleaseSignature(client, sel, digest); err != nil {
+	if err := verifyReleaseSignature(ctx, client, sel, digest); err != nil {
 		return "", err
 	}
 
@@ -378,7 +379,7 @@ func verifyDownloadedAsset(client *http.Client, sel releaseSelection, tmp string
 		if sel.sidecarURL == "" {
 			return "", fmt.Errorf("no trusted SHA-256 sidecar asset found in release")
 		}
-		sidecar, err := fetchChecksumSidecar(client, sel.sidecarURL)
+		sidecar, err := fetchChecksumSidecar(ctx, client, sel.sidecarURL)
 		if err != nil {
 			// %w: preserve the errReleaseFetch chain — handleUpdate keys
 			// off it to redact upstream URL/DNS/proxy detail from the 502
@@ -422,8 +423,8 @@ func parseReleasePubkeys() ([]ed25519.PublicKey, error) {
 // binary and returns the decoded ed25519 signature bytes. The .sig is the
 // hex-encoded 64-byte signature (one line), produced by `pulsemon sign
 // release`. The read is capped far below any real signature to bound it.
-func fetchReleaseSignature(client *http.Client, url string) ([]byte, error) {
-	req, err := http.NewRequest("GET", url, nil)
+func fetchReleaseSignature(ctx context.Context, client *http.Client, url string) ([]byte, error) {
+	req, err := http.NewRequestWithContext(ctx, "GET", url, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -482,11 +483,11 @@ func releaseManifestMessage(tag, asset, sha256Hex string) []byte {
 // digest is passed in by the caller (verifyDownloadedAsset streams it once
 // via fileSHA256) so the multi-hundred-MiB binary is never held in memory
 // just to build the manifest message.
-func verifyReleaseSignature(client *http.Client, sel releaseSelection, sha256Hex string) error {
+func verifyReleaseSignature(ctx context.Context, client *http.Client, sel releaseSelection, sha256Hex string) error {
 	if sel.sigURL == "" {
 		return errors.New("release has no .sig signature asset — refusing to install an unsigned release")
 	}
-	sig, err := fetchReleaseSignature(client, sel.sigURL)
+	sig, err := fetchReleaseSignature(ctx, client, sel.sigURL)
 	if err != nil {
 		return fmt.Errorf("release signature: %w", err)
 	}

@@ -98,7 +98,10 @@ func probeTCP(ctx context.Context, target string, timeout time.Duration) tcpProb
 
 	addr := net.JoinHostPort(ip.String(), portStr)
 	start := time.Now()
-	conn, derr := (&net.Dialer{}).DialContext(ctx, "tcp", addr)
+	// m15: the socket is closed right after connect — keepalive probes
+	// would only arm a timer; ip is already IPv4, so dial "tcp4" and skip
+	// the dual-stack resolution path.
+	conn, derr := (&net.Dialer{KeepAlive: -1}).DialContext(ctx, "tcp4", addr)
 	elapsed := time.Since(start)
 	if derr != nil {
 		if ctx.Err() == context.DeadlineExceeded {

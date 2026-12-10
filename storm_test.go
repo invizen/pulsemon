@@ -538,7 +538,7 @@ func TestHotReloadCert(t *testing.T) {
 
 	certStatMemo = 0 // test: see every file change immediately
 	t.Cleanup(func() { certStatMemo = time.Second })
-	get := hotReloadCert(certPath, keyPath)
+	get := hotReloadCert(certPath, keyPath, nil)
 	c1, err := get(nil)
 	if err != nil {
 		t.Fatalf("initial load: %v", err)
@@ -628,7 +628,7 @@ func TestHotReloadCertNoRespinWhileBroken(t *testing.T) {
 
 	certStatMemo = 0 // test: see every file change immediately
 	t.Cleanup(func() { certStatMemo = time.Second })
-	get := hotReloadCert(certPath, keyPath)
+	get := hotReloadCert(certPath, keyPath, nil)
 	if _, err := get(nil); err != nil {
 		t.Fatalf("initial load: %v", err)
 	}

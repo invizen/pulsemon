@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"crypto/ecdsa"
 	"crypto/ed25519"
 	"crypto/rsa"
@@ -17,10 +18,13 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
+
+	"pulsemon/internal/store"
 )
 
 // TLS certificate/key management from the dashboard (Settings → TLS).
@@ -166,19 +170,48 @@ func pemBlockFromUpload(in string, wantTypes ...string) (*pem.Block, error) {
 		return nil, fmt.Errorf("no PEM types given")
 	}
 	// 1. Direct PEM decode (text with headers, or with CRLF/whitespace junk).
-	if block, _ := pem.Decode([]byte(in)); block != nil {
-		if !pemTypeOK(block, wantTypes) {
-			return nil, fmt.Errorf("unexpected PEM type %q", block.Type)
+	// m14: WALK the blocks, not just the first — `openssl ecparam
+	// -genkey` emits an EC PARAMETERS block BEFORE the EC PRIVATE KEY
+	// block, and the first-block-only shape rejected that standard
+	// export with "unexpected PEM type". Non-matching blocks are
+	// skipped; the block that IS returned still gets fully parsed by
+	// the caller (structure is validated downstream, never trusted
+	// from the header alone). A pure type mismatch keeps its old
+	// error shape.
+	var firstSeen string
+	rest := []byte(in)
+	for {
+		var block *pem.Block
+		block, rest = pem.Decode(rest)
+		if block == nil {
+			break
 		}
-		return block, nil
-	}
-	// 2. Base64 of PEM text (file pasted as one line).
-	if dec, err := base64.StdEncoding.DecodeString(in); err == nil {
-		if block, _ := pem.Decode(dec); block != nil {
-			if !pemTypeOK(block, wantTypes) {
-				return nil, fmt.Errorf("unexpected PEM type %q", block.Type)
-			}
+		if firstSeen == "" {
+			firstSeen = block.Type
+		}
+		if pemTypeOK(block, wantTypes) {
 			return block, nil
+		}
+	}
+	if firstSeen != "" {
+		return nil, fmt.Errorf("unexpected PEM type %q", firstSeen)
+	}
+	// 2. Base64 of PEM text (file pasted as one line). TrimSpace
+	// first: pasted base64 carries trailing spaces/tabs and
+	// StdEncoding.DecodeString is strict about everything but \r\n.
+	// Same block walk as step 1 (m14).
+	trimmed := strings.TrimSpace(in)
+	if dec, err := base64.StdEncoding.DecodeString(trimmed); err == nil {
+		rest = dec
+		for {
+			var block *pem.Block
+			block, rest = pem.Decode(rest)
+			if block == nil {
+				break
+			}
+			if pemTypeOK(block, wantTypes) {
+				return block, nil
+			}
 		}
 	}
 	// 3. Raw base64 DER (no headers at all — the common "export" format).
@@ -186,7 +219,7 @@ func pemBlockFromUpload(in string, wantTypes ...string) (*pem.Block, error) {
 	// key (RFC 8410) is 48 bytes and a compact PKCS#8 P-256 key is ~67 bytes,
 	// both valid. 32 bytes is below any real key/cert but above a typo; the
 	// actual structure is validated by parsePrivateKey / x509.ParseCertificate.
-	if der, err := base64.StdEncoding.DecodeString(in); err == nil {
+	if der, err := base64.StdEncoding.DecodeString(trimmed); err == nil {
 		if len(der) >= 32 {
 			return &pem.Block{Type: wantTypes[0], Bytes: der}, nil
 		}
@@ -323,13 +356,43 @@ var tlsSettingsMu sync.Mutex
 var tlsRestartPending int32
 var tlsRestartFn = requestRestart
 
+// tlsRestarting marks a restart as IN FLIGHT: the restart goroutine sets
+// it under tlsSettingsMu when tlsRestartFn reports the process is being
+// replaced (restarted=true). Concurrent TLS mutations fail with 503
+// instead of renaming files under a restart already underway (M8).
+// Guarded by tlsSettingsMu.
+var tlsRestarting bool
+
+// tlsRestartingUntil is when tlsRestarting EXPIRES (guarded by
+// tlsSettingsMu, stamped together with the flag). The systemd path
+// reports restarted=true as soon as the DETACHED helper process starts —
+// if the helper's `systemctl restart` then fails, the process is never
+// replaced, and a bare flag would stick forever, 503-ing every TLS
+// mutation until a manual restart (R1-followup2 concern 4). Every
+// genuine restarted=true path replaces the process well inside
+// tlsRestartExpiry (SIGTERM from systemctl's stop phase, container
+// self-SIGTERM, re-exec + self-SIGTERM), so by the deadline a
+// still-set flag means the restart FAILED: tlsRestartGate clears it and
+// re-arms the dedupe flag so the next mutation's restart schedules.
+var tlsRestartingUntil time.Time
+
+// tlsRestartExpiry bounds how long tlsRestarting may block TLS mutations
+// without the process being replaced. 60s: orders of magnitude beyond
+// every genuine restart path's death window (all are sub-second SIGTERM
+// or re-exec handoffs), so a still-set flag at the deadline can only
+// mean the detached restart failed — the stuck endpoint self-heals on
+// the next TLS request instead of demanding a service restart.
+const tlsRestartExpiry = 60 * time.Second
+
 // scheduleTLSRestart schedules a single delayed restart. The
 // atomic guard deduplicates (only the first call schedules); the 200ms
-// delay gives net/http time to flush the response; and the
-// tlsSettingsMu acquisition before tlsRestartFn() ensures the restart
-// fires after any in-progress install's renames complete — a
-// scheduled restart can never fire mid-rename and boot onto a
-// mismatched pair.
+// delay gives net/http time to flush the response; and tlsSettingsMu is
+// held ACROSS tlsRestartFn() so the restart fires after any in-progress
+// install's renames complete AND cannot overlap a mutation that starts
+// after it — a concurrent TLS PUT/DELETE that acquires the lock while
+// the restart is underway sees tlsRestarting and gets a 503 instead of
+// renaming a new pair under the restart (the mismatched-pair boot race
+// the mutex exists to prevent). History: docs/DECISIONS.md → M8.
 func scheduleTLSRestart() {
 	go func() {
 		if !atomic.CompareAndSwapInt32(&tlsRestartPending, 0, 1) {
@@ -337,18 +400,83 @@ func scheduleTLSRestart() {
 		}
 		time.Sleep(200 * time.Millisecond)
 		tlsSettingsMu.Lock()
-		tlsSettingsMu.Unlock()
 		out := tlsRestartFn()
-		if !out.restarted {
+		if out.restarted {
+			// The process is going away (SIGTERM via systemctl, or
+			// re-exec): mark the restart in flight so later mutations
+			// 503 instead of mutating disk under it. The deadline is
+			// stamped WITH the flag: a detached helper whose restart
+			// never lands must not pin the flag forever
+			// (R1-followup2 concern 4 — tlsRestartGate).
+			tlsRestarting = true
+			tlsRestartingUntil = time.Now().Add(tlsRestartExpiry)
+		} else {
 			// A restart that did NOT happen must re-arm the dedupe flag,
 			// or every later TLS change is silently dropped until the
 			// process dies. History: docs/DECISIONS.md → m3-tls-restart-state.
 			atomic.StoreInt32(&tlsRestartPending, 0)
 		}
+		tlsSettingsMu.Unlock()
 		if out.hint != "" {
 			log.Printf("TLS config applied but auto-restart unavailable: %s", out.hint)
 		}
 	}()
+}
+
+// tlsRestartGate reports whether a TLS mutation must 503 because a
+// restart is genuinely in flight. The caller MUST hold tlsSettingsMu.
+// A flag past its deadline means the detached restart never completed
+// (the systemd helper's `systemctl restart` failed — the process is
+// still here): the flag and deadline clear, the dedupe flag re-arms so
+// this request's restart can actually schedule, and the mutation
+// proceeds (R1-followup2 concern 4: a failed helper must not 503 the
+// endpoint forever).
+func tlsRestartGate() bool {
+	if !tlsRestarting {
+		return false
+	}
+	until := tlsRestartingUntil
+	if time.Now().Before(until) {
+		return true // a genuine restart is underway — hold mutations off
+	}
+	tlsRestarting = false
+	tlsRestartingUntil = time.Time{}
+	atomic.StoreInt32(&tlsRestartPending, 0)
+	log.Printf("TLS: restart-in-flight flag stale (set ~%s ago, process never replaced) — treating the detached restart as failed and re-arming the restart gate", time.Since(until.Add(-tlsRestartExpiry)).Round(time.Second))
+	return false
+}
+
+// tlsSetListenerPort persists the new HTTPS port; a var so a test can
+// force the post-install save-failure path (M16 rollback pin). m14: ctx
+// first — the save runs under the request's cancellation.
+var tlsSetListenerPort = func(ctx context.Context, db *store.Store, port int) error {
+	return db.SetSettingCtx(ctx, "listener_https_port", fmt.Sprintf("%d", port))
+}
+
+// tlsRollbackPair restores the pair to its pre-install bytes (or removes
+// it when this request installed the first pair) after a post-rename
+// failure — M16: a port save that fails AFTER install() renamed the new
+// pair into place must not leave disk and DB diverged (new pair on disk,
+// old port in the DB, no restart to reconcile). Best effort by design:
+// each step logs on failure and the handler's 500 names the save error;
+// a failed rollback leaves the divergence for the operator (re-install
+// the certificate, or set the port again). Key-first order matches the
+// DELETE contract — a partial rollback stays retryable.
+func tlsRollbackPair(dir string, oldCert []byte, hadCert bool, oldKey []byte, hadKey bool) {
+	restore := func(name string, data []byte, had bool) {
+		path := filepath.Join(dir, name)
+		if had {
+			if err := os.WriteFile(path, data, 0o600); err != nil {
+				log.Printf("TLS: ROLLBACK failed to restore %s — disk pair diverged from DB: %v", name, err)
+			}
+			return
+		}
+		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+			log.Printf("TLS: ROLLBACK failed to remove %s — disk pair diverged from DB: %v", name, err)
+		}
+	}
+	restore("key.pem", oldKey, hadKey)
+	restore("cert.pem", oldCert, hadCert)
 }
 
 // handleTLSSettingsPut: POST /api/settings/tls
@@ -393,10 +521,22 @@ func (s *Server) handleTLSSettingsPut(w http.ResponseWriter, r *http.Request) {
 	}
 	var parsed *x509.Certificate
 	var err error
+	var chainPEM string
 	if cert != "" {
 		parsed, err = tlsValidatePair(cert, key)
 		if err != nil {
 			respondWithError(w, http.StatusBadRequest, "invalid certificate/key pair: "+err.Error())
+			return
+		}
+		// m14: the full-chain canonicalization is pure CPU over the
+		// uploaded bytes — it belongs in the UPFRONT validation pass
+		// with tlsValidatePair. The old shape ran it inside
+		// tlsSettingsMu AFTER the preflight bind probe, so a malformed
+		// chain (a corrupt intermediate under a valid leaf header)
+		// 400'd only after the mutex was taken and the port probed.
+		chainPEM, err = fullchainPEM(cert)
+		if err != nil {
+			respondWithError(w, http.StatusBadRequest, "invalid certificate: "+err.Error())
 			return
 		}
 	}
@@ -437,165 +577,224 @@ func (s *Server) handleTLSSettingsPut(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Serialize the disk/DB/restart critical section against concurrent
-	// PUT/DELETE (tlsSettingsMu) — see the mutex's doc comment.
-	tlsSettingsMu.Lock()
-	defer tlsSettingsMu.Unlock()
+	// PUT/DELETE (tlsSettingsMu) — see the mutex's doc comment. The
+	// response WRITE (respondWithJSON + Flush) happens AFTER the unlock:
+	// client network I/O must not block concurrent TLS mutations or the
+	// restart goroutine (M8). The critical section runs in a closure so
+	// its defers (temp-fd cleanup) stay panic-safe inside the lock.
+	var (
+		failOp     string // set after the section → respondInternal(failOp, failErr)
+		failErr    error
+		errCode    int // set after the section → respondWithError(errCode, errMsg)
+		errMsg     string
+		respBody   map[string]any
+		restartNow bool
+	)
+	func() {
+		tlsSettingsMu.Lock()
+		defer tlsSettingsMu.Unlock()
+		if tlsRestartGate() {
+			errCode, errMsg = http.StatusServiceUnavailable, "TLS restart in flight; the process is being replaced — retry once it is back"
+			return
+		}
+		// Re-read the listener config INSIDE the lock: a concurrent PUT/DELETE
+		// that completed between the pre-lock load and now changed what is on
+		// disk, and the restart decision below must see the fresh state — a
+		// stale certPath reports and schedules a restart for a pair that no
+		// longer exists (or misses one that just appeared). The preflight bind
+		// above keeps the pre-lock snapshot on purpose: it is advisory.
+		// History: docs/DECISIONS.md → m3-tls-restart-state.
+		c := loadListenerCfg(s.db)
+		restartNow = c.certPath != "" || cert != ""
 
-	// Re-read the listener config INSIDE the lock: a concurrent PUT/DELETE
-	// that completed between the pre-lock load and now changed what is on
-	// disk, and the restart decision below must see the fresh state — a
-	// stale certPath reports and schedules a restart for a pair that no
-	// longer exists (or misses one that just appeared). The preflight bind
-	// above keeps the pre-lock snapshot on purpose: it is advisory.
-	// History: docs/DECISIONS.md → m3-tls-restart-state.
-	c = loadListenerCfg(s.db)
-	willRestart := c.certPath != "" || cert != ""
+		// M16: snapshot the pre-install pair BEFORE any rename lands — if
+		// the port save below fails AFTER install() renamed the new pair
+		// into place, disk and DB must not diverge: the pair goes back to
+		// these bytes (or is removed entirely on a first install).
+		var (
+			oldCert, oldKey []byte
+			hadCert, hadKey bool
+			pairInstalled   bool // install() renamed a new pair into place in THIS request
+		)
 
-	if cert != "" {
-		// What lands on disk: the FULL chain (leaf + every intermediate),
-		// canonical PEM.
-		certFile, err := fullchainPEM(cert)
-		if err != nil {
-			respondWithError(w, http.StatusBadRequest, "invalid certificate: "+err.Error())
-			return
-		}
-		dir := tlsDir(s.db)
-		// Owner-only: key.pem is a private key and the dir lives next to
-		// the secret-holding DB.
-		if err := os.MkdirAll(dir, 0o700); err != nil {
-			respondInternal(w, "create cert dir", err)
-			return
-		}
-		certPath, keyPath := filepath.Join(dir, "cert.pem"), filepath.Join(dir, "key.pem")
-		// Atomic install: write BOTH files to temp files in the same dir
-		// (0600, as CreateTemp makes them), re-validate the pair as it
-		// will land on disk (tls.LoadX509KeyPair on the temps), then
-		// rename key then cert into place. A failure anywhere before the
-		// renames leaves the previously installed pair untouched — no
-		// mismatched pair, no boot crash loop.
-		//
-		// Crash safety (minimum-acceptable variant): both temps are
-		// fsynced BEFORE close and the directory is fsynced after the
-		// renames, so a crash loses at most the window between the two
-		// renames (microseconds) — and that window is NOT symmetric: the
-		// key rename OVERWRITES the old key, so inside the window (and
-		// after a crash inside it, or a cert-rename failure) the on-disk
-		// pair is NEW key + OLD cert: mismatched and not loadable; the
-		// next boot fails the pair check. Recovery is a re-install of the
-		// certificate — loud in the failure log below, and the mismatch
-		// cannot silently serve a wrong pair (LoadX509KeyPair refuses it).
-		// The generation-dir+symlink design was not used
-		// because the existing install test pins the flat-file rename
-		// contract (a directory at the key target must fail the install
-		// and leave the old pair).
-		tmpCert, err := tlsCreateTemp(dir, ".cert.pem.tmp*")
-		if err != nil {
-			respondInternal(w, "temp cert", err)
-			return
-		}
-		certName := tmpCert.Name()
-		// Both temps get a deferred Close so EVERY early-return path
-		// (including install()'s write/sync failures) releases the fd;
-		// install()'s explicit closes stay, because a Close error there
-		// is data loss and must be checked. (*os.File).Close after an
-		// explicit Close is a harmless ErrClosed.
-		defer tmpCert.Close()
-		tmpKey, err := tlsCreateTemp(dir, ".key.pem.tmp*")
-		if err != nil {
-			_ = tmpCert.Close() // before the remove: on Windows a Remove of
-			// a still-open file is a sharing violation that leaves the
-			// .tmp residue behind (the deferred Close runs too late).
-			tlsRemoveTemp(certName)
-			respondInternal(w, "temp key", err)
-			return
-		}
-		keyName := tmpKey.Name()
-		defer tmpKey.Close()
-		install := func() error {
-			if _, err := tmpCert.Write([]byte(certFile)); err != nil {
-				return err
+		if cert != "" {
+			// What lands on disk: the FULL chain (leaf + every intermediate),
+			// canonical PEM — computed in the upfront validation pass (m14).
+			certFile := chainPEM
+			dir := tlsDir(s.db)
+			// Owner-only: key.pem is a private key and the dir lives next to
+			// the secret-holding DB.
+			if err := os.MkdirAll(dir, 0o700); err != nil {
+				failOp, failErr = "create cert dir", err
+				return
 			}
-			if err := tmpCert.Sync(); err != nil { // durable before rename
-				return err
+			certPath, keyPath := filepath.Join(dir, "cert.pem"), filepath.Join(dir, "key.pem")
+			// Rollback snapshot (M16): read failures are fatal HERE —
+			// before the renames touch disk — not during the rollback.
+			if b, err := os.ReadFile(certPath); err == nil {
+				oldCert, hadCert = b, true
+			} else if !errors.Is(err, os.ErrNotExist) {
+				failOp, failErr = "read existing cert", err
+				return
 			}
-			if err := tmpCert.Close(); err != nil {
-				return err
+			if b, err := os.ReadFile(keyPath); err == nil {
+				oldKey, hadKey = b, true
+			} else if !errors.Is(err, os.ErrNotExist) {
+				failOp, failErr = "read existing key", err
+				return
 			}
-			if _, err := tmpKey.Write([]byte(normPEM(key, keyPEMType(key)))); err != nil {
-				return err
+			// Atomic install: write BOTH files to temp files in the same dir
+			// (0600, as CreateTemp makes them), re-validate the pair as it
+			// will land on disk (tls.LoadX509KeyPair on the temps), then
+			// rename key then cert into place. A failure anywhere before the
+			// renames leaves the previously installed pair untouched — no
+			// mismatched pair, no boot crash loop.
+			//
+			// Crash safety (minimum-acceptable variant): both temps are
+			// fsynced BEFORE close and the directory is fsynced after the
+			// renames, so a crash loses at most the window between the two
+			// renames (microseconds) — and that window is NOT symmetric: the
+			// key rename OVERWRITES the old key, so inside the window (and
+			// after a crash inside it, or a cert-rename failure) the on-disk
+			// pair is NEW key + OLD cert: mismatched and not loadable; the
+			// next boot fails the pair check. Recovery is a re-install of the
+			// certificate — loud in the failure log below, and the mismatch
+			// cannot silently serve a wrong pair (LoadX509KeyPair refuses it).
+			// The generation-dir+symlink design was not used
+			// because the existing install test pins the flat-file rename
+			// contract (a directory at the key target must fail the install
+			// and leave the old pair).
+			tmpCert, err := tlsCreateTemp(dir, ".cert.pem.tmp*")
+			if err != nil {
+				failOp, failErr = "temp cert", err
+				return
 			}
-			if err := tmpKey.Sync(); err != nil { // durable before rename
-				return err
+			certName := tmpCert.Name()
+			// Both temps get a deferred Close so EVERY early-return path
+			// (including install()'s write/sync failures) releases the fd;
+			// install()'s explicit closes stay, because a Close error there
+			// is data loss and must be checked. (*os.File).Close after an
+			// explicit Close is a harmless ErrClosed.
+			defer tmpCert.Close()
+			tmpKey, err := tlsCreateTemp(dir, ".key.pem.tmp*")
+			if err != nil {
+				_ = tmpCert.Close() // before the remove: on Windows a Remove of
+				// a still-open file is a sharing violation that leaves the
+				// .tmp residue behind (the deferred Close runs too late).
+				tlsRemoveTemp(certName)
+				failOp, failErr = "temp key", err
+				return
 			}
-			if err := tmpKey.Close(); err != nil {
-				return err
-			}
-			if _, err := tls.LoadX509KeyPair(certName, keyName); err != nil {
-				return err
-			}
-			if err := os.Rename(keyName, keyPath); err != nil {
-				return err
-			}
-			if tlsInstallBetweenRenames != nil {
-				tlsInstallBetweenRenames()
-			}
-			if err := os.Rename(certName, certPath); err != nil {
-				// The key rename already landed: the on-disk pair is now
-				// NEW key + OLD cert — mismatched. Say so loudly; the
-				// operator must re-install the certificate (see the
-				// crash-safety note above).
-				log.Printf("TLS: certificate install FAILED after the key was swapped — cert %s and key %s are now a MISMATCHED pair; re-install the certificate: %v", certPath, keyPath, err)
-				return err
-			}
-			// Make the two renames durable (best effort — some
-			// filesystems do not support directory fsync). Skip on
-			// Windows, where FlushFileBuffers on a directory handle fails
-			// with Access Denied (a spurious error log on every install).
-			if runtime.GOOS != "windows" {
-				if d, derr := os.Open(dir); derr == nil {
-					if serr := d.Sync(); serr != nil {
-						log.Printf("TLS: directory fsync after install failed: %v", serr)
-					}
-					d.Close()
+			keyName := tmpKey.Name()
+			defer tmpKey.Close()
+			install := func() error {
+				if _, err := tmpCert.Write([]byte(certFile)); err != nil {
+					return err
 				}
+				if err := tmpCert.Sync(); err != nil { // durable before rename
+					return err
+				}
+				if err := tmpCert.Close(); err != nil {
+					return err
+				}
+				if _, err := tmpKey.Write([]byte(normPEM(key, keyPEMType(key)))); err != nil {
+					return err
+				}
+				if err := tmpKey.Sync(); err != nil { // durable before rename
+					return err
+				}
+				if err := tmpKey.Close(); err != nil {
+					return err
+				}
+				if _, err := tls.LoadX509KeyPair(certName, keyName); err != nil {
+					return err
+				}
+				if err := os.Rename(keyName, keyPath); err != nil {
+					return err
+				}
+				if tlsInstallBetweenRenames != nil {
+					tlsInstallBetweenRenames()
+				}
+				if err := os.Rename(certName, certPath); err != nil {
+					// The key rename already landed: the on-disk pair is now
+					// NEW key + OLD cert — mismatched. Say so loudly; the
+					// operator must re-install the certificate (see the
+					// crash-safety note above).
+					log.Printf("TLS: certificate install FAILED after the key was swapped — cert %s and key %s are now a MISMATCHED pair; re-install the certificate: %v", certPath, keyPath, err)
+					return err
+				}
+				// Make the two renames durable (best effort — some
+				// filesystems do not support directory fsync). Skip on
+				// Windows, where FlushFileBuffers on a directory handle fails
+				// with Access Denied (a spurious error log on every install).
+				if runtime.GOOS != "windows" {
+					if d, derr := os.Open(dir); derr == nil {
+						if serr := d.Sync(); serr != nil {
+							log.Printf("TLS: directory fsync after install failed: %v", serr)
+						}
+						d.Close()
+					}
+				}
+				return nil
 			}
-			return nil
+			if err := install(); err != nil {
+				// Close BEFORE remove: on Windows a Remove of a still-open
+				// file is a sharing violation that leaves the .pem.tmp
+				// residue on disk (the deferred Close runs after this return,
+				// which is too late).
+				_ = tmpCert.Close()
+				_ = tmpKey.Close()
+				tlsRemoveTemp(certName)
+				tlsRemoveTemp(keyName)
+				failOp, failErr = "install cert", err
+				return
+			}
+			pairInstalled = true
+			log.Printf("TLS: certificate installed (%s, expires %s, %d PEM block(s))",
+				logSafe(parsed.Subject.CommonName), parsed.NotAfter.Format("2006-01-02"), countPEMBlocks(certFile))
 		}
-		if err := install(); err != nil {
-			// Close BEFORE remove: on Windows a Remove of a still-open
-			// file is a sharing violation that leaves the .pem.tmp
-			// residue on disk (the deferred Close runs after this return,
-			// which is too late).
-			_ = tmpCert.Close()
-			_ = tmpKey.Close()
-			tlsRemoveTemp(certName)
-			tlsRemoveTemp(keyName)
-			respondInternal(w, "install cert", err)
-			return
-		}
-		log.Printf("TLS: certificate installed (%s, expires %s, %d PEM block(s))",
-			logSafe(parsed.Subject.CommonName), parsed.NotAfter.Format("2006-01-02"), countPEMBlocks(certFile))
-	}
 
-	// Persist the port ONLY after the pair is in place (or when only the
-	// port changed): the running listener must never be left with a port
-	// that belongs to a pair it does not have.
-	if req.Port != nil {
-		if err := s.db.SetSetting("listener_https_port", fmt.Sprintf("%d", *req.Port)); err != nil {
-			respondInternal(w, "save port", err)
-			return
+		// Persist the port ONLY after the pair is in place (or when only the
+		// port changed): the running listener must never be left with a port
+		// that belongs to a pair it does not have.
+		if req.Port != nil {
+			if err := tlsSetListenerPort(r.Context(), s.db, *req.Port); err != nil {
+				// M16: the new pair is already on disk but the port did not
+				// save — roll the pair back to its pre-install state so disk
+				// and DB never diverge (a 500 with no restart would otherwise
+				// leave the listener serving the OLD config against a NEW
+				// pair and a NEW port request that silently vanished).
+				if pairInstalled {
+					tlsRollbackPair(tlsDir(s.db), oldCert, hadCert, oldKey, hadKey)
+				}
+				failOp, failErr = "save port", err
+				return
+			}
 		}
-	}
 
-	// Response is flushed BEFORE the restart is triggered: the restart
-	// kills this process (SIGTERM via systemctl, or os.Exit via re-exec),
-	// so the client must already have the answer. The 200ms delay gives
-	// net/http time to write the response to the wire.
-	respondWithJSON(w, http.StatusOK, map[string]any{
-		"status":     "applied",
-		"restarting": willRestart && autoRestarts(),
-		"tls":        s.tlsPayload(),
-	})
+		respBody = map[string]any{
+			"status":     "applied",
+			"restarting": restartNow && autoRestarts(),
+			"tls":        s.tlsPayload(),
+		}
+	}()
+	// M8: the response write happens OUTSIDE tlsSettingsMu — the
+	// critical section's defers have run and the lock is released, so
+	// client network I/O cannot block a concurrent TLS mutation or the
+	// restart goroutine.
+	switch {
+	case failErr != nil:
+		respondInternal(w, failOp, failErr)
+		return
+	case errCode != 0:
+		respondWithError(w, errCode, errMsg)
+		return
+	}
+	// The response is flushed BEFORE the restart is triggered: the
+	// restart kills this process (SIGTERM via systemctl, or os.Exit via
+	// re-exec), so the client must already have the answer. The 200ms
+	// delay gives net/http time to write the response to the wire.
+	respondWithJSON(w, http.StatusOK, respBody)
 	if f, ok := w.(http.Flusher); ok {
 		f.Flush()
 	}
@@ -604,8 +803,8 @@ func (s *Server) handleTLSSettingsPut(w http.ResponseWriter, r *http.Request) {
 	// the HTTPS port is unused — so a restart would only kick out
 	// in-memory sessions for no effect. Restart only when a TLS pair is
 	// involved (a new install, a replace, or an existing pair whose port
-	// moved). willRestart is computed from the IN-LOCK config re-read.
-	if willRestart {
+	// moved). restartNow is computed from the IN-LOCK config re-read.
+	if restartNow {
 		scheduleTLSRestart()
 	}
 }
@@ -617,41 +816,67 @@ func (s *Server) handleTLSSettingsPut(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleTLSSettingsDelete(w http.ResponseWriter, r *http.Request) {
 	// Same mutex as the PUT path: a DELETE interleaved with an install's
 	// renames is exactly the certA+keyB mismatch (plus a double restart).
-	tlsSettingsMu.Lock()
-	defer tlsSettingsMu.Unlock()
-
-	c := loadListenerCfg(s.db)
-	if c.source == "env" {
-		respondWithError(w, http.StatusConflict, "TLS is configured by environment (PULSEMON_CERT/PULSEMON_KEY); stop those to use the dashboard upload")
+	// The response WRITE happens AFTER the unlock (M8) — client network
+	// I/O must not block concurrent TLS mutations or the restart
+	// goroutine; the critical section runs in a closure.
+	var (
+		failOp   string // set after the section → respondInternal(failOp, failErr)
+		failErr  error
+		errCode  int // set after the section → respondWithError(errCode, errMsg)
+		errMsg   string
+		respBody map[string]any
+	)
+	func() {
+		tlsSettingsMu.Lock()
+		defer tlsSettingsMu.Unlock()
+		if tlsRestartGate() {
+			errCode, errMsg = http.StatusServiceUnavailable, "TLS restart in flight; the process is being replaced — retry once it is back"
+			return
+		}
+		c := loadListenerCfg(s.db)
+		if c.source == "env" {
+			errCode, errMsg = http.StatusConflict, "TLS is configured by environment (PULSEMON_CERT/PULSEMON_KEY); stop those to use the dashboard upload"
+			return
+		}
+		dir := tlsDir(s.db)
+		// Either file present is enough to proceed: a PARTIAL state (one file
+		// removed, the other's removal failed) must stay retryable. Gating on
+		// source == "dashboard" — which loadListenerCfg sets only when BOTH
+		// files exist — would 409 the retry and orphan the remaining file.
+		if !fileExists(filepath.Join(dir, "cert.pem")) && !fileExists(filepath.Join(dir, "key.pem")) {
+			errCode, errMsg = http.StatusConflict, "no dashboard-installed certificate to remove"
+			return
+		}
+		// remove key.pem FIRST. If cert.pem were removed first and the
+		// key removal then failed, loadListenerCfg would see cert.pem missing
+		// (source == "") and a subsequent DELETE would 409 — orphaning the
+		// private key on disk, unremovable via the API. Key-first means a
+		// partial failure leaves cert.pem in place, so a retry completes.
+		if err := os.Remove(filepath.Join(dir, "key.pem")); err != nil && !errors.Is(err, os.ErrNotExist) {
+			failOp, failErr = "remove key", err
+			return
+		}
+		if err := os.Remove(filepath.Join(dir, "cert.pem")); err != nil && !errors.Is(err, os.ErrNotExist) {
+			failOp, failErr = "remove cert", err
+			return
+		}
+		log.Printf("TLS: certificate removed — reverting to plain HTTP on %s", listenAddr())
+		respBody = map[string]any{
+			"status":     "removed",
+			"restarting": autoRestarts(),
+		}
+	}()
+	// M8: the response write happens OUTSIDE tlsSettingsMu (see the PUT
+	// path's note).
+	switch {
+	case failErr != nil:
+		respondInternal(w, failOp, failErr)
+		return
+	case errCode != 0:
+		respondWithError(w, errCode, errMsg)
 		return
 	}
-	dir := tlsDir(s.db)
-	// Either file present is enough to proceed: a PARTIAL state (one file
-	// removed, the other's removal failed) must stay retryable. Gating on
-	// source == "dashboard" — which loadListenerCfg sets only when BOTH
-	// files exist — would 409 the retry and orphan the remaining file.
-	if !fileExists(filepath.Join(dir, "cert.pem")) && !fileExists(filepath.Join(dir, "key.pem")) {
-		respondWithError(w, http.StatusConflict, "no dashboard-installed certificate to remove")
-		return
-	}
-	// remove key.pem FIRST. If cert.pem were removed first and the
-	// key removal then failed, loadListenerCfg would see cert.pem missing
-	// (source == "") and a subsequent DELETE would 409 — orphaning the
-	// private key on disk, unremovable via the API. Key-first means a
-	// partial failure leaves cert.pem in place, so a retry completes.
-	if err := os.Remove(filepath.Join(dir, "key.pem")); err != nil && !errors.Is(err, os.ErrNotExist) {
-		respondInternal(w, "remove key", err)
-		return
-	}
-	if err := os.Remove(filepath.Join(dir, "cert.pem")); err != nil && !errors.Is(err, os.ErrNotExist) {
-		respondInternal(w, "remove cert", err)
-		return
-	}
-	log.Printf("TLS: certificate removed — reverting to plain HTTP on %s", listenAddr())
-	respondWithJSON(w, http.StatusOK, map[string]any{
-		"status":     "removed",
-		"restarting": autoRestarts(),
-	})
+	respondWithJSON(w, http.StatusOK, respBody)
 	if f, ok := w.(http.Flusher); ok {
 		f.Flush()
 	}
@@ -680,7 +905,7 @@ func fullchainPEM(in string) (string, error) {
 	var raw []byte
 	if b, _ := pem.Decode([]byte(in)); b != nil {
 		raw = []byte(in)
-	} else if dec, err := base64.StdEncoding.DecodeString(in); err == nil {
+	} else if dec, err := base64.StdEncoding.DecodeString(strings.TrimSpace(in)); err == nil {
 		if b, _ := pem.Decode(dec); b != nil {
 			raw = dec
 		}
@@ -720,7 +945,7 @@ func fullchainPEM(in string) (string, error) {
 	// exactly one certificate. Parsed for the same reason as the PEM
 	// blocks above — a garbage blob must be a 400 at upload, not a 500
 	// at the post-write re-validation.
-	if der, err := base64.StdEncoding.DecodeString(in); err == nil && len(der) > 100 {
+	if der, err := base64.StdEncoding.DecodeString(strings.TrimSpace(in)); err == nil && len(der) > 100 {
 		if _, err := x509.ParseCertificate(der); err != nil {
 			return "", fmt.Errorf("corrupt certificate: %v", err)
 		}
@@ -747,12 +972,34 @@ func countPEMBlocks(text string) int {
 // keyPEMType returns the PEM type the uploaded key block had, so the
 // written file keeps the format OpenSSL and Go both expect.
 func keyPEMType(in string) string {
-	if block, _ := pem.Decode([]byte(in)); block != nil && block.Type != "" {
-		return block.Type
+	// m14: the same block walk as pemBlockFromUpload — an ecparam
+	// export leads with an EC PARAMETERS block, and the old
+	// first-block-only shape reported that lead-in type, writing the
+	// key file under a label it does not carry. Skip everything that
+	// is not a known key type (the same keyPEMTypes list
+	// tlsValidatePair validates against) and return the KEY block's
+	// type.
+	keyTypeIn := func(src []byte) (string, bool) {
+		rest := src
+		for {
+			var block *pem.Block
+			block, rest = pem.Decode(rest)
+			if block == nil {
+				return "", false
+			}
+			if pemTypeOK(block, keyPEMTypes) {
+				return block.Type, true
+			}
+		}
 	}
-	if dec, err := base64.StdEncoding.DecodeString(in); err == nil {
-		if block, _ := pem.Decode(dec); block != nil && block.Type != "" {
-			return block.Type
+	if t, ok := keyTypeIn([]byte(in)); ok {
+		return t
+	}
+	// TrimSpace before the base64 attempt (pasted base64 carries
+	// trailing whitespace — see pemBlockFromUpload step 2).
+	if dec, err := base64.StdEncoding.DecodeString(strings.TrimSpace(in)); err == nil {
+		if t, ok := keyTypeIn(dec); ok {
+			return t
 		}
 	}
 	return "PRIVATE KEY"

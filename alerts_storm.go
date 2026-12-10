@@ -4,7 +4,6 @@ import (
 	"fmt"
 	"log"
 	"sync"
-	"sync/atomic"
 	"time"
 )
 
@@ -106,9 +105,55 @@ func (pw *ProbeWorker) stormAdmitLocked(dir stormDir, e stormEntry) bool {
 		*count++
 		return true
 	}
-	*queue = append(*queue, e)
+	*queue = appendStormEntry(*queue, e)
 	pw.armStormFlushLocked(dir, now)
 	return false
+}
+
+// stormQueueMax bounds one direction's coalescing queue (m8). With the
+// per-sensor dedupe in appendStormEntry the queue is bounded by the
+// distinct-sensor count anyway; the cap is a backstop for fleets far
+// beyond design scale. A var for tests.
+var stormQueueMax = 2000
+
+// appendStormEntry adds e to the coalescing queue, keeping at most ONE
+// entry per sensor (m8): a flapping sensor re-queues every transition, and
+// flushStorm only ever renders the LATEST entry per id (first-seen order),
+// so replacing in place is behavior-identical to the old unbounded append
+// but keeps the queue O(distinct sensors) instead of O(transitions).
+func appendStormEntry(q []stormEntry, e stormEntry) []stormEntry {
+	for i := range q {
+		if q[i].id == e.id {
+			q[i] = e
+			return q
+		}
+	}
+	if len(q) >= stormQueueMax {
+		log.Printf("alert: storm queue full (%d sensors); %s omitted from the coalesced summary", len(q), logSafe(e.id))
+		return q
+	}
+	return append(q, e)
+}
+
+// stormEntryAlertable is the fire-time scope gate for a queued summary
+// line (m8; the storm analog of alertRetryMayFire): a sensor paused or
+// mid-delete during the 30s window + retry delay, or taken out of the
+// alert routing scope/filter, must not be named in the summary. A MISSING
+// sensor row is kept (flushStorm's contract: the operator should still see
+// the sensor the storm took down); read errors fail open for the same
+// reason a missed outage is worse than a spurious line.
+func (pw *ProbeWorker) stormEntryAlertable(id string) bool {
+	if pw.db == nil {
+		return true
+	}
+	var state string
+	if err := pw.db.QueryRowContext(pw.stopCtx, `SELECT state FROM sensors WHERE id = ?`, id).Scan(&state); err == nil && state != "active" {
+		return false
+	}
+	if tags, err := pw.db.SensorTags(pw.stopCtx, id); err == nil && !pw.shouldAlert(id, tags) {
+		return false
+	}
+	return true
 }
 
 // armStormFlushLocked schedules the one-shot flush of the coalesced queue
@@ -297,6 +342,12 @@ func (pw *ProbeWorker) deliverStormSummary(entries []stormEntry, dir stormDir, r
 		if s, err := pw.currentStatus(pw.stopCtx, e.id); err == nil && s != e.state {
 			continue
 		}
+		// m8: also drop sensors paused / mid-delete / out of routing scope
+		// since the entry was queued (the retry path re-enters here after
+		// a 60-90s delay).
+		if !pw.stormEntryAlertable(e.id) {
+			continue
+		}
 		still = append(still, e)
 	}
 	if len(still) == 0 {
@@ -326,43 +377,60 @@ func (pw *ProbeWorker) deliverStormSummary(entries []stormEntry, dir stormDir, r
 	subject := fmt.Sprintf("pulsemon: %s storm — %d sensors %s", kind, len(entries), stormSummaryCountNoun(dir))
 	body := stormSummaryPlain(entries, 0, dir)
 	var wg sync.WaitGroup
-	var delivered atomic.Bool
-	for _, d := range dests {
+	// Pre-filled Retryable: a provider goroutine that panics never writes
+	// its slot (same convention as sendWebhookDeliver).
+	outs := make([]deliveryOutcome, len(dests))
+	for i := range outs {
+		outs[i] = deliveryRetryable
+	}
+	for i, d := range dests {
 		wg.Add(1)
-		go func(d dest) {
+		go func(i int, d dest) {
 			defer wg.Done()
 			defer alertPanicRecovered("deliver-" + d.p.Kind)
-			var ok bool
 			switch d.p.Kind {
 			case "google_chat":
-				ok = pw.postJSON(d.url, map[string]any{"text": mdChat}) == nil
+				outs[i] = outcomeOfPost(pw.postJSON(d.url, map[string]any{"text": mdChat}))
 			case "discord":
-				ok = pw.postJSON(d.url, map[string]any{
+				outs[i] = outcomeOfPost(pw.postJSON(d.url, map[string]any{
 					"content":          mdDiscord,
 					"allowed_mentions": map[string]any{"parse": []string{}},
-				}) == nil
+				}))
 			case "telegram":
 				// d.chatID was resolved up front in resolveDestinations
 				// (see dest) — never a live re-read here.
-				ok = pw.postJSON(d.url, map[string]any{
+				outs[i] = outcomeOfPost(pw.postJSON(d.url, map[string]any{
 					"chat_id":    d.chatID,
 					"text":       stormSummaryHTML(entries, telegramTextMax, dir),
 					"parse_mode": "HTML",
-				}) == nil
+				}))
 			case "smtp":
-				ok = d.smtp != nil && pw.sendSMTPWithRetry(*d.smtp, d.url, subject, body)
+				if d.smtp == nil {
+					outs[i] = deliveryPermanent
+				} else {
+					outs[i] = pw.sendSMTPWithRetry(*d.smtp, d.url, subject, body)
+				}
+			default:
+				outs[i] = deliveryPermanent
 			}
-			if ok {
-				delivered.Store(true)
-			}
-		}(d)
+		}(i, d)
 	}
 	wg.Wait()
-	if len(dests) > 0 && !delivered.Load() {
-		// Every provider failed (a brief WAN outage takes out the targets
-		// AND the egress together). Retry the COALESCED SUMMARY as a single
-		// batch — NOT N per-entry goroutines that each re-enter sendAlert
-		// and stormAdmit (N goroutines, ceil(N/10) cascading waves — ~1.5
+	switch out := combineOutcomes(outs); {
+	case out == deliveryOK:
+		return
+	case !pw.shouldRetryDelivery(out):
+		// M3: Permanent (every provider refused for good — a retry would
+		// re-hit the credential) or shutting down (a retry goroutine would
+		// only hold alertWG): log and drop. State rows are correct; only
+		// the notification is lost.
+		log.Printf("alert: storm summary (%d sensors) failed on all %d providers (%s); not retrying", len(entries), len(dests), out)
+	default:
+		// Every provider failed with at least one transient error (a
+		// brief WAN outage takes out the targets AND the egress
+		// together). Retry the COALESCED SUMMARY as a single batch — NOT
+		// N per-entry goroutines that each re-enter sendAlert and
+		// stormAdmit (N goroutines, ceil(N/10) cascading waves — ~1.5
 		// hours for 500 sensors). At most one retry (retried guard): a
 		// second total failure is logged and dropped — the state rows are
 		// correct, only the notification is lost, and an endless loop

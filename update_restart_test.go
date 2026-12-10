@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strconv"
 	"strings"
 	"testing"
@@ -196,7 +197,16 @@ func TestHandleRestartNoRestartByDefault(t *testing.T) {
 	if len(h.restarted) != 0 {
 		t.Fatalf("default run restarted the service = %v, want none (hint only)", h.restarted)
 	}
-	if !strings.Contains(out, "restart with:") {
+	// The hint text adapts to the host (update_cli.go): systemd hosts get
+	// the systemctl line; everything else — the Windows runner, where
+	// /run/systemd/system does not exist — gets the process-restart
+	// warning. The first real test-windows run reddened the hardcoded
+	// systemd hint; pin the platform-appropriate one.
+	if runtime.GOOS == "windows" {
+		if !strings.Contains(out, "restart the pulsemon process to pick up the new binary.") {
+			t.Errorf("default run should print the Windows restart hint: %s", out)
+		}
+	} else if !strings.Contains(out, "restart with:") {
 		t.Errorf("default run should print the restart hint: %s", out)
 	}
 }
@@ -388,11 +398,14 @@ func TestBuildWatchdogCommandFallsBackToExe(t *testing.T) {
 }
 
 // TestBuildWatchdogCommandSystemdScope pins the cgroup isolation (b): on
-// systemd the watchdog must be spawned through `systemd-run [--user]
-// --scope` so it lives in an independent transient cgroup — a plain
+// systemd the watchdog must be spawned through `systemd-run [--user]` as a
+// TRANSIENT .service unit so it lives in an independent cgroup — a plain
 // Setsid detach stays in pulsemon.service's cgroup, where
 // KillMode=control-group (the default) kills it on the very restart the
-// watchdog is guarding.
+// watchdog is guarding. C1: the unit is NOT a --scope — systemd 259
+// rejects `--scope --no-block` with an immediate rc=1 (pre-verified on the
+// gate box), which made the synchronous spawn fail before any watchdog
+// existed.
 func TestBuildWatchdogCommandSystemdScope(t *testing.T) {
 	dir := t.TempDir()
 	exe := filepath.Join(dir, "pulsemon")
@@ -402,22 +415,30 @@ func TestBuildWatchdogCommandSystemdScope(t *testing.T) {
 	oldRun := systemdRunPath
 	systemdRunPath = func() string { return "/usr/bin/systemd-run" }
 	t.Cleanup(func() { systemdRunPath = oldRun })
+	// C1: exact-argv pin rides a CLEAN env (the --setenv pass-through
+	// is pinned separately in c1_watchdog_spawn_test.go).
+	for _, k := range []string{"PULSEMON_DB", "PULSEMON_ADDR", "PULSEMON_CERT", "PULSEMON_KEY"} {
+		if v, ok := os.LookupEnv(k); ok {
+			os.Unsetenv(k)
+			t.Cleanup(func() { os.Setenv(k, v) })
+		}
+	}
 
 	cases := []struct {
 		bus    string
 		prefix []string // args between systemd-run and the watchdog binary
 	}{
-		// m16 (deliberate pin update): --no-block --collect joined the
-		// scope prefix so the spawn can run synchronously.
-		{"user", []string{"--user", "--scope", "--no-block", "--collect"}},
-		{"system", []string{"--scope", "--no-block", "--collect"}},
-		{"", nil}, // unknown bus: no scope wrapping
+		// C1 (deliberate pin update): --scope dropped (immediate rc=1
+		// rejection on systemd 259); transient .service + `--`.
+		{"user", []string{"--user", "--no-block", "--collect", "--"}},
+		{"system", []string{"--no-block", "--collect", "--"}},
+		{"", nil}, // unknown bus: no unit wrapping
 	}
 	for _, tc := range cases {
 		cmd := buildWatchdogCommand(exe, tc.bus)
 		if tc.bus == "" {
 			if cmd.Args[0] != exe {
-				t.Fatalf("bus=%q: args[0] = %q, want the plain binary %q (no scope wrapping)", tc.bus, cmd.Args[0], exe)
+				t.Fatalf("bus=%q: args[0] = %q, want the plain binary %q (no unit wrapping)", tc.bus, cmd.Args[0], exe)
 			}
 			continue
 		}

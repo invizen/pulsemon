@@ -29,14 +29,14 @@ func TestSendWebhookReturnsOnPanickedJob(t *testing.T) {
 	}
 	defer func() { deliverDestinations = origDeliver }()
 
-	done := make(chan bool, 1)
+	done := make(chan deliveryOutcome, 1)
 	go func() {
 		done <- pw.sendWebhook("panic-sensor", "panic", "127.0.0.1", "up", "error", 0, false)
 	}()
 	select {
 	case ok := <-done:
-		if ok {
-			t.Error("panicked delivery reported ok=true, want false")
+		if ok != deliveryRetryable {
+			t.Errorf("panicked delivery reported %v, want retryable", ok)
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("sendWebhook blocked forever after a panicked job (done channel never written)")

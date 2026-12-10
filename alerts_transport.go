@@ -15,29 +15,17 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 	"unicode/utf8"
 )
 
-// resolveDestinationsFromDB resolves the active, URL-configured providers
-// (with the Telegram chat_id) from the DB — the single place that turns
-// raw provider settings into delivery destinations, run at snapshot-load
-// time so the hot path reads the result lock-free. Every key — Enabled,
-// HasURL, URL, chat_id — is evaluated fail-loud from ONE bulk settings
-// read (getAllSettings): a real read failure aborts the load (the caller
-// keeps the previous snapshot), for EVERY key. Swallowing Enabled/HasURL
-// (GetSetting) let a transient lock silently DROP a provider from an
-// installed snapshot — alerts for it stopped until the next settings
-// save: the exact half-read state the snapshot design forbids.
-func resolveDestinationsFromDB(db *store.Store) ([]dest, error) {
-	m, err := getAllSettings(db)
-	if err != nil {
-		return nil, err
-	}
-	return resolveDestsGet(func(k string) (string, error) { return m[k], nil })
-}
-
+// resolveDestsGet turns raw provider settings into delivery destinations
+// (Enabled/HasURL/URL/chat_id), every key evaluated fail-loud through get:
+// a real read failure aborts the load and the caller keeps the previous
+// snapshot — swallowing one key let a transient lock silently DROP a
+// provider from an installed snapshot (the half-read state the snapshot
+// design forbids). (The old resolveDestinationsFromDB wrapper had no
+// callers and was removed — W2-A N2.)
 func resolveDestsGet(get settingGet) ([]dest, error) {
 	var dests []dest
 	for _, p := range providerList {
@@ -347,13 +335,96 @@ func providerStatusesFrom(m map[string]string) ([]providerStatus, error) {
 	return out, nil
 }
 
+// deliveryOutcome is the tri-state result of delivering one alert (M3).
+// A bare bool erased the permanent-vs-transient classification that
+// postJSON and sendSMTPWithRetry already make (SMTP 535/550, HTTP 3xx and
+// non-429 4xx are permanent), so every outer retry loop re-sent a
+// credential/URL failure that cannot succeed — a ~1-minute fail2ban /
+// account-lockout factory per sensor.
+//
+//   - deliveryOK: delivered — at least one provider accepted it, or none is
+//     configured / the storm summary carries it (any-success-delivery-policy
+//     is unchanged: one success IS delivered).
+//   - deliveryRetryable: every provider failed and at least one failure was
+//     transient (network error, 429, 5xx, FIFO drop, shutdown abort).
+//   - deliveryPermanent: every provider failed permanently; retrying cannot
+//     help until the operator fixes the config.
+//
+// Outer retries fire ONLY on deliveryRetryable, and never once stopCtx is
+// cancelled (shouldRetryDelivery).
+type deliveryOutcome int
+
+const (
+	deliveryOK deliveryOutcome = iota
+	deliveryRetryable
+	deliveryPermanent
+)
+
+func (o deliveryOutcome) String() string {
+	switch o {
+	case deliveryOK:
+		return "ok"
+	case deliveryRetryable:
+		return "retryable"
+	default:
+		return "permanent"
+	}
+}
+
+// combineOutcomes folds the per-provider outcomes under the any-success
+// policy: OK if any succeeded or there were none; else Retryable if any
+// failure was transient; else Permanent.
+func combineOutcomes(outs []deliveryOutcome) deliveryOutcome {
+	if len(outs) == 0 {
+		return deliveryOK
+	}
+	retry := false
+	for _, o := range outs {
+		switch o {
+		case deliveryOK:
+			return deliveryOK
+		case deliveryRetryable:
+			retry = true
+		}
+	}
+	if retry {
+		return deliveryRetryable
+	}
+	return deliveryPermanent
+}
+
+// shouldRetryDelivery is the single outer-retry gate: only a transient
+// failure, and never during shutdown (a retry goroutine would only hold
+// alertWG and burn DrainAlerts' pre-drain budget).
+func (pw *ProbeWorker) shouldRetryDelivery(o deliveryOutcome) bool {
+	return o == deliveryRetryable && pw.stopCtx.Err() == nil
+}
+
+// permanentDeliveryError marks a postJSON failure that retrying cannot fix
+// (redirect, non-429 4xx). Error() is the wrapped message unchanged.
+type permanentDeliveryError struct{ error }
+
+func (e *permanentDeliveryError) Unwrap() error { return e.error }
+
+// outcomeOfPost classifies a postJSON result.
+func outcomeOfPost(err error) deliveryOutcome {
+	if err == nil {
+		return deliveryOK
+	}
+	var pe *permanentDeliveryError
+	if errors.As(err, &pe) {
+		return deliveryPermanent
+	}
+	return deliveryRetryable
+}
+
 // sendWebhook delivers one alert to every active provider and reports
-// whether it was delivered. The delivery is queued on the sensor's alertGate
+// the deliveryOutcome. The delivery is queued on the sensor's alertGate
 // FIFO so one sensor's alerts run strictly in launch order (a retried
 // "error" must never land after that sensor's "recovered" alert — the chat's
 // last word must match its current state), and the caller blocks until it
 // finishes (tracked in alertWG, so DrainAlerts sees true completion).
-func (pw *ProbeWorker) sendWebhook(id, name, target, oldState, state string, rttMs float64, reAlert bool) bool {
+func (pw *ProbeWorker) sendWebhook(id, name, target, oldState, state string, rttMs float64, reAlert bool) deliveryOutcome {
 	// Storm budget: over-budget alerts coalesce into the storm summary
 	// (reports "delivered" — the summary carries it, the caller schedules no
 	// retry). Every direction — transition, recovery, re-alert — rides its
@@ -362,9 +433,9 @@ func (pw *ProbeWorker) sendWebhook(id, name, target, oldState, state string, rtt
 	// deadlines start BEFORE acquiring them) and backdated into a retry
 	// herd. History: docs/DECISIONS.md → c5-realert-storm-coalescing.
 	if !pw.stormAdmit(id, name, target, oldState, state, rttMs, reAlert) {
-		return true
+		return deliveryOK
 	}
-	done := make(chan bool, 1)
+	done := make(chan deliveryOutcome, 1)
 	// m9: the JOB holds its own alertWG count from enqueue until the
 	// consumer finishes it. The caller's count releases on stopCtx while
 	// the job may still be queued or unwinding, so without this the
@@ -383,24 +454,26 @@ func (pw *ProbeWorker) sendWebhook(id, name, target, oldState, state string, rtt
 		// normal send fills it, on panic the defer is the sole writer).
 		defer func() {
 			select {
-			case done <- false:
+			case done <- deliveryRetryable:
 			default:
 			}
 		}()
 		done <- pw.sendWebhookDeliver(id, name, target, oldState, state, rttMs, reAlert)
 	}) {
 		// FIFO full (provider degradation): dropped, not delivered — report
-		// false so the caller schedules its 1-minute retry.
+		// retryable so the caller schedules its 1-minute retry.
 		pw.alertWG.Done() // the job never ran — release its count
-		return false
+		return deliveryRetryable
 	}
 	select {
-	case ok := <-done:
-		return ok
+	case out := <-done:
+		return out
 	case <-pw.stopCtx.Done():
 		// Shutdown began before the FIFO reached this job: abort the wait so
 		// this caller releases its alertWG count (no full-backstop park).
-		return false
+		// Retryable by classification; shouldRetryDelivery drops it because
+		// stopCtx is cancelled.
+		return deliveryRetryable
 	}
 }
 
@@ -445,11 +518,12 @@ var deliverDestinations = func(pw *ProbeWorker) ([]dest, bool) { return pw.resol
 
 // sendWebhookDeliver delivers one alert to every active provider IN
 // PARALLEL (a slow endpoint must not delay the others) and reports whether
-// it was delivered: true when at least one provider accepted it, or when
-// none is configured (there is nothing to retry); false only when every
-// configured provider failed after its retries, so the caller can schedule
-// another attempt.
-func (pw *ProbeWorker) sendWebhookDeliver(id, name, target, oldState, state string, rttMs float64, reAlert bool) bool {
+// it was delivered: deliveryOK when at least one provider accepted it, or
+// when none is configured (there is nothing to retry); otherwise every
+// configured provider failed after its own retries — deliveryRetryable if
+// any failure was transient (the caller may schedule another attempt),
+// deliveryPermanent if all were permanent (it must not).
+func (pw *ProbeWorker) sendWebhookDeliver(id, name, target, oldState, state string, rttMs float64, reAlert bool) deliveryOutcome {
 	// Resolve every provider destination from the SNAPSHOT before
 	// delivering anything: a transient DB lock can no longer make every
 	// provider look unset and the alert silently dropped (the old
@@ -462,22 +536,25 @@ func (pw *ProbeWorker) sendWebhookDeliver(id, name, target, oldState, state stri
 		// delivered so the caller can retry — never "delivered" on an
 		// empty provider list.
 		log.Printf("alert: provider list unreadable — alert not delivered")
-		return false
+		return deliveryRetryable
 	}
 	var wg sync.WaitGroup
-	var delivered atomic.Bool
-	for _, d := range dests {
+	// Pre-filled Retryable: a provider goroutine that panics never writes
+	// its slot, and a panic is treated like the old false (retry).
+	outs := make([]deliveryOutcome, len(dests))
+	for i := range outs {
+		outs[i] = deliveryRetryable
+	}
+	for i, d := range dests {
 		wg.Add(1)
-		go func(d dest) {
+		go func(i int, d dest) {
 			defer wg.Done()
 			defer alertPanicRecovered("deliver-" + d.p.Kind)
-			if pw.deliverOne(d, name, target, oldState, state, rttMs, reAlert) {
-				delivered.Store(true)
-			}
-		}(d)
+			outs[i] = pw.deliverOne(d, name, target, oldState, state, rttMs, reAlert)
+		}(i, d)
 	}
 	wg.Wait()
-	return len(dests) == 0 || delivered.Load()
+	return combineOutcomes(outs)
 }
 
 // deliverOne sends one alert to one provider and reports success. The dest
@@ -485,7 +562,7 @@ func (pw *ProbeWorker) sendWebhookDeliver(id, name, target, oldState, state stri
 // telegram, the chat_id) — deliverOne must not re-read settings live: a
 // transient DB lock at delivery time would otherwise degrade into a
 // half-configured payload
-func (pw *ProbeWorker) deliverOne(d dest, name, target, oldState, state string, rttMs float64, reAlert bool) bool {
+func (pw *ProbeWorker) deliverOne(d dest, name, target, oldState, state string, rttMs float64, reAlert bool) deliveryOutcome {
 	p, url := d.p, d.url
 	switch p.Kind {
 	case "google_chat":
@@ -493,7 +570,7 @@ func (pw *ProbeWorker) deliverOne(d dest, name, target, oldState, state string, 
 		if reAlert {
 			card = cardForRe(state, name, target, rttMs)
 		}
-		return pw.postJSON(url, map[string]any{"text": card}) == nil
+		return outcomeOfPost(pw.postJSON(url, map[string]any{"text": card}))
 	case "discord":
 		card := discordCard(oldState, state, name, target, rttMs)
 		if reAlert {
@@ -503,10 +580,10 @@ func (pw *ProbeWorker) deliverOne(d dest, name, target, oldState, state string, 
 		// card text trigger role/user mentions — a sensor named
 		// "@everyone" would otherwise mass-ping the channel. Pairs with
 		// discordMentionSafe, which covers clients that ignore the field.
-		return pw.postJSON(url, map[string]any{
+		return outcomeOfPost(pw.postJSON(url, map[string]any{
 			"content":          card,
 			"allowed_mentions": map[string]any{"parse": []string{}},
-		}) == nil
+		}))
 	case "telegram":
 		card := telegramCard(oldState, state, name, target, rttMs)
 		if reAlert {
@@ -515,11 +592,11 @@ func (pw *ProbeWorker) deliverOne(d dest, name, target, oldState, state string, 
 		// d.chatID was resolved up front in resolveDestinations (see
 		// dest): a live re-read here would map a transient DB lock to ""
 		// and Telegram would 400 the message.
-		return pw.postJSON(url, map[string]any{
+		return outcomeOfPost(pw.postJSON(url, map[string]any{
 			"chat_id":    d.chatID,
 			"text":       card,
 			"parse_mode": "HTML",
-		}) == nil
+		}))
 	case "smtp":
 		// SMTP is not a webhook POST — it dials the mail server. The url
 		// variable is the host here (URLField: smtp_host); delivery is a
@@ -531,12 +608,12 @@ func (pw *ProbeWorker) deliverOne(d dest, name, target, oldState, state string, 
 			body = smtpBodyRe(state, name, target, rttMs)
 		}
 		if d.smtp == nil {
-			log.Printf("smtp alert to %s: dest carries no resolved config", url)
-			return false
+			log.Printf("smtp alert to %s: dest carries no resolved config", logSafe(url))
+			return deliveryPermanent
 		}
 		return pw.sendSMTPWithRetry(*d.smtp, url, subject, body)
 	}
-	return false
+	return deliveryPermanent // unknown provider kind: nothing to retry
 }
 
 // sendSMTPWithRetry delivers via sendSMTPWith, retrying transient failures
@@ -547,19 +624,24 @@ func (pw *ProbeWorker) deliverOne(d dest, name, target, oldState, state string, 
 // single-sensor delivery path and the coalesced storm summary
 // (deliverStormSummary must not call sendSMTPWith directly — it would,
 // silently dropping the retry path and misreporting storm-retry behavior).
-func (pw *ProbeWorker) sendSMTPWithRetry(cfg smtpConfig, url, subject, body string) bool {
+func (pw *ProbeWorker) sendSMTPWithRetry(cfg smtpConfig, url, subject, body string) deliveryOutcome {
+	permanent := false
 	err := pw.retryAlert(func() (bool, time.Duration, error) {
 		err := pw.sendSMTPWith(pw.stopCtx, cfg, subject, body)
 		if err != nil && (errors.Is(err, errSMTPNotConfigured) || errors.Is(err, errSMTPPermanentConfig) || smtpPermanent(err)) {
+			permanent = true
 			return false, 0, err
 		}
 		return err != nil, 0, err
 	})
 	if err != nil {
-		log.Printf("smtp alert to %s: %v", url, logSafe(err.Error())) // n9: log-forging guard
-		return false
+		log.Printf("smtp alert to %s: %v", logSafe(url), logSafe(err.Error())) // n9: log-forging guard
+		if permanent {
+			return deliveryPermanent
+		}
+		return deliveryRetryable
 	}
-	return true
+	return deliveryOK
 }
 
 // TestWebhook sends a test message to ONE provider and reports whether it
@@ -654,7 +736,7 @@ func (pw *ProbeWorker) TestWebhook(ctx context.Context, kind string) (bool, stri
 		}
 		return true, "test email sent via " + p.Label + " (SMTP 250 OK)"
 	} else {
-		body = map[string]any{"text": "✅ *pulsemon: test alert*\n*Sensor*: settings\n*Target*: webhook-verify\n*State*: **test** — this message confirms your " + p.Label + " webhook works."}
+		body = map[string]any{"text": "✅ *pulsemon: test alert*\n*Sensor*: settings\n*Target*: webhook-verify\n*State*: *test* — this message confirms your " + p.Label + " webhook works."}
 	}
 	// Single transport seam with postJSON (doWebhookPost): the shared
 	// hardened client, the capped drain, and the URL redaction live there.
@@ -798,7 +880,7 @@ func (pw *ProbeWorker) postJSON(url string, payload map[string]any) error {
 		}
 		switch {
 		case code >= 300 && code < 400:
-			return false, 0, errors.New("endpoint redirected (refused to follow — possible misconfiguration)")
+			return false, 0, &permanentDeliveryError{errors.New("endpoint redirected (refused to follow — possible misconfiguration)")}
 		case code == http.StatusTooManyRequests:
 			// Honor the provider's Retry-After: the HTTP header first,
 			// the JSON body's parameters.retry_after as fallback
@@ -819,7 +901,7 @@ func (pw *ProbeWorker) postJSON(url string, payload map[string]any) error {
 		case code >= 500:
 			return true, 0, fmt.Errorf("endpoint returned %d", code)
 		case code >= 300:
-			return false, 0, webhookStatusErr(code, respBody)
+			return false, 0, &permanentDeliveryError{webhookStatusErr(code, respBody)}
 		}
 		return false, 0, nil
 	})
@@ -831,18 +913,25 @@ func (pw *ProbeWorker) postJSON(url string, payload map[string]any) error {
 
 // webhookBodyDiag extracts the diagnostics from a provider error body:
 // parameters.retry_after (Telegram's flood-wait seconds, sent in the JSON
-// body when no Retry-After header is) and a truncated description for
-// logs and the TestWebhook detail. Non-JSON or foreign shapes yield
-// (0, ""). The description is capped at 200 runes: it is provider prose
-// echoed into journald and the dashboard toast, not a secret (the
-// credential rides the URL), but a verbose body must not bloat them.
+// body when no Retry-After header is) and a truncated provider description
+// for logs and the TestWebhook detail — Telegram's `description`, Discord's
+// top-level `message`, Google Chat's `error.message` (N2: the latter two
+// used to fall through, so their 4xx bodies logged nothing). Non-JSON or
+// foreign shapes yield (0, ""). The description is capped at 200 runes: it
+// is provider prose echoed into journald and the dashboard toast, not a
+// secret (the credential rides the URL), but a verbose body must not bloat
+// them.
 func webhookBodyDiag(body []byte) (retryAfterSecs int, description string) {
 	if len(body) == 0 {
 		return 0, ""
 	}
 	var env struct {
-		Description string `json:"description"`
-		Parameters  struct {
+		Description string `json:"description"` // Telegram
+		Message     string `json:"message"`     // Discord
+		Error       struct {
+			Message string `json:"message"` // Google Chat
+		} `json:"error"`
+		Parameters struct {
 			RetryAfter int `json:"retry_after"`
 		} `json:"parameters"`
 	}
@@ -850,6 +939,12 @@ func webhookBodyDiag(body []byte) (retryAfterSecs int, description string) {
 		return 0, ""
 	}
 	d := env.Description
+	if d == "" {
+		d = env.Message
+	}
+	if d == "" {
+		d = env.Error.Message
+	}
 	if utf8.RuneCountInString(d) > 200 {
 		d = string([]rune(d)[:200]) + "…"
 	}
@@ -867,10 +962,11 @@ func webhookStatusErr(code int, body []byte) error {
 	return fmt.Errorf("endpoint returned %d", code)
 }
 
-// parseRetryAfter parses a Retry-After header value — integer seconds or an
-// HTTP-date (relative to now) — into a duration. Unparseable, empty, or
-// past values yield 0 (fall back to the fixed schedule). retryAlert applies
-// the maxAlertRetryAfter cap.
+// parseRetryAfter parses a Retry-After header value — integer seconds, a
+// plain fractional decimal (Discord sends "1.5"), or an HTTP-date (relative
+// to now) — into a duration. Unparseable, empty, or past values yield 0
+// (fall back to the fixed schedule). retryAlert applies the
+// maxAlertRetryAfter cap.
 func parseRetryAfter(v string, now time.Time) time.Duration {
 	v = strings.TrimSpace(v)
 	if v == "" {
@@ -884,6 +980,16 @@ func parseRetryAfter(v string, now time.Time) time.Duration {
 			return maxAlertRetryAfter
 		}
 		return time.Duration(secs) * time.Second
+	}
+	// Fractional seconds: digits and ONE dot only — ParseFloat alone would
+	// also take NaN/Inf/1e3/0x1p4, none of which is a Retry-After.
+	if strings.Contains(v, ".") && strings.Trim(v, "0123456789.") == "" {
+		if f, err := strconv.ParseFloat(v, 64); err == nil && f > 0 {
+			if f >= maxAlertRetryAfter.Seconds() {
+				return maxAlertRetryAfter
+			}
+			return time.Duration(f * float64(time.Second))
+		}
 	}
 	if t, err := http.ParseTime(v); err == nil {
 		if d := t.Sub(now); d > 0 {

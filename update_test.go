@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/sha256"
@@ -281,8 +282,9 @@ func TestInstallBinarySuccess(t *testing.T) {
 	}
 	// Contract change: dst mode is PRESERVED (forced
 	// 0755 widened e.g. 0750), with owner-exec always guaranteed — this
-	// legacy 0600 dst comes back as 0700, not 0755.
-	if fi.Mode().Perm() != 0700 {
+	// legacy 0600 dst comes back as 0700, not 0755. POSIX-only: Windows
+	// stat carries no permission bits (M17 Windows CI job).
+	if runtime.GOOS != "windows" && fi.Mode().Perm() != 0700 {
 		t.Fatalf("dst mode = %o, want 0600 preserved to 0700", fi.Mode().Perm())
 	}
 	for _, e := range entries(dir, t) {
@@ -548,16 +550,25 @@ func TestRunUpdateNewerPinCheck(t *testing.T) {
 // running platform (pulsemon-<GOOS>-<GOARCH>) instead of being hardcoded to
 // linux-amd64 — otherwise pulsemon update on an ARM SBC (Pi 4/5, RK3588) fails
 // with "release has no pulsemon-linux-amd64 asset" or, worse, would fetch the
-// wrong architecture. GOARCH is honored so a host can deliberately fetch a
-// different architecture's asset.
+// wrong architecture. The override is the DEDICATED PULSEMON_UPDATE_ARCH
+// ([m17]#2) — ambient GOARCH (a stray export in a server/CI shell) must NOT
+// redirect the asset.
 func TestTargetAssetFollowsRuntime(t *testing.T) {
-	t.Setenv("GOARCH", "")
+	t.Setenv("PULSEMON_UPDATE_ARCH", "")
 	if got, want := targetAsset(), targetAssetName(runtime.GOOS, runtime.GOARCH); got != want {
 		t.Fatalf("targetAsset() = %q, want %q", got, want)
 	}
-	t.Setenv("GOARCH", "arm64")
+	t.Setenv("PULSEMON_UPDATE_ARCH", "arm64")
 	if got, want := targetAsset(), targetAssetName(runtime.GOOS, "arm64"); got != want {
-		t.Fatalf("targetAsset() with GOARCH=arm64 = %q, want %q", got, want)
+		t.Fatalf("targetAsset() with PULSEMON_UPDATE_ARCH=arm64 = %q, want %q", got, want)
+	}
+	// [m17]#2: ambient GOARCH is IGNORED — only the dedicated var redirects
+	// the asset (a stray GOARCH in the server's env used to fetch and
+	// install a wrong-arch binary that passes the SHA check).
+	t.Setenv("PULSEMON_UPDATE_ARCH", "")
+	t.Setenv("GOARCH", "arm64")
+	if got, want := targetAsset(), targetAssetName(runtime.GOOS, runtime.GOARCH); got != want {
+		t.Fatalf("targetAsset() with ambient GOARCH=arm64 = %q, want the runtime asset %q (ambient GOARCH must not redirect)", got, want)
 	}
 }
 
@@ -577,14 +588,23 @@ func TestTargetAssetNameWindowsExe(t *testing.T) {
 }
 
 // TestSelectAssetsARM64 pins the end-to-end selection: with the release
-// publishing BOTH amd64 and arm64 assets, GOARCH=arm64 must select the arm64
-// binary AND arm64 sidecar — not the hardcoded amd64 ones. The old code
-// looked for "pulsemon-linux-amd64" unconditionally, so on an ARM SBC the
-// lookup missed and the update was refused with "release has no ... asset".
+// publishing BOTH amd64 and arm64 assets, PULSEMON_UPDATE_ARCH=arm64 must
+// select the arm64 binary AND arm64 sidecar — not the hardcoded amd64 ones.
+// The old code looked for "pulsemon-linux-amd64" unconditionally, so on an
+// ARM SBC the lookup missed and the update was refused with "release has no
+// ... asset".
 func TestSelectAssetsARM64(t *testing.T) {
-	t.Setenv("GOARCH", "arm64")
-	amdName := "pulsemon-" + runtime.GOOS + "-amd64"
-	armName := "pulsemon-" + runtime.GOOS + "-arm64"
+	t.Setenv("PULSEMON_UPDATE_ARCH", "arm64")
+	// Windows release assets carry a .exe suffix (targetAssetName); the
+	// fixture must name them the way the release does, or the selection
+	// lookup misses on Windows and the pin reddens for the fixture, not
+	// the selection (first real test-windows run: assetURL = "").
+	exe := ""
+	if runtime.GOOS == "windows" {
+		exe = ".exe"
+	}
+	amdName := "pulsemon-" + runtime.GOOS + "-amd64" + exe
+	armName := "pulsemon-" + runtime.GOOS + "-arm64" + exe
 	rel := &ghRelease{TagName: "v9.9.9", Assets: []releaseAsset{
 		{Name: amdName, BrowserDownloadURL: "https://objects.githubusercontent.com/x/amd64", Digest: "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},
 		{Name: amdName + ".sha256", BrowserDownloadURL: "https://objects.githubusercontent.com/x/amd64.sha256"},
@@ -608,8 +628,13 @@ func TestSelectAssetsARM64(t *testing.T) {
 // the release (e.g. an arm64 host and an amd64-only release) so runUpdate can
 // surface a clear diagnostic instead of downloading the wrong binary.
 func TestSelectAssetsMissing(t *testing.T) {
-	t.Setenv("GOARCH", "arm64")
+	t.Setenv("PULSEMON_UPDATE_ARCH", "arm64")
+	// .exe-suffixed like the real Windows release (see TestSelectAssetsARM64):
+	// the release carries the amd64 asset, the arm64 lookup must miss it.
 	amdName := "pulsemon-" + runtime.GOOS + "-amd64"
+	if runtime.GOOS == "windows" {
+		amdName += ".exe"
+	}
 	rel := &ghRelease{TagName: "v9.9.9", Assets: []releaseAsset{
 		{Name: amdName, BrowserDownloadURL: "https://objects.githubusercontent.com/x/amd64"},
 	}}
@@ -639,7 +664,7 @@ func TestFetchReleaseSendsUserAgent(t *testing.T) {
 		Version = oldVer
 	})
 
-	if _, err := fetchRelease(srv.Client(), "latest"); err != nil {
+	if _, err := fetchRelease(context.Background(), srv.Client(), "latest"); err != nil {
 		t.Fatalf("fetchRelease: %v", err)
 	}
 	if gotUA != "pulsemon-updater/v1.2.3" {
@@ -749,7 +774,7 @@ func TestFetchChecksumSidecarHexCase(t *testing.T) {
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			io.WriteString(w, tc.body)
 		}))
-		got, err := fetchChecksumSidecar(srv.Client(), srv.URL)
+		got, err := fetchChecksumSidecar(context.Background(), srv.Client(), srv.URL)
 		srv.Close()
 		if tc.errore {
 			if err == nil {
@@ -843,8 +868,10 @@ func TestRunUpdateUppercaseSidecarAccepted(t *testing.T) {
 // pulsemon unit's Environment= lines (user unit first), and shell env still
 // wins when set.
 func TestUnitEnvVarFakeUnit(t *testing.T) {
+	stubUnitEnvBus(t, "") // [m17]#1: full-scan fallback (deterministic under scoping)
 	home := t.TempDir()
 	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home) // Windows os.UserHomeDir source (M17 Windows CI job)
 	t.Setenv("PULSEMON_ADDR", "")
 	t.Setenv("PULSEMON_DB", "")
 

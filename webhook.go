@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -42,6 +43,13 @@ func (systemIPResolver) LookupIP(ctx context.Context, network, host string) ([]n
 // deterministically). Production value is the system resolver.
 var webhookResolver ipResolver = systemIPResolver{}
 
+// webhookLookupTimeout bounds every webhook/SMTP-side DNS lookup (dial-time
+// and save-time). A var so tests can shorten it.
+var webhookLookupTimeout = 5 * time.Second
+
+// maxWebhookURLLen caps a webhook URL (m10).
+const maxWebhookURLLen = 2048
+
 // dialIPsSliced dials the already-CHECKED ips in order, slicing the
 // remaining deadline across the remaining addresses (mirroring the
 // stdlib net.partialDeadline shape).
@@ -63,6 +71,13 @@ var webhookResolver ipResolver = systemIPResolver{}
 // does not depend on the deadline shape.
 // History: docs/DECISIONS.md → m13-dial-deadline-slicing
 func dialIPsSliced(ctx context.Context, network, port string, ips []net.IP) (net.Conn, error) {
+	return dialIPsSlicedWith(ctx, webhookDialer, network, port, ips)
+}
+
+// dialIPsSlicedWith is dialIPsSliced over an explicit dialer: the probe
+// client's pinned redirect hops (M13) reuse the same slicing with the
+// probeDialer seam instead of the webhook one.
+func dialIPsSlicedWith(ctx context.Context, dialer tcpDialer, network, port string, ips []net.IP) (net.Conn, error) {
 	var lastErr error
 	for i, ip := range ips {
 		attemptCtx := ctx
@@ -78,7 +93,7 @@ func dialIPsSliced(ctx context.Context, network, port string, ips []net.IP) (net
 				}
 			}
 		}
-		conn, err := webhookDialer.DialContext(attemptCtx, network, net.JoinHostPort(ip.String(), port))
+		conn, err := dialer.DialContext(attemptCtx, network, net.JoinHostPort(ip.String(), port))
 		if cancel != nil {
 			cancel()
 		}
@@ -105,11 +120,16 @@ func dialCheckedCleartext(ctx context.Context, network, addr string) (net.Conn, 
 	// child to DialContext — DialContext checks ctx.Err() first, so every
 	// cleartext delivery failed with "context canceled" before a SYN left
 	// the box. The dial runs on the transport-provided parent ctx.
-	lookCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-	ips, err := webhookResolver.LookupIP(lookCtx, "ip", host)
-	cancel()
-	if err != nil {
-		return nil, fmt.Errorf("resolve %q: %w", host, err)
+	var ips []net.IP
+	if ip := net.ParseIP(host); ip != nil {
+		ips = []net.IP{ip} // m10: literal — no DNS (parity with dialChecked)
+	} else {
+		lookCtx, cancel := context.WithTimeout(ctx, webhookLookupTimeout)
+		ips, err = webhookResolver.LookupIP(lookCtx, "ip", host)
+		cancel()
+		if err != nil {
+			return nil, fmt.Errorf("resolve %q: %w", host, err)
+		}
 	}
 	if len(ips) == 0 {
 		return nil, fmt.Errorf("no IP address for host %q", host)
@@ -141,7 +161,12 @@ func dialChecked(ctx context.Context, network, addr string) (net.Conn, error) {
 	if ip := net.ParseIP(host); ip != nil {
 		ips = []net.IP{ip}
 	} else {
-		if ips, err = webhookResolver.LookupIP(ctx, "ip", host); err != nil {
+		// m10: same 5s lookup bound as dialCheckedCleartext/validateWebhookURL
+		// (the dial itself stays on the transport ctx).
+		lookCtx, cancel := context.WithTimeout(ctx, webhookLookupTimeout)
+		ips, err = webhookResolver.LookupIP(lookCtx, "ip", host)
+		cancel()
+		if err != nil {
 			return nil, err
 		}
 	}
@@ -255,9 +280,21 @@ func webhookClientFor(u *url.URL) *http.Client {
 // pre-transaction validation pass runs the full with-DNS variant, so an
 // unresolvable URL is still rejected before any write begins.
 func validateWebhookURLNoDNS(raw string) (string, string, error) {
+	// m10: bound the stored/dialed URL (the alert body renders it, and
+	// every delivery re-parses it).
+	if len(raw) > maxWebhookURLLen {
+		return "", "", fmt.Errorf("URL too long (max %d bytes)", maxWebhookURLLen)
+	}
 	u, err := url.ParseRequestURI(raw)
 	if err != nil {
 		return "", "", errors.New("not a valid URL")
+	}
+	// m10: strictPort — url.Parse accepts any digit run, so :0 and :99999
+	// saved cleanly and then failed every delivery.
+	if p := u.Port(); p != "" {
+		if n, perr := strconv.Atoi(p); perr != nil || n < 1 || n > 65535 {
+			return "", "", fmt.Errorf("port %q out of range (1-65535)", p)
+		}
 	}
 	host := u.Hostname()
 	if host == "" {
@@ -342,7 +379,7 @@ func validateWebhookURL(ctx context.Context, raw string) error {
 	// deadline, a hung resolver stalled the caller indefinitely, and a
 	// settings PUT whose client left must not pin the resolver for the
 	// full cap (N2).
-	lctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	lctx, cancel := context.WithTimeout(ctx, webhookLookupTimeout)
 	defer cancel()
 	ips, err := webhookResolver.LookupIP(lctx, "ip", host)
 	if err != nil {

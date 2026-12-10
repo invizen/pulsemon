@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"os"
 	"pulsemon/internal/store"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -39,7 +40,9 @@ type Server struct {
 	shutdownCtx context.Context
 	// allowedHosts is the parsed PULSEMON_ALLOWED_HOSTS list (lower-cased
 	// host or host:port entries). Empty = no Host check (LAN-trust default).
-	// Enforced only on the setup-mode bootstrap POST — see authGate.
+	// Enforced on open-mode and unauthenticated-mutate requests
+	// (openModeHostOK / unauthMutateAllowed — see authGate); authenticated
+	// traffic is deliberately never host-gated.
 	allowedHosts []string
 	// tlsCert memoizes the parsed cert for tlsPayload;
 	// see tlsCertCached in tls_settings.go.
@@ -225,6 +228,15 @@ func (s *Server) handleStatic(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	path := r.URL.Path
+	// m14: an /api/ path reaching the static catch-all is an
+	// unregistered endpoint (registered ones never fall through — the
+	// mux answers its own method mismatches with 405). API clients get
+	// the JSON error envelope here, not the text/plain 404 page a
+	// browser gets from http.NotFound.
+	if path == "/api" || strings.HasPrefix(path, "/api/") {
+		respondWithError(w, http.StatusNotFound, "not found")
+		return
+	}
 	if path == "/" {
 		path = "/index.html"
 	}
@@ -269,8 +281,24 @@ func (s *Server) handleStatic(w http.ResponseWriter, r *http.Request) {
 	default:
 		w.Header().Set("Content-Type", "application/octet-stream")
 	}
-	if inm := r.Header.Get("If-None-Match"); inm != "" && etagMatches(inm, tag) {
-		w.WriteHeader(http.StatusNotModified)
+	// m14: r.Header.Get returns only the FIRST If-None-Match field
+	// line; a client may send the revalidation set as multiple lines
+	// (RFC 9110 treats them as equivalent to one comma-joined list).
+	// Any match 304s.
+	for _, inm := range r.Header.Values("If-None-Match") {
+		if inm != "" && etagMatches(inm, tag) {
+			w.WriteHeader(http.StatusNotModified)
+			return
+		}
+	}
+	// m14: HEAD is bodyless, but the response still carries the
+	// representation's metadata. The old shape called w.Write on a
+	// HEAD writer — net/http returns ErrBodyNotAllowed (which the call
+	// ignored) and leaves Content-Length UNSET, so clients and caches
+	// cannot size the representation. Set it explicitly and stop.
+	if r.Method == http.MethodHead {
+		w.Header().Set("Content-Length", strconv.Itoa(len(data)))
+		w.WriteHeader(http.StatusOK)
 		return
 	}
 	w.Write(data)

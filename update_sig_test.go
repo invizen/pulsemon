@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/sha256"
@@ -46,7 +47,7 @@ func TestVerifyReleaseSignature_Valid(t *testing.T) {
 	_, priv, binBytes := sigTestSetup(t)
 	srv := serveSig(t, signManifest(t, priv, "v0.4.5", "pulsemon-linux-amd64", binBytes))
 
-	if err := verifyReleaseSignature(srv.Client(), manifestSel("v0.4.5", "pulsemon-linux-amd64", srv.URL), binSHA(binBytes)); err != nil {
+	if err := verifyReleaseSignature(context.Background(), srv.Client(), manifestSel("v0.4.5", "pulsemon-linux-amd64", srv.URL), binSHA(binBytes)); err != nil {
 		t.Fatalf("valid manifest signature rejected: %v", err)
 	}
 }
@@ -58,7 +59,7 @@ func TestVerifyReleaseSignature_WrongKey(t *testing.T) {
 	_, otherPriv, _ := ed25519.GenerateKey(rand.Reader)
 	srv := serveSig(t, signManifest(t, otherPriv, "v0.4.5", "pulsemon-linux-amd64", binBytes))
 
-	if err := verifyReleaseSignature(srv.Client(), manifestSel("v0.4.5", "pulsemon-linux-amd64", srv.URL), binSHA(binBytes)); err == nil {
+	if err := verifyReleaseSignature(context.Background(), srv.Client(), manifestSel("v0.4.5", "pulsemon-linux-amd64", srv.URL), binSHA(binBytes)); err == nil {
 		t.Fatal("signature from an untrusted key was accepted")
 	}
 }
@@ -66,7 +67,7 @@ func TestVerifyReleaseSignature_WrongKey(t *testing.T) {
 func TestVerifyReleaseSignature_MissingSig(t *testing.T) {
 	_, _, binBytes := sigTestSetup(t)
 	// No .sig asset in the release (sel.sigURL == "") -> fail-closed refusal.
-	if err := verifyReleaseSignature(&http.Client{}, releaseSelection{}, binSHA(binBytes)); err == nil {
+	if err := verifyReleaseSignature(context.Background(), &http.Client{}, releaseSelection{}, binSHA(binBytes)); err == nil {
 		t.Fatal("an unsigned release (no .sig) was accepted")
 	}
 }
@@ -78,7 +79,7 @@ func TestVerifyReleaseSignature_CorruptSig(t *testing.T) {
 	sig[0] ^= 0xff
 	srv := serveSig(t, sig)
 
-	if err := verifyReleaseSignature(srv.Client(), manifestSel("v0.4.5", "pulsemon-linux-amd64", srv.URL), binSHA(binBytes)); err == nil {
+	if err := verifyReleaseSignature(context.Background(), srv.Client(), manifestSel("v0.4.5", "pulsemon-linux-amd64", srv.URL), binSHA(binBytes)); err == nil {
 		t.Fatal("a corrupted signature was accepted")
 	}
 }
@@ -87,7 +88,7 @@ func TestVerifyReleaseSignature_WrongLength(t *testing.T) {
 	_, _, binBytes := sigTestSetup(t)
 	// 50 bytes, not 64 -> refused before any key is tried.
 	srv := serveSig(t, make([]byte, 50))
-	if err := verifyReleaseSignature(srv.Client(), releaseSelection{sigURL: srv.URL}, binSHA(binBytes)); err == nil {
+	if err := verifyReleaseSignature(context.Background(), srv.Client(), releaseSelection{sigURL: srv.URL}, binSHA(binBytes)); err == nil {
 		t.Fatal("a mis-sized signature was accepted")
 	}
 }
@@ -105,7 +106,7 @@ func TestVerifyReleaseSignature_Rotation(t *testing.T) {
 	binBytes := []byte("binary signed during a rotation window")
 	for name, priv := range map[string]ed25519.PrivateKey{"A": privA, "B": privB} {
 		srv := serveSig(t, signManifest(t, priv, "v0.4.5", "pulsemon-linux-amd64", binBytes))
-		if err := verifyReleaseSignature(srv.Client(), manifestSel("v0.4.5", "pulsemon-linux-amd64", srv.URL), binSHA(binBytes)); err != nil {
+		if err := verifyReleaseSignature(context.Background(), srv.Client(), manifestSel("v0.4.5", "pulsemon-linux-amd64", srv.URL), binSHA(binBytes)); err != nil {
 			t.Fatalf("rotation: signature from key %s rejected: %v", name, err)
 		}
 	}
@@ -141,7 +142,7 @@ func TestVerifyDownloadedAsset_Signed(t *testing.T) {
 	}
 	srv := serveSig(t, signManifest(t, priv, "v0.4.5", targetAsset(), binBytes))
 
-	got, err := verifyDownloadedAsset(srv.Client(), releaseSelection{sigURL: srv.URL, sha: shaHex, tag: "v0.4.5", asset: targetAsset()}, tmp)
+	got, err := verifyDownloadedAsset(context.Background(), srv.Client(), releaseSelection{sigURL: srv.URL, sha: shaHex, tag: "v0.4.5", asset: targetAsset()}, tmp)
 	if err != nil {
 		t.Fatalf("signed + matching-SHA release rejected: %v", err)
 	}
@@ -163,7 +164,7 @@ func TestVerifyDownloadedAsset_Unsigned(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if _, err := verifyDownloadedAsset(&http.Client{}, releaseSelection{sha: shaHex}, tmp); err == nil {
+	if _, err := verifyDownloadedAsset(context.Background(), &http.Client{}, releaseSelection{sha: shaHex}, tmp); err == nil {
 		t.Fatal("an unsigned release (matching SHA, no .sig) was installed")
 	}
 }
@@ -182,7 +183,7 @@ func TestVerifyDownloadedAsset_ForeignSig(t *testing.T) {
 	}
 	srv := serveSig(t, sig)
 
-	if _, err := verifyDownloadedAsset(srv.Client(), releaseSelection{sigURL: srv.URL, sha: shaHex}, tmp); err == nil {
+	if _, err := verifyDownloadedAsset(context.Background(), srv.Client(), releaseSelection{sigURL: srv.URL, sha: shaHex}, tmp); err == nil {
 		t.Fatal("a foreign-signed release (matching SHA) was installed")
 	}
 }
@@ -201,7 +202,7 @@ func TestVerifyReleaseSignatureRejectsLegacyRawSig(t *testing.T) {
 	// A raw signature over the binary (NOT a manifest) from the TRUSTED key.
 	legacySig := ed25519.Sign(priv, binBytes)
 	srv := serveSig(t, legacySig)
-	if err := verifyReleaseSignature(srv.Client(), manifestSel("v0.4.5", "pulsemon-linux-amd64", srv.URL), binSHA(binBytes)); err == nil {
+	if err := verifyReleaseSignature(context.Background(), srv.Client(), manifestSel("v0.4.5", "pulsemon-linux-amd64", srv.URL), binSHA(binBytes)); err == nil {
 		t.Fatal("a legacy raw (non-manifest) signature from a trusted key was accepted; the manifest-only contract is broken (replay hole)")
 	}
 }

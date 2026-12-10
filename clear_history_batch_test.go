@@ -130,6 +130,15 @@ func TestDeleteRowsBatchedAllAndEmpty(t *testing.T) {
 // at a 2-batch spread the 1-alloc-per-batch difference is inside the
 // measurement's ±1 noise.
 func TestDeleteRowsBatchedArgSliceBuiltOnce(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		// The 6.5 threshold is centered on the modernc/libc driver's Linux
+		// per-statement baseline (~5.9). On Windows CI (run 48612317535) the
+		// same driver measures 195.60 allocs per extra batch — a driver
+		// constant ~33x the Linux one, so a 1-alloc in-loop-append regression
+		// is invisible there. deleteRowsBatched has no platform-specific code;
+		// the invariant is enforced by the Linux/-race run.
+		t.Skip("alloc baseline is driver/platform-specific (195.6/batch on windows vs ~5.9 linux); pin enforced on linux")
+	}
 	db := clearBatchFixture(t, "bulk", purgeBatchSize+1)
 	reseed := func(rows int) {
 		tx, err := db.Begin()

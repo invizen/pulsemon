@@ -24,6 +24,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strconv"
 	"strings"
 	"testing"
@@ -33,9 +34,9 @@ import (
 )
 
 // TestBuildWatchdogCommandPassesBus pins the spawn contract: the bus is in
-// the watchdog argv (--bus) for every shape — plain and systemd-run scope,
-// user/system, and the empty-bus (non-systemd) case, where the argv shape
-// stays constant and the watchdog falls back to detection.
+// the watchdog argv (--bus) for every shape — plain and systemd-run
+// transient unit, user/system, and the empty-bus (non-systemd) case, where
+// the argv shape stays constant and the watchdog falls back to detection.
 func TestBuildWatchdogCommandPassesBus(t *testing.T) {
 	dir := t.TempDir()
 	exe := filepath.Join(dir, "pulsemon")
@@ -66,22 +67,34 @@ func TestBuildWatchdogCommandPassesBus(t *testing.T) {
 		oldRun := systemdRunPath
 		systemdRunPath = func() string { return "/usr/bin/systemd-run" }
 		t.Cleanup(func() { systemdRunPath = oldRun })
+		// C1: the transient-unit prefix carries --setenv tokens for
+		// every PULSEMON_* var the spawn env has — pin the exact
+		// argv with a CLEAN env (unset; the setenv pass-through
+		// itself is pinned in c1_watchdog_spawn_test.go).
+		for _, k := range []string{"PULSEMON_DB", "PULSEMON_ADDR", "PULSEMON_CERT", "PULSEMON_KEY"} {
+			if v, ok := os.LookupEnv(k); ok {
+				os.Unsetenv(k)
+				t.Cleanup(func() { os.Setenv(k, v) })
+			}
+		}
 
 		for _, tc := range []struct {
 			bus    string
 			prefix []string
 		}{
-			// m16 (deliberate pin update): --no-block --collect joined
-			// the scope prefix (synchronous spawn).
-			{"user", []string{"--user", "--scope", "--no-block", "--collect"}},
-			{"system", []string{"--scope", "--no-block", "--collect"}},
+			// C1 (deliberate pin update): --scope is GONE — systemd 259
+			// rejects `--scope --no-block` with an immediate rc=1, so
+			// the spawn is a transient .service unit; `--` separates
+			// the options from the binary path.
+			{"user", []string{"--user", "--no-block", "--collect", "--"}},
+			{"system", []string{"--no-block", "--collect", "--"}},
 		} {
 			cmd := buildWatchdogCommand(exe, tc.bus)
 			want := append([]string{"/usr/bin/systemd-run"}, append(tc.prefix, prev, "update", "watchdog")...)
 			if !reflect.DeepEqual(cmd.Args[:len(want)], want) {
 				t.Fatalf("bus=%q: args = %v, want prefix %v", tc.bus, cmd.Args, want)
 			}
-			// --bus must ride into the watchdog argv past the scope prefix.
+			// --bus must ride into the watchdog argv past the unit prefix.
 			idx := -1
 			for i, a := range cmd.Args {
 				if a == "--bus" {
@@ -118,6 +131,9 @@ func fakeSystemctl(t *testing.T, script string) (log string) {
 // the unit at start-limit-hit and the post-rollback restart can never
 // succeed.
 func TestRunRestartResetsFailedBeforeRestart(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("systemd restart pin: fakeSystemctl is a POSIX sh stub and systemctl is the Linux service bus — Windows restarts go through the SCM (that shape is pinned at source level in windows_service_test.go). The Linux gate still enforces this pin.")
+	}
 	for _, bus := range []string{"user", "system"} {
 		t.Run(bus, func(t *testing.T) {
 			log := fakeSystemctl(t, "echo \"$@\" >> LOG\nexit 0\n")
@@ -148,6 +164,9 @@ func TestRunRestartResetsFailedBeforeRestart(t *testing.T) {
 // semantics: a reset-failed that fails (e.g. no such unit on the bus)
 // must NOT block the restart — the restart is the load-bearing call.
 func TestRunRestartResetFailedFailureIsBestEffort(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("systemd restart pin: fakeSystemctl is a POSIX sh stub and systemctl is the Linux service bus — Windows restarts go through the SCM (that shape is pinned at source level in windows_service_test.go). The Linux gate still enforces this pin.")
+	}
 	log := fakeSystemctl(t, "echo \"$@\" >> LOG\ncase \"$1\" in\n  reset-failed) exit 1;;\nesac\nexit 0\n")
 
 	if err := runRestart("system", true); err != nil {

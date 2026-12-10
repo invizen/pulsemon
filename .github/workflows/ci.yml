@@ -76,7 +76,7 @@ jobs:
           node-version: 22
 
       - name: Frontend regression pins
-        run: node --test web/test/frontend.test.mjs web/test/auth_reauth.test.mjs web/test/conn_banner.test.mjs web/test/poll_layout.test.mjs web/test/auth_gate.test.mjs web/test/type_seg.test.mjs web/test/dead_class.test.mjs
+        run: node --test web/test/frontend.test.mjs web/test/auth_reauth.test.mjs web/test/conn_banner.test.mjs web/test/poll_layout.test.mjs web/test/auth_gate.test.mjs web/test/type_seg.test.mjs web/test/dead_class.test.mjs web/test/frontend_robustness.test.mjs
 
       # Vulnerability scan of the module graph against the public OSV.dev
       # database (stdlib + deps). No third-party action: plain tool install,
@@ -92,3 +92,30 @@ jobs:
 
       - name: govulncheck
         run: govulncheck ./...
+
+  # M17#3: Windows RUNTIME test gate. The linux job's `GOOS=windows go vet`
+  # only proves the windows files COMPILE; the runtime behavior of
+  # *_windows.go (SCM service handling, rollbackSelf, datadir SIDs) and the
+  # *_windows_test.go pins never executed in CI — which is how [C2] and
+  # [M12] shipped. This job runs the full suite on windows-2022 on every
+  # push. No -race here: the race surface is gated by the linux job (where
+  # the concurrent code paths run); this job's value is runtime coverage of
+  # platform-specific code. Platform-specific tests (install.sh's bash
+  # harness, POSIX mode bits, HOME-based unit files) are tagged !windows or
+  # GOOS-guarded so the suite is runnable on this runner.
+  test-windows:
+    runs-on: windows-2022
+    # Same job cap as the linux job: the inner 25m timeout only bounds the
+    # test run itself, not checkout/setup steps.
+    timeout-minutes: 30
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: '1.27.4'
+
+      - name: go test
+        run: go test -count=1 -timeout 25m ./...

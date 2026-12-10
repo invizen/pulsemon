@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"net"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -56,8 +57,10 @@ func TestProbeTCPOpenPort(t *testing.T) {
 	if r.Lost {
 		t.Fatalf("probe to open port lost: %v", r.Err)
 	}
-	if r.Elapsed <= 0 {
-		t.Errorf("elapsed = %v, want > 0", r.Elapsed)
+	// Windows' monotonic clock ticks at ~0.5-15ms, so a loopback connect
+	// (microseconds) legitimately measures 0 there; elsewhere it must be > 0.
+	if r.Elapsed < 0 || (runtime.GOOS != "windows" && r.Elapsed == 0) {
+		t.Errorf("elapsed = %v, want > 0 (>= 0 on windows: clock granularity)", r.Elapsed)
 	}
 	if r.IP != "127.0.0.1" {
 		t.Errorf("ip = %q, want 127.0.0.1", r.IP)
@@ -124,8 +127,8 @@ func TestProbeTargetDispatchesTCP(t *testing.T) {
 	if o.lost {
 		t.Fatalf("dispatched tcp probe lost: ip=%q", o.ip)
 	}
-	if o.rttMs <= 0 {
-		t.Errorf("rttMs = %v, want > 0", o.rttMs)
+	if o.rttMs < 0 || (runtime.GOOS != "windows" && o.rttMs == 0) { // windows: clock granularity, see TestProbeTCPOpenPort
+		t.Errorf("rttMs = %v, want > 0 (>= 0 on windows)", o.rttMs)
 	}
 	if o.ip != "127.0.0.1" {
 		t.Errorf("ip = %q, want 127.0.0.1", o.ip)

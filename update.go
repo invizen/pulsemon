@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/sha256"
@@ -235,21 +236,22 @@ type ghRelease struct {
 // on — "pulsemon-<GOOS>-<GOARCH>" (e.g. pulsemon-linux-amd64, pulsemon-linux-arm64
 // on a Pi 4/5 or RK3588); Windows assets carry the .exe extension (the
 // release workflow uploads pulsemon-windows-amd64.exe), so the name is
-// platform-shaped, not a bare os/arch join. It honors $GOARCH so a host can
-// deliberately fetch a different architecture's release asset. The sidecar
-// checksum asset is targetAsset() + ".sha256" (see the fallback below).
+// platform-shaped, not a bare os/arch join. The arch override is the
+// DEDICATED $PULSEMON_UPDATE_ARCH (review [m17]#2) — NOT ambient $GOARCH:
+// a stray GOARCH exported in a server/CI shell silently fetched and
+// installed a wrong-arch binary (it IS the official asset, so the SHA
+// check passes and it fails only at exec). The sidecar checksum asset is
+// targetAsset() + ".sha256" (see the fallback below).
 func targetAsset() string {
-	goarch := os.Getenv("GOARCH")
+	goarch := os.Getenv("PULSEMON_UPDATE_ARCH")
 	if goarch == "" {
 		goarch = runtime.GOARCH
 	} else if goarch != runtime.GOARCH {
 		// Loud: the override is a deliberate packaging
-		// feature (tests cross-arch asset naming), but a stray GOARCH in
-		// the SERVER's environment would fetch and INSTALL a wrong-arch
-		// binary that passes the SHA check (it IS the official asset) and
-		// only fails at exec. The watchdog now catches that and rolls
-		// back — but the log must not hide WHY the rollback happened.
-		log.Printf("update: GOARCH=%s override active while this host is %s — fetching the %s asset; a wrong-arch binary passes the hash check and is caught only at restart (watchdog rolls back)", goarch, runtime.GOARCH, targetAssetName(runtime.GOOS, goarch))
+		// feature (tests cross-arch asset naming), but a wrong-arch
+		// binary passes the SHA check and is caught only at restart —
+		// the watchdog rolls back, but the log must not hide WHY.
+		log.Printf("update: PULSEMON_UPDATE_ARCH=%s override active while this host is %s — fetching the %s asset; a wrong-arch binary passes the hash check and is caught only at restart (watchdog rolls back)", goarch, runtime.GOARCH, targetAssetName(runtime.GOOS, goarch))
 	}
 	return targetAssetName(runtime.GOOS, goarch)
 }
@@ -396,7 +398,10 @@ func runUpdate(args []string) int {
 			return 1
 		}
 		defer lockFile.Close()
-		if err := rollbackBinary(exe); err != nil {
+		// rollbackSelf (review-M12): the platform seam for the MANUAL
+		// rollback — the CLI process has exe mapped as its own image,
+		// which a plain prev→exe rename cannot overwrite on Windows.
+		if err := rollbackSelf(exe); err != nil {
 			uErr("rollback: " + err.Error())
 			return 1
 		}
@@ -406,7 +411,7 @@ func runUpdate(args []string) int {
 
 	client := newUpdaterClient(30 * time.Second)
 
-	rel, err := fetchRelease(client, version)
+	rel, err := fetchRelease(context.Background(), client, version)
 	if err != nil {
 		uErr("fetch release: " + err.Error())
 		return 1
@@ -482,7 +487,7 @@ func runUpdate(args []string) int {
 	defer lockFile.Close()
 
 	uInfo("downloading " + rel.TagName + "...")
-	tmp, err := downloadAsset(assetURL, filepath.Dir(exe))
+	tmp, err := downloadAsset(context.Background(), assetURL, filepath.Dir(exe))
 	if err != nil {
 		uErr("download: " + err.Error())
 		return 1
@@ -491,7 +496,7 @@ func runUpdate(args []string) int {
 
 	// Mandatory verification (security) — see verifyDownloadedAsset: the
 	// update must never install an unverified binary.
-	digest, err := verifyDownloadedAsset(client, sel, tmp)
+	digest, err := verifyDownloadedAsset(context.Background(), client, sel, tmp)
 	if err != nil {
 		uErr("refusing to update: " + err.Error())
 		return 1
@@ -563,13 +568,18 @@ func runSignRelease(args []string) int {
 		fmt.Println("PRIVKEY=" + hex.EncodeToString(priv))
 		return 0
 	case "release":
-		// 2 args = LEGACY form (sign the raw binary bytes; pre-manifest
-		// releases — the first release carrying the manifest verifier is
-		// cut this way so v0.4.4-era clients can install it).
-		// 4 args = MANIFEST form: sign "pulsemon-release-v1\n<tag>\n<asset>\n<sha256>\n",
-		// binding the signature to the release tag, asset name and digest.
-		if len(args) != 3 && len(args) != 5 {
-			fmt.Fprintln(os.Stderr, "usage: pulsemon sign release <file> <keyfile> [tag asset-name]")
+		// MANIFEST form ONLY (4 args): sign
+		// "pulsemon-release-v1\n<tag>\n<asset>\n<sha256>\n", binding the
+		// signature to the release tag, asset name and digest. The legacy
+		// 2-arg raw-bytes form was REMOVED per review [m17]#4:
+		// verifyReleaseSignature refuses legacy signatures, so a
+		// legacy-signed release was uninstallable by every manifest
+		// client — the form could only produce broken releases.
+		// (`sign verify` keeps its 2-arg legacy check: verifying OLD
+		// artifacts is still useful; creating new ones in that form is
+		// not.)
+		if len(args) != 5 {
+			fmt.Fprintln(os.Stderr, "usage: pulsemon sign release <file> <keyfile> <tag> <asset-name>")
 			return 1
 		}
 		file, keyfile := args[1], args[2]
@@ -592,13 +602,9 @@ func runSignRelease(args []string) int {
 			uErr("keyfile is " + strconv.Itoa(len(priv)) + " bytes, want " + strconv.Itoa(ed25519.PrivateKeySize))
 			return 1
 		}
-		msg := binBytes
-		form := "legacy raw-bytes"
-		if len(args) == 5 {
-			sum := sha256.Sum256(binBytes)
-			msg = releaseManifestMessage(args[3], args[4], hex.EncodeToString(sum[:]))
-			form = "manifest (" + args[3] + ", " + args[4] + ")"
-		}
+		relSum := sha256.Sum256(binBytes)
+		msg := releaseManifestMessage(args[3], args[4], hex.EncodeToString(relSum[:]))
+		form := "manifest (" + args[3] + ", " + args[4] + ")"
 		sig := ed25519.Sign(ed25519.PrivateKey(priv), msg)
 		sigPath := file + ".sig"
 		if err := os.WriteFile(sigPath, []byte(hex.EncodeToString(sig)+"\n"), 0o644); err != nil {

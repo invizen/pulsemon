@@ -277,11 +277,12 @@ type Engine struct {
 	closeOnce sync.Once
 
 	// done is closed by Close() to signal the reader to exit. The Linux
-	// Poll-based reader needs this (a non-blocking socket alone is not enough
-	// to stop it); the Windows blocking reader is unblocked by the handle close
-	// in stop(). (Closing the fd alone does NOT wake a goroutine blocked in a
-	// blocking Recvfrom on Linux — verified — which is why the Linux reader is
-	// Poll-based and selects on done.)
+	// reader is netpoller-managed (Close() wakes a blocked ReadFrom with
+	// net.ErrClosed), but it still checks done every iteration so a busy
+	// socket exits promptly; the Windows blocking reader is unblocked by
+	// the handle close in stop(). (Closing the fd alone does NOT wake a
+	// goroutine blocked in a raw blocking Recvfrom on Linux — which is why
+	// the Linux transport goes through the netpoller instead.)
 	done chan struct{}
 
 	// readerAlive tracks whether the reader goroutine is currently running
@@ -557,6 +558,17 @@ func (e *Engine) readRaw() {
 // keeps Run's wg.Wait() (and main's 10s shutdown budget) honest for sensors
 // with long timeouts (up to 30s).
 func (e *Engine) Ping(ctx context.Context, dst net.IP, timeout time.Duration) PingResult {
+	// A reader that gave up (readerGiveUpStreak immediate failures) will
+	// never deliver another reply, yet sends can still succeed — without
+	// this gate every probe waits out its timeout and reports an ordinary
+	// loss (Broken=false), which deriveStatus treats as real packet loss:
+	// the whole ICMP fleet flips to "error" and alerts. Report it as the
+	// broken-probe path instead (hold/degrade to warning, banner stays up).
+	// History: docs/DECISIONS.md -> m1-ping-reader-gave-up
+	if e.readerGaveUp.Load() {
+		probeErrCount.Add(1)
+		return PingResult{Lost: true, Error: errIcmpReaderDead, Broken: true}
+	}
 	// Sequence is 16-bit (the ICMP field width, RFC 792). The pending map is
 	// keyed by (seq, destination), so a reply only ever matches the probe
 	// that sent to that destination. Normally the counter's next value is
@@ -757,6 +769,9 @@ func EngineDead() bool {
 	return sharedEngineErr != nil || (sharedEngineInst != nil && sharedEngineInst.readerGaveUp.Load())
 }
 
+// errIcmpReaderDead is the Ping error once the reply reader has given up.
+var errIcmpReaderDead = errors.New("icmp: reply reader stopped (socket broken)")
+
 // errNoIcmpTransport is the sentinel for "neither ICMP transport could open".
 // It wraps the underlying errors so diagnostics still surface, but gives
 // healthz / tests a stable thing to match against (errors.Is).
@@ -810,7 +825,7 @@ type dnsCacheEntry struct {
 // cache — without mutating shared state, which is what lets the DNS tests
 // run in parallel. Production uses the shared defaultDNS.
 type dnsResolver struct {
-	mu       sync.Mutex
+	mu       sync.RWMutex // m15: read-heavy cache — hits take RLock
 	cache    map[string]dnsCacheEntry
 	sf       singleflight.Group
 	resolve  func(ctx context.Context, host string, timeout time.Duration) (*net.IPAddr, error)
@@ -934,15 +949,15 @@ func (d *dnsResolver) resolveICMP(ctx context.Context, target string) (net.IP, e
 		return ip.To4(), nil
 	}
 	var stale dnsCacheEntry
-	d.mu.Lock()
+	d.mu.RLock()
 	if e, ok := d.cache[target]; ok {
 		if time.Now().Before(e.expires) {
-			d.mu.Unlock()
+			d.mu.RUnlock()
 			return e.ip, nil
 		}
 		stale = e // expired — keep as fallback if re-resolution fails
 	}
-	d.mu.Unlock()
+	d.mu.RUnlock()
 
 	// When a fresh stale IP exists, cap the re-resolution to a sub-budget:
 	// a blackholing resolver must not burn the whole probe timeout before
@@ -971,6 +986,9 @@ func (d *dnsResolver) resolveICMP(ctx context.Context, target string) (net.IP, e
 	} else {
 		ip, err = d.lookup(ctx, target)
 	}
+	if err == nil && ip == nil {
+		err = fmt.Errorf("dns: empty lookup result for %s", target)
+	}
 	if err == nil {
 		v4 := ip.IP.To4()
 		if v4 == nil {
@@ -985,13 +1003,16 @@ func (d *dnsResolver) resolveICMP(ctx context.Context, target string) (net.IP, e
 	// Bounded staleness: re-resolution failed — serve the last good IP
 	// while it is young enough to trust. Never fall back on a parent-
 	// cancellation: shutdown/delete must abort, not probe a stale address.
-	if staleFresh && !errors.Is(ctx.Err(), context.Canceled) {
+	if staleFresh && ctx.Err() == nil {
 		d.mu.Lock()
 		if e, ok := d.cache[target]; ok && e.ip.Equal(stale.ip) {
 			if now := time.Now(); now.Sub(e.lastStaleLog) >= d.staleLog {
 				e.lastStaleLog = now
 				d.cache[target] = e
-				log.Printf("dns: %s: re-resolution failed (%v); serving stale IP %s for up to %s more", target, err, stale.ip, d.staleMax)
+				// Log the REMAINING staleness budget, not the total —
+				// "up to 10m0s more" was wrong after the first minutes
+				// of a stale window (N2).
+				log.Printf("dns: %s: re-resolution failed (%v); serving stale IP %s for up to %s more", target, err, stale.ip, time.Until(stale.expires))
 			}
 		}
 		d.mu.Unlock()

@@ -25,6 +25,18 @@ VERSION="${1:-latest}"
 # PULSEMON_ADDR is a full "host:port" (e.g. ":9299", "127.0.0.1:9299"). The
 # default matches the binary's own default (all interfaces on 9299).
 PULSEMON_ADDR="${PULSEMON_ADDR:-:9299}"
+# [m17]#5: validate PULSEMON_ADDR before anything interpolates it — the
+# systemd unit's Environment= line below (unquoted heredoc) and the health
+# probe. The value must be a listen address: alphanumerics, dots, colons,
+# hyphens, underscores, IPv6 brackets. A quote or newline would break the
+# unit's quoting or inject unit directives; a `$`/backtick would run inside
+# the heredoc. grep -qzE matches the WHOLE string (a newline inside the
+# value cannot pass by matching one line of it). Hard error before any
+# file is written.
+if ! printf '%s' "$PULSEMON_ADDR" | grep -qzE '^[]0-9A-Za-z.:[-]+$'; then
+  echo "pulsemon: invalid PULSEMON_ADDR='$PULSEMON_ADDR' (expected ':PORT', 'HOST:PORT', '[v6]:PORT', or a bare PORT)" >&2
+  exit 1
+fi
 
 # Map the host's machine type to the release asset's Go arch name, so the
 # installer grabs the binary built for THIS machine instead of hardcoding
@@ -189,11 +201,17 @@ hex2bin() {
 # results). The old shape "--proto '=https' --tlsv1.2" made curl receive
 # the arg '=https' and exit 2 — aborting every production install.
 # =https carries no glob or shell metacharacters, so the unquoted
-# expansion splits into exactly the three intended argv tokens.
+# expansion splits into exactly the five intended argv tokens.
+# M17: --proto-redir =https closes the redirect-downgrade hole on the
+# signing trust root — this curl runs with -L, and a pre-7.85 curl
+# (RHEL 8) follows an http:// redirect despite --proto, which would
+# serve release_pubkeys over cleartext. The other four curls in this
+# script already carry --proto-redir '=https' (quoted form: they are
+# inline argv, not an expansion scalar).
 # History: docs/DECISIONS.md → install-pubkeys-proto-argv
 PUBKEYS_PROTO=""
 case "$PUBKEYS_URL" in
-	https://*) PUBKEYS_PROTO="--proto =https --tlsv1.2" ;;
+	https://*) PUBKEYS_PROTO="--proto =https --proto-redir =https --tlsv1.2" ;;
 esac
 curl -sfL $PUBKEYS_PROTO -o "$TMP/release_pubkeys" "$PUBKEYS_URL" || {
   echo "pulsemon: could not fetch release_pubkeys from main — refusing to install an unverifiable binary" >&2
@@ -277,10 +295,11 @@ Environment="PULSEMON_ADDR=$PULSEMON_ADDR"
 Restart=on-failure
 RestartSec=5
 NoNewPrivileges=yes
-# The self-update watchdog detaches into its own \`systemd-run --scope\`
-# cgroup, but KillMode=process is the belt-and-suspenders: a
-# stop/restart kills only the main process, so a watchdog that did not
-# make it into a scope (no systemd-run) survives the restart it guards.
+# The self-update watchdog detaches into its own transient
+# \`systemd-run .service\` unit, but KillMode=process is the
+# belt-and-suspenders: a stop/restart kills only the main process, so
+# a watchdog that did not make it into its unit (no systemd-run)
+# survives the restart it guards.
 # pulsemon has no other long-lived children, so nothing leaks.
 KillMode=process
 
@@ -340,7 +359,14 @@ if curl -sf -g "http://$HOST:$PORT/api/healthz" >/dev/null 2>&1; then
   echo "pulsemon: healthy — open http://$HOST:$PORT"
   echo "pulsemon: fronting with a TLS-terminating reverse proxy (Caddy/nginx https->http)?"
   echo "       add PULSEMON_TRUSTED_PROXIES=<proxy-ip> or the dashboard 403s — README 'Behind a reverse proxy'"
+elif curl -sfk -g "https://$HOST:$PORT/api/healthz" >/dev/null 2>&1; then
+  # [m17]#5: the install may already run with TLS (PULSEMON_CERT/PULSEMON_KEY
+  # set, or a TLS-terminating proxy on the port) — an http-only probe
+  # false-warned "not answering" on those installs. -k: this is an
+  # install-time LIVENESS check, not a trust decision (a self-signed or
+  # vhost-mismatched cert must not read as a failed install).
+  echo "pulsemon: healthy — open https://$HOST:$PORT"
 else
-  echo "pulsemon: warning: service started but http://$HOST:$PORT is not answering yet."
+  echo "pulsemon: warning: service started but neither http://$HOST:$PORT nor https://$HOST:$PORT is answering yet."
   echo "       Check: journalctl --user -u pulsemon"
 fi

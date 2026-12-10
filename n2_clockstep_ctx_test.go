@@ -28,7 +28,7 @@ func TestFinalRecoveryOrdersByIdNotTs(t *testing.T) {
 	fcSensor(t, db, "s1", "s1", "active")
 	mustExecN2(t, db, `INSERT INTO events (sensor_id, ts, from_status, to_status) VALUES ('s1', ?, 'error', 'warning')`, store.FormatTS(time.Now().Add(time.Hour)))
 	mustExecN2(t, db, `INSERT INTO events (sensor_id, ts, from_status, to_status) VALUES ('s1', ?, 'warning', 'up')`, store.FormatTS(time.Now().Add(-time.Hour)))
-	if !pw.finalRecoveryFromWarning("s1", "warning", "up") {
+	if !pw.finalRecoveryFromWarning(context.Background(), "s1", "warning", "up") {
 		t.Fatal("ts-inverted fixture: ORDER BY id must still see the error->warning row (N2)")
 	}
 	// Control: a monotonic fixture answers the same under either ordering —
@@ -36,7 +36,7 @@ func TestFinalRecoveryOrdersByIdNotTs(t *testing.T) {
 	fcSensor(t, db, "s2", "s2", "active")
 	mustExecN2(t, db, `INSERT INTO events (sensor_id, ts, from_status, to_status) VALUES ('s2', ?, 'error', 'warning')`, store.FormatTS(time.Now().Add(-2*time.Hour)))
 	mustExecN2(t, db, `INSERT INTO events (sensor_id, ts, from_status, to_status) VALUES ('s2', ?, 'warning', 'up')`, store.FormatTS(time.Now().Add(-time.Hour)))
-	if !pw.finalRecoveryFromWarning("s2", "warning", "up") {
+	if !pw.finalRecoveryFromWarning(context.Background(), "s2", "warning", "up") {
 		t.Fatal("control: monotonic fixture must detect the final recovery")
 	}
 	// Control: up->warning->up flapping stays silent (the documented
@@ -44,7 +44,7 @@ func TestFinalRecoveryOrdersByIdNotTs(t *testing.T) {
 	fcSensor(t, db, "s3", "s3", "active")
 	mustExecN2(t, db, `INSERT INTO events (sensor_id, ts, from_status, to_status) VALUES ('s3', ?, 'up', 'warning')`, store.FormatTS(time.Now().Add(-2*time.Hour)))
 	mustExecN2(t, db, `INSERT INTO events (sensor_id, ts, from_status, to_status) VALUES ('s3', ?, 'warning', 'up')`, store.FormatTS(time.Now().Add(-time.Hour)))
-	if pw.finalRecoveryFromWarning("s3", "warning", "up") {
+	if pw.finalRecoveryFromWarning(context.Background(), "s3", "warning", "up") {
 		t.Fatal("control: up->warning->up flapping must stay silent")
 	}
 }
@@ -146,7 +146,8 @@ func TestProviderDNSValidationThreadsCallerContext(t *testing.T) {
 	if n := strings.Count(wsrc, "context.WithTimeout(context.Background(), 5*time.Second)"); n != 0 {
 		t.Fatalf("webhook.go still bounds provider DNS with context.Background() (%d site(s)) — a settings PUT whose client left pins the resolver for the full 5s cap (N2)", n)
 	}
-	if n := strings.Count(wsrc, "context.WithTimeout(ctx, 5*time.Second)"); n < 2 {
+	// m10: the 5s literal became webhookLookupTimeout (a test-shortenable var).
+	if n := strings.Count(wsrc, "context.WithTimeout(ctx, 5*time.Second)") + strings.Count(wsrc, "context.WithTimeout(ctx, webhookLookupTimeout)"); n < 2 {
 		t.Fatalf("validateWebhookURL/validateSMTPHost must derive their 5s cap from the CALLER context, found %d site(s)", n)
 	}
 	asrc := readSource(t, "api_settings.go")

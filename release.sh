@@ -87,32 +87,25 @@ if [[ ! -f "$SIGN_KEY" ]]; then
   exit 1
 fi
 SIGNER="dist/pulsemon-linux-amd64"   # runs natively on the amd64 release host
-# Signature format (2026-11-05): "manifest" (the default) signs the release
-# manifest — tag + asset name + sha256 (releaseManifestMessage in
-# update.go) — binding the .sig to THIS release, so an old signed binary
-# replayed under a new tag no longer verifies. "legacy" signs the raw binary
-# bytes (the pre-manifest form) and is used ONLY for the first release that
-# ships the manifest verifier, so v0.4.4-era clients (raw-bytes only) can
-# install it: cut that release with RELEASE_SIGN_FORMAT=legacy, then switch
-# back to the default for the next cut.
-SIGN_FORMAT="${RELEASE_SIGN_FORMAT:-manifest}"
+# Signature format: manifest ONLY (releaseManifestMessage in update.go) —
+# the .sig is bound to THIS release (tag + asset name + sha256), so an old
+# signed binary replayed under a new tag no longer verifies. The legacy
+# raw-bytes form was REMOVED per review [m17]#4 (2026-12-10):
+# verifyReleaseSignature refuses legacy signatures, so a legacy-signed
+# release was uninstallable by every current client — the old
+# RELEASE_SIGN_FORMAT=legacy escape hatch could only produce broken
+# releases. (The CLI's 2-arg `sign verify` legacy check stays: it verifies
+# OLD artifacts, it does not create new ones.)
 for ARCH in amd64 arm64; do
   BIN="dist/pulsemon-linux-$ARCH"
-  if [[ "$SIGN_FORMAT" == "manifest" ]]; then
-    "$SIGNER" sign release "$BIN" "$SIGN_KEY" "$VERSION" "pulsemon-linux-$ARCH" >/dev/null \
-      || { echo "release.sh: signing failed for $BIN"; exit 1; }
-    # Verify against the EMBEDDED release_pubkeys (the keys a client checks):
-    # catches a release cut with the wrong signing key before it ships.
-    "$SIGNER" sign verify "$BIN" "$VERSION" "pulsemon-linux-$ARCH" >/dev/null \
-      || { echo "release.sh: signature does not verify against release_pubkeys for $BIN"; exit 1; }
-  else
-    "$SIGNER" sign release "$BIN" "$SIGN_KEY" >/dev/null \
-      || { echo "release.sh: signing failed for $BIN"; exit 1; }
-    "$SIGNER" sign verify "$BIN" >/dev/null \
-      || { echo "release.sh: signature does not verify against release_pubkeys for $BIN"; exit 1; }
-  fi
+  "$SIGNER" sign release "$BIN" "$SIGN_KEY" "$VERSION" "pulsemon-linux-$ARCH" >/dev/null \
+    || { echo "release.sh: signing failed for $BIN"; exit 1; }
+  # Verify against the EMBEDDED release_pubkeys (the keys a client checks):
+  # catches a release cut with the wrong signing key before it ships.
+  "$SIGNER" sign verify "$BIN" "$VERSION" "pulsemon-linux-$ARCH" >/dev/null \
+    || { echo "release.sh: signature does not verify against release_pubkeys for $BIN"; exit 1; }
   [[ -f "$BIN.sig" ]] || { echo "release.sh: no .sig produced for $BIN"; exit 1; }
-  echo "  signed $BIN [$SIGN_FORMAT]"
+  echo "  signed $BIN [manifest]"
 done
 
 # --- 2. verify: the built binaries must satisfy the update verifier -----------
@@ -150,12 +143,33 @@ EOF
   exit 0
 fi
 
-# --- 3. tag (LOCAL only) --------------------------------------------------------
-# L4 (2026-10-19 review F21): the tag is created locally but NOT pushed yet —
-# the push is the very last step, after the release exists.
-git tag -a "$VERSION" -m "pulsemon $VERSION"
+# --- 3. tag + push (annotated, BEFORE the release) -----------------------------
+# [m17]#3 (2026-12-10 review): the annotated tag is pushed BEFORE
+# `gh release create`. gh would otherwise CREATE A REMOTE LIGHTWEIGHT TAG at
+# the default branch's HEAD — windows-release.yml would then build main's
+# HEAD under the version label (supply-chain drift), and the later annotated
+# `git push` would be rejected (the tag already exists remotely). The tag
+# push does trigger windows-release.yml before the release exists, but that
+# workflow's upload step retries for a couple of minutes (its 10-attempt
+# loop), so the ordering is safe — the old L4 concern (the workflow building
+# against a release with no assets) is handled by that retry, not by
+# delaying the push.
+# [r1-followup nit on 644a275] rerun recovery: the tag is pushed BEFORE
+# `gh release create`; if gh fails after the push, a rerun of this script
+# died at `git tag -a` (the tag already exists). Reuse an existing local
+# tag so the rerun reaches the publish step. (A tag that exists ONLY on
+# the remote is one `git fetch --tags` away — recorded in
+# docs/DECISIONS.md -> r1-followup-release-sh-tag-recovery.)
+if git rev-parse -q --verify "refs/tags/$VERSION" >/dev/null 2>&1; then
+  echo "release.sh: tag $VERSION already exists locally — reusing it (rerun recovery after a failed publish step)"
+else
+  git tag -a "$VERSION" -m "pulsemon $VERSION"
+fi
+git push origin "$VERSION"
 
 # --- 4. publish the release ----------------------------------------------------
+# The tag already exists remotely (pushed above), so gh attaches the release
+# to the PUSHED annotated tag — no new tag, no drift.
 gh release create "$VERSION" \
   --title "pulsemon $VERSION" \
   --notes-file RELEASE_NOTES.md \
@@ -166,13 +180,6 @@ gh release create "$VERSION" \
   dist/pulsemon-linux-arm64.sha256 \
   dist/pulsemon-linux-arm64.sig \
   install.sh
-
-# --- 5. push the tag LAST -------------------------------------------------------
-# The tag push triggers the Windows release workflow. It must run AFTER the
-# GitHub release exists: if the tag went out first, the workflow would build
-# the Windows assets against a release that has no assets yet, and a
-# self-updating client polling in that window finds nothing.
-git push origin "$VERSION"
 
 echo
 echo "pulsemon: $VERSION published with both arches + installer."
