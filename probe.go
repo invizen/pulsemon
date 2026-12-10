@@ -929,7 +929,7 @@ func (pw *ProbeWorker) syncSensors(ctx context.Context) {
 	// Stop loops for sensors that vanished or were deleted (only when we saw
 	// the complete set - see partial above). Full cleanup through the same
 	// helper Remove uses: a partial drop (loops+sensors only) would leak
-	// statsCache (~57 KB), spawnedIDs, wasPaused, gens, lastPulse,
+	// statsCache (~63-100 KB), spawnedIDs, wasPaused, gens, lastPulse,
 	// alertOrderGates, and alertMem for the process lifetime whenever a
 	// deletion's final row-DELETE lands between two sync passes.
 	if partial {
@@ -1062,7 +1062,7 @@ func (pw *ProbeWorker) Restart(id string) {
 // removeSensorState is the FULL in-memory cleanup for a sensor that no
 // longer exists in the DB: it stops the loop and releases every map entry
 // that would otherwise pin per-sensor state for the process lifetime —
-// including the ~57 KB stats series, the alert gate channel, and the
+// including the ~63-100 KB stats series, the alert gate channel, and the
 // alert-memory row. Callers must hold pw.mu. Lock order: pw.mu (held) →
 // pw.statsMu → pw.alertMu → pw.alertMemMu, the same order Remove uses.
 //

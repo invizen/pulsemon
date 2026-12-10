@@ -464,10 +464,11 @@ func (a *AuthState) checkUserLock(username, ipBucket string) (bool, time.Duratio
 //   - (false, until-the-lockout-lifts, false) when locked out, or when the
 //     rolling window is full (a 5-min lockout is set, the attempt is NOT
 //     counted — mirrors beginAttempt's per-IP crossing).
-//   - (false, loginHourLockout, true) when this attempt crosses the hourly
-//     budget: a 1-hour lockout is set and the crossing attempt IS counted
-//     (the pre-C3 contract: the 30th fail in the hour was the one that
-//     locked).
+//   - (false, loginHourLockout, false) when the hourly budget is already
+//     spent: a 1-hour lockout is set and the attempt is refused WITHOUT
+//     counting (the check never ran — m1-hourly-admission-boundary: exactly
+//     loginHourFailMax KDFs per hour; the counted attempt is the last
+//     ADMITTED one, not the refusal).
 //   - (true, 0, false) for a known-good (username, bucket) pair: the
 //     exemption skips the reservation (the operator's own device
 //     double-clicking is not an attack; its failures charge the

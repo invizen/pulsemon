@@ -231,15 +231,23 @@ func (pw *ProbeWorker) scheduleAlertRetry(id, status string) {
 	// guards against, and the context aborts it too.
 	res, err := pw.db.ExecContext(pw.stopCtx, `UPDATE alert_state SET last_ts = ? WHERE sensor_id = ? AND status = ?`,
 		store.FormatTS(backdated), id, status)
-	if err == nil {
-		if n, _ := res.RowsAffected(); n > 0 {
-			pw.alertMemMu.Lock()
-			if cur, ok := pw.alertMem[id]; ok && cur.status == status {
-				cur.ts = backdated
-				pw.alertMem[id] = cur
-			}
-			pw.alertMemMu.Unlock()
+	if err != nil {
+		// m11#4: a swallowed write error leaves the sensor on the full
+		// re-alert interval with nothing in the log to say why (setAlertState
+		// logs its own). A shutdown abort (stopCtx cancelling the statement)
+		// is the expected n9 path, not a fault — stay quiet for it.
+		if pw.stopCtx.Err() == nil {
+			log.Printf("alert: failed to schedule retry for %s: %v", id, err)
 		}
+		return
+	}
+	if n, _ := res.RowsAffected(); n > 0 {
+		pw.alertMemMu.Lock()
+		if cur, ok := pw.alertMem[id]; ok && cur.status == status {
+			cur.ts = backdated
+			pw.alertMem[id] = cur
+		}
+		pw.alertMemMu.Unlock()
 	}
 }
 

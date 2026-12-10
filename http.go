@@ -864,10 +864,9 @@ func verifyHTTPCert(presented []*x509.Certificate, host string, peerIP net.IP, h
 // (the tailnet is the operator's extended LAN) — the same opt-out the
 // webhook cleartext gates share via isPrivateOrAllowedCGNAT. An
 // IPv4-mapped IPv6 address (::ffff:a.b.c.d) is judged as the embedded
-// IPv4. Hostname targets return false: self-signed acceptance is keyed on
-// the operator-controlled name (router.local), and the IP behind it is not
-// visible at cert-verify time (per-hop pins are a redirect-chain concern,
-// not a trust-store one).
+// IPv4. Hostname targets return false here: verifyHTTPCert resolves a
+// hostname to the dialed PEER address (conn.RemoteAddr) and judges THAT, and
+// refuses the self-signed branch when the peer is unknown.
 func isPublicProbeIP(host string) bool {
 	ip := net.ParseIP(host)
 	if ip == nil {

@@ -193,7 +193,7 @@ func (a *AuthState) sweepExpiredSessions(now time.Time) {
 
 // sessionWithinMaxAge reports whether the session is still within the
 // absolute authSessionMaxAge cap from its login time (s.created). Unlike
-// s.expiry — which ValidSession and SessionUser slide forward on every live
+// s.expiry — which SessionUser/SessionUserAndRenewal slide forward on every live
 // hit — created is fixed at login, so this is what bounds the total lifetime
 // of a continuously-active session. A session past the cap is rejected and
 // deleted by the caller even if its sliding expiry is still in the future.
@@ -204,7 +204,7 @@ func (a *AuthState) sessionWithinMaxAge(s authSession) bool {
 
 // SessionUser returns the username a live session belongs to, validating
 // the expiry (deleting the entry if lapsed) so the result is safe to use
-// as an authorization check on its own. Like ValidSession it re-checks the
+// as an authorization check on its own. It re-checks the
 // owner against the users table (TTL-cached) — the in-memory map alone
 // cannot see an out-of-band account deletion — and slides the expiry on a
 // live hit: this is the validation path for the gate-exempt

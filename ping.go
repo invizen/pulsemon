@@ -277,11 +277,12 @@ type Engine struct {
 	closeOnce sync.Once
 
 	// done is closed by Close() to signal the reader to exit. The Linux
-	// Poll-based reader needs this (a non-blocking socket alone is not enough
-	// to stop it); the Windows blocking reader is unblocked by the handle close
-	// in stop(). (Closing the fd alone does NOT wake a goroutine blocked in a
-	// blocking Recvfrom on Linux — verified — which is why the Linux reader is
-	// Poll-based and selects on done.)
+	// reader is netpoller-managed (Close() wakes a blocked ReadFrom with
+	// net.ErrClosed), but it still checks done every iteration so a busy
+	// socket exits promptly; the Windows blocking reader is unblocked by
+	// the handle close in stop(). (Closing the fd alone does NOT wake a
+	// goroutine blocked in a raw blocking Recvfrom on Linux — which is why
+	// the Linux transport goes through the netpoller instead.)
 	done chan struct{}
 
 	// readerAlive tracks whether the reader goroutine is currently running
