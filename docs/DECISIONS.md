@@ -7486,3 +7486,13 @@ Deliberately still rejected: `example.com..`, `example..com`, `.example.com`, `.
 
 **Pinned by:** `TestValidTargetPunycodeTLDAndTrailingDot` (target_regex_test.go) — new accepts, positive controls (`xn--` in a non-TLD label, plain names), and the rejection matrix above. Existing `TestValidTarget` still covers the pre-existing rejections.
 Sabotage-verified: reverting `targetRe` to the old `[a-zA-Z]{2,}$` form → pin red on the new accepts and on the 64-letter-TLD reject; tree MD5-verified restored.
+
+## smtp-budget-m8-pin-readsource (smtp_budget_m8_test.go, 2026-12-10)
+
+**Decision:** Both raw `os.ReadFile` source reads in `smtp_budget_m8_test.go` — `smtp.go` (:19, `TestSMTPBudgetPrecedesSemaphore`) and `alerts_state.go` (:38, `TestScheduleAlertRetryBackdateUsesJitter`) — now go through `readSource` (CRLF-normalizing). The :38 body isolation uses the new `mustFuncBody`/`funcBodyFailClosed` helper (source_pin_helpers_test.go): a missing signature, a missing `\n}\n` terminator, or an empty body is a test FAILURE.
+
+**Why:** Under a CRLF (autocrlf) checkout `strings.Index(body, "\n}\n")` never matched, the old `if end > 0` trim silently no-opped, and the jitter pin degraded to "retryJitter appears anywhere in the rest of alerts_state.go" — so any later occurrence of the needle — a comment, a sibling retry helper adopting `retryJitter(alertRetryAfter)` — kept it green on Windows while testing nothing about scheduleAlertRetry. (Today the needle is unique in alerts_state.go, so the old pin was fail-open in SHAPE, not yet in effect; the sabotage below makes it effective.) Fail-open on a miss is a pin defect independent of CRLF, hence the fail-closed helper rather than only the normalization.
+
+**Pinned by:** the two converted pins themselves plus `TestFuncBodyFailClosed` (helper contract: isolates one function and excludes the next; unnormalized CRLF input is an ERROR, normalized input works; a function whose OWN closing brace is not at column 0 — so the next function's end would match — is an ERROR via the spill guard; missing signature / truncated file are errors).
+Sabotage-verified (zentest): (V1) drop `retryJitter(...)` from scheduleAlertRetry while later functions keep theirs → jitter pin red; (V2) jitter removed from scheduleAlertRetry + a later `// retryJitter(alertRetryAfter)` at EOF + CRLF line endings → NEW pin red, OLD pin (c5aa956) GREEN (false pass — run on both trees); (V3) swap smtpSem acquire before the budget → budget pin red; tree MD5-verified restored.
+Not converted (recorded, per wave-1 verdicts): other raw-read source pins stay raw unless their trim fails open (see `source-pin-fail-closed-trims`).
