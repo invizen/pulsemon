@@ -742,9 +742,12 @@ func validateProviderUpdateInternal(ctx context.Context, kind string, url *strin
 	// tls_mode=none cannot carry credentials: with
 	// no TLS the AUTH exchange would ride the wire in plaintext — the
 	// transport fails clearly at send time, so the SAVE must fail clearly
-	// too, not store a config that can only ever fail per-alert. (The UI's
-	// "••••••••" mask counts as a present password: clearing the field is
-	// the deliberate act that makes tls_mode=none valid.)
+	// too, not store a config that can only ever fail per-alert. (The
+	// UI's "••••••••" mask means "keep the stored value" — parity with
+	// guardSMTPNoCredsOverTLSInTx and the write path: a masked password
+	// with nothing stored is NO credential and must not 400 a save the
+	// in-tx guard would pass. Clearing the field to "" is the deliberate
+	// act that stores no password.)
 	//
 	// The check runs on the EFFECTIVE state, not just the incoming map
 	// omitted extra keys keep their stored
@@ -763,8 +766,17 @@ func validateProviderUpdateInternal(ctx context.Context, kind string, url *strin
 		// still a credential and must block tls_mode=none. (eff stays
 		// trimmed — it also reads tls_mode, which is format-validated in
 		// trimmed form.)
+		// m14: the UI's password mask ("••••••••") means "keep the
+		// stored value" — parity with guardSMTPNoCredsOverTLSInTx and
+		// the write path (applyProviderUpdateInTx skips a masked value).
+		// The old shape read the mask LITERALLY as a credential, so a
+		// tls_mode=none save with nothing stored 400'd here while the
+		// in-tx guard would have passed the same state.
 		cred := func(k string) string {
 			if v, ok := extra[k]; ok {
+				if k == "password" && v == "••••••••" {
+					return storedExtra["password"]
+				}
 				return v
 			}
 			return storedExtra[k]

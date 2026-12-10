@@ -17,6 +17,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -168,19 +169,48 @@ func pemBlockFromUpload(in string, wantTypes ...string) (*pem.Block, error) {
 		return nil, fmt.Errorf("no PEM types given")
 	}
 	// 1. Direct PEM decode (text with headers, or with CRLF/whitespace junk).
-	if block, _ := pem.Decode([]byte(in)); block != nil {
-		if !pemTypeOK(block, wantTypes) {
-			return nil, fmt.Errorf("unexpected PEM type %q", block.Type)
+	// m14: WALK the blocks, not just the first — `openssl ecparam
+	// -genkey` emits an EC PARAMETERS block BEFORE the EC PRIVATE KEY
+	// block, and the first-block-only shape rejected that standard
+	// export with "unexpected PEM type". Non-matching blocks are
+	// skipped; the block that IS returned still gets fully parsed by
+	// the caller (structure is validated downstream, never trusted
+	// from the header alone). A pure type mismatch keeps its old
+	// error shape.
+	var firstSeen string
+	rest := []byte(in)
+	for {
+		var block *pem.Block
+		block, rest = pem.Decode(rest)
+		if block == nil {
+			break
 		}
-		return block, nil
-	}
-	// 2. Base64 of PEM text (file pasted as one line).
-	if dec, err := base64.StdEncoding.DecodeString(in); err == nil {
-		if block, _ := pem.Decode(dec); block != nil {
-			if !pemTypeOK(block, wantTypes) {
-				return nil, fmt.Errorf("unexpected PEM type %q", block.Type)
-			}
+		if firstSeen == "" {
+			firstSeen = block.Type
+		}
+		if pemTypeOK(block, wantTypes) {
 			return block, nil
+		}
+	}
+	if firstSeen != "" {
+		return nil, fmt.Errorf("unexpected PEM type %q", firstSeen)
+	}
+	// 2. Base64 of PEM text (file pasted as one line). TrimSpace
+	// first: pasted base64 carries trailing spaces/tabs and
+	// StdEncoding.DecodeString is strict about everything but \r\n.
+	// Same block walk as step 1 (m14).
+	trimmed := strings.TrimSpace(in)
+	if dec, err := base64.StdEncoding.DecodeString(trimmed); err == nil {
+		rest = dec
+		for {
+			var block *pem.Block
+			block, rest = pem.Decode(rest)
+			if block == nil {
+				break
+			}
+			if pemTypeOK(block, wantTypes) {
+				return block, nil
+			}
 		}
 	}
 	// 3. Raw base64 DER (no headers at all — the common "export" format).
@@ -188,7 +218,7 @@ func pemBlockFromUpload(in string, wantTypes ...string) (*pem.Block, error) {
 	// key (RFC 8410) is 48 bytes and a compact PKCS#8 P-256 key is ~67 bytes,
 	// both valid. 32 bytes is below any real key/cert but above a typo; the
 	// actual structure is validated by parsePrivateKey / x509.ParseCertificate.
-	if der, err := base64.StdEncoding.DecodeString(in); err == nil {
+	if der, err := base64.StdEncoding.DecodeString(trimmed); err == nil {
 		if len(der) >= 32 {
 			return &pem.Block{Type: wantTypes[0], Bytes: der}, nil
 		}
@@ -441,10 +471,22 @@ func (s *Server) handleTLSSettingsPut(w http.ResponseWriter, r *http.Request) {
 	}
 	var parsed *x509.Certificate
 	var err error
+	var chainPEM string
 	if cert != "" {
 		parsed, err = tlsValidatePair(cert, key)
 		if err != nil {
 			respondWithError(w, http.StatusBadRequest, "invalid certificate/key pair: "+err.Error())
+			return
+		}
+		// m14: the full-chain canonicalization is pure CPU over the
+		// uploaded bytes — it belongs in the UPFRONT validation pass
+		// with tlsValidatePair. The old shape ran it inside
+		// tlsSettingsMu AFTER the preflight bind probe, so a malformed
+		// chain (a corrupt intermediate under a valid leaf header)
+		// 400'd only after the mutex was taken and the port probed.
+		chainPEM, err = fullchainPEM(cert)
+		if err != nil {
+			respondWithError(w, http.StatusBadRequest, "invalid certificate: "+err.Error())
 			return
 		}
 	}
@@ -527,12 +569,8 @@ func (s *Server) handleTLSSettingsPut(w http.ResponseWriter, r *http.Request) {
 
 		if cert != "" {
 			// What lands on disk: the FULL chain (leaf + every intermediate),
-			// canonical PEM.
-			certFile, err := fullchainPEM(cert)
-			if err != nil {
-				errCode, errMsg = http.StatusBadRequest, "invalid certificate: "+err.Error()
-				return
-			}
+			// canonical PEM — computed in the upfront validation pass (m14).
+			certFile := chainPEM
 			dir := tlsDir(s.db)
 			// Owner-only: key.pem is a private key and the dir lives next to
 			// the secret-holding DB.
@@ -817,7 +855,7 @@ func fullchainPEM(in string) (string, error) {
 	var raw []byte
 	if b, _ := pem.Decode([]byte(in)); b != nil {
 		raw = []byte(in)
-	} else if dec, err := base64.StdEncoding.DecodeString(in); err == nil {
+	} else if dec, err := base64.StdEncoding.DecodeString(strings.TrimSpace(in)); err == nil {
 		if b, _ := pem.Decode(dec); b != nil {
 			raw = dec
 		}
@@ -857,7 +895,7 @@ func fullchainPEM(in string) (string, error) {
 	// exactly one certificate. Parsed for the same reason as the PEM
 	// blocks above — a garbage blob must be a 400 at upload, not a 500
 	// at the post-write re-validation.
-	if der, err := base64.StdEncoding.DecodeString(in); err == nil && len(der) > 100 {
+	if der, err := base64.StdEncoding.DecodeString(strings.TrimSpace(in)); err == nil && len(der) > 100 {
 		if _, err := x509.ParseCertificate(der); err != nil {
 			return "", fmt.Errorf("corrupt certificate: %v", err)
 		}
@@ -884,12 +922,34 @@ func countPEMBlocks(text string) int {
 // keyPEMType returns the PEM type the uploaded key block had, so the
 // written file keeps the format OpenSSL and Go both expect.
 func keyPEMType(in string) string {
-	if block, _ := pem.Decode([]byte(in)); block != nil && block.Type != "" {
-		return block.Type
+	// m14: the same block walk as pemBlockFromUpload — an ecparam
+	// export leads with an EC PARAMETERS block, and the old
+	// first-block-only shape reported that lead-in type, writing the
+	// key file under a label it does not carry. Skip everything that
+	// is not a known key type (the same keyPEMTypes list
+	// tlsValidatePair validates against) and return the KEY block's
+	// type.
+	keyTypeIn := func(src []byte) (string, bool) {
+		rest := src
+		for {
+			var block *pem.Block
+			block, rest = pem.Decode(rest)
+			if block == nil {
+				return "", false
+			}
+			if pemTypeOK(block, keyPEMTypes) {
+				return block.Type, true
+			}
+		}
 	}
-	if dec, err := base64.StdEncoding.DecodeString(in); err == nil {
-		if block, _ := pem.Decode(dec); block != nil && block.Type != "" {
-			return block.Type
+	if t, ok := keyTypeIn([]byte(in)); ok {
+		return t
+	}
+	// TrimSpace before the base64 attempt (pasted base64 carries
+	// trailing whitespace — see pemBlockFromUpload step 2).
+	if dec, err := base64.StdEncoding.DecodeString(strings.TrimSpace(in)); err == nil {
+		if t, ok := keyTypeIn(dec); ok {
+			return t
 		}
 	}
 	return "PRIVATE KEY"
