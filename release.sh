@@ -154,7 +154,17 @@ fi
 # loop), so the ordering is safe — the old L4 concern (the workflow building
 # against a release with no assets) is handled by that retry, not by
 # delaying the push.
-git tag -a "$VERSION" -m "pulsemon $VERSION"
+# [r1-followup nit on 644a275] rerun recovery: the tag is pushed BEFORE
+# `gh release create`; if gh fails after the push, a rerun of this script
+# died at `git tag -a` (the tag already exists). Reuse an existing local
+# tag so the rerun reaches the publish step. (A tag that exists ONLY on
+# the remote is one `git fetch --tags` away — recorded in
+# docs/DECISIONS.md -> r1-followup-release-sh-tag-recovery.)
+if git rev-parse -q --verify "refs/tags/$VERSION" >/dev/null 2>&1; then
+  echo "release.sh: tag $VERSION already exists locally — reusing it (rerun recovery after a failed publish step)"
+else
+  git tag -a "$VERSION" -m "pulsemon $VERSION"
+fi
 git push origin "$VERSION"
 
 # --- 4. publish the release ----------------------------------------------------

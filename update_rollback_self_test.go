@@ -56,11 +56,16 @@ func TestReviewM12ManualRollbackRoutesThroughRollbackSelf(t *testing.T) {
 	}
 }
 
-// TestReviewM12WindowsRollbackSelfSetAsideShape pins the Windows seam at
-// source level (the gate box cannot execute Win32 semantics): the set-aside
-// rename exe→.old must come BEFORE the restore rename prev→exe, and a
-// failed prev→exe must put .old back so the exe path is never left missing.
-func TestReviewM12WindowsRollbackSelfSetAsideShape(t *testing.T) {
+// TestReviewM12RollbackSelfSetAsideShape pins the set-aside seam at
+// source level. R1 follow-up (nit on 8090b4f, 2026-12-10) moved the body
+// into the tagless rollbackSelfSetAside (update_rollback_putback.go) so
+// the prev→exe-fails path executes BEHAVIORALLY on the Linux gate box
+// (update_rollback_putback_test.go); this pin covers both halves: the
+// Windows delegation (os.Rename) and the shared rename ordering. The
+// Win32 rename semantics themselves remain reasoned, not executed here.
+func TestReviewM12RollbackSelfSetAsideShape(t *testing.T) {
+	// Windows side: the seam must delegate through rollbackSelfSetAside
+	// with os.Rename (the mapped-image shape).
 	src, err := os.ReadFile("update_rollback_windows.go")
 	if err != nil {
 		t.Fatalf("update_rollback_windows.go missing: %v", err)
@@ -70,27 +75,37 @@ func TestReviewM12WindowsRollbackSelfSetAsideShape(t *testing.T) {
 	if iFn < 0 {
 		t.Fatalf("update_rollback_windows.go does not define rollbackSelf(exe string) error — the manual rollback has no Windows seam (review-M12)")
 	}
-	body := s[iFn:]
+	if !strings.Contains(s[iFn:], "rollbackSelfSetAside(exe, os.Rename)") {
+		t.Errorf("rollbackSelf must delegate to rollbackSelfSetAside(exe, os.Rename) — the shared set-aside/put-back body")
+	}
+
+	// Shared body: set aside first, restore after, put-back inside the
+	// failure branch — all through the renameFn seam.
+	shared, err := os.ReadFile("update_rollback_putback.go")
+	if err != nil {
+		t.Fatalf("update_rollback_putback.go missing: %v", err)
+	}
+	b := string(shared)
 	// Ordering: set aside first, restore after, put-back inside the failure.
-	iAside := strings.Index(body, "os.Rename(exe, old)")
-	iRestore := strings.Index(body, "os.Rename(prev, exe)")
-	iPutBack := strings.Index(body, "os.Rename(old, exe)")
+	iAside := strings.Index(b, "renameFn(exe, old)")
+	iRestore := strings.Index(b, "renameFn(prev, exe)")
+	iPutBack := strings.Index(b, "renameFn(old, exe)")
 	if iAside < 0 || iRestore < 0 {
-		t.Fatalf("rollbackSelf missing the set-aside or restore rename (aside=%d restore=%d)", iAside, iRestore)
+		t.Fatalf("rollbackSelfSetAside missing the set-aside or restore rename (aside=%d restore=%d)", iAside, iRestore)
 	}
 	if iAside > iRestore {
 		t.Errorf("set-aside rename exe→old must come BEFORE the restore rename prev→exe (aside@%d restore@%d) — restoring over the still-mapped image is the always-failing shape", iAside, iRestore)
 	}
 	if iPutBack < 0 {
-		t.Errorf("rollbackSelf missing the old→exe put-back: a failed prev→exe rename must not leave the exe path missing")
+		t.Errorf("rollbackSelfSetAside missing the old→exe put-back: a failed prev→exe rename must not leave the exe path missing")
 	} else if iPutBack < iRestore {
 		t.Errorf("old→exe put-back must sit inside the prev→exe failure branch (restore@%d putback@%d)", iRestore, iPutBack)
 	}
 	// Suffix contract: .prev is the rollback source, .old is the set-aside
 	// slot (cleaned by cleanupStaleBinary on the next boot).
 	for _, want := range []string{".prev", ".old"} {
-		if !strings.Contains(body, want) {
-			t.Errorf("rollbackSelf body never references %q", want)
+		if !strings.Contains(b, want) {
+			t.Errorf("rollbackSelfSetAside body never references %q", want)
 		}
 	}
 }
