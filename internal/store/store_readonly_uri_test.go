@@ -3,6 +3,7 @@ package store
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 )
 
@@ -31,8 +32,16 @@ func TestNewStoreReadOnlyEscapesURIPath(t *testing.T) {
 	if _, err := NewStore(real); err == nil {
 		t.Fatal("NewStore must refuse a '?'-bearing path — the driver's DSN query split at the first '?' would truncate the filename and open a phantom")
 	}
-	if _, err := os.Stat(real); !os.IsNotExist(err) {
-		t.Errorf("a refused '?' path must not create the file (stat err = %v, want not-exist)", err)
+	// Windows note (first real test-windows CI run, 2026-12-10): CreateFile
+	// rejects '?' in a path outright, so os.Stat fails with a *syntax* error
+	// for any '?'-bearing path — it cannot distinguish "never created" from
+	// "created", making this assertion meaningless there. The "created
+	// nothing" contract is still enforced on Windows by the ReadDir phantom
+	// scan below (a truncated 'd' fragment or the 'd?a?b' dir would show).
+	if runtime.GOOS != "windows" {
+		if _, err := os.Stat(real); !os.IsNotExist(err) {
+			t.Errorf("a refused '?' path must not create the file (stat err = %v, want not-exist)", err)
+		}
 	}
 	entries, err := os.ReadDir(dir)
 	if err != nil {
