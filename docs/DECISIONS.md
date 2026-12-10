@@ -7025,3 +7025,11 @@ kept) → red on body-write persistence (n=1). Tree MD5-verified restored.
 **Why:** net.SplitHostPort strips brackets, so the :443 spelling compared as "2001:db8::1" against the portless "[2001:db8::1]"; EqualFold failed and every state-changing call over IPv6 on :80/:443 behind a proxy 403'd 'cross-origin request blocked'. q7-csrf-default-port only tested host.example.
 
 **Pinned by:** m7_csrf_ipv6_test.go — TestCSRFDefaultPortNormalizationIPv6 (through the real authGate; three default-port cases failed before the fix, exact-match / :8443 / cross-origin controls stay), TestStripDefaultPortIPv6Brackets (unit). Sabotage: reverting the re-wrap fails both.
+
+## m2-host-ip-parser-hygiene (api_middleware.go, auth_throttle.go, 2026-12-10)
+
+**Decision:** (review m2) splitHostPortLenient unwraps brackets only when the text after ']' is empty or ':port'; any other trailing text ("[::1].evil.com") returns the WHOLE value unmodified (it then matches no allowlist entry and is not an IP literal). ClientIP's XFF walk, trustedPeer and throttleKey now share one parser, parseIPLoose (netip.ParseAddr + WithZone("") -> net.IP, with portless-bracket unwrap).
+
+**Why:** the clipped form turned "[::1].evil.com" into the literal ::1 / "[localhost]evil.com" into localhost, which setupHostSafe waves through and hostAllowed matches against bare entries (defense-in-depth: browsers do not send such Hosts, but the gate must not canonicalize garbage into a trusted shape). m17 had moved only throttleKey to netip; zoned peers (fe80::1%eth0) and bracketed portless XFF hops ([2001:db8::1]) were still rejected by ClientIP/trustedPeer, so a zoned trusted proxy was treated as untrusted and the XFF client collapsed into the proxy's bucket.
+
+**Pinned by:** m2_ip_parse_test.go — TestSplitHostPortLenientTrailingText + TestMalformedBracketHostNotTreatedAsLiteral (sabotage: restore the old return -> both fail), TestClientIPZonedAndBracketedHops (sabotage: revert auth_throttle.go -> 5 assertions fail). Existing XFF/throttle suites unchanged and green.

@@ -126,7 +126,7 @@ func (a *AuthState) ClientIP(r *http.Request) string {
 				if h, _, err := net.SplitHostPort(hop); err == nil {
 					hop = h
 				}
-				ip := net.ParseIP(hop)
+				ip := parseIPLoose(hop)
 				if ip == nil {
 					break
 				}
@@ -161,10 +161,30 @@ func (a *AuthState) ClientIP(r *http.Request) string {
 // sync.Once so tests can reset it between runs.
 var xffMisconfigWarned atomic.Bool
 
+// parseIPLoose is the ONE IP-literal parser for the client-address
+// surface (ClientIP's XFF walk, trustedPeer, throttleKey), so the three
+// can never disagree on what an address is. netip.ParseAddr accepts zone
+// IDs (fe80::1%eth0), which net.ParseIP rejects; the zone is dropped
+// (it names a local interface, not a different host). A bracketed
+// literal without a port ("[2001:db8::1]", an XFF hop shape) is
+// unwrapped. Anything else that is not an IP returns nil.
+// History: docs/DECISIONS.md → m2-host-ip-parser-hygiene
+func parseIPLoose(s string) net.IP {
+	s = strings.TrimSpace(s)
+	if len(s) >= 2 && s[0] == '[' && s[len(s)-1] == ']' {
+		s = s[1 : len(s)-1]
+	}
+	addr, err := netip.ParseAddr(s)
+	if err != nil {
+		return nil
+	}
+	return net.IP(addr.WithZone("").AsSlice())
+}
+
 // trustedPeer reports whether the IP string (host, no port) is inside any of
 // the trusted-proxy CIDRs. An unparseable IP is never trusted.
 func (a *AuthState) trustedPeer(ip string) bool {
-	p := net.ParseIP(ip)
+	p := parseIPLoose(ip)
 	if p == nil {
 		return false
 	}
@@ -209,15 +229,10 @@ var cgnetRange = func() *net.IPNet {
 //
 // An unparseable string is returned as-is.
 func throttleKey(ip string) string {
-	// netip accepts zone IDs (fe80::1%eth0); net.ParseIP does not — a
+	// parseIPLoose accepts zone IDs (fe80::1%eth0) and strips them — a
 	// zoned peer fell through to the as-is path and fragmented the /64
-	// bucket per interface (m17). Strip the zone, bucket normally.
-	var p net.IP
-	if addr, err := netip.ParseAddr(ip); err == nil {
-		p = net.IP(addr.WithZone("").AsSlice())
-	} else {
-		p = net.ParseIP(ip)
-	}
+	// bucket per interface (m17) — and brackets without a port.
+	p := parseIPLoose(ip)
 	if p == nil {
 		return ip
 	}

@@ -148,7 +148,14 @@ func splitHostPortLenient(v string) (host, port string, hasPort bool) {
 			if strings.HasPrefix(rest, ":") {
 				return host, rest[1:], true
 			}
-			return host, "", false
+			if rest == "" {
+				return host, "", false
+			}
+			// Trailing text after ']' ("[::1].evil.com") is not a
+			// bracketed literal: do NOT clip it down to the bare
+			// host (that turned it into the IP literal ::1 and
+			// sailed past setupHostSafe/hostAllowed). Fall through
+			// and return the whole value, which matches nothing.
 		}
 	}
 	if h, p, err := net.SplitHostPort(v); err == nil {
