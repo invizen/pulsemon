@@ -7049,3 +7049,11 @@ kept) → red on body-write persistence (n=1). Tree MD5-verified restored.
 **Not done (flagged):** N1 items in files outside this card's four auth files + the named tail list — api.go:40-42 (allowedHosts) and the api_middleware.go unauthMutateAllowed note (could not find a contradiction with the current code; left unchanged); N2 items webhookBodyDiag Discord/Google Chat error fields, ping.go staleMax log, targetRe punycode, main.go/update_*/api_sensors.go/api_settings.go/compose/web items belong to other lanes or were not in this card's tail list.
 
 **Pinned by:** w2a_tail_test.go — TestScheduleAlertRetryLogsWriteError (fails pre-fix; TestScheduleAlertRetryShutdownAbortIsSilent is its control), TestGoogleChatTestAlertUsesGChatMarkup, TestParseRetryAfterFractionalSeconds, TestAlertTransportLogsSanitizeURL — each failed on the pre-fix tree and passes after. Comment-only edits and the dead-code deletion carry no pin (compile + the full gate cover the deletion).
+
+## m14-5-alert-state-reads-carry-ctx (alerts_state.go, probe.go, 2026-12-10)
+
+**Decision:** (review m14#5 residual, found by R2 t_cd0ef7ae) finalRecoveryFromWarning takes a ctx and reads the events table with QueryRowContext; the alertStateSelect seam is now `func(ctx, db, id)` and its default uses QueryRowContext. Callers: doProbe passes its probe ctx, maybeRealert passes its own. No store *Ctx twin is needed (store.Store embeds *sql.DB). Landed as a follow-up commit on w2a-auth-api (yours, pushed, FF-chains after w1b); w2b untouched.
+
+**Why:** both are alert-path SELECTs that could not be cancelled at shutdown / request abort; W2-B2's m14b left them to the claude-file lane and W2-A's tail never listed them. Hygiene, low severity.
+
+**Pinned by:** m14_alertstate_ctx_test.go — TestFinalRecoveryFromWarningHonoursCancelledCtx (cancelled ctx must abort the read; live-ctx control), TestAlertStateSelectHonoursCtx (cancelled ctx -> context.Canceled; maybeRealert hands its ctx to the seam). Behavioral pins; sabotage (QueryRowContext -> QueryRow) turns both red. Existing seam stubs/callers updated to the new signature.
