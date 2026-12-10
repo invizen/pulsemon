@@ -824,7 +824,7 @@ type dnsCacheEntry struct {
 // cache — without mutating shared state, which is what lets the DNS tests
 // run in parallel. Production uses the shared defaultDNS.
 type dnsResolver struct {
-	mu       sync.Mutex
+	mu       sync.RWMutex // m15: read-heavy cache — hits take RLock
 	cache    map[string]dnsCacheEntry
 	sf       singleflight.Group
 	resolve  func(ctx context.Context, host string, timeout time.Duration) (*net.IPAddr, error)
@@ -948,15 +948,15 @@ func (d *dnsResolver) resolveICMP(ctx context.Context, target string) (net.IP, e
 		return ip.To4(), nil
 	}
 	var stale dnsCacheEntry
-	d.mu.Lock()
+	d.mu.RLock()
 	if e, ok := d.cache[target]; ok {
 		if time.Now().Before(e.expires) {
-			d.mu.Unlock()
+			d.mu.RUnlock()
 			return e.ip, nil
 		}
 		stale = e // expired — keep as fallback if re-resolution fails
 	}
-	d.mu.Unlock()
+	d.mu.RUnlock()
 
 	// When a fresh stale IP exists, cap the re-resolution to a sub-budget:
 	// a blackholing resolver must not burn the whole probe timeout before

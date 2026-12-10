@@ -637,7 +637,7 @@ var httpClient = &http.Client{
 // the set of LIVE sensor hosts. Without any prune, edited or deleted
 // sensor targets would accumulate forever.
 type certTracker struct {
-	mu        sync.Mutex
+	mu        sync.RWMutex // m15: every probe reads, only fresh handshakes write
 	readTimes map[string]time.Time
 	notAfter  map[string]time.Time
 	lastPrune time.Time
@@ -1052,10 +1052,10 @@ func probeHTTP(ctx context.Context, target string, timeout time.Duration, cert *
 		// is forced only when the cert is stale, keeping the displayed
 		// expiry current without paying one handshake per probe.
 		hostKey := req.URL.Scheme + "://" + req.URL.Host
-		cert.mu.Lock()
+		cert.mu.RLock()
 		lastRead, ok := cert.readTimes[hostKey]
 		na, hasNA := cert.notAfter[hostKey]
-		cert.mu.Unlock()
+		cert.mu.RUnlock()
 		// m5: an already-expired cached leaf must not ride a pooled
 		// keep-alive conn for up to the freshness window.
 		if !ok || time.Since(lastRead) > cert.freshness || (hasNA && time.Now().After(na)) {

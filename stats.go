@@ -920,7 +920,7 @@ func computeSensorStats(entries []probeEntry, nowUnix int64, total24, lost24 int
 		hasRTT bool
 		hasAny bool
 	}
-	buckets := make([]bmin, 60)
+	var buckets [60]bmin // m15: stack, not a 960B heap alloc per sensor per poll
 	nowMin := nowUnix / 60 * 60
 	for _, e := range entries[i1:] {
 		if e.manual {

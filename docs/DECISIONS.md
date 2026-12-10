@@ -7001,3 +7001,11 @@ kept) → red on body-write persistence (n=1). Tree MD5-verified restored.
 **Why:** A :0/:99999 URL saved cleanly and then failed every delivery; unbounded URL/credential fields were stored and re-rendered per alert; dialChecked passed the raw ctx to LookupIP so a hung resolver held the delivery for the whole transport budget instead of the 5s the sibling dialers enforce. The n2 source-shape test now accepts the webhookLookupTimeout spelling of the caller-derived cap. api_settings.go edit is confined to the provider-extras validation block, landing before W2.
 
 **Pinned by:** webhook_m10_test.go — TestValidateWebhookURLCapsLengthAndPort, TestProviderExtraFieldCaps, TestDialCheckedLookupBounded, TestDialCheckedCleartextIPLiteralSkipsDNS; each sub-fix (len/port/lookup-bound/literal/caps) sabotage-verified separately.
+
+## m15-hotpath-remainder (stats.go, ping.go, http.go, tcp.go, 2026-12-10)
+
+**Decision:** dnsResolver.mu and certTracker.mu are sync.RWMutex (cache hits / the per-probe freshness read take RLock; writers unchanged); probeTCP dials with net.Dialer{KeepAlive: -1} on "tcp4" (the resolved address is already IPv4); computeSensorStats' minute buckets are 'var buckets [60]bmin'. (CreateSession's single post-KDF query landed earlier under m15-createsession-one-query.)
+
+**Why:** Measured on zentest (go test -bench -benchmem, -cpu 4, count 3): the parallel DNS cache-hit path (BenchmarkResolveICMPCacheHitParallel) went 106-107 ns/op -> 35-39 ns/op, allocs unchanged (2/op, 64B). BenchmarkComputeSensorStats is UNCHANGED (266 us/op, 92000 B/op, 700 allocs/op before and after): the compiler already kept the constant-size, non-escaping make([]bmin,60) on the stack, so the review's '960B heap alloc per sensor per poll' does not hold for this call — the array form is kept as the idiom only, and no gain is claimed. The keepalive/tcp4 change has no benchmark; it removes a socket option + dual-stack path on a conn closed immediately after connect. Per the approved plan there is no sabotage pin for m15 (perf/lock-granularity items have no behavioral failure to pin); existing DNS/cert/TCP suites cover correctness of the lock swap.
+
+**Pinned by:** m15_bench_test.go (BenchmarkResolveICMPCacheHitParallel) + the existing BenchmarkComputeSensorStats; behavior covered by the existing ping/dns/cert/tcp suites under -race.
