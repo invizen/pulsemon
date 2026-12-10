@@ -24,6 +24,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strconv"
 	"strings"
 	"testing"
@@ -130,6 +131,9 @@ func fakeSystemctl(t *testing.T, script string) (log string) {
 // the unit at start-limit-hit and the post-rollback restart can never
 // succeed.
 func TestRunRestartResetsFailedBeforeRestart(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("systemd restart pin: fakeSystemctl is a POSIX sh stub and systemctl is the Linux service bus — Windows restarts go through the SCM (that shape is pinned at source level in windows_service_test.go). The Linux gate still enforces this pin.")
+	}
 	for _, bus := range []string{"user", "system"} {
 		t.Run(bus, func(t *testing.T) {
 			log := fakeSystemctl(t, "echo \"$@\" >> LOG\nexit 0\n")
@@ -160,6 +164,9 @@ func TestRunRestartResetsFailedBeforeRestart(t *testing.T) {
 // semantics: a reset-failed that fails (e.g. no such unit on the bus)
 // must NOT block the restart — the restart is the load-bearing call.
 func TestRunRestartResetFailedFailureIsBestEffort(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("systemd restart pin: fakeSystemctl is a POSIX sh stub and systemctl is the Linux service bus — Windows restarts go through the SCM (that shape is pinned at source level in windows_service_test.go). The Linux gate still enforces this pin.")
+	}
 	log := fakeSystemctl(t, "echo \"$@\" >> LOG\ncase \"$1\" in\n  reset-failed) exit 1;;\nesac\nexit 0\n")
 
 	if err := runRestart("system", true); err != nil {

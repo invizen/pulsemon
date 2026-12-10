@@ -22,6 +22,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 	"time"
 )
@@ -31,6 +32,9 @@ import (
 // A rename (the Windows scheme) would leave dst missing, re-opening the
 // power-loss window in which the install boots with NO binary.
 func TestBackupBinaryLinuxHardlinks(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("Linux-only pin: the hardlink backup scheme is Linux's (update_linux.go). Windows backupBinary renames by design (update_windows.go), which leaves dst missing — the test's own stated premise. The Linux gate still enforces this pin.")
+	}
 	dir := t.TempDir()
 	dst := filepath.Join(dir, "bin")
 	prev := dst + ".prev"
