@@ -432,6 +432,11 @@ type ProbeWorker struct {
 	// its entry anyway.
 	spawnedIDs map[string]bool
 
+	// lastRespawnCap is the first-tick window (ns) the most recent
+	// syncSensors pass applied to its RESPAWN batch (M5). Written under
+	// pw.mu; atomic so tests and diagnostics read it lock-free.
+	lastRespawnCap atomic.Int64
+
 	// wasPaused records ids the sync passes SAW with state='paused', so
 	// their FIRST spawn is also treated as a respawn (first tick capped at
 	// respawnFirstTickCap). Without it the cap missed one resume path: a
@@ -834,6 +839,13 @@ func (pw *ProbeWorker) syncSensors(ctx context.Context) {
 	defer pw.mu.Unlock()
 
 	seen := make(map[string]bool, len(configs))
+	type pendingSpawn struct {
+		ctx     context.Context
+		cfg     sensorConfig
+		resumed bool
+	}
+	var spawns []pendingSpawn
+	nResumed := 0
 	for _, c := range configs {
 		seen[c.id] = true
 		// M9: a Remove() that landed after this pass began owns the
@@ -918,12 +930,26 @@ func (pw *ProbeWorker) syncSensors(ctx context.Context) {
 			pw.spawnedIDs[c.id] = true
 			lctx, lcancel := context.WithCancel(ctx)
 			pw.loops[c.id] = lcancel
-			pw.wg.Add(1)
-			go func() {
-				defer pw.wg.Done()
-				pw.sensorLoop(lctx, c.sensorConfig, resumed)
-			}()
+			spawns = append(spawns, pendingSpawn{lctx, c.sensorConfig, resumed})
+			if resumed {
+				nResumed++
+			}
 		}
+	}
+	// M5: launch AFTER the loop so the respawn window can scale with the
+	// size of this pass's RESPAWN batch (a whole fleet leaving maintenance
+	// mode is one batch). Still under pw.mu (deferred unlock), exactly like
+	// the in-loop spawn it replaces.
+	respawnCap := respawnCapFor(nResumed)
+	if nResumed > 0 {
+		pw.lastRespawnCap.Store(int64(respawnCap))
+	}
+	for _, sp := range spawns {
+		pw.wg.Add(1)
+		go func() {
+			defer pw.wg.Done()
+			pw.sensorLoopCap(sp.ctx, sp.cfg, sp.resumed, respawnCap)
+		}()
 	}
 
 	// Stop loops for sensors that vanished or were deleted (only when we saw
@@ -1129,6 +1155,12 @@ func (pw *ProbeWorker) ActiveCount() int {
 }
 
 func (pw *ProbeWorker) sensorLoop(ctx context.Context, c sensorConfig, resumed bool) {
+	pw.sensorLoopCap(ctx, c, resumed, respawnFirstTickCap)
+}
+
+// sensorLoopCap is sensorLoop with an explicit respawn first-tick window
+// (syncSensors passes respawnCapFor(batch size); see M5).
+func (pw *ProbeWorker) sensorLoopCap(ctx context.Context, c sensorConfig, resumed bool, respawnCap time.Duration) {
 	interval := time.Duration(c.intervalS) * time.Second
 	if interval <= 0 {
 		interval = time.Minute // a zeroed row must not divide by zero or spin
@@ -1140,7 +1172,7 @@ func (pw *ProbeWorker) sensorLoop(ctx context.Context, c sensorConfig, resumed b
 	//
 	// RESPAWN exception (resumed, set by syncSensors via spawnedIDs):
 	// cap the first tick at respawnFirstTickCap (see that constant).
-	phase := firstTickPhase(c.id, interval, resumed)
+	phase := firstTickPhaseCap(c.id, interval, resumed, respawnCap)
 
 	// Timer (not ticker) so the next-tick delay can adapt: a sensor in
 	// ERROR re-checks on the fast-retry cadence (capped at the configured
@@ -1150,18 +1182,19 @@ func (pw *ProbeWorker) sensorLoop(ctx context.Context, c sensorConfig, resumed b
 	defer timer.Stop()
 	var nextDelay time.Duration
 
-	for {
-		// Grab the kick channel under the lock so a state swap (Restart/
-		// Remove replacing pw.sensors[id]) can't leave us selecting on a
-		// stale channel. A nil kick (test-constructed state) is a case
-		// that never fires.
-		pw.mu.Lock()
-		var kick chan struct{}
-		if ps, ok := pw.sensors[c.id]; ok {
-			kick = ps.kick
-		}
-		pw.mu.Unlock()
+	// M5: ps.kick is immutable for this loop's life — Restart/Remove/the
+	// sync pass cancel the loop (ctx) and delete the state together, and a
+	// replacement state is only ever paired with a replacement loop — so it
+	// is read ONCE here, not under pw.mu on every tick. A nil kick
+	// (test-constructed state, or no state yet) is a case that never fires.
+	var kick chan struct{}
+	pw.mu.Lock()
+	if ps, ok := pw.sensors[c.id]; ok {
+		kick = ps.kick
+	}
+	pw.mu.Unlock()
 
+	for {
 		select {
 		case <-ctx.Done():
 			return
@@ -1267,7 +1300,13 @@ func staggerPhase(id string, interval time.Duration) time.Duration {
 // would pack every hourly sensor's hourly probes into the same 60-second
 // window). RESPAWNS (resumed) get hashed into the cap window.
 func firstTickPhase(id string, interval time.Duration, resumed bool) time.Duration {
-	if resumed && interval > respawnFirstTickCap {
+	return firstTickPhaseCap(id, interval, resumed, respawnFirstTickCap)
+}
+
+// firstTickPhaseCap is firstTickPhase with an explicit respawn window (M5:
+// syncSensors scales it with the batch size via respawnCapFor).
+func firstTickPhaseCap(id string, interval time.Duration, resumed bool, respawnCap time.Duration) time.Duration {
+	if resumed && interval > respawnCap {
 		// Hash into the capped window, never clamp to the cap: a hard
 		// clamp landed every resumed sensor whose phase exceeded the
 		// cap (~98% of 60s sensors) on the EXACT same instant — a bulk
@@ -1275,7 +1314,7 @@ func firstTickPhase(id string, interval time.Duration, resumed bool) time.Durati
 		// synchronized write burst against probeDB. staggerPhase(id,
 		// cap) spreads them across [250ms, cap+250ms), deterministic
 		// per id, while keeping the same upper bound.
-		return staggerPhase(id, respawnFirstTickCap)
+		return staggerPhase(id, respawnCap)
 	}
 	return staggerPhase(id, interval)
 }
@@ -1289,6 +1328,31 @@ func firstTickPhase(id string, interval time.Duration, resumed bool) time.Durati
 // together land across that ~1s window, not on the same instant, while
 // the resume/edit delay stays bounded.
 const respawnFirstTickCap = time.Second
+
+// respawnPerSensor / respawnMaxCap scale the respawn window with the batch
+// (M5): a fleet leaving maintenance mode respawned into a fixed 1s window —
+// a simultaneous burst of probes, DNS, dials and single-conn SQLite INSERTs.
+// Budget ~5ms of window per respawning sensor (so up to 200 sensors keep the
+// historic 1s), bounded at 15s so the resume delay stays short.
+const (
+	respawnPerSensor = 5 * time.Millisecond
+	respawnMaxCap    = 15 * time.Second
+)
+
+// respawnCapFor returns the first-tick window for a respawn batch of n
+// sensors: max(respawnFirstTickCap, n*respawnPerSensor), <= respawnMaxCap.
+func respawnCapFor(n int) time.Duration {
+	if n <= 0 {
+		return respawnFirstTickCap
+	}
+	if n >= int(respawnMaxCap/respawnPerSensor) {
+		return respawnMaxCap
+	}
+	if c := time.Duration(n) * respawnPerSensor; c > respawnFirstTickCap {
+		return c
+	}
+	return respawnFirstTickCap
+}
 
 // safeProbe runs one probe and contains a panic: one bad probe must not take
 // the whole monitor (every other sensor) down with it.
@@ -1881,6 +1945,16 @@ const purgeBatchSize = 5000
 // lets shutdown stop the sweep between batches: a context-free loop would
 // run minutes of DELETEs uninterruptibly on a large retention backlog,
 // past the shutdown drain budget.
+// hasProbesOlderThan reports whether sensor sk has any probe row strictly
+// older than cutoffMS. MIN(ts_ms) on (sk, ts_ms) is a single index probe.
+func hasProbesOlderThan(ctx context.Context, db *store.Store, sk int64, cutoffMS int64) (bool, error) {
+	var minTS sql.NullInt64
+	if err := db.QueryRowContext(ctx, `SELECT MIN(ts_ms) FROM probes WHERE sk = ?`, sk).Scan(&minTS); err != nil {
+		return false, err
+	}
+	return minTS.Valid && minTS.Int64 < cutoffMS, nil
+}
+
 func (pw *ProbeWorker) purgeOld(ctx context.Context) {
 	// One instant, two cutoffs: probes compare epoch-ms integers,
 	// events compare fixed-width TEXT (store.FormatTS).
@@ -1895,6 +1969,13 @@ func (pw *ProbeWorker) purgeOld(ctx context.Context) {
 	// probes: per-sensor (the tail exemption needs the (sk, ts_ms) index).
 	total := int64(0)
 	for _, k := range keys {
+		// M5: skip a sensor with nothing older than the cutoff — the DELETE
+		// below (with its correlated NOT IN tail subquery) would otherwise
+		// run once per sensor per hour just to affect 0 rows. A read error
+		// falls through to the DELETE (fail toward purging).
+		if has, err := hasProbesOlderThan(ctx, pw.db, k.Sk, cutoffMS); err == nil && !has {
+			continue
+		}
 		for {
 			select {
 			case <-ctx.Done():

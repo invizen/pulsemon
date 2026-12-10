@@ -7009,3 +7009,47 @@ kept) → red on body-write persistence (n=1). Tree MD5-verified restored.
 **Why:** Measured on zentest (go test -bench -benchmem, -cpu 4, count 3): the parallel DNS cache-hit path (BenchmarkResolveICMPCacheHitParallel) went 106-107 ns/op -> 35-39 ns/op, allocs unchanged (2/op, 64B). BenchmarkComputeSensorStats is UNCHANGED (266 us/op, 92000 B/op, 700 allocs/op before and after): the compiler already kept the constant-size, non-escaping make([]bmin,60) on the stack, so the review's '960B heap alloc per sensor per poll' does not hold for this call — the array form is kept as the idiom only, and no gain is claimed. The keepalive/tcp4 change has no benchmark; it removes a socket option + dual-stack path on a conn closed immediately after connect. Per the approved plan there is no sabotage pin for m15 (perf/lock-granularity items have no behavioral failure to pin); existing DNS/cert/TCP suites cover correctness of the lock swap.
 
 **Pinned by:** m15_bench_test.go (BenchmarkResolveICMPCacheHitParallel) + the existing BenchmarkComputeSensorStats; behavior covered by the existing ping/dns/cert/tcp suites under -race.
+
+## m5-probe-transport-idle-pool (http.go, 2026-12-10)
+
+**Decision:** probeTransport.MaxIdleConns is 512 by default and configurable through `PULSEMON_PROBE_MAX_IDLE_CONNS` (parseProbeMaxIdleConns: empty/non-numeric/<=0 -> 512, clamped to 65536). verifyHTTPCert builds the intermediates pool through intermediatePool, which returns nil for a leaf-only chain (x509 treats a nil Intermediates as empty), so single-cert chains no longer allocate an `x509.NewCertPool()` per probe.
+
+**Why:** At 100 the pool is shared across all hosts, so beyond 100 distinct HTTP(S) hosts every cycle evicts idle conns (no keep-alive reuse, a full TCP+TLS handshake plus verifyHTTPCert per tick). `0` is NOT accepted as a config value because net/http reads it as unlimited — an fd-growth footgun, not a tuning choice. MaxIdleConnsPerHost (32) and MaxConnsPerHost (32) are unchanged, so the per-host bound still holds; 512 idle conns is ~512 fds worst case, well inside typical limits.
+
+**Pinned by:** m5_scaling_test.go TestM5_ProbeMaxIdleConnsScalesAndIsConfigurable, TestM5_IntermediatePoolOnlyForMultiCertChains (existing verifyHTTPCert suites cover chain verification).
+
+## m5-respawn-window-scales-with-batch (probe.go, 2026-12-10)
+
+**Decision:** The respawn first-tick window is respawnCapFor(batch) = max(1s, batch * 5ms), bounded at 15s, where batch is the number of RESPAWNED loops in one syncSensors pass. syncSensors now collects its spawns and launches them after the reconcile loop (still under pw.mu) so it knows the batch size; sensorLoop delegates to sensorLoopCap(…, respawnCap) and firstTickPhase to firstTickPhaseCap. First spawns (process start, brand-new sensors) are unaffected. ProbeWorker.lastRespawnCap records the window used by the latest respawn batch (read by tests/diagnostics).
+
+**Why:** Leaving maintenance mode respawned the whole fleet into a fixed 1s window — a simultaneous burst of probes, DNS lookups, dials and single-connection SQLite INSERTs. Up to 200 respawning sensors keep the historic 1s; 1000 get 5s; the 15s ceiling keeps "resume now" meaningful. The 5ms/sensor budget is a judgment call, not measured on a large fleet.
+
+**Pinned by:** TestM5_RespawnCapScalesWithBatch, TestM5_SyncSensorsScalesRespawnCapByBatch; existing respawn/resume first-tick suites are unchanged (they use the 1s default).
+
+## m5-sensorloop-kick-hoisted (probe.go, 2026-12-10)
+
+**Decision:** sensorLoopCap reads `ps.kick` once, before its tick loop, instead of re-locking pw.mu and re-reading it every tick.
+
+**Why:** kick is created with the state and never reassigned; Restart/Remove/the sync pass cancel the loop and delete the state together, and a replacement state only ever gets a replacement loop, so the per-tick "state swap" re-read could never observe a different channel. It cost one pw.mu lock per tick per sensor on the hottest lock in the worker. The per-tick lock that reads isPaused remains.
+
+**Pinned by:** TestM5_SensorLoopDoesNotReadKickPerTick — a STRUCTURAL (AST) pin, because lock-acquisition counts have no behavioral observable; the resume fast path itself stays covered by the existing resume/kick suites.
+
+## m5-purgeold-skip-nothing-older (probe.go, 2026-12-10)
+
+**Decision:** purgeOld runs `SELECT MIN(ts_ms) FROM probes WHERE sk = ?` (hasProbesOlderThan) per sensor and skips the DELETE when the oldest row is not older than the cutoff (or the sensor has none). A MIN read error falls through to the DELETE.
+
+**Why:** The correlated NOT IN tail subquery DELETE ran per sensor per hour even when it affected 0 rows. MIN(ts_ms) on the (sk, ts_ms) index is one b-tree probe and takes no write lock. Result set is unchanged: the skipped sensors had nothing the DELETE could remove.
+
+**Pinned by:** TestM5_PurgeOldSkipsSensorsWithNothingOlderThanCutoff (helper truth table + unchanged purge outcome incl. the 60-row tail). The "no DELETE issued" half is pinned at the helper/call-site level, not by counting statements.
+
+**Not in this change (other lane):** store.go items of M5 — wal_checkpoint/optimize, cache_size, ConnMaxIdleTime, auto_vacuum — belong to W3-B.
+
+## m4-windgram-close-race-and-random-echo-id (ping_windows.go, 2026-12-10)
+
+**Decision:** winDgram carries `mu sync.RWMutex`, `closed bool` and `id uint16`. send holds the read lock across Sendto and returns WSAENOTSOCK once closed; close takes the write lock, sets closed, then calls Closesocket (idempotent); readDgram snapshots fd/closed under the read lock before every Recvfrom and exits when closed. The echo ID is per engine (newRawEchoID(), crypto/rand) instead of the shared constant probeID, for both the request and the reply filter.
+
+**Why:** A raw windows.Handle has no reference-counted fdMutex, so a Closesocket racing Sendto could hit a handle value already re-issued to another socket. The lock closes that for sends and for every reader iteration. The blocking Recvfrom cannot be wrapped in the lock (close has to be able to unblock it), so a narrow window between the reader's snapshot and the syscall remains; a timeout-driven reader would remove it but cannot be validated without a Windows host, so it is not attempted. A fixed 0x5a11 is a shared demux key: two instances or tests on one Windows host would accept each other's replies; a per-engine random ID matches rawEchoID on Linux.
+
+**Gate limit (stated, not overclaimed):** the gate box is Linux. Verified: `GOOS=windows go vet .` and `go build` clean, plus SOURCE-LEVEL pins (m4_windgram_pin_test.go). Real Winsock close/Sendto interleaving and echo-ID demux on Windows were NOT exercised.
+
+**Pinned by:** m4_windgram_pin_test.go TestM4_WinDgramSynchronizesFdAndUsesPerEngineEchoID (source pins only).
