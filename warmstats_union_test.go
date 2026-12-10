@@ -227,7 +227,13 @@ func TestWarmStatsCursorDrains(t *testing.T) {
 	// A query after the run must complete promptly (no leaked connection
 	// holding the pool hostage).
 	done := make(chan error, 1)
-	go func() { done <- db.QueryRow("SELECT COUNT(*) FROM sensors").Err() }()
+	go func() {
+		// Scan, not .Err(): Row.Err does NOT close the row, leaking the
+		// pooled connection past db.Close() (Windows then cannot delete the
+		// TempDir; on Linux the leak is silent).
+		var n int
+		done <- db.QueryRow("SELECT COUNT(*) FROM sensors").Scan(&n)
+	}()
 	select {
 	case err := <-done:
 		if err != nil {
