@@ -433,8 +433,8 @@ type ProbeWorker struct {
 	spawnedIDs map[string]bool
 
 	// lastRespawnCap is the first-tick window (ns) the most recent
-	// syncSensors pass applied to its RESPAWN batch (M5). Written under
-	// pw.mu; atomic so tests and diagnostics read it lock-free.
+	// respawned loop was handed (M5), stored by sensorLoopCap itself.
+	// Atomic so tests and diagnostics read it lock-free.
 	lastRespawnCap atomic.Int64
 
 	// wasPaused records ids the sync passes SAW with state='paused', so
@@ -941,9 +941,6 @@ func (pw *ProbeWorker) syncSensors(ctx context.Context) {
 	// mode is one batch). Still under pw.mu (deferred unlock), exactly like
 	// the in-loop spawn it replaces.
 	respawnCap := respawnCapFor(nResumed)
-	if nResumed > 0 {
-		pw.lastRespawnCap.Store(int64(respawnCap))
-	}
 	for _, sp := range spawns {
 		pw.wg.Add(1)
 		go func() {
@@ -1172,6 +1169,9 @@ func (pw *ProbeWorker) sensorLoopCap(ctx context.Context, c sensorConfig, resume
 	//
 	// RESPAWN exception (resumed, set by syncSensors via spawnedIDs):
 	// cap the first tick at respawnFirstTickCap (see that constant).
+	if resumed {
+		pw.lastRespawnCap.Store(int64(respawnCap)) // the window this loop ACTUALLY got
+	}
 	phase := firstTickPhaseCap(c.id, interval, resumed, respawnCap)
 
 	// Timer (not ticker) so the next-tick delay can adapt: a sensor in
