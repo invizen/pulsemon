@@ -75,7 +75,7 @@ func TestPasswordChangeSingleSetCookieWhenRenewalDue(t *testing.T) {
 	if cs[0].Value == tok || cs[0].Value == "" {
 		t.Fatalf("the single cookie must carry the NEW token, got %q", cs[0].Value)
 	}
-	if _, ok := srv.auth.SessionUser(cs[0].Value); !ok {
+	if _, ok := srv.auth.SessionUser(context.Background(), cs[0].Value); !ok {
 		t.Fatal("rotated token is not a live session")
 	}
 }
@@ -120,7 +120,7 @@ func TestPasswordChangeRotateFailureClearsCookie(t *testing.T) {
 	if len(cs) != 1 || cs[0].Value != "" || cs[0].MaxAge >= 0 {
 		t.Fatalf("want one clearing Set-Cookie, got %v", rec.Header().Values("Set-Cookie"))
 	}
-	if _, ok := srv.auth.SessionUser(tok); ok {
+	if _, ok := srv.auth.SessionUser(context.Background(), tok); ok {
 		t.Fatal("old session survived a failed rotation (must fail closed)")
 	}
 }
