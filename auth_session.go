@@ -353,7 +353,7 @@ func (a *AuthState) dropUserSessionsExcept(username, keepTok string) {
 // user may survive.
 // History: docs/DECISIONS.md → m11-password-change-session-rotation
 func (a *AuthState) RotateUserSessions(username string, cookieSecure bool) (string, error) {
-	tok, err := newSessionToken()
+	tok, err := newSessionTokenFn()
 	if err != nil {
 		a.dropUserSessionsExcept(username, "")
 		return "", err
@@ -382,6 +382,10 @@ func (a *AuthState) SessionCookieSecure(tok string) bool {
 	s, ok := a.sessions[tok]
 	return ok && s.cookieSecure
 }
+
+// newSessionTokenFn is the token-mint seam (tests force a mint failure to
+// pin RotateUserSessions' fail-closed path through the handler).
+var newSessionTokenFn = newSessionToken
 
 // newSessionToken returns an opaque random session id (base64url, 192 bits
 // of entropy — it lives only in the cookie and the in-memory map).

@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"net/http"
 	"strings"
 	"time"
@@ -675,7 +676,9 @@ func (s *Server) handleAuthUserPassword(w http.ResponseWriter, r *http.Request) 
 	// so a shadowing first cookie can't name a stranger's value).
 	pin := s.cookieSecure(r)
 	if tok, ok := s.sessionCookieFrom(r); ok {
-		pin = s.auth.SessionCookieSecure(tok)
+		// OR, never overwrite: Secure only ratchets UP (an HTTP-minted
+		// session rotating over HTTPS must end up pinned Secure).
+		pin = pin || s.auth.SessionCookieSecure(tok)
 	}
 	if err := s.auth.SetUserPassword(r.Context(), user, req.Password); err != nil {
 		// Client gone while queued on bcryptSem:
@@ -695,9 +698,15 @@ func (s *Server) handleAuthUserPassword(w http.ResponseWriter, r *http.Request) 
 		respondInternal(w, "change password", err)
 		return
 	}
-	if newTok, err := s.auth.RotateUserSessions(user, pin); err == nil {
-		s.setAuthCookie(w, r, newTok, pin)
+	newTok, err := s.auth.RotateUserSessions(user, pin)
+	if err != nil {
+		// RotateUserSessions failed CLOSED (every session of the user is
+		// gone): log it and clear the client's now-dead cookie so the UI
+		// lands on the login form instead of looping on a 401.
+		log.Printf("auth: rotate sessions after password change for %s: %v", logSafe(user), err)
+		newTok = ""
 	}
+	s.setAuthCookie(w, r, newTok, pin)
 	respondWithJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 

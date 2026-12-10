@@ -522,6 +522,17 @@ func (s *Server) authGate() http.Handler {
 						noRenew = true
 					}
 				}
+				// M6: the password change is the fourth session-ender: the
+				// handler rotates (old token dropped, ONE new Set-Cookie).
+				// A renewal here would emit a second Set-Cookie carrying
+				// the dying token ahead of the rotated one.
+				if !noRenew && r.Method == http.MethodPost {
+					if rest, ok := strings.CutPrefix(r.URL.Path, "/api/auth/users/"); ok {
+						if name, ok := strings.CutSuffix(rest, "/password"); ok && strings.ToLower(name) == user {
+							noRenew = true
+						}
+					}
+				}
 				if due && !noRenew {
 					s.setAuthCookieLifetime(w, r, tok, pinSecure, renewAge)
 					s.auth.stampCookieIssued(tok)
