@@ -51,7 +51,7 @@ func selfSignedDNSCert(t *testing.T, hostname string) *x509.Certificate {
 // peer IP must now be REFUSED (the old code judged the name, which
 // isPublicProbeIP can't parse, so it was accepted). The same cert from a
 // PRIVATE peer IP stays accepted (the homelab pattern), and a nil peer IP
-// (unresolvable) preserves the legacy name-based acceptance.
+// (non-TCP RemoteAddr) is refused since m3 W2-A.
 func TestVerifyHTTPCertPublicHostnameSelfSignedByPeerIP(t *testing.T) {
 	leaf := selfSignedDNSCert(t, "example.com")
 
@@ -65,9 +65,10 @@ func TestVerifyHTTPCertPublicHostnameSelfSignedByPeerIP(t *testing.T) {
 		t.Fatalf("self-signed cert for a hostname served from a private peer IP must stay accepted: %v", err)
 	}
 
-	// Nil peer IP (unresolvable) + self-signed hostname -> legacy acceptance.
-	if err := verifyHTTPCert([]*x509.Certificate{leaf}, "example.com", nil, false); err != nil {
-		t.Fatalf("self-signed cert for a hostname with no resolved peer IP must keep the legacy acceptance: %v", err)
+	// Nil peer IP (non-TCP RemoteAddr) + self-signed hostname -> REFUSED
+	// (m3, W2-A: was the legacy name-based acceptance — a fail-open).
+	if err := verifyHTTPCert([]*x509.Certificate{leaf}, "example.com", nil, false); err == nil {
+		t.Fatal("self-signed cert for a hostname with an unknown peer must fail closed (m3 W2-A)")
 	}
 }
 
