@@ -557,6 +557,17 @@ func (e *Engine) readRaw() {
 // keeps Run's wg.Wait() (and main's 10s shutdown budget) honest for sensors
 // with long timeouts (up to 30s).
 func (e *Engine) Ping(ctx context.Context, dst net.IP, timeout time.Duration) PingResult {
+	// A reader that gave up (readerGiveUpStreak immediate failures) will
+	// never deliver another reply, yet sends can still succeed — without
+	// this gate every probe waits out its timeout and reports an ordinary
+	// loss (Broken=false), which deriveStatus treats as real packet loss:
+	// the whole ICMP fleet flips to "error" and alerts. Report it as the
+	// broken-probe path instead (hold/degrade to warning, banner stays up).
+	// History: docs/DECISIONS.md -> m1-ping-reader-gave-up
+	if e.readerGaveUp.Load() {
+		probeErrCount.Add(1)
+		return PingResult{Lost: true, Error: errIcmpReaderDead, Broken: true}
+	}
 	// Sequence is 16-bit (the ICMP field width, RFC 792). The pending map is
 	// keyed by (seq, destination), so a reply only ever matches the probe
 	// that sent to that destination. Normally the counter's next value is
@@ -760,6 +771,9 @@ func EngineDead() bool {
 // errNoIcmpTransport is the sentinel for "neither ICMP transport could open".
 // It wraps the underlying errors so diagnostics still surface, but gives
 // healthz / tests a stable thing to match against (errors.Is).
+// errIcmpReaderDead is the Ping error once the reply reader has given up.
+var errIcmpReaderDead = errors.New("icmp: reply reader stopped (socket broken)")
+
 var errNoIcmpTransport = errors.New("icmp: no transport available")
 
 // dnsCacheTTL is how long a resolved ICMP target is reused before

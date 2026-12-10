@@ -6881,3 +6881,11 @@ kept) → red on body-write persistence (n=1). Tree MD5-verified restored.
 
 **Why:** Without this entry the next review pass re-litigates all eight from scratch — six are re-citations of documented decisions and two (Q3, Q6) receive their first written adjudications here. Same pattern as author-qa-wave1-adjudications (2026-12-04).
 **Pinned by:** n/a — docs-only record (no code contract).
+
+## m1-ping-reader-gave-up (ping.go, 2026-12-10)
+
+**Decision:** Engine.Ping short-circuits with PingResult{Lost, Broken:true, Error: errIcmpReaderDead} and bumps probeErrCount when readerGaveUp is set, without sending or waiting out the timeout.
+
+**Why:** Residual of n4-reader-supervisor-and-windows-parity: that work wired readerGaveUp into EngineDead()/healthz but not Ping. A dead reader with a working send path returned an ordinary loss (Broken=false), so deriveStatus treated every ICMP sensor as real packet loss — a fleet-wide false-outage alert storm and a cleared broken-probe banner. Broken=true routes through the existing probeBroken hold/degrade-to-warning contract.
+
+**Pinned by:** ping_reader_dead_test.go — TestPingReaderGaveUpIsBroken (sabotage-verified: without the gate Ping waits the full 2s timeout and returns Broken=false), TestPingReaderAliveNotBroken.
