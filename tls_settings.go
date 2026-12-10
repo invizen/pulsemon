@@ -21,6 +21,8 @@ import (
 	"sync/atomic"
 	"syscall"
 	"time"
+
+	"pulsemon/internal/store"
 )
 
 // TLS certificate/key management from the dashboard (Settings → TLS).
@@ -365,6 +367,38 @@ func scheduleTLSRestart() {
 	}()
 }
 
+// tlsSetListenerPort persists the new HTTPS port; a var so a test can
+// force the post-install save-failure path (M16 rollback pin).
+var tlsSetListenerPort = func(db *store.Store, port int) error {
+	return db.SetSetting("listener_https_port", fmt.Sprintf("%d", port))
+}
+
+// tlsRollbackPair restores the pair to its pre-install bytes (or removes
+// it when this request installed the first pair) after a post-rename
+// failure — M16: a port save that fails AFTER install() renamed the new
+// pair into place must not leave disk and DB diverged (new pair on disk,
+// old port in the DB, no restart to reconcile). Best effort by design:
+// each step logs on failure and the handler's 500 names the save error;
+// a failed rollback leaves the divergence for the operator (re-install
+// the certificate, or set the port again). Key-first order matches the
+// DELETE contract — a partial rollback stays retryable.
+func tlsRollbackPair(dir string, oldCert []byte, hadCert bool, oldKey []byte, hadKey bool) {
+	restore := func(name string, data []byte, had bool) {
+		path := filepath.Join(dir, name)
+		if had {
+			if err := os.WriteFile(path, data, 0o600); err != nil {
+				log.Printf("TLS: ROLLBACK failed to restore %s — disk pair diverged from DB: %v", name, err)
+			}
+			return
+		}
+		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+			log.Printf("TLS: ROLLBACK failed to remove %s — disk pair diverged from DB: %v", name, err)
+		}
+	}
+	restore("key.pem", oldKey, hadKey)
+	restore("cert.pem", oldCert, hadCert)
+}
+
 // handleTLSSettingsPut: POST /api/settings/tls
 // Body: {"cert": "<pem-or-base64>", "key": "<pem-or-base64>", "port": 443}
 // cert+key together = install/replace the pair; port alone = change port.
@@ -481,6 +515,16 @@ func (s *Server) handleTLSSettingsPut(w http.ResponseWriter, r *http.Request) {
 		c := loadListenerCfg(s.db)
 		restartNow = c.certPath != "" || cert != ""
 
+		// M16: snapshot the pre-install pair BEFORE any rename lands — if
+		// the port save below fails AFTER install() renamed the new pair
+		// into place, disk and DB must not diverge: the pair goes back to
+		// these bytes (or is removed entirely on a first install).
+		var (
+			oldCert, oldKey []byte
+			hadCert, hadKey bool
+			pairInstalled   bool // install() renamed a new pair into place in THIS request
+		)
+
 		if cert != "" {
 			// What lands on disk: the FULL chain (leaf + every intermediate),
 			// canonical PEM.
@@ -497,6 +541,20 @@ func (s *Server) handleTLSSettingsPut(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			certPath, keyPath := filepath.Join(dir, "cert.pem"), filepath.Join(dir, "key.pem")
+			// Rollback snapshot (M16): read failures are fatal HERE —
+			// before the renames touch disk — not during the rollback.
+			if b, err := os.ReadFile(certPath); err == nil {
+				oldCert, hadCert = b, true
+			} else if !errors.Is(err, os.ErrNotExist) {
+				failOp, failErr = "read existing cert", err
+				return
+			}
+			if b, err := os.ReadFile(keyPath); err == nil {
+				oldKey, hadKey = b, true
+			} else if !errors.Is(err, os.ErrNotExist) {
+				failOp, failErr = "read existing key", err
+				return
+			}
 			// Atomic install: write BOTH files to temp files in the same dir
 			// (0600, as CreateTemp makes them), re-validate the pair as it
 			// will land on disk (tls.LoadX509KeyPair on the temps), then
@@ -603,6 +661,7 @@ func (s *Server) handleTLSSettingsPut(w http.ResponseWriter, r *http.Request) {
 				failOp, failErr = "install cert", err
 				return
 			}
+			pairInstalled = true
 			log.Printf("TLS: certificate installed (%s, expires %s, %d PEM block(s))",
 				logSafe(parsed.Subject.CommonName), parsed.NotAfter.Format("2006-01-02"), countPEMBlocks(certFile))
 		}
@@ -611,7 +670,15 @@ func (s *Server) handleTLSSettingsPut(w http.ResponseWriter, r *http.Request) {
 		// port changed): the running listener must never be left with a port
 		// that belongs to a pair it does not have.
 		if req.Port != nil {
-			if err := s.db.SetSetting("listener_https_port", fmt.Sprintf("%d", *req.Port)); err != nil {
+			if err := tlsSetListenerPort(s.db, *req.Port); err != nil {
+				// M16: the new pair is already on disk but the port did not
+				// save — roll the pair back to its pre-install state so disk
+				// and DB never diverge (a 500 with no restart would otherwise
+				// leave the listener serving the OLD config against a NEW
+				// pair and a NEW port request that silently vanished).
+				if pairInstalled {
+					tlsRollbackPair(tlsDir(s.db), oldCert, hadCert, oldKey, hadKey)
+				}
 				failOp, failErr = "save port", err
 				return
 			}

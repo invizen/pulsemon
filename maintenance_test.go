@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -11,6 +12,7 @@ import (
 	"pulsemon/internal/store"
 	"sync"
 	"testing"
+	"time"
 )
 
 // sensorState reads one sensor's state column straight from the DB.
@@ -173,14 +175,16 @@ func TestMaintenanceEnableNoActiveSensors(t *testing.T) {
 }
 
 // TestConcurrentEnterMaintenancePreservesSnapshot pins the double-click
-// race end to end, with the interleaving FORCED through the
-// enterMaintenance seam (the same pattern settings_patch_test.go uses to
-// force post-commit failures): both PUTs are held at the seam so BOTH
-// pre-reads of maintenance_mode observe "0" — the exact double-click
-// shape the pre-tx read is racy on. The first PUT commits its enter
-// (pause + snapshot), then the second runs: without the in-tx mode
-// re-check it sees 0 active sensors (the first paused them all) and
-// overwrites the snapshot with "null" — leaving maintenance then resumes
+// race end to end under M16's folded transaction. Both PUTs pre-read
+// maintenance_mode "0" (the exact double-click shape the pre-tx read is
+// racy on), but the write-lock pin at the top of applySettingsTx
+// serializes them: PUT A parks INSIDE its tx at the enterMaintenanceInTx
+// seam holding the lock, and PUT B blocks at the pin — it cannot reach
+// the transition, let alone commit, while A's tx is open. When A commits
+// (pause + snapshot + mode ON), B proceeds: its in-tx mode re-check sees
+// the committed "1" and no-ops, preserving A's snapshot. Without the
+// re-check B would see 0 active sensors (A paused them all) and
+// overwrite the snapshot with "null" — leaving maintenance then resumes
 // NOTHING and strands the whole fleet paused.
 func TestConcurrentEnterMaintenancePreservesSnapshot(t *testing.T) {
 	db := newMaintTestDB(t, []string{maintSeedActive, `INSERT INTO sensors (id, name, target, interval_s, timeout_ms, loss_warn, down_after, spike_mult, state, status, created_at) VALUES ('a2', 'beta', '192.0.2.2', 60, 1000, 25, 2, 3, 'active', 'up', '2026-01-01T00:00:00Z')`})
@@ -188,27 +192,27 @@ func TestConcurrentEnterMaintenancePreservesSnapshot(t *testing.T) {
 	srv := NewServer(db, pw)
 
 	firstReached := make(chan struct{})
-	secondReached := make(chan struct{})
 	releaseA := make(chan struct{})
-	releaseB := make(chan struct{})
 	var mu sync.Mutex
 	enterN := 0
-	origEnter := enterMaintenance
-	enterMaintenance = func(db *store.Store, ctx context.Context) ([]string, error) {
+	origEnter := enterMaintenanceInTx
+	enterMaintenanceInTx = func(ctx context.Context, tx *sql.Tx) ([]string, error) {
 		mu.Lock()
 		enterN++
 		n := enterN
 		mu.Unlock()
 		if n == 1 {
+			// Park PUT A INSIDE its tx: applySettingsTx pinned the write
+			// lock before the transition, so PUT B blocks at the pin
+			// until A commits.
 			close(firstReached)
 			<-releaseA
-		} else {
-			close(secondReached)
-			<-releaseB
 		}
-		return db.EnterMaintenanceWithFreshSnapshot(ctx)
+		// n == 2: PUT B runs its in-tx transition against A's committed
+		// state — the real mode re-check no-ops on "1".
+		return store.EnterMaintenanceInTx(ctx, tx)
 	}
-	defer func() { enterMaintenance = origEnter }()
+	defer func() { enterMaintenanceInTx = origEnter }()
 
 	put := func(done chan<- int) {
 		req, _ := http.NewRequest(http.MethodPut, "/api/settings", bytes.NewBufferString(`{"maintenance_mode":true}`))
@@ -218,15 +222,24 @@ func TestConcurrentEnterMaintenancePreservesSnapshot(t *testing.T) {
 	}
 	codeA := make(chan int, 1)
 	go put(codeA)
-	<-firstReached // PUT A is parked AT the enter — its commit has not happened
+	<-firstReached // PUT A is parked AT the transition, INSIDE its tx
 	codeB := make(chan int, 1)
-	go put(codeB)   // PUT B's pre-read now observes "0" (A hasn't committed)
-	<-secondReached // both pre-reads saw "0" — the double-click shape
-	close(releaseA) // A's enter commits: 2 paused, snapshot [a1 a2], mode ON
+	go put(codeB) // PUT B's pre-read observes "0" (A hasn't committed)
+	// M16: B must NOT complete while A's tx is open — the write-lock pin
+	// serializes the whole settings+transition tx. B completing here would
+	// mean the old pre-commit interleaving is still reachable.
+	select {
+	case code := <-codeB:
+		t.Fatalf("PUT B completed with %d while A's tx was open — the write lock does not serialize concurrent enters", code)
+	case <-time.After(250 * time.Millisecond):
+		// Still blocked at the pin — correct.
+	}
+	close(releaseA) // A's tx commits: 2 paused, snapshot [a1 a2], mode ON
 	if code := <-codeA; code != http.StatusOK {
 		t.Fatalf("PUT A = %d (want 200)", code)
 	}
-	close(releaseB) // B's enter runs AGAINST the committed mode — the race
+	// B proceeds past the pin: its in-tx mode re-check sees the committed
+	// mode "1" → no-op; A's snapshot stands.
 	if code := <-codeB; code != http.StatusOK {
 		t.Fatalf("PUT B = %d (want 200)", code)
 	}
