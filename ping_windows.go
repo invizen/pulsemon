@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"log"
 	"net"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -19,16 +20,33 @@ import (
 // winDgram: unprivileged SOCK_DGRAM ICMP on Windows — the same socket kind
 // ping.exe uses as a normal user (no admin, no CAP_NET_RAW). The Windows IP
 // driver demuxes echo replies to the socket by the ICMP identifier, so we set
-// a constant ID (probeID) in every request; replies are then dispatched by
-// seq + source IP (the source-IP check in Engine.deliver stops cross-sensor
+// a per-engine random ID (winDgram.id, m4) in every request; replies are then
+// dispatched by seq + source IP (the source-IP check in Engine.deliver stops cross-sensor
 // misattribution — the same invariant as the Linux datagram path).
 //
 // Unlike Linux, the reader uses a BLOCKING Recvfrom: closing the handle from
 // Close() (via stop) is what unblocks a pending receive (Winsock returns
 // WSAENOTSOCK), so no Poll loop is needed here. This is simpler than the Linux
 // path and sidesteps the SIGURG/EINTR trap entirely.
+//
+// m4: fd is a RAW windows.Handle — unlike Linux's *icmp.PacketConn it has no
+// reference-counted fdMutex, so a Closesocket racing a Sendto could hit a
+// REUSED handle value (another socket the process opened in between).
+// mu + closed serialize them: send holds RLock across Sendto, close takes the
+// write lock, flips closed and only then closes the handle, and every later
+// send / reader iteration sees closed and refuses. The blocking Recvfrom
+// cannot hold the lock (close must be able to unblock it), so the reader
+// snapshots fd under RLock immediately before the call; the residual window
+// (a handle closed and re-issued between snapshot and syscall) is the
+// accepted floor without a Windows host to prove a timeout-based redesign.
+// id is the echo ID, random per engine (newRawEchoID) so two instances or
+// tests on one Windows host do not share a demux key.
+// History: docs/DECISIONS.md → m4-windgram-close-race-and-random-echo-id
 type winDgram struct {
-	fd windows.Handle
+	mu     sync.RWMutex
+	fd     windows.Handle
+	closed bool
+	id     uint16
 }
 
 func newWinDgram() (*winDgram, error) {
@@ -40,17 +58,17 @@ func newWinDgram() (*winDgram, error) {
 		_ = windows.Closesocket(fd)
 		return nil, err
 	}
-	return &winDgram{fd: fd}, nil
+	return &winDgram{fd: fd, id: newRawEchoID()}, nil
 }
 
 func (t *winDgram) send(dst net.IP, seq uint16) error {
 	// Full ICMP echo request: 8-byte header + payload, incl. checksum. The ID
-	// is set to probeID — the Windows driver uses it to demux replies to our
+	// is set to t.id — the Windows driver uses it to demux replies to our
 	// socket (unlike Linux, the kernel does NOT overwrite the ID).
 	msg := make([]byte, 8+len(probePayload))
-	msg[0] = 8                                   // ICMPTypeEcho
-	binary.BigEndian.PutUint16(msg[4:], probeID) // ID (driver demux key)
-	binary.BigEndian.PutUint16(msg[6:], seq)     // seq
+	msg[0] = 8                                // ICMPTypeEcho
+	binary.BigEndian.PutUint16(msg[4:], t.id) // ID (driver demux key)
+	binary.BigEndian.PutUint16(msg[6:], seq)  // seq
 	copy(msg[8:], probePayload)
 	binary.BigEndian.PutUint16(msg[2:], icmpChecksum(msg))
 
@@ -63,10 +81,27 @@ func (t *winDgram) send(dst net.IP, seq uint16) error {
 	}
 	addr := &windows.SockaddrInet4{}
 	copy(addr.Addr[:], v4)
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	if t.closed {
+		// Same errno a Sendto on the closed handle produced, so the
+		// broken-send classifier (isPlatformBrokenSendErr) behaves as before.
+		return windows.WSAENOTSOCK
+	}
 	return windows.Sendto(t.fd, msg, 0, addr)
 }
 
-func (t *winDgram) close() error { return windows.Closesocket(t.fd) }
+// close is idempotent: the first call closes the handle under the write
+// lock (waiting out any in-flight Sendto), later calls are no-ops.
+func (t *winDgram) close() error {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.closed {
+		return nil
+	}
+	t.closed = true
+	return windows.Closesocket(t.fd)
+}
 
 // isPlatformBrokenSendErr reports the WINDOWS engine-level send errnos:
 // winDgram.send calls windows.Sendto directly, so an invalidated socket
@@ -115,7 +150,13 @@ func (t *winDgram) readDgram(e *Engine) {
 			return
 		default:
 		}
-		n, from, err := windows.Recvfrom(t.fd, buf, 0)
+		t.mu.RLock()
+		fd, closed := t.fd, t.closed
+		t.mu.RUnlock()
+		if closed {
+			return
+		}
+		n, from, err := windows.Recvfrom(fd, buf, 0)
 		if err != nil {
 			// WSAENOTSOCK (the handle was closed by stop) is the normal
 			// shutdown path — exit quietly. Any other error stops the reader
@@ -135,7 +176,7 @@ func (t *winDgram) readDgram(e *Engine) {
 		// the identical constant payload, so it cannot distinguish probes, and
 		// a driver that clips the payload would turn the check into false
 		// losses (unverifiable without a Windows host).
-		if n >= 8 && buf[0] == 0 && buf[1] == 0 && binary.BigEndian.Uint16(buf[4:]) == probeID {
+		if n >= 8 && buf[0] == 0 && buf[1] == 0 && binary.BigEndian.Uint16(buf[4:]) == t.id {
 			seq := binary.BigEndian.Uint16(buf[6:])
 			if sa, ok := from.(*windows.SockaddrInet4); ok {
 				src := make(net.IP, 4)
