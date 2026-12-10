@@ -92,17 +92,21 @@ func runWatchdog(prev, dst, bus string, timeout time.Duration, oldPid int) int {
 		db.Close()
 	}
 	// M11: the unhealthy path must not strand pulsemon.db.preupdate
-	// (a full plaintext copy of the DB secrets), and rolling the binary
-	// back over a DB the broken release migrated forward can crash-loop
-	// the rolled-back binary. When a backup exists, restore it under the
-	// same confirmed-stopped contract the verifier uses (stop if needed,
-	// then re-read the state — a restore under a live writer corrupts
-	// data). When the restore is impossible, the backup is DROPPED rather
-	// than stranded — except when restoreDatabaseFile itself failed,
-	// where the manual-restore message points at the KEPT copy. The
-	// binary rollback + restart below run in every case (the known-good
-	// binary is the best available state); an incomplete DB restore
-	// exits 1.
+	// (a full plaintext copy of the DB secrets) silently, and rolling
+	// the binary back over a DB the broken release migrated forward can
+	// crash-loop the rolled-back binary. When a backup exists, restore
+	// it under the same confirmed-stopped contract the verifier uses
+	// (stop if needed, then re-read the state — a restore under a live
+	// writer corrupts data). When the restore is IMPOSSIBLE, the backup
+	// is KEPT (tightened to 0600) as the manual-restore anchor — R1
+	// follow-up adjudication: dropping it interacted with M14's
+	// refuse-newer-schema guard (rolled-back OLD binary + forward-
+	// migrated DB + no backup = crash-loop with no recovery artifact);
+	// the same secrets already live in the live DB in the same
+	// directory under the same ACL, so the kept copy adds no new
+	// exposure class. The binary rollback + restart below run in every
+	// case (the known-good binary is the best available state); an
+	// incomplete DB restore exits 1.
 	restoreIncomplete := false
 	bkp := preUpdateBackupPath()
 	if _, serr := os.Stat(bkp); serr == nil {
@@ -133,9 +137,14 @@ func runWatchdog(prev, dst, bus string, timeout time.Duration, oldPid int) int {
 			if sErr != nil {
 				why += ", err=" + sErr.Error()
 			}
-			uErr("watchdog: cannot confirm the service is stopped (" + why + ") — dropping the pre-update backup " + bkp + " instead of restoring under a live writer")
-			if rerr := os.Remove(bkp); rerr != nil && !errors.Is(rerr, os.ErrNotExist) {
-				uWarn("watchdog: could not drop the unusable pre-update backup " + bkp + ": " + rerr.Error())
+			// KEEP + loud log (R1 follow-up; see the block comment):
+			// no restore under a live writer, but the copy stays as
+			// the operator's recovery anchor — the rolled-back binary
+			// may refuse a forward-migrated schema (M14) and this is
+			// then the only artifact that matches it.
+			uErr("watchdog: cannot confirm the service is stopped (" + why + ") — KEPT the pre-update backup " + bkp + " (0600) as the manual-restore anchor instead of restoring under a live writer; if the rolled-back binary refuses the database schema, stop the service and restore " + bkp + " over the data DB manually")
+			if cerr := os.Chmod(bkp, 0o600); cerr != nil {
+				uWarn("watchdog: could not tighten the kept pre-update backup " + bkp + " to 0600: " + cerr.Error())
 			}
 		}
 	}

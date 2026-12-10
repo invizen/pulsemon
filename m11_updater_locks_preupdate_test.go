@@ -2,8 +2,9 @@ package main
 
 // M11 regression pins: the update locks must survive a --no-block restart
 // dispatch until the spawning process dies, and the watchdog must never
-// strand pulsemon.db.preupdate — the unhealthy path restores it (or drops
-// it when a restore is impossible), its early exits drop it, and the
+// silently strand pulsemon.db.preupdate — the unhealthy path restores it
+// (or KEEPS it 0600 when a restore is impossible: the manual-restore
+// anchor, R1 follow-up adjudication), its early exits drop it, and the
 // verifier's restore/rollback failures exit 1.
 //
 // The defect shape (2026-12-10 review, M11): handleUpdate deferred
@@ -89,17 +90,31 @@ func TestM11UnhealthyPathRestoresPreUpdateDB(t *testing.T) {
 	}
 }
 
-// TestM11UnhealthyPathDropsBackupWhenRestoreImpossible: the service
+// TestM11UnhealthyPathKeepsBackupWhenRestoreImpossible: the service
 // cannot be confirmed stopped (stop denied — the Windows VSA shape) —
-// the backup must be DROPPED (no stranded plaintext secrets), the live
-// DB untouched, and the binary rollback + restart still run.
-func TestM11UnhealthyPathDropsBackupWhenRestoreImpossible(t *testing.T) {
+// the backup must be KEPT (tightened to 0600) as the manual-restore
+// anchor, the live DB untouched, and the binary rollback + restart still
+// run.
+//
+// R1 follow-up (2026-12-10) inverted this pin's contract (was DROPPED):
+// dropping interacted with M14's refuse-newer-schema guard — the binary
+// rollback lands an OLD binary over a possibly forward-migrated DB, and
+// with the backup gone the crash-loop has no recovery artifact. The kept
+// copy adds no new exposure class (the live DB holds the same secrets in
+// the same directory under the same ACL); 0600 keeps it owner-only.
+func TestM11UnhealthyPathKeepsBackupWhenRestoreImpossible(t *testing.T) {
 	prev, dst := unhealthyWatchdogFixture(t)
 	dbPath := os.Getenv("PULSEMON_DB")
 	if err := os.WriteFile(dbPath, []byte("LIVE-DB"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	bkp := m11Backup(t)
+	// Discriminator for the tighten-to-0600: start from a LOOSER mode so
+	// the pin reds when the chmod is removed (the fixture writes 0600,
+	// which would make a missing chmod invisible).
+	if err := os.Chmod(bkp, 0o644); err != nil {
+		t.Fatal(err)
+	}
 
 	var restarted []string
 	oD, oP := detectRestart, performRestart
@@ -120,8 +135,12 @@ func TestM11UnhealthyPathDropsBackupWhenRestoreImpossible(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("exit = %d, want 0 (the binary rollback + restart still run; only the DB restore was impossible)", code)
 	}
-	if _, err := os.Stat(bkp); !os.IsNotExist(err) {
-		t.Errorf("backup must be dropped when the restore is impossible (stat err = %v)", err)
+	st, err := os.Stat(bkp)
+	if err != nil {
+		t.Fatalf("backup must be KEPT as the manual-restore anchor when the restore is impossible (stat err = %v)", err)
+	}
+	if perm := st.Mode().Perm(); perm != 0o600 {
+		t.Errorf("kept backup mode = %o, want 0600 (the plaintext-secrets copy stays owner-only)", perm)
 	}
 	if b, _ := os.ReadFile(dbPath); string(b) != "LIVE-DB" {
 		t.Errorf("live DB = %q, want LIVE-DB untouched (no restore under a live writer)", b)
