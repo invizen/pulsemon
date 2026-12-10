@@ -27,6 +27,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -139,8 +140,15 @@ func TestM11UnhealthyPathKeepsBackupWhenRestoreImpossible(t *testing.T) {
 	if err != nil {
 		t.Fatalf("backup must be KEPT as the manual-restore anchor when the restore is impossible (stat err = %v)", err)
 	}
-	if perm := st.Mode().Perm(); perm != 0o600 {
-		t.Errorf("kept backup mode = %o, want 0600 (the plaintext-secrets copy stays owner-only)", perm)
+	// The 0600 tighten is a POSIX contract: Go's os.Chmod on Windows maps
+	// only the read-only bit, so stat reports 0666 regardless (Windows
+	// secrets protection rides the ACL/icacls layer, out of this pin's
+	// scope). The KEEP contract itself is platform-independent and is
+	// asserted above (windows-triage-wave-2).
+	if runtime.GOOS != "windows" {
+		if perm := st.Mode().Perm(); perm != 0o600 {
+			t.Errorf("kept backup mode = %o, want 0600 (the plaintext-secrets copy stays owner-only)", perm)
+		}
 	}
 	if b, _ := os.ReadFile(dbPath); string(b) != "LIVE-DB" {
 		t.Errorf("live DB = %q, want LIVE-DB untouched (no restore under a live writer)", b)

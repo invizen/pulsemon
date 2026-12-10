@@ -58,8 +58,23 @@ func TestStoreHygieneWALTruncatedOnTick(t *testing.T) {
 		t.Fatalf("NewStore: %v", err)
 	}
 	defer st.Close()
-	if err := st.InitSchema(); err != nil {
-		t.Fatalf("InitSchema: %v", err)
+	// The 50ms tick can race InitSchema's migration writes: a TRUNCATE
+	// checkpoint on another connection blocks a read->write migration
+	// upgrade with a non-retryable SQLITE_BUSY (busy_timeout does not
+	// cover upgrade conflicts). Retry the whole InitSchema on BUSY —
+	// setup robustness only; the truncation assertion below is untouched.
+	// Seen under parallel CI jobs; production's first tick is 15min out
+	// (windows-triage-wave-2).
+	var schemaErr error
+	for attempt := 0; attempt < 10; attempt++ {
+		schemaErr = st.InitSchema()
+		if schemaErr == nil || !strings.Contains(schemaErr.Error(), "SQLITE_BUSY") {
+			break
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	if schemaErr != nil {
+		t.Fatalf("InitSchema: %v", schemaErr)
 	}
 	seedSensors(t, st, 2000)
 
@@ -154,7 +169,10 @@ func readStoreSource(t *testing.T) string {
 	if err != nil {
 		t.Fatalf("read store.go: %v", err)
 	}
-	return string(src)
+	// Windows autocrlf checkouts turn every line into ...\r\n, which breaks
+	// line-anchored slicing ("\n}\n") in storeFuncBody; normalize before
+	// slicing (the 7799210 class — windows-triage-wave-2).
+	return strings.ReplaceAll(string(src), "\r\n", "\n")
 }
 
 // TestStoreHygieneWiringSourceShape pins the wiring the behavioral tests

@@ -7441,3 +7441,28 @@ surfacing it. Reorder blurs the focused card: server ordering is
 deterministic and the blur is cosmetic (no state loss — the focused sensor's
 data survives the reorder). Both recorded; revisit only if the API ever emits
 non-unique ids.
+
+## windows-triage-wave-2-integration (2026-12-10, integration card t_a70b7abb)
+Trial-merge Windows verdict (batch-trial-merge, first merged-tree test-windows run — 48624790159 on
+3cc03fd + 48626140551 on l-pulsemon-w1a@54139a5): 4 reds, ALL test-side, zero product bugs found in
+the merged tree. Same triage rules as windows-triage-wave-1 (guard with reason / fix test / genuine
+bug → own finding):
+- `TestStoreHygieneWiringSourceShape` (internal/store) — FIX TEST: `readStoreSource` now normalizes
+  CRLF before `storeFuncBody` slices on `\n}\n`; autocrlf checkouts made every line `}\r` ("no
+  function body end found"). The 7799210/aaf523e class, one file later than the wave-1 sweep (this
+  pin predates it).
+- `TestStoreHygieneWALTruncatedOnTick` (internal/store) — FIX TEST: bounded InitSchema retry on
+  SQLITE_BUSY. The 50ms test tick's TRUNCATE checkpoint blocks migration 15's read→write upgrade
+  with a non-retryable BUSY (busy_timeout does not cover upgrade conflicts); R1 predicted this exact
+  flake ("50ms tick vs migration under load"). Retried whole InitSchema 10×100ms; the truncation
+  assertion itself is untouched. Production's first tick is 15min out.
+- `TestTlsPayloadMemoizesOnMtime` — FIX TEST: forward-stamp the invalidation Chtimes +10s. Windows
+  filetime ticks are coarse enough that `time.Now()` can land in origMTime's bucket → memo serves
+  the stale alpha payload. The 2afc62c class (TestHotReloadCertStatMemo).
+- `TestM11UnhealthyPathKeepsBackupWhenRestoreImpossible` — GUARD (reason): the 0600-tighten
+  assertion is now `runtime.GOOS != "windows"`. Go's os.Chmod on Windows maps only the read-only
+  bit, so stat reports 0666 regardless of the tighten; Windows secrets protection rides the
+  ACL/icacls layer, out of this pin's scope. The KEEP contract (backup survives as the manual-
+  restore anchor, exit 0, live DB untouched) stays asserted on every platform.
+Not runnable on the integration box (Linux-only): these fixes are gated by the next
+batch-trial-merge CI run (test + test-windows jobs). Test-only changes; no product behavior moved.
