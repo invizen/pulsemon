@@ -7511,3 +7511,125 @@ Checked and already fail-closed (no change): `m13_service_startup_test.go`, `win
 
 **Pinned by:** the repaired pins themselves, plus `TestFuncBodyFailClosed` for the shared helper.
 Sabotage-verified (zentest): each pin's terminator was made to MISS in a compiling way (trailing space on the closing `}` of the pinned function so the NEXT function's end would match / `baseCancel()` → `(baseCancel)()` / `end;` indented in the .iss) — note that for a function-end miss the old idiom's fail-open mode is a SPILL into the next declaration, which the helper's spill guard now rejects → every repaired pin goes red, while the same sabotage on the base tree (c5aa956 pins) stays GREEN (proves the old shape failed open); tree MD5-verified restored.
+## nits-release-host-case-and-zone (update_verify.go, 2026-12-10)
+
+**Decision:** releaseHostAllowed now lowercases the host before matching, and the
+githubusercontent.com CDN zone is no longer admitted by dotted-suffix wildcard:
+the two asset hosts (objects.githubusercontent.com,
+release-assets.githubusercontent.com) are explicit entries in
+permittedReleaseHosts. The bare githubusercontent.com apex is refused.
+**Why:** DNS names are case-insensitive — the old case-sensitive map refused a
+legitimate mixed-case redirect (Objects.GitHubUserContent.com), failing an
+otherwise-valid update; the suffix rule admitted every *.githubusercontent.com
+subdomain, far beyond the two hosts that serve release assets. ed25519 signing
+still protects authenticity; this is defense in depth. Both the initial-URL path
+(releaseURLAllowed) and the redirect path (releaseCheckRedirect) share the one
+function, so the policies cannot drift.
+**Pinned by:** release_host_allowlist_test.go —
+TestReleaseHostAllowedCaseInsensitive (mixed-case allowed hosts accepted; reds
+if ToLower is removed), TestReleaseHostAllowedNoZoneWildcard (raw.githubusercontent.com,
+private-user-images…, apex, evilgithubusercontent.com lookalike, and suffix
+attacks refused; reds if the wildcard returns), TestReleaseURLAllowedCaseVariant
+(the initial-URL path carries both rules; positive controls: api.github.com
+accepted, cleartext refused). Existing pins unchanged and green:
+batch3_m5_m7_m9_test.go, update_transport_hardening_test.go (lookalike + scheme
+rules), m10_download_budget_test.go (downloadAsset shape).
+
+Sabotage-verified: S1a (remove ToLower → case pin reds), S1b (restore suffix
+wildcard → zone pin reds); tree MD5-verified restored; green-after re-run.
+
+## nits-sensor-count-deleting-rows (api_sensors.go, 2026-12-10)
+
+**Decision:** cachedSensorCount (the healthz sensor count behind the 2s cache)
+now excludes in-flight 'deleting' rows — `SELECT COUNT(*) FROM sensors WHERE
+state <> 'deleting'` — the same filter fetchSensors applies.
+**Why:** the old bare COUNT(*) counted rows mid-deletion that fetchSensors
+hides, so /api/healthz over-reported by exactly the sensors being deleted and
+disagreed with GET /api/sensors for as long as the cache held the stale number.
+**Pinned by:** sensor_count_deleting_test.go —
+TestCachedSensorCountExcludesDeletingRows (active+active baseline 2; mark one
+'deleting' → 1; seed a 'paused' → 2 again (paused is live — the filter is
+specific to 'deleting'); the healthz "sensors" field carries the filtered
+count). Reds if the WHERE clause is removed. Existing pins green: m13,
+sensor_history_single_query (handleSensorHistory untouched), healthz suite.
+
+Sabotage-verified: S2 (drop the WHERE clause → pin reds); tree MD5-verified
+restored; green-after re-run.
+
+## nits-usage-text-shared (main.go, 2026-12-10)
+
+**Decision:** main.go's two identical inline Usage: literals (the unknown-flag
+and unknown-command arms of dispatch) are replaced by ONE shared cliUsage
+constant, and the text now lists every dispatched case — including restart and
+sign, which both old copies omitted.
+**Why:** the duplicated literals carried a drift risk (they had already drifted
+from dispatch: restart and sign were missing from both). One constant + a pin
+makes silent drift impossible.
+**Pinned by:** cli_usage_test.go —
+TestUsageTextCoversEveryDispatchedCase: AST arm parses main.go, collects every
+string case dispatch() switches on, and requires each as a token of the usage
+text (reds if a case is missing — the restart/sign omission reds the old shape);
+behavior arm runs both unknown-input arms and requires identical usage text
+plus restart/sign present. Fail-closed: dispatch() anchor or <7 cases →
+t.Fatal. Existing cli_test.go dispatch pins green.
+
+Sabotage-verified: S3a (drop the restart line → pin reds), S3b (drop the sign
+line → pin reds); tree MD5-verified restored; green-after re-run.
+
+## nits-response-controller-dead-guard-sweep (api_sensors.go, api_settings.go, update_api.go, 2026-12-10)
+
+**Decision:** all eight production NewResponseController sites (api_sensors.go
+x5, api_settings.go x1, update_api.go x2) carried `if rc := ...; rc != nil`
+guards. Probes (nil writer AND real writer) show NewResponseController never
+returns nil, so every guard was dead code, always true. The sweep removes the
+guard at all eight sites, keeps each SetWriteDeadline extension, and documents
+the deliberate error drop with a one-line best-effort comment. No behavioral
+change: the guards were always true; the `_ =` drops were deliberate (a failed
+extension just leaves the server default write deadline standing). The two
+update_api.go sites share handleUpdate's scope, so they use the method-chain
+form (`_ = http.NewResponseController(w).SetWriteDeadline(...)`); api_sensors.go
+keeps the rc-receiver form its batch3_c2 pin requires.
+**Why:** operator card amendment (2026-12-10): @claude's three-bucket rubric
+collapses — zero else branches, zero rc.Flush() calls anywhere (the only
+w.(http.Flusher) is update_api.go:342's independent ok-guarded direct flush);
+all eight sites are bucket 1 (dead-guard removal, cosmetic). The originally
+written "Flusher pin that fails today" is vacuous (no fallback sites) and is
+replaced by the regression guard below.
+**Pinned by:** response_controller_sites_test.go —
+TestResponseControllerSitesKeepDeadlineExtension (shape-agnostic counts per
+file: sites, SetWriteDeadline mentions, best-effort comments == 5/1/2; the
+dead-guard shape absent; reds if the guard returns, an extension is dropped,
+or a comment is stripped). Existing pins green: batch3_c2 (4x rc.SetWriteDeadline
+120s), n6 (SetWriteDeadline >= 2, last after installBinary), gzip_test (Unwrap
+carries the deadline), write_deadline_pins.
+
+Sabotage-verified: S4a (dead guard restored → reds), S4b (deadline extension
+dropped → reds), S4c (best-effort comment stripped → reds); tree MD5-verified
+restored; green-after re-run.
+
+## nits-raw-read-pin-sweep-verdicts (docs, 2026-12-10)
+
+**Decision:** recorded wave-1 verdicts for the raw-read source pins (pins that
+os.ReadFile a source file and assert on its shape) — NO conversion work, per
+the standing "don't convert the lucky ones" call. Enumerated:
+doc_comment_pin (main.go), install_proto_pin (install.sh, Contains-only →
+CRLF-resistant), internal/store db_test (store.go, funcBody "\nfunc " slice →
+fail-closed), m10_download_budget (update_verify.go, downloadAsset slice →
+fail-closed), m13_deleting_filter + sensor_history_single_query (api_sensors.go,
+"\nfunc " slice → fail-closed), m6_dead_filter_status (api_settings.go,
+Contains-only → CRLF-resistant), maintainability_pin (auth.go → fail-closed),
+probe_remember_status (probe.go, absence pin, needle newline-free → CRLF can't
+vacuously pass), shutdown_close (main.go block slice → fail-closed),
+smtp_budget_m8 (smtp.go, alerts_state.go "\n}\n" slice → fail-closed; corner:
+CRLF scope-degradation of the alerts_state slice, but needle
+retryJitter(alertRetryAfter) occurs exactly once → no practical fail-open;
+file owned by the nits-A lane), windows_service (pulsemon.iss, natively CRLF +
+readSource normalizes), update_rollback_self/restore (rollback + watchdog
+sources → fail-closed). store_hygiene's storeFuncBody was already converted to
+readSource in wave-1.
+**Why:** every pin is either fail-closed (slice miss → t.Fatal, loud) or
+CRLF-resistant (single-line Contains / newline-free needle). Zero fail-open
+trim/index defects → zero conversions. Converting green pins is unverifiable
+and a future pin edit could make a lucky one brittle (standing call).
+**Pinned by:** n/a — verdict record; the pins themselves stay as-is and were
+re-run green in this batch's gate (35 pin+targeted tests).

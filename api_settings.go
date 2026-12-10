@@ -1141,9 +1141,9 @@ func (s *Server) handleSettingsTest(w http.ResponseWriter, r *http.Request) {
 	// budget (~15s), which plus the pre-flight reads can graze the 30s
 	// server WriteTimeout: extend this connection's write deadline the way
 	// handleUpdate does, so the response lands instead of a broken pipe.
-	if rc := http.NewResponseController(w); rc != nil {
-		_ = rc.SetWriteDeadline(time.Now().Add(45 * time.Second))
-	}
+	// Best-effort: the controller is never nil; a dropped error just leaves the server default write deadline standing.
+	rc := http.NewResponseController(w)
+	_ = rc.SetWriteDeadline(time.Now().Add(45 * time.Second))
 	// pass the TRIMMED kind (the lookup above trims; a raw padded
 	// kind would not match the provider inside TestWebhook).
 	ok, detail := s.probeWorker.TestWebhook(r.Context(), strings.TrimSpace(req.Kind))
