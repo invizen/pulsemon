@@ -214,3 +214,114 @@ func TestM14bDisableCancelledCtxFailsLoud(t *testing.T) {
 		t.Errorf("users = %d after live Disable; want 0", n)
 	}
 }
+
+// TestM14bSessionValidationCancelledCtxDoesNotStampCache: R1-followup2
+// concern 7 — userExists FAILS OPEN on a cancelled-ctx read error, and
+// that fail-open must not become a cache verdict: a pre-cancelled (or
+// mid-query-cancelled) request ctx gets not-ok WITHOUT stamping
+// userOKCache, WITHOUT sliding the session, and WITHOUT dropping the
+// session (a disconnect is not an account deletion). The live control
+// validates and stamps.
+func TestM14bSessionValidationCancelledCtxDoesNotStampCache(t *testing.T) {
+	a, tok := newAuthSessionFixture(t)
+	expireUserOKCache(a, "admin") // force the live re-query path
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if u, ok := a.SessionUser(ctx, tok); ok {
+		t.Errorf("SessionUser with a pre-cancelled ctx = (%q, true); want not-ok — a dead request ctx must not ride userExists' fail-open", u)
+	}
+	a.mu.Lock()
+	_, stamped := a.userOKCache["admin"]
+	_, live := a.sessions[tok]
+	a.mu.Unlock()
+	if stamped {
+		t.Error("userOKCache[admin] was stamped on a cancelled-ctx validation; want untouched — fail-open on a dead ctx is not a verdict")
+	}
+	if !live {
+		t.Error("session dropped on a cancelled-ctx validation; want alive — a client disconnect must not kill the session")
+	}
+
+	// Live control: the same session validates and stamps the cache.
+	if _, ok := a.SessionUser(context.Background(), tok); !ok {
+		t.Fatal("live-ctx SessionUser = not-ok; want ok")
+	}
+	a.mu.Lock()
+	_, stamped = a.userOKCache["admin"]
+	a.mu.Unlock()
+	if !stamped {
+		t.Error("userOKCache[admin] not stamped after a live-ctx validation; want stamped")
+	}
+}
+
+// TestM14bUserHashMatchesCancelledCtxFailsClosed: the post-KDF hash
+// re-check runs under the caller's ctx and fails CLOSED on a cancelled
+// read — minting on an unverifiable row is the escalation this prevents.
+// Sabotage-extension vector (R1-followup2 concern 7): reverting
+// userHashMatches to a Background QueryRow keeps the query succeeding on
+// a dead ctx — this pin catches it.
+func TestM14bUserHashMatchesCancelledCtxFailsClosed(t *testing.T) {
+	db := newTestDB(t)
+	if _, err := db.Exec(`INSERT INTO users (username, password_hash, created_at, is_admin) VALUES ('alice', 'hash-1', '2026-01-01T00:00:00Z', 0)`); err != nil {
+		t.Fatalf("seed alice: %v", err)
+	}
+	a := NewAuthState(db)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if a.userHashMatches(ctx, "alice", "hash-1") {
+		t.Error("userHashMatches with a cancelled ctx = true for a MATCHING hash; want false (fail closed — the re-check must run under the request ctx)")
+	}
+	if !a.userHashMatches(context.Background(), "alice", "hash-1") {
+		t.Error("live-ctx userHashMatches = false for a matching hash; want true")
+	}
+}
+
+// TestM14bSetUserPasswordCtxCancelledCtxFailsLoud: the password write
+// runs under the caller's ctx — a cancelled ctx errors and leaves the
+// stored hash untouched; the live control lands. Sabotage-extension
+// vector (R1-followup2 concern 7): reverting the twin to a Background
+// Exec lets the cancelled write land.
+func TestM14bSetUserPasswordCtxCancelledCtxFailsLoud(t *testing.T) {
+	db := newTestDB(t)
+	if _, err := db.Exec(`INSERT INTO users (username, password_hash, created_at, is_admin) VALUES ('alice', 'hash-old', '2026-01-01T00:00:00Z', 0)`); err != nil {
+		t.Fatalf("seed alice: %v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := db.SetUserPasswordCtx(ctx, "alice", "hash-new"); err == nil {
+		t.Error("SetUserPasswordCtx with a cancelled ctx: nil error; want the write to abort")
+	}
+	if got, _ := db.UserHash("alice"); got != "hash-old" {
+		t.Errorf("password_hash = %q after a cancelled SetUserPasswordCtx; want hash-old — the write must not run on a hidden Background ctx", got)
+	}
+	if err := db.SetUserPasswordCtx(context.Background(), "alice", "hash-new"); err != nil {
+		t.Fatalf("live SetUserPasswordCtx: %v", err)
+	}
+	if got, _ := db.UserHash("alice"); got != "hash-new" {
+		t.Errorf("password_hash = %q after a live SetUserPasswordCtx; want hash-new", got)
+	}
+}
+
+// TestM14bUserHashCtxCancelledCtxAborts: the login-path hash read runs
+// under the caller's ctx — a cancelled ctx errors with an empty hash.
+// Sabotage-extension vector (R1-followup2 concern 7): reverting the
+// twin to a Background QueryRow returns the hash on a dead ctx.
+func TestM14bUserHashCtxCancelledCtxAborts(t *testing.T) {
+	db := newTestDB(t)
+	if _, err := db.Exec(`INSERT INTO users (username, password_hash, created_at, is_admin) VALUES ('alice', 'hash-1', '2026-01-01T00:00:00Z', 0)`); err != nil {
+		t.Fatalf("seed alice: %v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	h, err := db.UserHashCtx(ctx, "alice")
+	if err == nil {
+		t.Errorf("UserHashCtx with a cancelled ctx: nil error (hash %q); want the read to abort", h)
+	}
+	if h != "" {
+		t.Errorf("UserHashCtx returned %q on a cancelled ctx; want empty", h)
+	}
+	h2, err := db.UserHashCtx(context.Background(), "alice")
+	if err != nil || h2 != "hash-1" {
+		t.Errorf("live UserHashCtx = (%q, %v); want (hash-1, nil)", h2, err)
+	}
+}

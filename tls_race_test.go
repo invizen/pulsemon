@@ -55,6 +55,7 @@ func newTLSTestServer(t *testing.T) (*Server, string) {
 	atomic.StoreInt32(&tlsRestartPending, 0)
 	tlsSettingsMu.Lock()
 	tlsRestarting = false
+	tlsRestartingUntil = time.Time{}
 	tlsSettingsMu.Unlock()
 	setRestartFnsForTest(func() error { return nil }, func() {})
 	origTestBind := tlsTestBind
@@ -71,6 +72,7 @@ func newTLSTestServer(t *testing.T) (*Server, string) {
 		// covered by the next test's up-front clear.
 		if tlsSettingsMu.TryLock() {
 			tlsRestarting = false
+			tlsRestartingUntil = time.Time{}
 			atomic.StoreInt32(&tlsRestartPending, 0)
 			tlsSettingsMu.Unlock()
 		}

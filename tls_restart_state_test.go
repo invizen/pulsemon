@@ -76,9 +76,11 @@ func TestTLSRestartFailedReArms(t *testing.T) {
 		atomic.StoreInt32(&tlsRestartPending, 0)
 		// M8 added tlsRestarting: the "successful restart" arm below
 		// leaves it set (the process is being replaced), and later
-		// tests' PUT/DELETE would 503 on it. Clear it with the lock.
+		// tests' PUT/DELETE would 503 on it. Clear it (and its
+		// R1-followup2 deadline) with the lock.
 		tlsSettingsMu.Lock()
 		tlsRestarting = false
+		tlsRestartingUntil = time.Time{}
 		tlsSettingsMu.Unlock()
 	}()
 

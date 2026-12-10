@@ -363,6 +363,27 @@ var tlsRestartFn = requestRestart
 // Guarded by tlsSettingsMu.
 var tlsRestarting bool
 
+// tlsRestartingUntil is when tlsRestarting EXPIRES (guarded by
+// tlsSettingsMu, stamped together with the flag). The systemd path
+// reports restarted=true as soon as the DETACHED helper process starts —
+// if the helper's `systemctl restart` then fails, the process is never
+// replaced, and a bare flag would stick forever, 503-ing every TLS
+// mutation until a manual restart (R1-followup2 concern 4). Every
+// genuine restarted=true path replaces the process well inside
+// tlsRestartExpiry (SIGTERM from systemctl's stop phase, container
+// self-SIGTERM, re-exec + self-SIGTERM), so by the deadline a
+// still-set flag means the restart FAILED: tlsRestartGate clears it and
+// re-arms the dedupe flag so the next mutation's restart schedules.
+var tlsRestartingUntil time.Time
+
+// tlsRestartExpiry bounds how long tlsRestarting may block TLS mutations
+// without the process being replaced. 60s: orders of magnitude beyond
+// every genuine restart path's death window (all are sub-second SIGTERM
+// or re-exec handoffs), so a still-set flag at the deadline can only
+// mean the detached restart failed — the stuck endpoint self-heals on
+// the next TLS request instead of demanding a service restart.
+const tlsRestartExpiry = 60 * time.Second
+
 // scheduleTLSRestart schedules a single delayed restart. The
 // atomic guard deduplicates (only the first call schedules); the 200ms
 // delay gives net/http time to flush the response; and tlsSettingsMu is
@@ -383,8 +404,12 @@ func scheduleTLSRestart() {
 		if out.restarted {
 			// The process is going away (SIGTERM via systemctl, or
 			// re-exec): mark the restart in flight so later mutations
-			// 503 instead of mutating disk under it.
+			// 503 instead of mutating disk under it. The deadline is
+			// stamped WITH the flag: a detached helper whose restart
+			// never lands must not pin the flag forever
+			// (R1-followup2 concern 4 — tlsRestartGate).
 			tlsRestarting = true
+			tlsRestartingUntil = time.Now().Add(tlsRestartExpiry)
 		} else {
 			// A restart that did NOT happen must re-arm the dedupe flag,
 			// or every later TLS change is silently dropped until the
@@ -396,6 +421,29 @@ func scheduleTLSRestart() {
 			log.Printf("TLS config applied but auto-restart unavailable: %s", out.hint)
 		}
 	}()
+}
+
+// tlsRestartGate reports whether a TLS mutation must 503 because a
+// restart is genuinely in flight. The caller MUST hold tlsSettingsMu.
+// A flag past its deadline means the detached restart never completed
+// (the systemd helper's `systemctl restart` failed — the process is
+// still here): the flag and deadline clear, the dedupe flag re-arms so
+// this request's restart can actually schedule, and the mutation
+// proceeds (R1-followup2 concern 4: a failed helper must not 503 the
+// endpoint forever).
+func tlsRestartGate() bool {
+	if !tlsRestarting {
+		return false
+	}
+	until := tlsRestartingUntil
+	if time.Now().Before(until) {
+		return true // a genuine restart is underway — hold mutations off
+	}
+	tlsRestarting = false
+	tlsRestartingUntil = time.Time{}
+	atomic.StoreInt32(&tlsRestartPending, 0)
+	log.Printf("TLS: restart-in-flight flag stale (set ~%s ago, process never replaced) — treating the detached restart as failed and re-arming the restart gate", time.Since(until.Add(-tlsRestartExpiry)).Round(time.Second))
+	return false
 }
 
 // tlsSetListenerPort persists the new HTTPS port; a var so a test can
@@ -545,7 +593,7 @@ func (s *Server) handleTLSSettingsPut(w http.ResponseWriter, r *http.Request) {
 	func() {
 		tlsSettingsMu.Lock()
 		defer tlsSettingsMu.Unlock()
-		if tlsRestarting {
+		if tlsRestartGate() {
 			errCode, errMsg = http.StatusServiceUnavailable, "TLS restart in flight; the process is being replaced — retry once it is back"
 			return
 		}
@@ -781,7 +829,7 @@ func (s *Server) handleTLSSettingsDelete(w http.ResponseWriter, r *http.Request)
 	func() {
 		tlsSettingsMu.Lock()
 		defer tlsSettingsMu.Unlock()
-		if tlsRestarting {
+		if tlsRestartGate() {
 			errCode, errMsg = http.StatusServiceUnavailable, "TLS restart in flight; the process is being replaced — retry once it is back"
 			return
 		}

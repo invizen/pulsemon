@@ -42,9 +42,12 @@ func TestTLSRestartingFlagBlocksConcurrentMutation(t *testing.T) {
 	installTestPair(t, srv, "8443")
 
 	// Mark a restart in flight, exactly as the restart goroutine does
-	// after tlsRestartFn reports restarted=true.
+	// after tlsRestartFn reports restarted=true — flag AND fresh
+	// deadline (the R1-followup2 concern-4 deadline layer: a flag
+	// without a future deadline reads as expired and stops blocking).
 	tlsSettingsMu.Lock()
 	tlsRestarting = true
+	tlsRestartingUntil = time.Now().Add(time.Minute)
 	tlsSettingsMu.Unlock()
 
 	if code := tlsPutPortOnly(t, srv, 8444).Code; code != http.StatusServiceUnavailable {
@@ -57,6 +60,7 @@ func TestTLSRestartingFlagBlocksConcurrentMutation(t *testing.T) {
 	// The restart completes (flag cleared): mutations work again.
 	tlsSettingsMu.Lock()
 	tlsRestarting = false
+	tlsRestartingUntil = time.Time{}
 	tlsSettingsMu.Unlock()
 	if code := tlsPutPortOnly(t, srv, 8445).Code; code != http.StatusOK {
 		t.Errorf("PUT after restart completed: %d, want 200", code)
