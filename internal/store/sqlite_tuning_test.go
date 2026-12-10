@@ -18,7 +18,7 @@ import (
 // write lock runs the mode switch with busy_timeout = 0 and fails
 // immediately with SQLITE_BUSY. busy_timeout must precede it.
 func TestDSNPragmaOrderPinsBusyTimeoutFirst(t *testing.T) {
-	dsn := dsnWithPragmas("file:/tmp/x.db", 15000)
+	dsn := dsnWithPragmas("file:/tmp/x.db", 15000, -8000)
 	bt := strings.Index(dsn, "busy_timeout(15000)")
 	wal := strings.Index(dsn, "journal_mode(WAL)")
 	if bt < 0 || wal < 0 {
