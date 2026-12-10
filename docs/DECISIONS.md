@@ -6993,3 +6993,11 @@ kept) → red on body-write persistence (n=1). Tree MD5-verified restored.
 **Why:** 8bit embedded the up-to-2048-byte target on a single line, past RFC 5321's 998-octet cap (strict MTAs reject/truncate); the hardcoded StartTLS config bypassed the test/trust seam so STARTTLS+AUTH was never testable in-process; strings.Split(from,'@')!=2 produced '<hex@>'; and the two config-permanent cases burned 3 attempts (+12s per-sensor FIFO) before failing.
 
 **Pinned by:** smtp_m9_test.go — TestSMTPBodyQuotedPrintableLineCap, TestSMTPMessageIDDomain(+OnWire), TestSMTPStartTLSUsesConfigSeam (starttls+auto, closes the zero-e2e STARTTLS/AUTH PLAIN gap), TestSMTPCredsPlaintextAndAuthLoginOnlyArePermanentConfig; each sub-fix sabotage-verified separately (tls/dom/perm/qp).
+
+## m10-webhook-validation-caps-and-dns-bound (webhook.go, api_settings.go, 2026-12-10)
+
+**Decision:** validateWebhookURLNoDNS caps the URL at 2048 bytes and rejects ports outside 1-65535 (strictPort); telegram chat_id and smtp username/password are capped at 256 bytes in validateProviderUpdateInternal (api_settings.go); dialChecked now bounds its LookupIP with webhookLookupTimeout (5s, a test-shortenable var shared with dialCheckedCleartext and validateWebhookURL); dialCheckedCleartext gains the net.ParseIP fast path (no DNS for a literal).
+
+**Why:** A :0/:99999 URL saved cleanly and then failed every delivery; unbounded URL/credential fields were stored and re-rendered per alert; dialChecked passed the raw ctx to LookupIP so a hung resolver held the delivery for the whole transport budget instead of the 5s the sibling dialers enforce. The n2 source-shape test now accepts the webhookLookupTimeout spelling of the caller-derived cap. api_settings.go edit is confined to the provider-extras validation block, landing before W2.
+
+**Pinned by:** webhook_m10_test.go — TestValidateWebhookURLCapsLengthAndPort, TestProviderExtraFieldCaps, TestDialCheckedLookupBounded, TestDialCheckedCleartextIPLiteralSkipsDNS; each sub-fix (len/port/lookup-bound/literal/caps) sabotage-verified separately.
