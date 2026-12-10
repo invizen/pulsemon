@@ -6977,3 +6977,11 @@ kept) → red on body-write persistence (n=1). Tree MD5-verified restored.
 **Why:** A parent DeadlineExceeded means DNS burned the probe budget — serving the stale IP made pingHost/probeTCP report packet/connect loss instead of a DNS failure. The nil guard removes a nil deref on a (nil,nil) lookup. An expired pooled cert reported UP for up to the 10m freshness window.
 
 **Pinned by:** m5_residual_test.go — TestResolveICMPNoStaleFallbackOnParentDeadline, TestResolveICMPNilAddrNoPanic, TestExpiredCachedNotAfterForcesFreshDial (each sabotage-verified individually against HEAD).
+
+## m6-warmstats-chunk-retry-partial (stats.go, probe.go, 2026-12-10)
+
+**Decision:** DEVIATION FLAG: a failed Phase-1 24h chunk is retried ONCE with the identical 24h query; only if the retry also fails do its sensors fall to the LIMIT-60 backfill, and that series is marked partial (probeSeries.partialUntil = now+24h, lapsing once a live full window exists; carried through assignData). The partial mark is internal + logged ('published PARTIAL'); it is NOT yet surfaced in the SensorStats JSON (uptime_24h_partial) because that touches api_sensors.go/web/, outside lane B — a follow-up for the owning lane.
+
+**Why:** m8-warm-truncated-publish assumed LIMIT 60 is a superset of the 24h window; true only for slow sensors. For a 5s/60s sensor (1,440-17,280 probes/24h) it published 60 rows as the 24h window, corrupting uptime_24h and truncating the graph to 5min-1h. Retrying the same query fixes the common transient (SQLITE_BUSY); the fallback keeps the sensor visible but no longer claims completeness. Deviation from the review's 'retry rather than funnel through LIMIT 60': we keep LIMIT 60 as a last resort so a persistently failing chunk still yields an inspector tail.
+
+**Pinned by:** m6_warm_retry_test.go — TestWarmChunkFailureRetriedWith24hQuery (sabotage: no retry -> fails), TestWarmChunkDoubleFailureMarksPartial (sabotage: no mark -> fails), TestWarmNoFailureNotPartial (control); existing TestWarmChunkRowsErrRequeuesSensor still green.

@@ -103,6 +103,7 @@ func (ps *probeSeries) assignData(other *probeSeries) {
 	ps.bucketStart = other.bucketStart
 	ps.total24 = other.total24
 	ps.lost24 = other.lost24
+	ps.partialUntil = other.partialUntil
 }
 
 // rawWindowSecs is the time span the raw tier keeps at full resolution: the
