@@ -6,6 +6,7 @@ import { execFileSync } from 'node:child_process';
 
 const APP_JS = new URL('../app.js', import.meta.url).pathname;
 const THEME_JS = new URL('../theme.js', import.meta.url).pathname;
+const INDEX_HTML = new URL('../index.html', import.meta.url).pathname;
 const appSource = readFileSync(APP_JS, 'utf8');
 const themeSource = readFileSync(THEME_JS, 'utf8');
 
@@ -127,6 +128,11 @@ function makeApp(opts = {}) {
     getElementById: el,
     createElement: tag => (tag === 'template' ? makeTemplate() : makeEl('dyn-' + tag)),
     querySelectorAll: () => [],
+    // R1 follow-up: updateFavicon (reached via boot -> startPolling ->
+    // render on authed page loads) probes the <link rel="icon"> with
+    // querySelector and early-returns on null — the stub keeps that path
+    // harmless instead of throwing (the vm cannot rasterize a favicon).
+    querySelector: () => null,
     addEventListener(type, fn) {
       if (!docListeners.has(type)) docListeners.set(type, []);
       docListeners.get(type).push(fn);
@@ -647,4 +653,70 @@ test('confirm buttons: tracked disarm timer, icon preserved, no stale-timer disa
 test('node --check passes on app.js and theme.js', () => {
   execFileSync(process.execPath, ['--check', APP_JS]);
   execFileSync(process.execPath, ['--check', THEME_JS]);
+});
+
+// ---------------------------------------------------------------------------
+// R1 follow-up (concern 6, 2026-12-10): the account modal had NO in-flight
+// guard — a second Enter/click before the first submit settled ran
+// submitAccountModal again (double-POST on create/password; double-DELETE
+// with the same current-password on the destructive confirm path). N2 was
+// retracted as "not broken" (#98) — the implicit-Enter wiring pin below
+// closes that loop (it works, EXACTLY once via the data-act delegation),
+// and the guard pin proves a second mid-flight submit is dropped. The
+// implicit-Enter itself is browser behavior a vm cannot execute: the
+// source-shape pin is the honest ceiling there (recorded in
+// docs/DECISIONS.md -> r1-followup-w4-compose-modal).
+// ---------------------------------------------------------------------------
+
+test('submitAccountModal: a second submit mid-flight is dropped (one DELETE, guard resets)', async () => {
+  let deletes = 0;
+  const app = makeApp({
+    fetch: async (path, init) => {
+      if (path === '/api/auth/status') return json({ enabled: true, authed: true, user: 'admin', is_admin: true });
+      if (path === '/api/auth/users') return json([]);
+      if (path.startsWith('/api/auth/users/') && init && init.method === 'DELETE') {
+        deletes++;
+        await new Promise(r => setTimeout(r, 25)); // slow delete: the double-click window
+        return json({ ok: true });
+      }
+      // boot() polls these on an authed page load — plausible shapes so the
+      // boot chain settles cleanly (the querySelector stub keeps
+      // updateFavicon harmless).
+      if (path === '/api/sensors') return json([]);
+      if (path.startsWith('/api/events')) return json([]);
+      if (path === '/api/healthz') return json({ version: 'test' });
+      return json({});
+    },
+  });
+  await app.settleBoot();
+  app.set('accountModalMode', 'confirm');
+  app.run('accConfirmAction = { type: "removeUser", username: "olduser" }');
+  app.$('acc-p0').value = 'current-pass';
+  // Fire two submits without awaiting — the second Enter/click lands while
+  // the first DELETE is in flight.
+  const p1 = app.call('submitAccountModal');
+  const p2 = app.call('submitAccountModal');
+  await Promise.all([p1, p2]);
+  assert.equal(deletes, 1, 'a mid-flight second submit must be dropped, not double-DELETE the account');
+  assert.equal(app.$('acc-submit-btn').disabled, false, 'the submit button must re-enable after the submit settles');
+  // The guard resets: the next legitimate submit goes through.
+  app.run('accConfirmAction = { type: "removeUser", username: "olduser" }');
+  const p3 = app.call('submitAccountModal');
+  await p3;
+  assert.equal(deletes, 2, 'the guard must reset once the submit settles');
+});
+
+test('N2 loop-close: #acc-form implicit-Enter wiring is intact (form + submit button + preventDefault)', () => {
+  // The retracted N2 (#98): Enter in a password/account field implicitly
+  // submits by clicking #acc-submit-btn (type=submit), whose data-act
+  // delegation runs submitAccountModal exactly once; the form listener
+  // only cancels the default navigation. Browser behavior a vm cannot
+  // execute — the wiring is pinned at source level (the honest ceiling).
+  const html = readFileSync(INDEX_HTML, 'utf8');
+  assert.match(html, /<form id="acc-form"/, '#acc-modal must contain a real <form id="acc-form">');
+  const btn = html.match(/<button[^>]*id="acc-submit-btn"[^>]*>/);
+  assert.ok(btn, '#acc-submit-btn exists');
+  assert.match(btn[0], /type="submit"/, '#acc-submit-btn must be type="submit" (the implicit Enter target)');
+  assert.match(btn[0], /data-act="submitAccountModal"/, '#acc-submit-btn must delegate to submitAccountModal');
+  assert.match(appSource, /\$\('acc-form'\)\.addEventListener\('submit', e => e\.preventDefault\(\)\);/, 'the form submit listener must cancel the default navigation');
 });

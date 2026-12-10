@@ -6881,3 +6881,50 @@ kept) → red on body-write persistence (n=1). Tree MD5-verified restored.
 
 **Why:** Without this entry the next review pass re-litigates all eight from scratch — six are re-citations of documented decisions and two (Q3, Q6) receive their first written adjudications here. Same pattern as author-qa-wave1-adjudications (2026-12-04).
 **Pinned by:** n/a — docs-only record (no code contract).
+
+## r1-followup-w4-compose-modal (R1 follow-up, concern 6, 2026-12-10)
+
+**compose.yaml named-volume remedy — FIXED (ship /data, not drop the suggestion).**
+R1: the "switch to a named volume" suggestion was WRONG while the image had no
+/data — FROM scratch cannot mkdir, and a fresh named volume would be root:root,
+hitting the same EACCES as the bind mount under USER 1000. Fix: the Dockerfile
+now ships the directory (builder placeholder + `COPY --from=builder
+--chown=1000:1000 /app/empty-data /data`), so Docker's named-volume init
+(includes image ownership) makes `pulsemon-data:/data` work with zero host
+steps; the bind-mount path still needs the host chown (comment updated, incl.
+the top-level `volumes:` declaration note). Gate-box honesty: docker build +
+`docker export` ownership inspection on zentest — see the commit run log;
+source-shape only if the build was unavailable.
+
+**submitAccountModal in-flight guard — FIXED.** No guard existed: a second
+Enter/click before the first submit settled re-ran the whole flow —
+double-POST on create/password, and on the destructive confirm path
+(removeUser/disableAuth) a double-DELETE carrying the same current-password.
+`submitAccountModal` is now a guard wrapper (module-level `accSubmitBusy` +
+submit-button disable; try/finally re-arms both on EVERY exit path incl. the
+validation returns) delegating to the unchanged `submitAccountModalRun` body.
+Behavioral pin: confirm mode, two un-awaited submits against a 25ms DELETE ->
+exactly 1 DELETE + button re-enabled + a third submit goes through (guard
+reset). Sabotage: guard line removed -> RED-OK (S8).
+
+**N2 loop-close pin — added (source-shape ceiling).** N2 was retracted (#98:
+implicit Enter was never broken) — the pin now asserts the wiring that makes
+it work exactly once: `<form id="acc-form">` + `#acc-submit-btn type=submit`
++ `data-act="submitAccountModal"` delegation + the form listener's
+preventDefault. Implicit Enter itself is browser behavior the vm cannot
+execute; source-shape is the honest ceiling here. Sabotage: data-act dropped
+-> RED-OK (S9).
+
+**Harness note.** makeApp's document stub gained `querySelector: () => null`
+(updateFavicon probes the favicon <link> via querySelector on authed boot
+polls; null keeps the path harmless — the vm cannot rasterize a favicon).
+Suite count is now 18 tests (the weak-spot declaration's "17" was a
+miscount; the suite was 16 before this card — nit recorded, no code).
+
+**reconcileKeyed nits — ADJUDICATED, no fix.** Duplicate keyed ids orphan
+nodes: sensor ids are server-generated uniques, so duplicates are unreachable
+from the API — a client-side dedupe would mask a server bug instead of
+surfacing it. Reorder blurs the focused card: server ordering is
+deterministic and the blur is cosmetic (no state loss — the focused sensor's
+data survives the reorder). Both recorded; revisit only if the API ever emits
+non-unique ids.
