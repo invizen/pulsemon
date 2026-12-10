@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -47,7 +48,7 @@ func resetMidBodyServer(t *testing.T, prefix string) *httptest.Server {
 
 func TestFetchChecksumSidecarMidBodyResetWrapsReleaseFetch(t *testing.T) {
 	srv := resetMidBodyServer(t, "deadbeef00112233")
-	_, err := fetchChecksumSidecar(srv.Client(), srv.URL)
+	_, err := fetchChecksumSidecar(context.Background(), srv.Client(), srv.URL)
 	if err == nil {
 		t.Fatal("expected a mid-body read error")
 	}
@@ -58,7 +59,7 @@ func TestFetchChecksumSidecarMidBodyResetWrapsReleaseFetch(t *testing.T) {
 
 func TestFetchReleaseSignatureMidBodyResetWrapsReleaseFetch(t *testing.T) {
 	srv := resetMidBodyServer(t, "deadbeef")
-	_, err := fetchReleaseSignature(srv.Client(), srv.URL)
+	_, err := fetchReleaseSignature(context.Background(), srv.Client(), srv.URL)
 	if err == nil {
 		t.Fatal("expected a mid-body read error")
 	}
@@ -80,7 +81,7 @@ func TestVerifyDownloadedAssetSidecarFetchFailureKeepsChain(t *testing.T) {
 	}
 	srv := serveSig(t, signManifest(t, priv, "v9.9.9", targetAsset(), payload))
 	dead := deadUpstream()
-	_, err := verifyDownloadedAsset(srv.Client(), releaseSelection{
+	_, err := verifyDownloadedAsset(context.Background(), srv.Client(), releaseSelection{
 		sigURL: srv.URL, tag: "v9.9.9", asset: targetAsset(),
 		sidecarURL: dead.URL + "/releases/" + targetAsset() + ".sha256",
 	}, tmp)

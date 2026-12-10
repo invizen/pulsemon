@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/sha256"
@@ -409,7 +410,7 @@ func runUpdate(args []string) int {
 
 	client := newUpdaterClient(30 * time.Second)
 
-	rel, err := fetchRelease(client, version)
+	rel, err := fetchRelease(context.Background(), client, version)
 	if err != nil {
 		uErr("fetch release: " + err.Error())
 		return 1
@@ -485,7 +486,7 @@ func runUpdate(args []string) int {
 	defer lockFile.Close()
 
 	uInfo("downloading " + rel.TagName + "...")
-	tmp, err := downloadAsset(assetURL, filepath.Dir(exe))
+	tmp, err := downloadAsset(context.Background(), assetURL, filepath.Dir(exe))
 	if err != nil {
 		uErr("download: " + err.Error())
 		return 1
@@ -494,7 +495,7 @@ func runUpdate(args []string) int {
 
 	// Mandatory verification (security) — see verifyDownloadedAsset: the
 	// update must never install an unverified binary.
-	digest, err := verifyDownloadedAsset(client, sel, tmp)
+	digest, err := verifyDownloadedAsset(context.Background(), client, sel, tmp)
 	if err != nil {
 		uErr("refusing to update: " + err.Error())
 		return 1

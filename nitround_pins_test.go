@@ -76,7 +76,7 @@ func TestHotReloadCertStatMemo(t *testing.T) {
 	t.Cleanup(func() { certStatMemo = old })
 
 	certStatMemo = 50 * time.Second // memo effectively frozen
-	get := hotReloadCert(certPath, keyPath)
+	get := hotReloadCert(certPath, keyPath, nil)
 	c1, err := get(nil)
 	if err != nil {
 		t.Fatalf("initial load: %v", err)

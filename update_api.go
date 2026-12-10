@@ -212,7 +212,7 @@ func (s *Server) handleUpdate(w http.ResponseWriter, r *http.Request) {
 	}
 
 	client := newUpdaterClient(30 * time.Second)
-	rel, err := fetchRelease(client, version)
+	rel, err := fetchRelease(r.Context(), client, version)
 	if err != nil {
 		// Upstream failure detail (URL/DNS/proxy) stays in the log
 		// (same class as update_check.go:80).
@@ -261,7 +261,7 @@ func (s *Server) handleUpdate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	tmp, err := downloadAsset(sel.assetURL, filepath.Dir(exe))
+	tmp, err := downloadAsset(r.Context(), sel.assetURL, filepath.Dir(exe))
 	if err != nil {
 		log.Printf("update: download: %v", err)
 		respondWithError(w, http.StatusBadGateway, "binary download failed; try again later")
@@ -269,7 +269,7 @@ func (s *Server) handleUpdate(w http.ResponseWriter, r *http.Request) {
 	}
 	defer os.Remove(tmp)
 
-	digest, err := verifyDownloadedAsset(client, sel, tmp)
+	digest, err := verifyDownloadedAsset(r.Context(), client, sel, tmp)
 	if err != nil {
 		if errors.Is(err, errReleaseFetch) {
 			// A .sig/.sha256 FETCH failed: the error text embeds upstream

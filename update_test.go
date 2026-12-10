@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/sha256"
@@ -639,7 +640,7 @@ func TestFetchReleaseSendsUserAgent(t *testing.T) {
 		Version = oldVer
 	})
 
-	if _, err := fetchRelease(srv.Client(), "latest"); err != nil {
+	if _, err := fetchRelease(context.Background(), srv.Client(), "latest"); err != nil {
 		t.Fatalf("fetchRelease: %v", err)
 	}
 	if gotUA != "pulsemon-updater/v1.2.3" {
@@ -749,7 +750,7 @@ func TestFetchChecksumSidecarHexCase(t *testing.T) {
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			io.WriteString(w, tc.body)
 		}))
-		got, err := fetchChecksumSidecar(srv.Client(), srv.URL)
+		got, err := fetchChecksumSidecar(context.Background(), srv.Client(), srv.URL)
 		srv.Close()
 		if tc.errore {
 			if err == nil {

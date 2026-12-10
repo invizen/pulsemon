@@ -18,10 +18,10 @@ import (
 
 func TestDownloadAssetNoDeadClientParam(t *testing.T) {
 	src := readSource(t, "update_verify.go")
-	if !strings.Contains(src, "func downloadAsset(url, dir string)") {
+	if !strings.Contains(src, "func downloadAsset(ctx context.Context, url, dir string)") {
 		t.Fatal("downloadAsset signature should be (url, dir string) — the dead client param was removed")
 	}
-	if strings.Contains(src, "func downloadAsset(client") {
+	if strings.Contains(src, "func downloadAsset(ctx context.Context, client") {
 		t.Fatal("downloadAsset still carries a client param")
 	}
 }

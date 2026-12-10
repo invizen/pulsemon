@@ -9,6 +9,7 @@
 package main
 
 import (
+	"context"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -58,7 +59,7 @@ func TestFetchChecksumSidecarSendsOctetStreamAccept(t *testing.T) {
 		_, _ = w.Write([]byte("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  pulsemon-linux-amd64\n"))
 	}))
 	defer srv.Close()
-	digest, err := fetchChecksumSidecar(srv.Client(), srv.URL+"/asset.sha256")
+	digest, err := fetchChecksumSidecar(context.Background(), srv.Client(), srv.URL+"/asset.sha256")
 	if err != nil {
 		t.Fatalf("fetchChecksumSidecar: %v", err)
 	}
@@ -78,7 +79,7 @@ func TestFetchReleaseSignatureSendsOctetStreamAccept(t *testing.T) {
 		_, _ = w.Write([]byte(sig + "\n"))
 	}))
 	defer srv.Close()
-	got, err := fetchReleaseSignature(srv.Client(), srv.URL+"/asset.sig")
+	got, err := fetchReleaseSignature(context.Background(), srv.Client(), srv.URL+"/asset.sig")
 	if err != nil {
 		t.Fatalf("fetchReleaseSignature: %v", err)
 	}
@@ -112,7 +113,7 @@ func TestFetchReleaseValidatesTagName(t *testing.T) {
 			oldBase := releaseBase
 			releaseBase = srv.URL + "/releases"
 			t.Cleanup(func() { releaseBase = oldBase })
-			_, err := fetchRelease(srv.Client(), tc.version)
+			_, err := fetchRelease(context.Background(), srv.Client(), tc.version)
 			if tc.wantErr && err == nil {
 				t.Fatal("fetchRelease accepted the release")
 			}

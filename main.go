@@ -207,10 +207,16 @@ func runHealthcheckHTTP() dispatchKind {
 // serve. tls.LoadX509KeyPair reads both files and parses the key — so an
 // encrypted or corrupt key is caught HERE, at startup, with a clear
 // message, instead of surfacing mid-handshake from ServeTLS after the
-// 30s bind-retry window.
-func tlsKeyPairOK(cert, key string) error {
-	_, err := tls.LoadX509KeyPair(cert, key)
-	return err
+// 30s bind-retry window. review-m12: the pair is returned (not discarded), so
+// startListener seeds the hot-reload callback with it — the first handshake
+// serves the validated pair even if a cert renewal is mid-write when the
+// first client connects.
+func tlsKeyPairOK(cert, key string) (*tls.Certificate, error) {
+	pair, err := tls.LoadX509KeyPair(cert, key)
+	if err != nil {
+		return nil, err
+	}
+	return &pair, nil
 }
 
 // newHTTPServer builds the production HTTP server: the read/idle/write
@@ -321,9 +327,17 @@ func bindServeWithRetry(retry bool, stop <-chan struct{}, label string, bind fun
 // srv.Addr and srv.TLSConfig are configured SYNCHRONOUSLY, before the
 // serve goroutine spawns: srv.Shutdown reads both, and a concurrent
 // write from the goroutine is a data race.
-func startListener(srv *http.Server, db *store.Store, stop <-chan struct{}) {
+// startListener binds and serves until stop fires. It reports whether the port
+// was actually bound (review-m12): on the shutdown-before-bind path it returns
+// false, and callers (the Windows SCM onReady) must not report a service that
+// never bound its socket.
+func startListener(srv *http.Server, db *store.Store, stop <-chan struct{}) bool {
 	cfg := loadListenerCfg(db)
 	retry := os.Getenv("PULSEMON_RESTARTING") == "1"
+	// review-m12: the env var marks THIS process as a re-exec child; leaving it
+	// set leaks it into every child this process spawns (and accumulates across
+	// further re-execs). Clear it right after reading.
+	os.Unsetenv("PULSEMON_RESTARTING")
 
 	tlsOn := false
 	if cfg.certPath != "" {
@@ -344,25 +358,29 @@ func startListener(srv *http.Server, db *store.Store, stop <-chan struct{}) {
 				log.Printf("WARNING: TLS is configured (%s) but %s is not readable; PULSEMON_ALLOW_PLAINTEXT_FALLBACK=1 — serving plain HTTP until it is in place", cfg.source, missing)
 			} else {
 				certFatal("CRITICAL: TLS is configured (" + cfg.source + ") but " + missing + " — fix the files, or set PULSEMON_ALLOW_PLAINTEXT_FALLBACK=1 to serve plain HTTP in the meantime")
-				return
+				return false
 			}
-		} else if err := tlsKeyPairOK(cfg.certPath, cfg.keyPath); err != nil {
-			// A pair is in place but unusable (encrypted key,
+		} else {
+			// A pair is in place but may be unusable (encrypted key,
 			// corrupt cert, mismatched pair). Fail fast with the
 			// reason instead of looping or serving plaintext.
-			certFatal(fmt.Sprintf("TLS: %s + %s are in place but cannot be loaded: %v", cfg.certPath, cfg.keyPath, err))
-			return
-		} else {
+			pair, perr := tlsKeyPairOK(cfg.certPath, cfg.keyPath)
+			if perr != nil {
+				certFatal(fmt.Sprintf("TLS: %s + %s are in place but cannot be loaded: %v", cfg.certPath, cfg.keyPath, perr))
+				return false
+			}
 			// ServeTLS(ln, "", "") (listenTLS) natively advertises
 			// the h2 + http/1.1 ALPN set; a manual tls.NewListener +
 			// Serve left NextProtos empty, forcing the dashboard's
 			// 5s polls onto multiple HTTP/1.1 connections.
 			// GetCertificate re-reads the pair when its (mtime, size)
 			// fingerprint changes, so a renewal takes effect at
-			// the next handshake without a restart.
+			// the next handshake without a restart. review-m12:
+			// seeded with the pair just validated — the first
+			// handshake serves it without re-reading.
 			srv.TLSConfig = &tls.Config{
 				MinVersion:     tls.VersionTLS12,
-				GetCertificate: hotReloadCert(cfg.certPath, cfg.keyPath),
+				GetCertificate: hotReloadCert(cfg.certPath, cfg.keyPath, pair),
 			}
 			tlsOn = true
 		}
@@ -404,9 +422,13 @@ func startListener(srv *http.Server, db *store.Store, stop <-chan struct{}) {
 	}()
 	select {
 	case <-bound:
+		return true
 	case <-stop:
 		// Shutdown landed before the first bind: the goroutine exits on
-		// its own stop check; nothing left to wait for.
+		// its own stop check. Report NOT bound so the caller (the Windows
+		// SCM onReady) doesn't claim a service that never served
+		// (review-m12).
+		return false
 	}
 }
 
@@ -463,7 +485,7 @@ var certStatMemo = 1 * time.Second
 // The initial load failure surfaces as a handshake error (the
 // pair was already validated by tlsKeyPairOK before serve starts, so this
 // only bites on a genuinely broken file at runtime).
-func hotReloadCert(certPath, keyPath string) func(*tls.ClientHelloInfo) (*tls.Certificate, error) {
+func hotReloadCert(certPath, keyPath string, seed *tls.Certificate) func(*tls.ClientHelloInfo) (*tls.Certificate, error) {
 	var (
 		mu      sync.Mutex
 		cached  *tls.Certificate
@@ -480,6 +502,10 @@ func hotReloadCert(certPath, keyPath string) func(*tls.ClientHelloInfo) (*tls.Ce
 			fp.keyMT, fp.keySz = fi.ModTime(), fi.Size()
 		}
 		return fp
+	}
+	if seed != nil {
+		cached = seed
+		seen = statFP() // fingerprint of the just-validated pair: the first handshake serves the seed without re-reading
 	}
 	fpMemo, fpMemoAt := certFingerprint{}, time.Time{}
 	return func(*tls.ClientHelloInfo) (*tls.Certificate, error) {
@@ -865,9 +891,12 @@ func runServer(stop <-chan struct{}, onReady func()) {
 	// cascade runs on it — survives a client disconnect, but baseCancel
 	// (shutdown) aborts it before the deferred db.Close().
 	server.shutdownCtx = baseCtx
-	startListener(srv, db, stop)
-	if onReady != nil {
-		onReady() // the service handler reports Running only from here
+	bound := startListener(srv, db, stop)
+	if bound && onReady != nil {
+		// review-m12: report Running only for a port that actually bound — on
+		// the shutdown-before-bind path startListener returns false and the
+		// SCM would otherwise claim a service that never served.
+		onReady()
 	}
 
 	<-stop

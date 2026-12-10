@@ -15,6 +15,7 @@ package main
 //     never partially apply allow_downgrade.
 
 import (
+	"context"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
@@ -47,7 +48,7 @@ func TestVerifyDownloadedAsset_StreamsSinglePassDigest(t *testing.T) {
 	}
 	srv := serveSig(t, signManifest(t, priv, "v9.9.9", targetAsset(), payload))
 
-	got, err := verifyDownloadedAsset(srv.Client(), releaseSelection{
+	got, err := verifyDownloadedAsset(context.Background(), srv.Client(), releaseSelection{
 		sigURL: srv.URL, sha: shaHex, tag: "v9.9.9", asset: targetAsset(),
 	}, tmp)
 	if err != nil {
