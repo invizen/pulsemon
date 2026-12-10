@@ -7466,3 +7466,12 @@ bug → own finding):
   restore anchor, exit 0, live DB untouched) stays asserted on every platform.
 Not runnable on the integration box (Linux-only): these fixes are gated by the next
 batch-trial-merge CI run (test + test-windows jobs). Test-only changes; no product behavior moved.
+
+## ping-stale-log-remaining (ping.go, 2026-12-10)
+
+**Decision:** The `dns: … serving stale IP … for up to %s more` line now logs `d.staleMax - time.Since(stale.expires)` instead of `time.Until(stale.expires)`. This is the same arithmetic as the `staleFresh` gate a few lines up (`time.Since(stale.expires) < d.staleMax`). The stale branch only runs for an entry that has already EXPIRED, so `stale.expires` is always in the past and `time.Until` was always ≤ 0.
+
+**Why:** Operators saw `serving stale IP 10.0.0.5 for up to -3m0s more` (real output) during a resolver outage — a negative "remaining" reads as a bug in the very line meant to explain the fallback. Log-only; no behavior change to which IP is served or for how long.
+
+**Pinned by:** `TestStaleIPLogReportsRemainingBudgetNotNegative` (ping_stale_log_test.go; NON-parallel — it swaps the process-wide standard logger). Seeds an entry expired 3m ago under a dead resolver, asserts the line was actually emitted (positive control, so the negative check cannot pass vacuously), never contains `up to -`, and that the parsed remaining is ≈ staleMax−3m (7m, not just "non-negative").
+Sabotage-verified: reverting to the `time.Until(stale.expires)` form → pin red (`-3m0s`-shaped output); tree MD5-verified restored.
