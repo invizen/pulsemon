@@ -97,12 +97,16 @@ func TestSessionSweepRateLimited(t *testing.T) {
 	origCap := maxSessionsPerUser
 	maxSessionsPerUser = 1000
 	t.Cleanup(func() { maxSessionsPerUser = origCap })
+	// The expired entries belong to ANOTHER user: CreateSession now prunes
+	// the logging-in user's own expired sessions inline (m1), which would
+	// bypass the global-sweep rate limit this test pins. A bystander's
+	// expired session is reclaimed only by the rate-limited sweep.
 	now := time.Now()
 	a.mu.Lock()
 	for i := 0; i < 68; i++ {
 		a.sessions[fmt.Sprintf("tok%03d", i)] = authSession{user: "admin", expiry: now.Add(time.Hour), created: now, cookieIssued: now}
 	}
-	a.sessions["expired"] = authSession{user: "admin", expiry: now.Add(-time.Minute), created: now, cookieIssued: now}
+	a.sessions["expired"] = authSession{user: "bystander", expiry: now.Add(-time.Minute), created: now, cookieIssued: now}
 	a.mu.Unlock()
 
 	if _, ok, _ := a.CreateSession(context.Background(), "admin", "secretpw", false); !ok {
@@ -116,7 +120,7 @@ func TestSessionSweepRateLimited(t *testing.T) {
 	}
 
 	a.mu.Lock()
-	a.sessions["expired2"] = authSession{user: "admin", expiry: now.Add(-time.Minute), created: now, cookieIssued: now}
+	a.sessions["expired2"] = authSession{user: "bystander", expiry: now.Add(-time.Minute), created: now, cookieIssued: now}
 	a.mu.Unlock()
 	if _, ok, _ := a.CreateSession(context.Background(), "admin", "secretpw", false); !ok {
 		t.Fatal("CreateSession failed")

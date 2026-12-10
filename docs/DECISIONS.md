@@ -7026,3 +7026,130 @@ Review **[M15]** (container `-healthz`/`-healthz-http` opens SQLite read-write e
 **Verification limit (gate box):** gofmt/vet + `GOOS=windows` vet clean; targeted `-race` green; FULL main-package suite green (181s — one SMTP-capacity flake red once, passed 3/3 isolated and green on re-run; alerts-lane file, untouched here). Sabotage S1-S4 (RW constructor / plainFirst no-op / hardcoded 5s / wiring dropped) each red at assertion level, restored green, byte-identical.
 
 **Pinned by:** TestM15HealthcheckUsesReadOnlyStore, TestM15HealthcheckHTTPTimeoutAndPlainFirstWiring, TestM15HealthzTargetsPlainFirstOrdering, TestM15RunHealthcheckRefusesToCreateMissingDB, TestM15RunHealthcheckReadsLiveDB.
+## m1-ping-reader-gave-up (ping.go, 2026-12-10)
+
+**Decision:** Engine.Ping short-circuits with PingResult{Lost, Broken:true, Error: errIcmpReaderDead} and bumps probeErrCount when readerGaveUp is set, without sending or waiting out the timeout.
+
+**Why:** Residual of n4-reader-supervisor-and-windows-parity: that work wired readerGaveUp into EngineDead()/healthz but not Ping. A dead reader with a working send path returned an ordinary loss (Broken=false), so deriveStatus treated every ICMP sensor as real packet loss — a fleet-wide false-outage alert storm and a cleared broken-probe banner. Broken=true routes through the existing probeBroken hold/degrade-to-warning contract.
+
+**Pinned by:** ping_reader_dead_test.go — TestPingReaderGaveUpIsBroken (sabotage-verified: without the gate Ping waits the full 2s timeout and returns Broken=false), TestPingReaderAliveNotBroken.
+
+## m4-realert-persist-before-send (alerts_state.go, 2026-12-10)
+
+**Decision:** setAlertState returns bool (true iff err == nil && rowsAffected > 0); maybeRealert's periodic re-alert stamps first and returns without sending when the stamp did not persist, retrying on the next tick.
+
+**Why:** A failed stamp (SQLITE_BUSY, disk full, read-only FS) left last_ts stale yet the re-alert still fired: a duplicate on the next tick after a transient error, and a per-tick flood ignoring realert_min under a sustained one. The same guard covers a sensor deleted mid-tick (rowsAffected 0). Only the periodic re-alert path is gated; the status-transition seeding paths keep their fire-and-forget stamp (they send nothing).
+
+**Pinned by:** realert_persist_gate_test.go — TestMaybeRealertSkipsSendWhenStampNotPersisted (sabotage-verified: ungated code delivers 4 alerts across 1 + 3 failing ticks), TestSetAlertStateReportsPersistence.
+
+## m3-delivery-outcome-tristate (alerts_transport.go, alerts_state.go, alerts_storm.go, probe.go, 2026-12-10)
+
+**Decision:** sendWebhook / sendWebhookDeliver / deliverOne / sendSMTPWithRetry / sendAlert / sendRealert return a tri-state deliveryOutcome (OK, Retryable, Permanent) instead of bool. Per-provider: OK on success; Permanent on HTTP 3xx / non-429 4xx (postJSON now wraps these in permanentDeliveryError), SMTP errSMTPNotConfigured / errSMTPPermanentConfig / 5xx, a dest with no resolved SMTP config, or an unknown kind; Retryable for everything else (network error, 429, 5xx, exhausted retries, FIFO drop, stopCtx abort, a panicking provider goroutine). Fold (combineOutcomes) keeps any-success-delivery-policy: OK if any provider succeeded or none is configured; Retryable if all failed and >=1 failure was transient; Permanent if all failed permanently. Every OUTER retry (doProbe's error/recovery re-offer, maybeRealert's scheduleAlertRetry, the storm-summary batch retry) fires only through shouldRetryDelivery: Retryable AND stopCtx not cancelled. Permanent logs once and drops; maybeRealert leaves the freshly written stamp so the next attempt waits realert_min.
+
+**Why:** Residual of smtp-delivery-budget-classify and m17: the inner loops already refused to retry 535/401/403/404, but the bool collapse made every outer loop retry them anyway — an unbounded ~1-minute re-alert loop per errored sensor against a permanently bad credential/URL (a fail2ban / lockout factory), and shutdown paid for retry goroutines that could never land. m8 (the storm retry path) folds into this branch as the next commit. Limit: a permanently-bad provider next to a healthy one is still any-success OK (policy unchanged) — per-provider re-offer remains the deferred design addition from author-qa-wave2 Q1.
+
+**Pinned by:** alert_delivery_outcome_test.go — TestDeliveryOutcomeClassification (11-case matrix), TestShouldRetryDeliveryGate, TestDoProbePermanentFailureNotRetried, TestMaybeRealertPermanentFailureNotBackdated, TestStormSummaryPermanentFailureNotRetried. Sabotage-verified twice: (A) shouldRetryDelivery = 'any non-OK' fails the four retry-suppression tests; (B) outcomeOfPost always Retryable fails the classification matrix and the three suppression tests. Existing suites updated to the new return type (assertions strengthened where the class is now knowable: smtp 535 => permanent, 500 => retryable, panic => retryable).
+
+## m8-storm-summary-bounds (alerts_storm.go, alerts_format.go, 2026-12-10)
+
+**Decision:** Storm summaries are bounded and re-checked: (1) each line's target is credential-stripped then capped at stormLineTargetMax=160 runes (before markup encoding) via capStormTarget/stormDisplayTarget; (2) truncateSummaryLines reserves the '… and N more' footer only when the whole body does not fit; (3) the coalescing queue keeps one entry per sensor (appendStormEntry: latest wins, first-seen order — identical to what flushStorm already rendered) and is capped at stormQueueMax=2000 distinct sensors (logged omission beyond); (4) deliverStormSummary — the single path for the flush AND the 60-90s retry — drops entries whose sensor is no longer state='active' or has left the alert scope/filter (stormEntryAlertable; a missing sensor row is KEPT per flushStorm's contract, read errors fail open).
+
+**Why:** Residual of m10-target-markup-caps, which capped single cards but not storm lines: a 2048-byte validURL target alone overflowed Discord's 2000 cap so the summary said '… and N more' with zero sensor names, and the unconditional footer reservation cut a last line that fit. A flapping sensor re-queued every transition (unbounded growth during the window), and a sensor paused or removed from scope during the 30s window + retry delay was still named. Folded into the M3 branch because the retry path is where the stale entries bite.
+
+**Pinned by:** storm_summary_bounds_test.go — TestStormSummaryLongTargetStillNamesSensors, TestTruncateSummaryLinesNoFooterWhenAllFit, TestStormQueueDedupesAndCaps, TestStormSummaryRechecksPausedAndScope; each sabotage-verified (cap disabled / footer reservation restored / dedupe+cap removed / recheck stubbed => the matching test fails).
+
+## m10-remember-status-atomic (probe.go doProbe, 2026-12-10)
+
+**Decision:** doProbe's lastStatus update is rememberStatusIfUnchanged: the stateUnchanged identity (same ProbeState pointer, same gen, live, ctx not cancelled) is checked and lastStatus written inside ONE pw.mu critical section; both former stateUnchanged+rememberStatus pairs use it and the unconditional rememberStatus is removed. The pre-INSERT guard before the probes row now uses the full stateUnchanged identity instead of liveness+gen.
+
+**Why:** Residual of m5-doProbe-post-probe-guards: the guard and the write were two separate critical sections, so a ResetStatsFor/All or a Restart respawn landing in the unlock gap had its cleared lastStatus overwritten by the stale pre-clear value (e.g. 'error'), causing a spurious recovery alert on the next good tick. The pre-INSERT check omitted the pointer/ctx identity, so a respawn mid-probe (fresh state, same gen 0) still let the stale probe insert its row and feed the fresh series. Limit: the unlock-gap interleaving itself is not reproducible deterministically without a hook inside the critical section — the atomicity is pinned structurally (source pin) plus the semantic contract of the merged function.
+
+**Pinned by:** probe_remember_status_test.go — TestRememberStatusIfUnchanged (gen/pointer/ctx/removal drift each refuse and leave live state untouched), TestDoProbeRespawnMidProbeWritesNoRow (sabotage-verified: gen-only pre-INSERT guard inserts the stale row), TestDoProbeNoSplitStatusWrite (source pin against reintroducing the split writer).
+
+## m13-redirect-pins-all-ips (http.go, webhook.go, 2026-12-10)
+
+**Decision:** redirectTargetAllowed returns EVERY vetted address ([]net.IP, resolver order); redirectPins.m is map[string][]net.IP; probeDial / probeDialTLS dial a pinned hop through dialPinnedIPs -> dialIPsSlicedWith (dialIPsSliced generalized over a tcpDialer; webhook behavior unchanged) under the same min(probeTimeout, probeDialBound) budget as dialWithProbeTimeout, using the probeDialer seam. Vetting is unchanged (any blocked address refuses the hop; only vetted addresses are ever dialed). The resolver call moved behind a redirectLookup seam.
+
+**Why:** Parity gap with the webhook M13 fix (m13-dial-deadline-slicing): the webhook path got multi-IP fallback but redirect pins kept only addrs[0]. On an IPv4-only container/homelab host any cross-host redirect to a dual-stack domain whose DNS answers AAAA first failed 100% of the time without trying the vetted IPv4 address; multi-A failover was impossible. The DNS-rebinding protection is preserved: the transport still never re-resolves a pinned host.
+
+**Pinned by:** redirect_pin_multiip_test.go — TestRedirectTargetAllowedReturnsEveryCheckedIP, TestPinnedRedirectDialFallsThroughToSecondIP (sabotage-verified: pinning ips[:1] fails with 'network is unreachable (tried [2001:db8::7])'). TestRedirectGuardRefusesEmptyAnswer converted from a source-shape pin to a behavioral test through the new redirectLookup seam. Note: probeDialTLS shares dialProbeAddr with probeDial, so the TLS hook gets the same fallback; its handshake budget is M2.
+
+## m2-probe-deadline-budget (http.go, 2026-12-10)
+
+**Decision:** probeHTTP carries the probe's ABSOLUTE deadline (time.Now()+timeout) as a context value, probeDeadlineKey, next to the existing probeTimeoutKey. remainingProbeBudget(ctx, cap) = min(cap, time left), DeadlineExceeded once spent. probeDialTLS bounds the TLS handshake by remainingProbeBudget(ctx, probeTLSHandshakeTimeout) (the 10s constant is now only the ceiling), and dialWithProbeTimeout / dialPinnedIPs bound each TCP dial by min(probeTimeout, probeDialBound, remaining) and refuse outright once the budget is spent — so a redirect hop shares the one budget instead of getting a fresh TCP + 10s TLS allowance.
+
+**Why:** Residual of c3-probe-dial-bound: that work plumbed the per-probe timeout to the TCP dial but left the TLS handshake at a hardcoded 10s, and a duration (rather than a deadline) restarts at every hop. Against a TCP-open / TLS-stalling endpoint a 500ms-timeout sensor returned on schedule while net/http's dialConn goroutine stayed in HandshakeContext for 10s holding a socket and a MaxConnsPerHost (32) slot; at interval_s=5 stalled handshakes piled up, starved healthy sensors on the same host and outlived graceful shutdown by up to 10s. HandshakeContext closes the conn when its ctx expires, so bounding the ctx by the remaining budget is the release.
+
+**Pinned by:** probe_tls_budget_test.go — TestProbeTLSHandshakeBoundedByProbeBudget (TCP-open/TLS-stalling listener; asserts probeHTTP's return time AND that the stalled socket is observed closed by the listener within the probe budget; sabotage-verified: restoring the fixed 10s cap leaves the socket open 3.8s+ and fails), TestProbeDeadlineBudgetHelpers (helper contract + both dial hooks refuse on a spent budget). c3_dial_bound_test.go still pins the duration-only path.
+
+## m9-sync-gens-paused-and-removed-sweeps (probe.go, 2026-12-10)
+
+**Decision:** syncSensors' read→apply gap guard and per-sensor cleanup now cover paused and first-seen sensors: (1) the paused branch registers pw.gens[id] at birth (like the active branch, m1-sync-gens-at-birth); (2) SetPaused bumps the generation UNCONDITIONALLY (it used to bump only for ids with live state); (3) Remove() records a tombstone in pw.recentlyRemoved (id -> removeSeq) and a pass skips any row whose tombstone is newer than the removeSeq it captured with genAtRead — a sequence rather than a plain set so a FAILED DELETE (restoreState revives the row) respawns on the next pass, which started after the Remove; (4) on COMPLETE (!partial) passes the vanished pass also sweeps pw.wasPaused and pw.gens entries whose id was not seen, and clears tombstones that can no longer matter (unseen, or the pass read after the Remove); recentlyRemovedMax=4096 is a backstop reset.
+
+**Why:** Residual of m1-sync-gens-at-birth, which registered gens only when an ACTIVE state was born. POST /api/sensors creates every sensor paused, so create -> resume -> DELETE-in-the-gap saw genAtRead absent and bypassed the hadGen guard: a zombie loop probing, alerting and repopulating statsCache for a deleted sensor. A paused row deleted in the gap had wasPaused set AFTER Remove cleaned it, and the vanished pass (loops only) never swept it, permanently defeating recordProbe's ghost-series guard for the id. A plain recentlyRemoved set (the review's literal suggestion) would have blocked a sensor revived by the DELETE handler's restoreState forever, hence the sequence design. Limit: an id first created and resumed entirely between two sweeps is covered by the tombstone, not by gens; both mechanisms are pinned separately.
+
+**Pinned by:** probe_sync_paused_gap_test.go — TestSyncSensorsPausedCreateResumeGapDeleteNoZombie, TestSyncSensorsFirstSeenGapDeleteNoZombie, TestSyncSensorsPausedRowRemovedInGapNoWasPausedLeak, TestSyncSensorsSweepsStaleWasPaused (partial reads must not sweep is covered by the existing partial-sync suite), TestSyncSensorsRestoredSensorRespawns (control: tombstone must not block later passes). Sabotage-verified: HEAD probe.go fails the first four (zombie loop, leaked wasPaused/gens); disabling only the tombstone check fails the first-seen test.
+
+## m1-createsession-inline-expired-prune (auth_session.go, 2026-12-10)
+
+**Decision:** CreateSession's per-user cap loop deletes this user's EXPIRED sessions (lapsed sliding expiry or past authSessionMaxAge) inline before counting, with the same predicate as sweepExpiredSessions.
+
+**Why:** The opportunistic sweep only runs past 64 sessions, so below that threshold a user's idle-expired entries counted toward maxSessionsPerUser and the 'evict oldest-created' rule could drop a still-valid session (a 20-day-old one with a live sliding expiry) while 31 dead newer ones stayed — signing a live device out to make room for corpses.
+
+**Pinned by:** auth_createsession_lock_test.go — TestCreateSessionPrunesExpiredBeforeCap (sabotage-verified against HEAD). throttle_sweep_test.go's rate-limit test now seeds its expired entries under a bystander user: the inline prune is per-user by design and would otherwise mask the GLOBAL sweep's rate limit that test pins.
+
+## m15-createsession-one-query (auth_session.go, 2026-12-10)
+
+**Decision:** CreateSession's post-KDF liveness check (and the removeGen re-anchor re-verify) is a single userHashMatchesQuery; the preceding userExistsQuery is removed from the mint path (the seam stays for SessionUser/ValidSession).
+
+**Why:** userHashMatches (SELECT COUNT(*) ... WHERE username AND password_hash) strictly implies the user exists and fails CLOSED on a read error — the safe direction for a mint — so the back-to-back existence query was a redundant second post-KDF round trip on every login (and again on every re-anchor retry). Part of the m15 hot-path batch; the other m15 sub-items (computeSensorStats stack buckets, RWMutex caches, probeTCP keepalive) follow as their own entries.
+
+**Pinned by:** auth_createsession_lock_test.go — TestCreateSessionOneQueryPerLogin (exists=0, hash=1, and a deleted user is still rejected; sabotage-verified against HEAD: exists=1 hash=1). The four existing CreateSession seam tests now stub userHashMatchesQuery, the query the mint path actually runs.
+
+## m7-alert-gate-consumer-stop-drain (alerts.go, 2026-12-10)
+
+**Decision:** alertGateConsumer's stopCtx arm runs every queued job (non-blocking drain, per-job recover) BEFORE taking alertMu for its exit check.
+
+**Why:** Residual of m9-shutdown-drain-reap: once stopCtx cancels the Done arm is always ready, so select picks it at random even with jobs queued; the old arm locked alertMu, saw len(ch) > 0, unlocked and looped straight back, spinning on the lock (contending with enqueueAlert's send) until a random pick finally drained the queue. Queued jobs are still KEPT and run (they hold alertWG counts the cleanup drain joins) — the change is only the order: drain first, then the locked empty-check that preserves the idle-exit invariant. A producer that keeps enqueueing during shutdown can still loop, but each pass makes progress by running a job.
+
+**Pinned by:** alert_gate_stop_spin_test.go — TestAlertGateConsumerDrainsBeforeLockingOnStop (holds alertMu and requires the queued jobs to run anyway; 24 trials because the old shape parks on the lock with probability 1/2 per trial; sabotage-verified against HEAD: only 2/3 jobs ran).
+
+## m5-resolveicmp-deadline-and-cert-expired-pool (ping.go, http.go, 2026-12-10)
+
+**Decision:** resolveICMP serves the stale IP only while ctx.Err()==nil (was: not Canceled) and treats a nil lookup result as an error; probeHTTP forces a fresh handshake (req.Close) when the cached leaf notAfter is already past, in addition to the freshness-age gate.
+
+**Why:** A parent DeadlineExceeded means DNS burned the probe budget — serving the stale IP made pingHost/probeTCP report packet/connect loss instead of a DNS failure. The nil guard removes a nil deref on a (nil,nil) lookup. An expired pooled cert reported UP for up to the 10m freshness window.
+
+**Pinned by:** m5_residual_test.go — TestResolveICMPNoStaleFallbackOnParentDeadline, TestResolveICMPNilAddrNoPanic, TestExpiredCachedNotAfterForcesFreshDial (each sabotage-verified individually against HEAD).
+
+## m6-warmstats-chunk-retry-partial (stats.go, probe.go, 2026-12-10)
+
+**Decision:** DEVIATION FLAG: a failed Phase-1 24h chunk is retried ONCE with the identical 24h query; only if the retry also fails do its sensors fall to the LIMIT-60 backfill, and that series is marked partial (probeSeries.partialUntil = now+24h, lapsing once a live full window exists; carried through assignData). The partial mark is internal + logged ('published PARTIAL'); it is NOT yet surfaced in the SensorStats JSON (uptime_24h_partial) because that touches api_sensors.go/web/, outside lane B — a follow-up for the owning lane.
+
+**Why:** m8-warm-truncated-publish assumed LIMIT 60 is a superset of the 24h window; true only for slow sensors. For a 5s/60s sensor (1,440-17,280 probes/24h) it published 60 rows as the 24h window, corrupting uptime_24h and truncating the graph to 5min-1h. Retrying the same query fixes the common transient (SQLITE_BUSY); the fallback keeps the sensor visible but no longer claims completeness. Deviation from the review's 'retry rather than funnel through LIMIT 60': we keep LIMIT 60 as a last resort so a persistently failing chunk still yields an inspector tail.
+
+**Pinned by:** m6_warm_retry_test.go — TestWarmChunkFailureRetriedWith24hQuery (sabotage: no retry -> fails), TestWarmChunkDoubleFailureMarksPartial (sabotage: no mark -> fails), TestWarmNoFailureNotPartial (control); existing TestWarmChunkRowsErrRequeuesSensor still green.
+
+## m9-smtp-qp-starttls-seam-msgid-permanent (smtp.go, 2026-12-10)
+
+**Decision:** Bodies go out quoted-printable (mime/quotedprintable, CTE: quoted-printable) instead of 8bit; both c.StartTLS calls use smtpTLSConfigFn(cfg.Host); Message-ID domain = text after the LAST '@' of the sender, falling back to cfg.Host (smtpMsgIDDomain); auto-mode credentials over a non-STARTTLS relay, and a relay that advertises no AUTH PLAIN (AUTH LOGIN-only), are wrapped as errSMTPPermanentConfig (checked via c.Extension("AUTH") before attempting AUTH). The one existing end-to-end test that read the raw body now QP-decodes it.
+
+**Why:** 8bit embedded the up-to-2048-byte target on a single line, past RFC 5321's 998-octet cap (strict MTAs reject/truncate); the hardcoded StartTLS config bypassed the test/trust seam so STARTTLS+AUTH was never testable in-process; strings.Split(from,'@')!=2 produced '<hex@>'; and the two config-permanent cases burned 3 attempts (+12s per-sensor FIFO) before failing.
+
+**Pinned by:** smtp_m9_test.go — TestSMTPBodyQuotedPrintableLineCap, TestSMTPMessageIDDomain(+OnWire), TestSMTPStartTLSUsesConfigSeam (starttls+auto, closes the zero-e2e STARTTLS/AUTH PLAIN gap), TestSMTPCredsPlaintextAndAuthLoginOnlyArePermanentConfig; each sub-fix sabotage-verified separately (tls/dom/perm/qp).
+
+## m10-webhook-validation-caps-and-dns-bound (webhook.go, api_settings.go, 2026-12-10)
+
+**Decision:** validateWebhookURLNoDNS caps the URL at 2048 bytes and rejects ports outside 1-65535 (strictPort); telegram chat_id and smtp username/password are capped at 256 bytes in validateProviderUpdateInternal (api_settings.go); dialChecked now bounds its LookupIP with webhookLookupTimeout (5s, a test-shortenable var shared with dialCheckedCleartext and validateWebhookURL); dialCheckedCleartext gains the net.ParseIP fast path (no DNS for a literal).
+
+**Why:** A :0/:99999 URL saved cleanly and then failed every delivery; unbounded URL/credential fields were stored and re-rendered per alert; dialChecked passed the raw ctx to LookupIP so a hung resolver held the delivery for the whole transport budget instead of the 5s the sibling dialers enforce. The n2 source-shape test now accepts the webhookLookupTimeout spelling of the caller-derived cap. api_settings.go edit is confined to the provider-extras validation block, landing before W2.
+
+**Pinned by:** webhook_m10_test.go — TestValidateWebhookURLCapsLengthAndPort, TestProviderExtraFieldCaps, TestDialCheckedLookupBounded, TestDialCheckedCleartextIPLiteralSkipsDNS; each sub-fix (len/port/lookup-bound/literal/caps) sabotage-verified separately.
+
+## m15-hotpath-remainder (stats.go, ping.go, http.go, tcp.go, 2026-12-10)
+
+**Decision:** dnsResolver.mu and certTracker.mu are sync.RWMutex (cache hits / the per-probe freshness read take RLock; writers unchanged); probeTCP dials with net.Dialer{KeepAlive: -1} on "tcp4" (the resolved address is already IPv4); computeSensorStats' minute buckets are 'var buckets [60]bmin'. (CreateSession's single post-KDF query landed earlier under m15-createsession-one-query.)
+
+**Why:** Measured on zentest (go test -bench -benchmem, -cpu 4, count 3): the parallel DNS cache-hit path (BenchmarkResolveICMPCacheHitParallel) went 106-107 ns/op -> 35-39 ns/op, allocs unchanged (2/op, 64B). BenchmarkComputeSensorStats is UNCHANGED (266 us/op, 92000 B/op, 700 allocs/op before and after): the compiler already kept the constant-size, non-escaping make([]bmin,60) on the stack, so the review's '960B heap alloc per sensor per poll' does not hold for this call — the array form is kept as the idiom only, and no gain is claimed. The keepalive/tcp4 change has no benchmark; it removes a socket option + dual-stack path on a conn closed immediately after connect. Per the approved plan there is no sabotage pin for m15 (perf/lock-granularity items have no behavioral failure to pin); existing DNS/cert/TCP suites cover correctness of the lock swap.
+
+**Pinned by:** m15_bench_test.go (BenchmarkResolveICMPCacheHitParallel) + the existing BenchmarkComputeSensorStats; behavior covered by the existing ping/dns/cert/tcp suites under -race.

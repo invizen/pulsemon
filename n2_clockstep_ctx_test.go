@@ -146,7 +146,8 @@ func TestProviderDNSValidationThreadsCallerContext(t *testing.T) {
 	if n := strings.Count(wsrc, "context.WithTimeout(context.Background(), 5*time.Second)"); n != 0 {
 		t.Fatalf("webhook.go still bounds provider DNS with context.Background() (%d site(s)) — a settings PUT whose client left pins the resolver for the full 5s cap (N2)", n)
 	}
-	if n := strings.Count(wsrc, "context.WithTimeout(ctx, 5*time.Second)"); n < 2 {
+	// m10: the 5s literal became webhookLookupTimeout (a test-shortenable var).
+	if n := strings.Count(wsrc, "context.WithTimeout(ctx, 5*time.Second)") + strings.Count(wsrc, "context.WithTimeout(ctx, webhookLookupTimeout)"); n < 2 {
 		t.Fatalf("validateWebhookURL/validateSMTPHost must derive their 5s cap from the CALLER context, found %d site(s)", n)
 	}
 	asrc := readSource(t, "api_settings.go")

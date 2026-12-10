@@ -5,6 +5,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
+	"mime/quotedprintable"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -413,6 +415,9 @@ func TestSendSMTPEndToEnd(t *testing.T) {
 	}
 	mu.Lock()
 	defer mu.Unlock()
+	// m9: the body travels quoted-printable now — decode before comparing.
+	decBody, _ := io.ReadAll(quotedprintable.NewReader(strings.NewReader(body)))
+	body = string(decBody)
 	if !strings.Contains(body, "❌ pulsemon: error") || !strings.Contains(body, "Sensor: zenkub1") {
 		t.Fatalf("server did not receive expected body:\n%s", body)
 	}

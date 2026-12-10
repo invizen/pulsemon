@@ -201,7 +201,7 @@ func TestTelegramDeliveryFailsClosedOnChatIDReadError(t *testing.T) {
 	}
 	// Delivery uses the kept chat_id — it reaches the endpoint exactly once,
 	// with the valid chat_id (never empty).
-	if !pw.sendWebhookDeliver("s1", "s1", "10.0.0.1", "up", "error", 0, false) {
+	if pw.sendWebhookDeliver("s1", "s1", "10.0.0.1", "up", "error", 0, false) != deliveryOK {
 		t.Fatal("sendWebhookDeliver reported not-delivered with a kept-good chat_id")
 	}
 	if n := atomic.LoadInt32(&reqCount); n != 1 {
@@ -240,7 +240,7 @@ func TestTelegramDeliveryPostsResolvedChatID(t *testing.T) {
 	_ = db.SetSetting("telegram_chat_id", "111222")
 	pw := NewProbeWorker(db)
 
-	if !pw.sendWebhookDeliver("s1", "s1", "10.0.0.1", "up", "error", 0, false) {
+	if pw.sendWebhookDeliver("s1", "s1", "10.0.0.1", "up", "error", 0, false) != deliveryOK {
 		t.Fatal("sendWebhookDeliver reported not-delivered with a working endpoint")
 	}
 	mu.Lock()

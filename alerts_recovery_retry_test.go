@@ -36,7 +36,7 @@ func TestDroppedRecoveryAlertIsRetried(t *testing.T) {
 			insertStormSensor(t, db, "s1")
 
 			release := fillGateFull(t, pw) // park consumer + fill s1's FIFO
-			if pw.sendAlert("s1", "s1", "127.0.0.1", "error", "up", 1.0) {
+			if pw.sendAlert("s1", "s1", "127.0.0.1", "error", "up", 1.0) == deliveryOK {
 				t.Fatal("recovery sendAlert must report failure on a full FIFO")
 			}
 			if n := len(getBodies()); n != 0 {

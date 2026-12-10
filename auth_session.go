@@ -64,19 +64,20 @@ func (a *AuthState) CreateSession(ctx context.Context, username, password string
 		return "", false, true
 	}
 	now := time.Now()
-	// Unconditional existence check, OUTSIDE a.mu: the common path, and the
-	// backstop that a deleted user never gets a session. userExists is a
-	// live SQLite query and a.mu is taken on every authenticated request in
-	// authGate — under write contention (15s busy_timeout) one login would
-	// stall the whole API, so the query runs with the lock released.
-	if !userExistsQuery(a, user) {
-		return "", false, true
-	}
-	// hash re-check (OUTSIDE a.mu, same IsPattern): the row must
-	// STILL carry the hash the KDF matched — a delete+recreate mid-KDF
-	// passes userExists and the generation gates (credGen was deleted
-	// back to 0), but bcrypt's random salt guarantees the new row's
-	// hash differs. History: docs/DECISIONS.md → c2-login-recreate-hash-recheck
+	// Existence + hash re-check in ONE query, OUTSIDE a.mu: the row must
+	// STILL carry the hash the KDF matched. A deleted user has no row, and
+	// a delete+recreate mid-KDF passes the generation gates (credGen was
+	// deleted back to 0) but not this check — bcrypt's random salt
+	// guarantees the new row's hash differs. userHashMatches strictly
+	// implies userExists (and fails CLOSED on a read error, the safe
+	// direction for a mint), so the separate existence query that used to
+	// precede it was a redundant second post-KDF round trip per login
+	// (m15). The query is live SQLite and a.mu is taken on every
+	// authenticated request in authGate — under write contention (15s
+	// busy_timeout) one login would stall the whole API, so it runs with
+	// the lock released.
+	// History: docs/DECISIONS.md → c2-login-recreate-hash-recheck,
+	// m15-hot-path-allocations
 	if !userHashMatchesQuery(a, user, matchedHash) {
 		return "", false, true
 	}
@@ -99,12 +100,9 @@ func (a *AuthState) CreateSession(ctx context.Context, username, password string
 			break // stable: proceed to mint, still under the lock
 		}
 		gen = a.removeGen // re-anchor under the lock
-		a.mu.Unlock()     // release before the existence re-verify
-		if !userExistsQuery(a, user) {
-			return "", false, true
-		}
-		// re-verify the hash too — a recreate landing in this gap
-		// passes existence but not the matched hash.
+		a.mu.Unlock()     // release before the re-verify
+		// One query re-verifies existence AND the matched hash — a
+		// recreate landing in this gap passes existence but not the hash.
 		if !userHashMatchesQuery(a, user, matchedHash) {
 			return "", false, true
 		}
@@ -133,6 +131,17 @@ func (a *AuthState) CreateSession(ctx context.Context, username, password string
 		oldest := time.Time{}
 		for k, s := range a.sessions {
 			if s.user != user {
+				continue
+			}
+			// m1: prune this user's EXPIRED sessions inline before counting.
+			// The opportunistic sweep only runs past 64 sessions, so below
+			// that a user's idle-expired entries still counted toward the
+			// cap and the "oldest" eviction could take a still-valid
+			// session (e.g. a 20-day-old one with a live sliding expiry)
+			// while 31 dead newer ones stayed. Same predicate as
+			// sweepExpiredSessions / the presentation-time checks.
+			if now.After(s.expiry) || now.After(s.created.Add(authSessionMaxAge)) {
+				delete(a.sessions, k)
 				continue
 			}
 			userCount++

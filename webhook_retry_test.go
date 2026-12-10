@@ -107,7 +107,7 @@ func TestFix_M9_ProvidersAreIndependentAndParallel(t *testing.T) {
 		pw := NewProbeWorker(db)
 		start := time.Now()
 		ok := pw.sendWebhook("id", "n", "10.0.0.1", "up", "error", 0, false)
-		if !ok || slowHits.Load() != 1 || fastHits.Load() != 1 {
+		if ok != deliveryOK || slowHits.Load() != 1 || fastHits.Load() != 1 {
 			t.Fatalf("ok=%v slow=%d fast=%d", ok, slowHits.Load(), fastHits.Load())
 		}
 		// Parallel: fast one must not have waited behind the slow one, so total ~600ms not ~1.2s.
@@ -127,12 +127,12 @@ func TestFix_M9_SendWebhookReportsTotalFailure(t *testing.T) {
 		defer bad.Close()
 		fcProviders(t, db, map[string]string{"discord": bad.URL})
 		pw := NewProbeWorker(db)
-		if pw.sendWebhook("id", "n", "t", "up", "error", 0, false) {
-			t.Fatal("all providers failed but sendWebhook reported delivered")
+		if pw.sendWebhook("id", "n", "t", "up", "error", 0, false) != deliveryRetryable {
+			t.Fatal("all providers failed transiently (500) but sendWebhook did not report retryable")
 		}
 		// no providers configured => nothing to retry => reported as delivered
 		db2 := fcDB(t)
-		if !NewProbeWorker(db2).sendWebhook("id", "n", "t", "up", "error", 0, false) {
+		if NewProbeWorker(db2).sendWebhook("id", "n", "t", "up", "error", 0, false) != deliveryOK {
 			t.Fatal("no providers configured must not be treated as a failure")
 		}
 	})
@@ -151,7 +151,7 @@ func TestFix_M9_FailedErrorAlertSchedulesRetry(t *testing.T) {
 		pw := NewProbeWorker(db)
 		pw.setAlertState(context.Background(), "s", "error", time.Now().UTC())
 		pw.launchAlert(func() {
-			if !pw.sendAlert("s", "s", "t", "up", "error", 0) {
+			if pw.sendAlert("s", "s", "t", "up", "error", 0) != deliveryOK {
 				pw.scheduleAlertRetry("s", "error")
 			}
 		})
@@ -210,7 +210,7 @@ func TestScheduleAlertRetryBackdatesMemCopy(t *testing.T) {
 
 		// Initial alert fails (provider 500) -> retry scheduled.
 		pw.setAlertState(context.Background(), "s", "error", time.Now().UTC())
-		if pw.sendAlert("s", "s", "t", "up", "error", 0) {
+		if pw.sendAlert("s", "s", "t", "up", "error", 0) == deliveryOK {
 			t.Fatal("delivery must fail")
 		}
 		pw.scheduleAlertRetry("s", "error")

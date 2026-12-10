@@ -60,9 +60,12 @@ const maxHTTPRedirects = 5
 // 100.64/10 entry skipped under the PULSEMON_ALLOW_CGNAT opt-out (a
 // tailnet host is a legitimate redirect target there).
 //
-// The check-then-dial TOCTOU is closed: the checked IP is returned,
-// CheckRedirect records it in a per-probe pin map (redirectPins), and
-// the dial hooks dial that IP directly — no re-resolution. The pin
+// The check-then-dial TOCTOU is closed: EVERY checked IP is returned (M13 —
+// all of them were vetted, so all of them may be dialed; keeping only
+// addrs[0] broke dual-stack redirects on hosts without IPv6 routing and
+// multi-A failover), CheckRedirect records them in a per-probe pin map
+// (redirectPins), and the dial hooks dial those IPs directly, in order
+// via dialIPsSlicedWith — no re-resolution. The pin
 // applies at dial time (not the URL), so the request keeps its hostname:
 // SNI, cert verification and later relative hops' Host header all use it.
 // The INITIAL target is never guarded or pinned — it is the operator's
@@ -74,7 +77,7 @@ const maxHTTPRedirects = 5
 // blocking private ranges would regress split-horizon DNS and
 // external→internal 302s while shrinking the real attack surface by zero.
 // redirect-ssrf-dns-rebinding.
-func redirectTargetAllowed(ctx context.Context, host, origHost string) (net.IP, error) {
+func redirectTargetAllowed(ctx context.Context, host, origHost string) ([]net.IP, error) {
 	if host == "" {
 		return nil, errors.New("redirect with empty host")
 	}
@@ -103,16 +106,16 @@ func redirectTargetAllowed(ctx context.Context, host, origHost string) (net.IP, 
 		if err := checkWebhookIP(ip, host); err != nil {
 			return nil, err
 		}
-		return ip, nil
+		return []net.IP{ip}, nil
 	}
 	// Resolve under the probe's context (g5): a slow DNS lookup must not
 	// be able to outlive the probe timeout.
-	addrs, err := net.DefaultResolver.LookupIPAddr(ctx, host)
+	addrs, err := redirectLookup(ctx, host)
 	if err != nil {
 		return nil, fmt.Errorf("redirect target %q cannot be resolved: %v", host, err)
 	}
 	// An empty answer (no records, no error) is a resolved-to-nothing
-	// result — addrs[0] below would panic; refuse it like a lookup
+	// result — nothing to pin or dial; refuse it like a lookup
 	// failure (fail-closed, same class as the error branch above).
 	if len(addrs) == 0 {
 		return nil, fmt.Errorf("redirect target %q resolved to no addresses", host)
@@ -122,18 +125,28 @@ func redirectTargetAllowed(ctx context.Context, host, origHost string) (net.IP, 
 			return nil, err
 		}
 	}
-	// Return the first checked IP so CheckRedirect can pin the dial to it
-	// (closing the DNS-rebinding TOCTOU — the transport dials this IP
+	// Return every checked IP so CheckRedirect can pin the dial to them
+	// (closing the DNS-rebinding TOCTOU — the transport dials these IPs
 	// directly, not the hostname, so it cannot re-resolve to a different
 	// address).
-	return addrs[0].IP, nil
+	ips := make([]net.IP, len(addrs))
+	for i, a := range addrs {
+		ips[i] = a.IP
+	}
+	return ips, nil
+}
+
+// redirectLookup resolves a cross-host redirect target. A var so tests can
+// feed multi-record answers (the fake DNS responder returns one A record).
+var redirectLookup = func(ctx context.Context, host string) ([]net.IPAddr, error) {
+	return net.DefaultResolver.LookupIPAddr(ctx, host)
 }
 
 // redirectPins is the per-probe map of cross-host redirect hops to the
-// checked IP that redirectTargetAllowed vetted them against. CheckRedirect
-// records a pin (lowercased host → IP) for every cross-host hop; the dial
-// hooks (probeDial / probeDialTLS) look it up and dial the checked IP
-// directly, closing the DNS-rebinding TOCTOU WITHOUT rewriting the request
+// checked IPs that redirectTargetAllowed vetted them against. CheckRedirect
+// records a pin (lowercased host → IPs, resolver order) for every
+// cross-host hop; the dial hooks (probeDial / probeDialTLS) look it up and
+// dial the checked IPs directly (first success wins), closing the DNS-rebinding TOCTOU WITHOUT rewriting the request
 // URL. Keeping the URL hostname intact is the whole point over the old
 // URL-rewrite design: SNI and cert verification then use the hostname (a
 // cert issued for the DNS name — the normal case for a cross-host redirect
@@ -146,7 +159,7 @@ func redirectTargetAllowed(ctx context.Context, host, origHost string) (net.IP, 
 // the dial hook reads it.
 type redirectPins struct {
 	mu sync.Mutex
-	m  map[string]net.IP
+	m  map[string][]net.IP
 	// downgrade is set by CheckRedirect when an HTTPS target's redirect
 	// chain drops to plain HTTP: the hop is refused (ErrUseLastResponse,
 	// so the last 3xx response is returned) and probeHTTP reports the
@@ -216,34 +229,97 @@ type probeTimeoutKey struct{}
 // without it still gets the probeDialBound ceiling from the child ctx and
 // the dialer's own Timeout.
 func dialWithProbeTimeout(ctx context.Context, addr string) (net.Conn, error) {
-	d := probeDialBound
-	if pt, ok := ctx.Value(probeTimeoutKey{}).(time.Duration); ok && pt > 0 && pt < d {
-		d = pt
+	budget, err := probeDialBudget(ctx)
+	if err != nil {
+		return nil, err
 	}
-	dctx, cancel := context.WithTimeout(ctx, d)
+	dctx, cancel := context.WithTimeout(ctx, budget)
 	defer cancel()
 	return probeDialer.DialContext(dctx, "tcp", addr)
 }
 
 // splitPinnedAddr splits addr into its host and port and, if this host is a
-// pinned cross-host redirect hop (see redirectPins), returns the checked IP
-// as the dial target. host is ALWAYS the URL hostname (used for SNI and cert
-// verification — never the pinned IP); dialAddr is the pinned IP:port when a
-// pin exists, else addr unchanged (the usual resolution path).
-func splitPinnedAddr(ctx context.Context, addr string) (host, dialAddr string, err error) {
-	host, port, err := net.SplitHostPort(addr)
+// pinned cross-host redirect hop (see redirectPins), returns the checked IPs
+// to dial. host is ALWAYS the URL hostname (used for SNI and cert
+// verification — never a pinned IP); ips is non-empty only when a pin
+// exists (the caller then dials them via dialPinnedIPs), else nil and the
+// caller dials addr as usual.
+func splitPinnedAddr(ctx context.Context, addr string) (host, port string, ips []net.IP, err error) {
+	host, port, err = net.SplitHostPort(addr)
 	if err != nil {
-		return "", "", err
+		return "", "", nil, err
 	}
 	if p, _ := ctx.Value(pinsKey{}).(*redirectPins); p != nil {
 		p.mu.Lock()
-		ip := p.m[strings.ToLower(host)]
+		ips = p.m[strings.ToLower(host)]
 		p.mu.Unlock()
-		if ip != nil {
-			return host, net.JoinHostPort(ip.String(), port), nil
+	}
+	return host, port, ips, nil
+}
+
+// probeDeadlineKey carries the probe's ABSOLUTE deadline (start + timeout)
+// as a context VALUE, for the same reason probeTimeoutKey is a value: the
+// transport strips the request ctx's deadline from the dial context. A
+// duration (probeTimeoutKey) hands every dial — and every redirect hop's
+// dial — a FRESH budget; the absolute deadline makes the TCP dial and the
+// TLS handshake draw from ONE shared remaining budget (M2).
+type probeDeadlineKey struct{}
+
+// remainingProbeBudget returns min(capDur, time remaining until the probe's
+// absolute deadline). With no deadline on ctx it returns capDur. A budget
+// already spent returns context.DeadlineExceeded.
+func remainingProbeBudget(ctx context.Context, capDur time.Duration) (time.Duration, error) {
+	if dl, ok := ctx.Value(probeDeadlineKey{}).(time.Time); ok && !dl.IsZero() {
+		rem := time.Until(dl)
+		if rem <= 0 {
+			return 0, context.DeadlineExceeded
+		}
+		if rem < capDur {
+			return rem, nil
 		}
 	}
-	return host, addr, nil
+	return capDur, nil
+}
+
+// probeDialBudget is dialWithProbeTimeout's bound: min(probeTimeout,
+// probeDialBound, remaining absolute budget).
+func probeDialBudget(ctx context.Context) (time.Duration, error) {
+	d := probeDialBound
+	if pt, ok := ctx.Value(probeTimeoutKey{}).(time.Duration); ok && pt > 0 && pt < d {
+		d = pt
+	}
+	return remainingProbeBudget(ctx, d)
+}
+
+// dialPinnedIPs dials a pinned redirect hop's checked IPs in order under
+// the same bound as dialWithProbeTimeout, slicing the budget across the
+// addresses (dialIPsSlicedWith) so a blackholed first address cannot starve
+// the one that works. Every address was blocklist-vetted by
+// redirectTargetAllowed; only vetted addresses are ever dialed.
+func dialPinnedIPs(ctx context.Context, port string, ips []net.IP) (net.Conn, error) {
+	budget, err := probeDialBudget(ctx)
+	if err != nil {
+		return nil, err
+	}
+	dctx, cancel := context.WithTimeout(ctx, budget)
+	defer cancel()
+	return dialIPsSlicedWith(dctx, probeDialer, "tcp", port, ips)
+}
+
+// dialProbeAddr is the shared dial step of probeDial / probeDialTLS: pinned
+// hop → its checked IPs, anything else → addr via the resolver. Returns the
+// URL hostname alongside the conn.
+func dialProbeAddr(ctx context.Context, addr string) (host string, conn net.Conn, err error) {
+	host, port, ips, err := splitPinnedAddr(ctx, addr)
+	if err != nil {
+		return "", nil, err
+	}
+	if len(ips) > 0 {
+		conn, err = dialPinnedIPs(ctx, port, ips)
+	} else {
+		conn, err = dialWithProbeTimeout(ctx, addr)
+	}
+	return host, conn, err
 }
 
 // probeDial is the probe client's DialContext for plain-HTTP requests. It
@@ -252,11 +328,8 @@ func splitPinnedAddr(ctx context.Context, addr string) (host, dialAddr string, e
 // initial targets dial the hostname as usual. No TLS here — the transport
 // runs the cleartext exchange on the returned conn.
 func probeDial(ctx context.Context, network, addr string) (net.Conn, error) {
-	_, dialAddr, err := splitPinnedAddr(ctx, addr)
-	if err != nil {
-		return nil, err
-	}
-	return dialWithProbeTimeout(ctx, dialAddr)
+	_, conn, err := dialProbeAddr(ctx, addr)
+	return conn, err
 }
 
 // probeDialTLS is the probe client's DialTLSContext: it dials, completes
@@ -293,15 +366,25 @@ func probeDialTLS(ctx context.Context, network, addr string) (net.Conn, error) {
 	// host is the URL hostname (for SNI + cert verification — never the
 	// pinned IP); dialAddr is the pinned IP:port when this is a cross-host
 	// redirect hop, else addr (the usual resolution path).
-	host, dialAddr, err := splitPinnedAddr(ctx, addr)
+	host, conn, err := dialProbeAddr(ctx, addr)
 	if err != nil {
 		return nil, err
 	}
-	conn, err := dialWithProbeTimeout(ctx, dialAddr)
+	// M2: the handshake draws from what is LEFT of the probe's absolute
+	// budget (capped at probeTLSHandshakeTimeout), not a fresh 10s per hop.
+	// Against a TCP-open / TLS-stalling endpoint the request returns on its
+	// own deadline, but net/http's dialConn goroutine stays inside this
+	// call: with a fixed 10s it held a socket and a MaxConnsPerHost slot
+	// ~10s per probe, piling up at short intervals and starving healthy
+	// sensors on the same host. HandshakeContext closes the conn when hsCtx
+	// expires, so bounding hsCtx by the remaining budget releases it.
+	// History: docs/DECISIONS.md → m2-probe-deadline-budget
+	hsBudget, err := remainingProbeBudget(ctx, probeTLSHandshakeTimeout)
 	if err != nil {
+		conn.Close()
 		return nil, err
 	}
-	hsCtx, cancel := context.WithTimeout(ctx, probeTLSHandshakeTimeout)
+	hsCtx, cancel := context.WithTimeout(ctx, hsBudget)
 	defer cancel()
 	// ServerName sets the SNI. Without it the handshake sends NO SNI and
 	// SNI-dependent servers (Cloudflare-fronted hosts — most public sites)
@@ -460,13 +543,13 @@ var httpClient = &http.Client{
 		if len(via) > 0 {
 			origHost = via[0].URL.Hostname()
 		}
-		checkedIP, err := redirectTargetAllowed(req.Context(), req.URL.Hostname(), origHost)
+		checkedIPs, err := redirectTargetAllowed(req.Context(), req.URL.Hostname(), origHost)
 		if err != nil {
 			return err
 		}
-		if checkedIP != nil {
+		if len(checkedIPs) > 0 {
 			// Pin the dial to the checked IP WITHOUT rewriting the URL:
-			// record host → checkedIP in the per-probe pin map, and the
+			// record host → checkedIPs in the per-probe pin map, and the
 			// dial hooks (probeDial / probeDialTLS) dial that IP directly,
 			// closing the DNS-rebinding TOCTOU (the transport no longer
 			// re-resolves the hostname). The URL keeps the hostname, so
@@ -479,7 +562,7 @@ var httpClient = &http.Client{
 			// req.Host override is needed.
 			if p, _ := req.Context().Value(pinsKey{}).(*redirectPins); p != nil {
 				p.mu.Lock()
-				p.m[strings.ToLower(req.URL.Hostname())] = checkedIP
+				p.m[strings.ToLower(req.URL.Hostname())] = checkedIPs
 				p.mu.Unlock()
 			}
 		}
@@ -504,7 +587,7 @@ var httpClient = &http.Client{
 		// (HTTP) per hop — redirects are rare, and the first-hop Close
 		// already accepts one handshake per probe. Unpinned plain-HTTP hops
 		// (same-host) keep reusing pooled conns.
-		if req.URL.Scheme == "https" || checkedIP != nil {
+		if req.URL.Scheme == "https" || len(checkedIPs) > 0 {
 			req.Close = true
 		}
 		return nil
@@ -554,7 +637,7 @@ var httpClient = &http.Client{
 // the set of LIVE sensor hosts. Without any prune, edited or deleted
 // sensor targets would accumulate forever.
 type certTracker struct {
-	mu        sync.Mutex
+	mu        sync.RWMutex // m15: every probe reads, only fresh handshakes write
 	readTimes map[string]time.Time
 	notAfter  map[string]time.Time
 	lastPrune time.Time
@@ -854,12 +937,16 @@ func probeHTTP(ctx context.Context, target string, timeout time.Duration, cert *
 	// dial that IP — closing the DNS-rebinding TOCTOU while the URL keeps
 	// its hostname for SNI and cert verification. A fresh map per probe so
 	// pins never leak across sensors.
-	ctx = context.WithValue(ctx, pinsKey{}, &redirectPins{m: make(map[string]net.IP)})
+	ctx = context.WithValue(ctx, pinsKey{}, &redirectPins{m: make(map[string][]net.IP)})
 	// the per-probe timeout rides as a context VALUE — the transport
 	// strips the request deadline from the dial context, values survive
 	// the strip, so this is how dialWithProbeTimeout bounds each dial to
 	// the probe's own budget (min(timeout, probeDialBound)).
 	ctx = context.WithValue(ctx, probeTimeoutKey{}, timeout)
+	// ...and the ABSOLUTE deadline too (M2): the duration alone gives every
+	// dial and redirect hop a fresh budget; this makes TCP dial + TLS
+	// handshake across the whole chain share one.
+	ctx = context.WithValue(ctx, probeDeadlineKey{}, time.Now().Add(timeout))
 
 	origScheme := ""
 	hasUserinfo := false
@@ -965,10 +1052,13 @@ func probeHTTP(ctx context.Context, target string, timeout time.Duration, cert *
 		// is forced only when the cert is stale, keeping the displayed
 		// expiry current without paying one handshake per probe.
 		hostKey := req.URL.Scheme + "://" + req.URL.Host
-		cert.mu.Lock()
+		cert.mu.RLock()
 		lastRead, ok := cert.readTimes[hostKey]
-		cert.mu.Unlock()
-		if !ok || time.Since(lastRead) > cert.freshness {
+		na, hasNA := cert.notAfter[hostKey]
+		cert.mu.RUnlock()
+		// m5: an already-expired cached leaf must not ride a pooled
+		// keep-alive conn for up to the freshness window.
+		if !ok || time.Since(lastRead) > cert.freshness || (hasNA && time.Now().After(na)) {
 			// Forced fresh handshake to keep the displayed cert current.
 			// We must NOT CloseIdleConnections() here: a single unreachable
 			// or TLS-failing host never updates cert.readTimes and would

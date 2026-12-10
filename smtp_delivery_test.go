@@ -174,8 +174,8 @@ func TestSMTPPermanent5xxNotRetried(t *testing.T) {
 	start := time.Now()
 	ok := pw.deliverOne(d, "s1", "127.0.0.1", "up", "error", 0, false)
 	elapsed := time.Since(start)
-	if ok {
-		t.Fatal("deliverOne reported success on a 535-auth refusal")
+	if ok != deliveryPermanent {
+		t.Fatalf("deliverOne = %v on a 535-auth refusal, want permanent", ok)
 	}
 	if n := attempts(); n != 1 {
 		t.Fatalf("server saw %d connections, want 1: a permanent 535 must not be retried (fail2ban/lockout factory)", n)

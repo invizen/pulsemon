@@ -156,7 +156,7 @@ func TestSMTPDeliveryZeroSettingsReads(t *testing.T) {
 	if err := db.Close(); err != nil {
 		t.Fatalf("closing the test store: %v", err)
 	}
-	if !pw.deliverOne(dests[0], "zenkub1", "10.0.0.1", "ok", "error", 12.5, false) {
+	if pw.deliverOne(dests[0], "zenkub1", "10.0.0.1", "ok", "error", 12.5, false) != deliveryOK {
 		t.Fatal("smtp delivery with the DB closed failed: the delivery path still reads settings live")
 	}
 	select {

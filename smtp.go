@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/tls"
@@ -9,6 +10,7 @@ import (
 	"fmt"
 	"log"
 	"mime"
+	"mime/quotedprintable"
 	"net"
 	"net/mail"
 	"net/smtp"
@@ -373,7 +375,7 @@ func (pw *ProbeWorker) sendSMTPWith(ctx context.Context, cfg smtpConfig, subject
 	tlsOn := implicitTLS
 	switch cfg.TLS {
 	case "starttls":
-		if err := c.StartTLS(&tls.Config{ServerName: cfg.Host}); err != nil {
+		if err := c.StartTLS(smtpTLSConfigFn(cfg.Host)); err != nil {
 			return fmt.Errorf("smtp starttls: %w", err)
 		}
 		tlsOn = true
@@ -383,7 +385,7 @@ func (pw *ProbeWorker) sendSMTPWith(ctx context.Context, cfg smtpConfig, subject
 		// nested STARTTLS on the already-encrypted wire would fail.
 		if wantsStartTLS(cfg) {
 			if ok, _ := c.Extension("STARTTLS"); ok {
-				if err := c.StartTLS(&tls.Config{ServerName: cfg.Host}); err != nil {
+				if err := c.StartTLS(smtpTLSConfigFn(cfg.Host)); err != nil {
 					return fmt.Errorf("smtp starttls: %w", err)
 				}
 				tlsOn = true
@@ -413,13 +415,19 @@ func (pw *ProbeWorker) sendSMTPWith(ctx context.Context, cfg smtpConfig, subject
 	// explicit plaintext choice; new saves of none+credentials are refused at
 	// save time (F27), so this guard only fires for legacy stored configs.
 	if !tlsOn && cfg.User != "" {
-		return fmt.Errorf("smtp: credentials are configured but the connection to %s is plaintext (no STARTTLS); set tls_mode=starttls or remove the username/password", cfg.Host)
+		return fmt.Errorf("%w: credentials are configured but the connection to %s is plaintext (no STARTTLS); set tls_mode=starttls or remove the username/password", errSMTPPermanentConfig, cfg.Host)
 	}
 	if !tlsOn && cfg.TLS == "auto" && cfg.User == "" {
 		log.Printf("smtp: %s does not offer STARTTLS; sending in plaintext (no credentials configured)", cfg.Host)
 	}
 
 	if cfg.User != "" {
+		// m9: the client only speaks AUTH PLAIN. A relay that advertises no
+		// AUTH, or only LOGIN/CRAM-MD5, can never succeed — classify it as
+		// a permanent config error instead of burning the retry budget.
+		if ok, params := c.Extension("AUTH"); !ok || !smtpAuthPlain(params) {
+			return fmt.Errorf("%w: server %s does not advertise AUTH PLAIN (offers %q)", errSMTPPermanentConfig, cfg.Host, params)
+		}
 		auth := smtp.PlainAuth("", cfg.User, cfg.Pass, cfg.Host)
 		if err := c.Auth(auth); err != nil {
 			return fmt.Errorf("smtp auth: %w", err)
@@ -457,10 +465,7 @@ func (pw *ProbeWorker) sendSMTPWith(ctx context.Context, cfg smtpConfig, subject
 	if a, err := mail.ParseAddress(from); err == nil {
 		fromAddr = a.Address
 	}
-	domain := ""
-	if parts := strings.Split(fromAddr, "@"); len(parts) == 2 {
-		domain = parts[1]
-	}
+	domain := smtpMsgIDDomain(fromAddr, cfg.Host)
 
 	msgIDBytes := make([]byte, 16)
 	if _, err := rand.Read(msgIDBytes); err != nil {
@@ -468,8 +473,19 @@ func (pw *ProbeWorker) sendSMTPWith(ctx context.Context, cfg smtpConfig, subject
 	}
 	msgID := hex.EncodeToString(msgIDBytes)
 
-	msg := fmt.Sprintf("From: %s\r\nTo: %s\r\nDate: %s\r\nMessage-ID: <%s@%s>\r\nMIME-Version: 1.0\r\nSubject: %s\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: 8bit\r\n\r\n%s\r\n",
-		from, to, time.Now().Format(time.RFC1123Z), msgID, domain, mime.QEncoding.Encode("utf-8", subject), body)
+	// m9: quoted-printable body — the 8bit shape put a 2048-byte target on
+	// one line (RFC 5321 §4.5.3.1.6 caps lines at 998 octets); QP soft-wraps
+	// at 76 and keeps UTF-8 intact.
+	var qp bytes.Buffer
+	qw := quotedprintable.NewWriter(&qp)
+	if _, err := qw.Write([]byte(body)); err != nil {
+		return fmt.Errorf("smtp encode body: %w", err)
+	}
+	if err := qw.Close(); err != nil {
+		return fmt.Errorf("smtp encode body: %w", err)
+	}
+	msg := fmt.Sprintf("From: %s\r\nTo: %s\r\nDate: %s\r\nMessage-ID: <%s@%s>\r\nMIME-Version: 1.0\r\nSubject: %s\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\n%s\r\n",
+		from, to, time.Now().Format(time.RFC1123Z), msgID, domain, mime.QEncoding.Encode("utf-8", subject), qp.String())
 	if _, err := w.Write([]byte(msg)); err != nil {
 		return fmt.Errorf("smtp write: %w", err)
 	}
@@ -481,6 +497,27 @@ func (pw *ProbeWorker) sendSMTPWith(ctx context.Context, cfg smtpConfig, subject
 	// resend an already-accepted email (up to 3x duplicates).
 	_ = c.Quit()
 	return nil
+}
+
+// smtpMsgIDDomain picks the Message-ID domain from the sender address: the
+// text after the LAST '@' (a quoted local-part may itself contain '@'),
+// falling back to the SMTP host when there is none — never the empty
+// "<hex@>" a strict MTA rejects.
+func smtpMsgIDDomain(fromAddr, host string) string {
+	if i := strings.LastIndexByte(fromAddr, '@'); i >= 0 && i+1 < len(fromAddr) {
+		return fromAddr[i+1:]
+	}
+	return host
+}
+
+// smtpAuthPlain reports whether the EHLO AUTH extension params list PLAIN.
+func smtpAuthPlain(params string) bool {
+	for _, m := range strings.Fields(params) {
+		if strings.EqualFold(m, "PLAIN") {
+			return true
+		}
+	}
+	return false
 }
 
 // smtpSubject picks the email subject from the transition, mirroring the

@@ -159,7 +159,19 @@ type probeSeries struct {
 	// way in, folding drops them (no bucket), and both walk paths skip them.
 	total24 int
 	lost24  int
+
+	// partialUntil (unix seconds; 0 = complete) marks a series warmed from
+	// the LIMIT-60 fallback after its Phase-1 24h chunk failed twice (m6):
+	// its 24h counters cover only the last 60 probes, not a 24h window.
+	// Past this instant the live window is a full 24h and the mark lapses.
+	partialUntil int64
 }
+
+// isPartial reports whether the 24h counters are still a truncated warm
+// fallback at nowUnix. Caller holds ps.mu (read). Internal marker only:
+// surfacing it in the SensorStats JSON would touch api_sensors.go/web/,
+// which are outside lane B (see DECISIONS m6).
+func (ps *probeSeries) isPartial(nowUnix int64) bool { return ps.partialUntil > nowUnix }
 
 // warmListedSeam is a test seam, called right after warmStats'
 // sensor-list query and before the warm read — the widest point of the
@@ -276,7 +288,7 @@ func (pw *ProbeWorker) warmStats(ctx context.Context) {
 	// Phase 1: the 24h window for all sensors (batched, no window
 	// function). Skewed to the INTEGER layout: sk + epoch-ms, exact
 	// comparison, covering index idx_probes_cov.
-	fetchChunk24 := func(chunk []warmKey) {
+	fetchChunk24 := func(chunk []warmKey) (ok bool) {
 		q := make([]string, len(chunk))
 		for i := range q {
 			q[i] = "?"
@@ -292,7 +304,7 @@ func (pw *ProbeWorker) warmStats(ctx context.Context) {
 			ORDER BY sk, ts_ms`, args...)
 		if err != nil {
 			log.Printf("stats warm: 24h chunk fetch failed: %v", err)
-			return
+			return false
 		}
 		defer rows.Close()
 		for rows.Next() {
@@ -332,6 +344,32 @@ func (pw *ProbeWorker) warmStats(ctx context.Context) {
 			for _, k := range chunk {
 				delete(byID, k.id)
 			}
+			return false
+		}
+		return true
+	}
+	// m6: a failed chunk is retried ONCE with the same 24h query before the
+	// sensors fall to the LIMIT-60 backfill, which is a superset only for
+	// slow sensors — for a fast sensor it would publish 60 rows as the
+	// 24h window. Sensors whose retry also fails are recorded in
+	// partialIDs and their backfilled series is marked partial.
+	partialIDs := make(map[string]bool)
+	fetchChunkRetry := func(chunk []warmKey) {
+		if fetchChunk24(chunk) {
+			return
+		}
+		if ctx.Err() != nil {
+			return
+		}
+		log.Printf("stats warm: retrying failed 24h chunk (%d sensors)", len(chunk))
+		for _, k := range chunk {
+			delete(byID, k.id) // discard any rows the failed attempt left
+		}
+		if fetchChunk24(chunk) {
+			return
+		}
+		for _, k := range chunk {
+			partialIDs[k.id] = true
 		}
 	}
 	for i := 0; i < len(keys); i += store.InQueryChunk {
@@ -343,7 +381,7 @@ func (pw *ProbeWorker) warmStats(ctx context.Context) {
 		if end > len(keys) {
 			end = len(keys)
 		}
-		fetchChunk24(keys[i:end])
+		fetchChunkRetry(keys[i:end])
 	}
 
 	// Phase 2: backfill the last 60 for the slow sensors. A sensor with fewer
@@ -400,6 +438,10 @@ func (pw *ProbeWorker) warmStats(ctx context.Context) {
 				e.rtt = float32(*got[i].rtt)
 			}
 			s.append(e)
+		}
+		if partialIDs[k.id] {
+			s.partialUntil = time.Now().Unix() + retentionSeconds
+			log.Printf("stats warm: %s published PARTIAL (24h chunk failed twice; last-%d fallback)", k.id, seriesTailProbes)
 		}
 		byID[k.id] = &acc{series: s, n24: 60}
 	}
@@ -878,7 +920,7 @@ func computeSensorStats(entries []probeEntry, nowUnix int64, total24, lost24 int
 		hasRTT bool
 		hasAny bool
 	}
-	buckets := make([]bmin, 60)
+	var buckets [60]bmin // m15: stack, not a 960B heap alloc per sensor per poll
 	nowMin := nowUnix / 60 * 60
 	for _, e := range entries[i1:] {
 		if e.manual {

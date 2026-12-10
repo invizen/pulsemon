@@ -67,7 +67,7 @@ func TestSendWebhookAbortsOnStop(t *testing.T) {
 	release := fillGateFull(t, pw)
 	defer close(release)
 
-	done := make(chan bool, 1)
+	done := make(chan deliveryOutcome, 1)
 	go func() { done <- pw.sendWebhook("s1", "n", "127.0.0.1", "up", "error", 0, false) }()
 	// Shutdown begins: the <-done wait must abort, not run the full backstop.
 	pw.StopAlerts()

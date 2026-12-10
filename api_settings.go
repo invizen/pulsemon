@@ -703,6 +703,10 @@ func validateProviderUpdateInternal(ctx context.Context, kind string, url *strin
 			return fmt.Errorf("unknown field %q for %s", k, kind)
 		}
 		vv := strings.TrimSpace(v)
+		// m10: bound the free-text provider fields (chat id, SMTP creds).
+		if (k == "chat_id" || k == "username" || k == "password") && len(vv) > maxProviderFieldLen {
+			return fmt.Errorf("%s %s: too long (max %d bytes)", kind, k, maxProviderFieldLen)
+		}
 		if kind == "smtp" && k == "port" && vv != "" {
 			if _, err := smtpPort(vv); err != nil {
 				return fmt.Errorf("smtp %s: %s", k, err.Error())
@@ -1054,6 +1058,9 @@ func applyProviderUpdateInTx(ctx context.Context, tx *sql.Tx, kind string, url *
 	}
 	return nil
 }
+
+// maxProviderFieldLen caps telegram chat_id / smtp username / password (m10).
+const maxProviderFieldLen = 256
 
 // extraFields maps a provider kind to the non-URL settings keys it accepts.
 // chat_id is free-form (a numeric user/group ID or an @channel name); no URL

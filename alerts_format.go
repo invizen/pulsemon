@@ -36,6 +36,18 @@ func truncateSummaryLines(header string, lines []string, maxRunes int) string {
 	b.WriteString(header)
 	runes := utf8.RuneCountInString(header)
 	shown := 0
+	// m8: when everything fits, no footer is needed — so no footer space is
+	// reserved. Reserving it unconditionally (even for the last line)
+	// dropped a line that fit and wrote "… and 1 more" for it.
+	if maxRunes > 0 {
+		total := runes
+		for _, line := range lines {
+			total += 1 + utf8.RuneCountInString(line)
+		}
+		if total <= maxRunes {
+			maxRunes = 0 // fits whole: take the uncapped path
+		}
+	}
 	// The worst-case footer (the "\n… and N more" at the FULL line count)
 	// is reserved up front: without the reservation a body ending exactly
 	// at maxRunes gets the footer appended on top, the "capped" output
@@ -66,13 +78,36 @@ func truncateSummaryLines(header string, lines []string, maxRunes int) string {
 // builds its own line so it can escape the name without escaping the URL
 // target
 func stormSummaryLine(e stormEntry, dir stormDir) string {
+	target := capStormTarget(alertTarget(e.target))
 	if dir == stormDirRealert {
 		// A re-alert entry has no transition to show (oldState ==
 		// state): render "still <state> (re-alert)" like the per-sensor
 		// re-alert cards, not a bogus "error → error" line.
-		return fmt.Sprintf("%s: still %s (re-alert) (%s)", e.name, e.state, alertTarget(e.target))
+		return fmt.Sprintf("%s: still %s (re-alert) (%s)", e.name, e.state, target)
 	}
-	return fmt.Sprintf("%s: %s → %s (%s)", e.name, e.oldState, e.state, alertTarget(e.target))
+	return fmt.Sprintf("%s: %s → %s (%s)", e.name, e.oldState, e.state, target)
+}
+
+// stormLineTargetMax caps the target shown on ONE storm-summary line (m8).
+// validURL admits 2048-byte targets: a single such line alone exceeds
+// Discord's 2000-char cap, so truncateSummaryLines emitted "… and N more"
+// with ZERO sensor names — the operator's only outage alert named nobody.
+// 160 runes keeps any realistic URL readable and bounds each line.
+const stormLineTargetMax = 160
+
+// capStormTarget truncates a (credential-stripped) target to
+// stormLineTargetMax runes with an ellipsis. It runs BEFORE markup
+// encoding so no percent-escape sequence can be split.
+func capStormTarget(s string) string {
+	if utf8.RuneCountInString(s) <= stormLineTargetMax {
+		return s
+	}
+	return string([]rune(s)[:stormLineTargetMax-1]) + "…"
+}
+
+// stormDisplayTarget is alertDisplayTarget with the per-line storm cap.
+func stormDisplayTarget(target string) string {
+	return alertMarkupReplacer.Replace(capStormTarget(alertTarget(target)))
 }
 
 // stormSummaryCountNoun is the header's verb phrase per direction: a down
@@ -119,9 +154,9 @@ func stormSummaryMarkdown(entries []stormEntry, maxRunes int, dir stormDir, disc
 		// https://host/<users/all> would mass-mention in Google Chat. The
 		// emphasis markers come from the format string.
 		if dir == stormDirRealert {
-			lines[i] = bold + mdEscape(discordMentionSafe(e.name)) + ": still " + e.state + " (re-alert) (" + discordMentionSafe(alertDisplayTarget(e.target)) + ")" + bold
+			lines[i] = bold + mdEscape(discordMentionSafe(e.name)) + ": still " + e.state + " (re-alert) (" + discordMentionSafe(stormDisplayTarget(e.target)) + ")" + bold
 		} else {
-			lines[i] = bold + mdEscape(discordMentionSafe(e.name)) + ": " + e.oldState + " → " + e.state + " (" + discordMentionSafe(alertDisplayTarget(e.target)) + ")" + bold
+			lines[i] = bold + mdEscape(discordMentionSafe(e.name)) + ": " + e.oldState + " → " + e.state + " (" + discordMentionSafe(stormDisplayTarget(e.target)) + ")" + bold
 		}
 	}
 	return truncateSummaryLines(header, lines, maxRunes)
