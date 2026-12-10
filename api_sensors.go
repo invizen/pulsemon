@@ -799,9 +799,9 @@ func (s *Server) handleSensorByID(w http.ResponseWriter, r *http.Request) {
 		// a large cascade/wipe on slow storage can exceed the 30s server
 		// WriteTimeout; extend this connection's write deadline (the
 		// handleUpdate pattern) so the response isn't dropped mid-work.
-		if rc := http.NewResponseController(w); rc != nil {
-			_ = rc.SetWriteDeadline(time.Now().Add(120 * time.Second))
-		}
+		// Best-effort: the controller is never nil; a dropped error just leaves the server default write deadline standing.
+		rc := http.NewResponseController(w)
+		_ = rc.SetWriteDeadline(time.Now().Add(120 * time.Second))
 		// The cascade and its compensating restore run on a context that OUTLIVES
 		// the client: a client that leaves mid-delete (tab closed, navigation)
 		// cancels r.Context(), and both the batched deletes and the rollback on top
@@ -958,9 +958,9 @@ func (s *Server) handleSensorPing(w http.ResponseWriter, r *http.Request) {
 	// diagnostic toast. Extend this connection's write deadline past the
 	// cap (the handleUpdate pattern; the gzip wrapper's Unwrap carries the
 	// deadline to the real connection).
-	if rc := http.NewResponseController(w); rc != nil {
-		_ = rc.SetWriteDeadline(time.Now().Add(40 * time.Second))
-	}
+	// Best-effort: the controller is never nil; a dropped error just leaves the server default write deadline standing.
+	rc := http.NewResponseController(w)
+	_ = rc.SetWriteDeadline(time.Now().Add(40 * time.Second))
 	id := r.PathValue("id")
 
 	o, err := s.probeWorker.PingNow(r.Context(), id)
@@ -1105,9 +1105,9 @@ func (s *Server) handleSensorClearHistory(w http.ResponseWriter, r *http.Request
 	// a large cascade/wipe on slow storage can exceed the 30s server
 	// WriteTimeout; extend this connection's write deadline (the
 	// handleUpdate pattern) so the response isn't dropped mid-work.
-	if rc := http.NewResponseController(w); rc != nil {
-		_ = rc.SetWriteDeadline(time.Now().Add(120 * time.Second))
-	}
+	// Best-effort: the controller is never nil; a dropped error just leaves the server default write deadline standing.
+	rc := http.NewResponseController(w)
+	_ = rc.SetWriteDeadline(time.Now().Add(120 * time.Second))
 	id := r.PathValue("id")
 
 	var name string
@@ -1233,9 +1233,9 @@ func (s *Server) handleClearAllHistory(w http.ResponseWriter, r *http.Request) {
 	// a large cascade/wipe on slow storage can exceed the 30s server
 	// WriteTimeout; extend this connection's write deadline (the
 	// handleUpdate pattern) so the response isn't dropped mid-work.
-	if rc := http.NewResponseController(w); rc != nil {
-		_ = rc.SetWriteDeadline(time.Now().Add(120 * time.Second))
-	}
+	// Best-effort: the controller is never nil; a dropped error just leaves the server default write deadline standing.
+	rc := http.NewResponseController(w)
+	_ = rc.SetWriteDeadline(time.Now().Add(120 * time.Second))
 	var probes, events int64
 	// Batched large deletes + atomic small steps: see
 	// handleSensorClearHistory for the reasoning. At
@@ -1644,9 +1644,9 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 	if r.Method == http.MethodDelete {
 		// fleet-wide event wipe can exceed the 30s WriteTimeout on slow
 		// storage; extend this connection's write deadline.
-		if rc := http.NewResponseController(w); rc != nil {
-			_ = rc.SetWriteDeadline(time.Now().Add(120 * time.Second))
-		}
+		// Best-effort: the controller is never nil; a dropped error just leaves the server default write deadline standing.
+		rc := http.NewResponseController(w)
+		_ = rc.SetWriteDeadline(time.Now().Add(120 * time.Second))
 		// Fleet-wide data wipe — admin-only, exactly like DELETE
 		// /api/history (requireAdmin). A regular (lower-trust) account
 		// must not be able to erase the audit/event log.

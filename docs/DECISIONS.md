@@ -7531,3 +7531,34 @@ t.Fatal. Existing cli_test.go dispatch pins green.
 
 Sabotage-verified: S3a (drop the restart line → pin reds), S3b (drop the sign
 line → pin reds); tree MD5-verified restored; green-after re-run.
+
+## nits-response-controller-dead-guard-sweep (api_sensors.go, api_settings.go, update_api.go, 2026-12-10)
+
+**Decision:** all eight production NewResponseController sites (api_sensors.go
+x5, api_settings.go x1, update_api.go x2) carried `if rc := ...; rc != nil`
+guards. Probes (nil writer AND real writer) show NewResponseController never
+returns nil, so every guard was dead code, always true. The sweep removes the
+guard at all eight sites, keeps each SetWriteDeadline extension, and documents
+the deliberate error drop with a one-line best-effort comment. No behavioral
+change: the guards were always true; the `_ =` drops were deliberate (a failed
+extension just leaves the server default write deadline standing). The two
+update_api.go sites share handleUpdate's scope, so they use the method-chain
+form (`_ = http.NewResponseController(w).SetWriteDeadline(...)`); api_sensors.go
+keeps the rc-receiver form its batch3_c2 pin requires.
+**Why:** operator card amendment (2026-12-10): @claude's three-bucket rubric
+collapses — zero else branches, zero rc.Flush() calls anywhere (the only
+w.(http.Flusher) is update_api.go:342's independent ok-guarded direct flush);
+all eight sites are bucket 1 (dead-guard removal, cosmetic). The originally
+written "Flusher pin that fails today" is vacuous (no fallback sites) and is
+replaced by the regression guard below.
+**Pinned by:** response_controller_sites_test.go —
+TestResponseControllerSitesKeepDeadlineExtension (shape-agnostic counts per
+file: sites, SetWriteDeadline mentions, best-effort comments == 5/1/2; the
+dead-guard shape absent; reds if the guard returns, an extension is dropped,
+or a comment is stripped). Existing pins green: batch3_c2 (4x rc.SetWriteDeadline
+120s), n6 (SetWriteDeadline >= 2, last after installBinary), gzip_test (Unwrap
+carries the deadline), write_deadline_pins.
+
+Sabotage-verified: S4a (dead guard restored → reds), S4b (deadline extension
+dropped → reds), S4c (best-effort comment stripped → reds); tree MD5-verified
+restored; green-after re-run.

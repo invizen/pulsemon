@@ -89,9 +89,8 @@ func (s *Server) handleUpdate(w http.ResponseWriter, r *http.Request) {
 	// the server-level WriteTimeout (30s): extend THIS connection's write
 	// deadline to 90s so it is not cut off mid-install. A client that never
 	// reads the response is bounded by this 90s, not the 30s server default.
-	if rc := http.NewResponseController(w); rc != nil {
-		_ = rc.SetWriteDeadline(time.Now().Add(90 * time.Second))
-	}
+	// Best-effort: the controller is never nil; a dropped error just leaves the server default write deadline standing.
+	_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(90 * time.Second))
 	if r.Method != http.MethodPost {
 		respondWithError(w, http.StatusMethodNotAllowed, "use POST /api/update")
 		return
@@ -302,9 +301,8 @@ func (s *Server) handleUpdate(w http.ResponseWriter, r *http.Request) {
 	// during fetch(30s)+download(90s)+verify+install+VACUUM-into backup,
 	// and the 202/installed answer below MUST reach the client before the
 	// restart SIGTERMs us. Give the final writes a fresh 90s.
-	if rc := http.NewResponseController(w); rc != nil {
-		_ = rc.SetWriteDeadline(time.Now().Add(90 * time.Second))
-	}
+	// Best-effort: the controller is never nil; a dropped error just leaves the server default write deadline standing.
+	_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(90 * time.Second))
 
 	// Restart decision: auto-restart ONLY when a live service is
 	// confidently detected AND the platform's in-process update is allowed
