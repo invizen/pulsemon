@@ -14,6 +14,7 @@ import (
 	"net/netip"
 	"net/url"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -452,10 +453,49 @@ func (u uaRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
 	return u.base.RoundTrip(req)
 }
 
+const (
+	defaultProbeMaxIdleConns = 512
+	maxProbeMaxIdleConns     = 65536
+)
+
+// parseProbeMaxIdleConns reads PULSEMON_PROBE_MAX_IDLE_CONNS. Empty,
+// non-numeric and non-positive values fall back to the default (0 would mean
+// UNLIMITED to net/http — an fd leak vector, not a tuning choice); values
+// above maxProbeMaxIdleConns are clamped.
+func parseProbeMaxIdleConns(v string) int {
+	n, err := strconv.Atoi(strings.TrimSpace(v))
+	if err != nil || n <= 0 {
+		return defaultProbeMaxIdleConns
+	}
+	if n > maxProbeMaxIdleConns {
+		return maxProbeMaxIdleConns
+	}
+	return n
+}
+
+// intermediatePool builds the intermediates pool for chain verification, or
+// nil when the server presented only a leaf (nothing to add: x509 treats a
+// nil pool as empty, and the per-probe allocation is saved).
+func intermediatePool(presented []*x509.Certificate) *x509.CertPool {
+	if len(presented) <= 1 {
+		return nil
+	}
+	inter := x509.NewCertPool()
+	for _, c := range presented[1:] {
+		inter.AddCert(c)
+	}
+	return inter
+}
+
 // probeTransport is the probe client's pooled (keep-alive) transport: N HTTP
 // sensors hitting one host pay one TCP handshake.
 var probeTransport = &http.Transport{
-	MaxIdleConns:        100,
+	// M5: the idle pool is shared across ALL hosts. A cap of 100 meant that
+	// beyond 100 distinct HTTP(S) hosts every cycle evicted the pool (0%
+	// keep-alive reuse, a full TCP+TLS handshake + verifyHTTPCert per tick).
+	// Default 512, PULSEMON_PROBE_MAX_IDLE_CONNS overrides it.
+	// History: docs/DECISIONS.md → m5-probe-transport-idle-pool
+	MaxIdleConns:        parseProbeMaxIdleConns(os.Getenv("PULSEMON_PROBE_MAX_IDLE_CONNS")),
 	MaxIdleConnsPerHost: 32,
 	// backstop: bound concurrent conns per host:port so a slow-or-
 	// blackholed host cannot grow the socket count without limit. Queue
@@ -788,10 +828,7 @@ func verifyHTTPCert(presented []*x509.Certificate, host string, peerIP net.IP, h
 	// use it for both branches below. (This is why a real CA-issued cert
 	// must not be checked against system roots with an empty Intermediates
 	// pool: the chain can't be completed and the cert reads untrusted.)
-	inter := x509.NewCertPool()
-	for _, c := range presented[1:] {
-		inter.AddCert(c)
-	}
+	inter := intermediatePool(presented)
 
 	// (a) Trusted by the probe trust store, with the presented
 	// intermediates — accept. Roots nil (no PULSEMON_CA_FILE) → the
