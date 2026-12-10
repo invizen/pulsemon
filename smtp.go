@@ -2,7 +2,6 @@ package main
 
 import (
 	"bytes"
-	"mime/quotedprintable"
 	"context"
 	"crypto/rand"
 	"crypto/tls"
@@ -11,6 +10,7 @@ import (
 	"fmt"
 	"log"
 	"mime"
+	"mime/quotedprintable"
 	"net"
 	"net/mail"
 	"net/smtp"

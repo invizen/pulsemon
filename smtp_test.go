@@ -2,11 +2,11 @@ package main
 
 import (
 	"bufio"
-	"io"
-	"mime/quotedprintable"
 	"context"
 	"errors"
 	"fmt"
+	"io"
+	"mime/quotedprintable"
 	"net"
 	"net/http"
 	"net/http/httptest"
