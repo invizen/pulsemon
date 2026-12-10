@@ -306,7 +306,14 @@ func healthzTarget() string {
 //
 // db may be nil (no data dir / first run): the HTTPS port falls back to
 // defaultHTTPSPort.
-func healthzTargets(db *store.Store) []string {
+//
+// plainFirst stably moves the http:// candidates ahead of the https://
+// ones (M15): on a plain-HTTP install (no cert configured) the https:443
+// probe burns its timeout on a port nothing listens on before the plain
+// port is ever tried — with Docker's 8s healthcheck budget that is most
+// of the budget. The updater's waitHealthy/waitSensorCount keep the
+// historical https-first order (false).
+func healthzTargets(db *store.Store, plainFirst bool) []string {
 	host, httpPort := healthzHostPort()
 	httpsPort := defaultHTTPSPort
 	if db != nil {
@@ -328,6 +335,18 @@ func healthzTargets(db *store.Store) []string {
 			seen[t] = true
 			out = append(out, t)
 		}
+	}
+	if plainFirst {
+		plain := make([]string, 0, len(out))
+		tls := make([]string, 0, len(out))
+		for _, t := range out {
+			if strings.HasPrefix(t, "http://") {
+				plain = append(plain, t)
+			} else {
+				tls = append(tls, t)
+			}
+		}
+		out = append(plain, tls...)
 	}
 	return out
 }
@@ -426,7 +445,7 @@ func waitHealthy(db *store.Store) (bool, string) {
 // waitHealthyWithTimeout is the timeout-parameterized form of waitHealthy
 // (the watchdog passes its own budget — see runWatchdog).
 func waitHealthyWithTimeout(db *store.Store, timeout time.Duration) (bool, string) {
-	targets := healthzTargets(db)
+	targets := healthzTargets(db, false)
 	deadline := time.Now().Add(timeout)
 	client := &http.Client{
 		Timeout: 3 * time.Second,
@@ -554,7 +573,7 @@ func sensorRestoreDecision(liveCount, backupCount int, haveBackup bool) (restore
 // "sensors" field). ok=false with count=-1 means the deadline elapsed
 // without a usable answer.
 func waitSensorCount(db *store.Store, timeout time.Duration) (count int, ok bool, detail string) {
-	targets := healthzTargets(db)
+	targets := healthzTargets(db, false)
 	deadline := time.Now().Add(timeout)
 	client := &http.Client{
 		Timeout: 3 * time.Second,

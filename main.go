@@ -141,13 +141,19 @@ func dispatch(args []string) dispatchKind {
 	return dExit1
 }
 
-// runHealthcheck opens the store via store.NewStore so the pragmas (busy_timeout,
-// WAL, foreign_keys) apply — a bare sql.Open runs with a 0 ms busy_timeout
-// and fails with SQLITE_BUSY the instant a probe write or WAL checkpoint is
-// in flight, which would crash-loop a container. store.NewStore's SELECT 1 already
-// verifies reachability; the COUNT additionally proves the schema exists.
+// runHealthcheck opens the store READ-ONLY (store.NewStoreReadOnly) so a
+// container healthcheck never mutates the data dir: the RW constructor
+// opened TWO pools and executed PRAGMA journal_mode(WAL) — a write lock —
+// every 30s, and created an empty DB if the file was missing (running
+// -healthz as root on a non-root install can leave root-owned -wal/-shm
+// sidecars). NewStoreReadOnly carries busy_timeout(5000) as a
+// per-connection pragma (bounds SQLITE_BUSY waits against the live
+// writer), aliases probeDB to the main handle (one pool, zero writes),
+// and refuses to create a missing file — a server that has not created
+// its DB is not healthy. The COUNT additionally proves the schema exists.
+// History: docs/DECISIONS.md -> m15-healthz-readonly-and-target-order
 func runHealthcheck() dispatchKind {
-	db, err := store.NewStore(dbPathFromEnv())
+	db, err := store.NewStoreReadOnly(dbPathFromEnv())
 	if err != nil {
 		log.Printf("healthz: open: %v", err)
 		return dExit1
@@ -161,6 +167,11 @@ func runHealthcheck() dispatchKind {
 	return dExit0
 }
 
+// healthzTargetTimeout bounds each candidate endpoint probed by
+// runHealthcheckHTTP (M15: Docker's --timeout=8s is the whole budget for
+// up to four candidates). History: docs/DECISIONS.md -> m15-healthz-readonly-and-target-order
+var healthzTargetTimeout = 2 * time.Second
+
 // runHealthcheckHTTP is the HTTP form of the container healthcheck (K2): the plain -healthz flag only opens the store, so a
 // wedged HTTP server (listener dead, handler panic-loop) still reports
 // "healthy" to the container runtime. This flag does a real GET against the
@@ -170,8 +181,15 @@ func runHealthcheck() dispatchKind {
 // deliberately not bound). TLS verification is skipped for the same reason
 // the updater skips it: the question is "is the server answering", not "is
 // the certificate trusted" — a self-signed homelab cert must pass.
+//
+// M15: the store is opened READ-ONLY (see runHealthcheck), the per-target
+// timeout is healthzTargetTimeout (Docker's --timeout=8s is the whole
+// budget and up to four candidates are polled), and a plain install (no
+// cert configured) probes the http:// candidates FIRST — https:443 first
+// would burn most of the 8s budget on a port nothing listens on.
+// History: docs/DECISIONS.md -> m15-healthz-readonly-and-target-order
 func runHealthcheckHTTP() dispatchKind {
-	db, err := store.NewStore(dbPathFromEnv())
+	db, err := store.NewStoreReadOnly(dbPathFromEnv())
 	if err != nil {
 		log.Printf("healthz-http: open: %v", err)
 		return dExit1
@@ -183,12 +201,12 @@ func runHealthcheckHTTP() dispatchKind {
 		return dExit1
 	}
 	client := &http.Client{
-		Timeout: 5 * time.Second,
+		Timeout: healthzTargetTimeout,
 		Transport: &http.Transport{
 			TLSClientConfig: &tls.Config{InsecureSkipVerify: true},
 		},
 	}
-	for _, t := range healthzTargets(db) {
+	for _, t := range healthzTargets(db, loadListenerCfg(db).certPath == "") {
 		resp, gerr := client.Get(t + "/api/healthz")
 		if gerr != nil {
 			continue
