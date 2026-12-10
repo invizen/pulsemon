@@ -63,6 +63,13 @@ var webhookResolver ipResolver = systemIPResolver{}
 // does not depend on the deadline shape.
 // History: docs/DECISIONS.md → m13-dial-deadline-slicing
 func dialIPsSliced(ctx context.Context, network, port string, ips []net.IP) (net.Conn, error) {
+	return dialIPsSlicedWith(ctx, webhookDialer, network, port, ips)
+}
+
+// dialIPsSlicedWith is dialIPsSliced over an explicit dialer: the probe
+// client's pinned redirect hops (M13) reuse the same slicing with the
+// probeDialer seam instead of the webhook one.
+func dialIPsSlicedWith(ctx context.Context, dialer tcpDialer, network, port string, ips []net.IP) (net.Conn, error) {
 	var lastErr error
 	for i, ip := range ips {
 		attemptCtx := ctx
@@ -78,7 +85,7 @@ func dialIPsSliced(ctx context.Context, network, port string, ips []net.IP) (net
 				}
 			}
 		}
-		conn, err := webhookDialer.DialContext(attemptCtx, network, net.JoinHostPort(ip.String(), port))
+		conn, err := dialer.DialContext(attemptCtx, network, net.JoinHostPort(ip.String(), port))
 		if cancel != nil {
 			cancel()
 		}

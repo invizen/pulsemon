@@ -103,7 +103,7 @@ func TestCheckRedirectDowngradeClassification(t *testing.T) {
 		{"same-host http->http", "http://h.example:80/x", "http://h.example:80/y", false},
 	}
 	for _, tc := range cases {
-		pins := &redirectPins{m: make(map[string]net.IP)}
+		pins := &redirectPins{m: make(map[string][]net.IP)}
 		err := httpClient.CheckRedirect(mk(tc.to, pins), []*http.Request{mk(tc.from, nil)})
 		pins.mu.Lock()
 		flag := pins.downgrade
@@ -126,7 +126,7 @@ func TestCheckRedirectDowngradeClassification(t *testing.T) {
 	}
 	// No via (a first request, never a redirect) must not match the
 	// downgrade rule — the len(via) > 0 guard (IP literal: no DNS).
-	pins := &redirectPins{m: make(map[string]net.IP)}
+	pins := &redirectPins{m: make(map[string][]net.IP)}
 	if err := httpClient.CheckRedirect(mk("http://192.0.2.1:80/x", pins), nil); err != nil || pins.downgrade {
 		t.Fatalf("no-via request: err=%v flag=%v, want nil + no flag", err, pins.downgrade)
 	}

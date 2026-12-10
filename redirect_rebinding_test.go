@@ -11,7 +11,6 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
-	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -332,21 +331,16 @@ func TestProbeHTTPCrossHostRedirectKeepsHostname(t *testing.T) {
 
 // TestRedirectGuardRefusesEmptyAnswer: LookupIPAddr may return an
 // empty slice WITHOUT an error (an empty DNS answer); the guard must refuse
-// it before indexing addrs[0] — indexing addrs[0] directly would panic on that input.
-// Source-shape pin: the empty-answer check sits between the lookup and the
-// addrs[0] index (the path is untriggerable through the global resolver).
+// it (nothing to vet, pin or dial) instead of passing it through.
+// Behavioral since M13 introduced the redirectLookup seam (this was a
+// source-shape pin while the path was untriggerable through the global
+// resolver).
 func TestRedirectGuardRefusesEmptyAnswer(t *testing.T) {
-	fn, ok := funcBody(stripGoComments(readSource(t, "http.go")), "redirectTargetAllowed")
-	if !ok {
-		t.Fatal("redirectTargetAllowed not found in http.go")
-	}
-	lookupAt := strings.Index(fn, "LookupIPAddr(ctx, host)")
-	guardAt := strings.Index(fn, "len(addrs) == 0")
-	indexAt := strings.Index(fn, "addrs[0]")
-	if lookupAt < 0 || guardAt < 0 || indexAt < 0 {
-		t.Fatalf("markers: lookup=%d guard=%d index=%d", lookupAt, guardAt, indexAt)
-	}
-	if !(lookupAt < guardAt && guardAt < indexAt) {
-		t.Fatalf("empty-answer guard must sit between the lookup (%d) and addrs[0] (%d); guard at %d", lookupAt, indexAt, guardAt)
+	orig := redirectLookup
+	t.Cleanup(func() { redirectLookup = orig })
+	redirectLookup = func(ctx context.Context, host string) ([]net.IPAddr, error) { return nil, nil }
+	ips, err := redirectTargetAllowed(context.Background(), "empty.example", "orig.example")
+	if err == nil || len(ips) != 0 {
+		t.Fatalf("empty DNS answer: got ips=%v err=%v, want refusal", ips, err)
 	}
 }
