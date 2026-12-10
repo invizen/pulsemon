@@ -124,7 +124,7 @@ func TestFix_SessionCookieSlides(t *testing.T) {
 	s.expiry = time.Now().Add(authSessionTTL - time.Hour)
 	srv.auth.sessions[tok] = s
 	srv.auth.mu.Unlock()
-	if _, ok := srv.auth.SessionUser(tok); !ok {
+	if _, ok := srv.auth.SessionUser(context.Background(), tok); !ok {
 		t.Fatal("SessionUser rejected a live session")
 	}
 	srv.auth.mu.Lock()
@@ -176,19 +176,19 @@ func TestFix_RenewalCookieCappedByMaxAge(t *testing.T) {
 		t.Fatal("CreateSession failed")
 	}
 	age(tok, time.Now().Add(-10*24*time.Hour), time.Now().Add(-authSessionTTL/2))
-	if _, _, due, _, maxAge := srv.auth.SessionUserAndRenewal(tok, true); !due || maxAge != authSessionTTL {
+	if _, _, due, _, maxAge := srv.auth.SessionUserAndRenewal(context.Background(), tok, true); !due || maxAge != authSessionTTL {
 		t.Fatalf("day-10 renewal: due=%v maxAge=%v, want due + full %v", due, maxAge, authSessionTTL)
 	}
 	// Day 29 + 1h (→ ~23h remaining): renewal due, lifetime capped to the
 	// remaining absolute lifetime, not the full TTL.
 	age(tok, time.Now().Add(-29*24*time.Hour-time.Hour), time.Now().Add(-authSessionTTL/2))
-	if _, _, due, _, maxAge := srv.auth.SessionUserAndRenewal(tok, true); !due || maxAge > 24*time.Hour || maxAge < 22*time.Hour {
+	if _, _, due, _, maxAge := srv.auth.SessionUserAndRenewal(context.Background(), tok, true); !due || maxAge > 24*time.Hour || maxAge < 22*time.Hour {
 		t.Fatalf("day-29 renewal: due=%v maxAge=%v, want due + ~23h cap (not the full %v)", due, maxAge, authSessionTTL)
 	}
 	// At/past the cap: no renewal (the session is dead to validation
 	// anyway; advertising any cookie life would be a lie).
 	age(tok, time.Now().Add(-30*24*time.Hour-time.Hour), time.Now().Add(-authSessionTTL/2))
-	if _, _, due, _, maxAge := srv.auth.SessionUserAndRenewal(tok, true); due || maxAge != 0 {
+	if _, _, due, _, maxAge := srv.auth.SessionUserAndRenewal(context.Background(), tok, true); due || maxAge != 0 {
 		t.Fatalf("past-cap renewal: due=%v maxAge=%v, want no renewal", due, maxAge)
 	}
 

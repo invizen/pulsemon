@@ -84,7 +84,7 @@ func sessionCookieValues(r *http.Request) []string {
 // order, and false when none is accepted.
 func (s *Server) sessionCookieFrom(r *http.Request) (string, bool) {
 	for _, tok := range sessionCookieValues(r) {
-		if _, ok := s.auth.SessionUser(tok); ok {
+		if _, ok := s.auth.SessionUser(r.Context(), tok); ok {
 			return tok, true
 		}
 	}
@@ -105,7 +105,7 @@ func (s *Server) sessionFrom(r *http.Request) string {
 		return u
 	}
 	for _, tok := range sessionCookieValues(r) {
-		if user, ok := s.auth.SessionUser(tok); ok {
+		if user, ok := s.auth.SessionUser(r.Context(), tok); ok {
 			return user
 		}
 	}
@@ -122,7 +122,7 @@ func (s *Server) handleAuthStatus(w http.ResponseWriter, r *http.Request) {
 		Enabled:      s.auth.Enabled(),
 		Authed:       user != "",
 		User:         user,
-		IsAdmin:      user != "" && s.auth.IsAdmin(user),
+		IsAdmin:      user != "" && s.auth.IsAdmin(r.Context(), user),
 		Bootstrapped: s.auth.Bootstrapped(),
 	})
 }
@@ -274,7 +274,7 @@ func (s *Server) handleAuthLogin(w http.ResponseWriter, r *http.Request) {
 	s.auth.loginSuccess(userKey, key)
 	s.auth.clearUserFail(userKey) // success resets the account's budget
 	s.setAuthCookie(w, r, tok, false)
-	respondWithJSON(w, http.StatusOK, authStatusPayload{Enabled: true, Authed: true, User: strings.ToLower(req.Username), IsAdmin: s.auth.IsAdmin(strings.ToLower(req.Username)), Bootstrapped: true})
+	respondWithJSON(w, http.StatusOK, authStatusPayload{Enabled: true, Authed: true, User: strings.ToLower(req.Username), IsAdmin: s.auth.IsAdmin(r.Context(), strings.ToLower(req.Username)), Bootstrapped: true})
 }
 
 func (s *Server) handleAuthLogout(w http.ResponseWriter, r *http.Request) {
@@ -320,7 +320,7 @@ func (s *Server) requireAuth(h http.HandlerFunc) http.HandlerFunc {
 // the binary, repoint alerts, change certs, or wipe data.
 func (s *Server) requireAdmin(h http.HandlerFunc) http.HandlerFunc {
 	return s.requireAuth(func(w http.ResponseWriter, r *http.Request) {
-		if s.auth.Enabled() && !s.auth.IsAdmin(s.sessionFrom(r)) {
+		if s.auth.Enabled() && !s.auth.IsAdmin(r.Context(), s.sessionFrom(r)) {
 			respondWithError(w, http.StatusForbidden, "admin only")
 			return
 		}
@@ -341,7 +341,7 @@ func (s *Server) handleAuthUsers(w http.ResponseWriter, r *http.Request) {
 			respondInternal(w, "list users", err)
 			return
 		}
-		if caller := s.sessionFrom(r); !s.auth.IsAdmin(caller) {
+		if caller := s.sessionFrom(r); !s.auth.IsAdmin(r.Context(), caller) {
 			mine := make([]store.AuthUser, 0, 1)
 			for _, u := range users {
 				if u.Username == caller {
@@ -391,7 +391,7 @@ func (s *Server) handleAuthUsers(w http.ResponseWriter, r *http.Request) {
 		// authenticated NON-admin session cannot mint accounts —
 		// otherwise a shared/compromised helper account grows its own
 		// persistence (admin-flag fix).
-		if !setup && !s.auth.IsAdmin(caller) {
+		if !setup && !s.auth.IsAdmin(r.Context(), caller) {
 			respondWithError(w, http.StatusForbidden, "admin only")
 			return
 		}
@@ -797,7 +797,7 @@ func (s *Server) handleAuthDisable(w http.ResponseWriter, r *http.Request) {
 	if !s.reauthCurrentPassword(w, r, s.sessionFrom(r), req.Current) {
 		return
 	}
-	if err := s.auth.Disable(); err != nil {
+	if err := s.auth.Disable(r.Context()); err != nil {
 		respondInternal(w, "disable auth", err)
 		return
 	}

@@ -311,14 +311,23 @@ func (s *Server) authGate() http.Handler {
 		// gzip Close can write the trailer — a truncated gzip stream breaks
 		// the client's decode (ERR_CONTENT_DECODING_FAILED) on the 202. The
 		// update responses are a few hundred bytes; compression buys nothing.
-		if strings.HasPrefix(r.URL.Path, "/api/") && r.URL.Path != "/api/update" &&
-			r.Method != http.MethodHead && acceptsGzip(r) {
-			// The body now depends on Accept-Encoding: caches must not
-			// serve the gzip variant to an identity client (or vice versa).
+		if strings.HasPrefix(r.URL.Path, "/api/") && r.URL.Path != "/api/update" {
+			// The body MAY depend on Accept-Encoding (the gzip wrap
+			// below): caches must not serve one variant to a client of
+			// the other. Vary goes on EVERY /api/ response — m14: the
+			// old shape only tagged the gzip arm, so an identity
+			// response (a client without Accept-Encoding: gzip)
+			// carried no Vary and a cache could key it independently
+			// of the gzip variant. HEAD is included (its cached
+			// headers feed the same variant keys); /api/update stays
+			// excluded WITH the wrap — its response never compresses,
+			// so nothing varies there.
 			w.Header().Add("Vary", "Accept-Encoding")
-			gzw := &gzipResponseWriter{ResponseWriter: w}
-			defer gzw.Close()
-			w = gzw
+			if r.Method != http.MethodHead && acceptsGzip(r) {
+				gzw := &gzipResponseWriter{ResponseWriter: w}
+				defer gzw.Close()
+				w = gzw
+			}
 		}
 		// Cross-port CSRF gate (RFC 6265bis): the session cookie is
 		// SameSite=Strict, but "same-site" is scheme+host — the PORT is
@@ -497,7 +506,7 @@ func (s *Server) authGate() http.Handler {
 			// A shadowing first cookie (sessionCookieValues) fails the
 			// lookup and the loop moves on to the valid one.
 			// session-cookie-shadowing.
-			if user, ok, due, pinSecure, renewAge := s.auth.SessionUserAndRenewal(tok, true); ok {
+			if user, ok, due, pinSecure, renewAge := s.auth.SessionUserAndRenewal(r.Context(), tok, true); ok {
 				r = r.WithContext(context.WithValue(r.Context(), authUserCtxKeyVal, user))
 				// Sliding cookie: the login cookie carries a fixed
 				// Max-Age=authSessionTTL (7d), so without a re-issue

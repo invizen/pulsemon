@@ -97,7 +97,7 @@ func TestEnterMaintenanceAlreadyOnIsNoOp(t *testing.T) {
 	}
 
 	// Leave resumes the original set — the fleet is not stranded.
-	resumed, err := d.LeaveMaintenanceFromSnapshot(context.Background())
+	resumed, _, err := d.LeaveMaintenanceFromSnapshot(context.Background())
 	if err != nil {
 		t.Fatalf("LeaveMaintenanceFromSnapshot: %v", err)
 	}
@@ -138,7 +138,7 @@ func TestLeaveMaintenanceFromSnapshot(t *testing.T) {
 	if _, err := d.EnterMaintenanceWithFreshSnapshot(context.Background()); err != nil {
 		t.Fatalf("enter: %v", err)
 	}
-	resumed, err := d.LeaveMaintenanceFromSnapshot(context.Background())
+	resumed, _, err := d.LeaveMaintenanceFromSnapshot(context.Background())
 	if err != nil {
 		t.Fatalf("LeaveMaintenanceFromSnapshot: %v", err)
 	}
@@ -179,7 +179,7 @@ func TestLeaveMaintenanceUndecodableSnapshotFailsLoud(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if _, err := d.LeaveMaintenanceFromSnapshot(context.Background()); err == nil {
+	if _, _, err := d.LeaveMaintenanceFromSnapshot(context.Background()); err == nil {
 		t.Fatal("leave with an undecodable snapshot: want an error, got nil (the silent-wipe regression is back)")
 	}
 	if mode := d.GetSetting("maintenance_mode"); mode != "1" {
@@ -211,7 +211,7 @@ func TestLeaveMaintenanceMissingSnapshotIsNotAnError(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	resumed, err := d.LeaveMaintenanceFromSnapshot(context.Background())
+	resumed, _, err := d.LeaveMaintenanceFromSnapshot(context.Background())
 	if err != nil {
 		t.Fatalf("leave with no snapshot row: %v, want success", err)
 	}

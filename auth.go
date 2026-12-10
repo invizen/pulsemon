@@ -363,9 +363,12 @@ type adminEntry struct {
 // cross-process source of truth for session validity. A read error is
 // treated as "exists" (fail open for the session): a transient DB hiccup
 // must not log the operator out, the same tradeoff Enabled() makes.
-func (a *AuthState) userExists(username string) bool {
+// m14: ctx threads the caller's request context — a cancelled client
+// fails the query into this same fail-open branch (a disconnect must not
+// mint-or-kill decisions differently than a hiccup).
+func (a *AuthState) userExists(ctx context.Context, username string) bool {
 	var n int
-	if err := a.db.QueryRow("SELECT COUNT(*) FROM users WHERE username = ?", username).Scan(&n); err != nil {
+	if err := a.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM users WHERE username = ?", username).Scan(&n); err != nil {
 		log.Printf("auth: user existence check failed for %q (keeping session): %v", username, err)
 		return true
 	}
@@ -375,7 +378,7 @@ func (a *AuthState) userExists(username string) bool {
 // userExistsQuery is the live users-table check session validation runs
 // OUTSIDE a.mu (IsAdmin pattern — no lock held across I/O); a var so tests
 // can stub it to prove the lock is free while the query runs.
-var userExistsQuery = func(a *AuthState, username string) bool { return a.userExists(username) }
+var userExistsQuery = func(a *AuthState, ctx context.Context, username string) bool { return a.userExists(ctx, username) }
 
 // userHashMatches reports whether the users row STILL carries the EXACT
 // password_hash the login KDF matched — the post-KDF hash re-check. A
@@ -386,9 +389,12 @@ var userExistsQuery = func(a *AuthState, username string) bool { return a.userEx
 // fail-open keeps live sessions alive: a login is retryable, and minting
 // on a row that cannot be verified is the escalation this prevents.
 // History: docs/DECISIONS.md → c2-login-recreate-hash-recheck
-func (a *AuthState) userHashMatches(username, passwordHash string) bool {
+// m14: ctx threads the request context; a cancelled client fails the
+// re-check CLOSED (a login is retryable — minting on an unverifiable row
+// is the escalation this prevents, cancel or not).
+func (a *AuthState) userHashMatches(ctx context.Context, username, passwordHash string) bool {
 	var n int
-	if err := a.db.QueryRow("SELECT COUNT(*) FROM users WHERE username = ? AND password_hash = ?", username, passwordHash).Scan(&n); err != nil {
+	if err := a.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM users WHERE username = ? AND password_hash = ?", username, passwordHash).Scan(&n); err != nil {
 		log.Printf("auth: hash re-check failed for %q (rejecting mint): %v", username, err)
 		return false
 	}
@@ -397,8 +403,8 @@ func (a *AuthState) userHashMatches(username, passwordHash string) bool {
 
 // userHashMatchesQuery is the out-of-lock seam for userHashMatches — the
 // same stubbing contract as userExistsQuery (no lock held across I/O).
-var userHashMatchesQuery = func(a *AuthState, username, passwordHash string) bool {
-	return a.userHashMatches(username, passwordHash)
+var userHashMatchesQuery = func(a *AuthState, ctx context.Context, username, passwordHash string) bool {
+	return a.userHashMatches(ctx, username, passwordHash)
 }
 
 // Enabled reports whether at least one user exists, memoized for enabledTTL
@@ -739,7 +745,7 @@ func (a *AuthState) Bootstrapped() bool {
 // closed. Cached per username for userOKTTL (adminCache): in-app mutations
 // clear it via refreshEnabledNow, out-of-band CLI changes are honored within
 // the TTL. The query runs OUTSIDE a.mu (no lock held across I/O).
-func (a *AuthState) IsAdmin(username string) bool {
+func (a *AuthState) IsAdmin(ctx context.Context, username string) bool {
 	username = strings.ToLower(username)
 	a.mu.Lock()
 	if e, ok := a.adminCache[username]; ok && time.Since(e.at) < userOKTTL {
@@ -749,7 +755,7 @@ func (a *AuthState) IsAdmin(username string) bool {
 	gen := a.adminCacheGen
 	a.mu.Unlock()
 	var n int
-	if err := a.db.QueryRow("SELECT COUNT(*) FROM users WHERE username = ? AND is_admin = 1", username).Scan(&n); err != nil {
+	if err := a.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM users WHERE username = ? AND is_admin = 1", username).Scan(&n); err != nil {
 		return false // fail closed: a read error must not grant admin
 	}
 	admin := n > 0
@@ -825,7 +831,7 @@ func (a *AuthState) SetUserPassword(ctx context.Context, username, password stri
 	if err != nil {
 		return err
 	}
-	if err := a.db.SetUserPassword(username, string(hash)); err != nil {
+	if err := a.db.SetUserPasswordCtx(ctx, username, string(hash)); err != nil {
 		return err
 	}
 	log.Println("Dashboard password changed: " + username)
@@ -848,7 +854,7 @@ func (a *AuthState) SetUserPassword(ctx context.Context, username, password stri
 // History: docs/DECISIONS.md → c2-login-recreate-hash-recheck
 func (a *AuthState) verifyUserHash(ctx context.Context, username, password string) (string, string, bool, bool) {
 	username = strings.ToLower(username)
-	hash, err := a.db.UserHash(username)
+	hash, err := a.db.UserHashCtx(ctx, username)
 	if err != nil || hash == "" {
 		// Constant-time-ish compare against dummyBcryptHash (built at bcryptCost,
 		// so unknown-user and wrong-password ALWAYS run the same KDF cost — no
@@ -880,9 +886,11 @@ func (a *AuthState) VerifyUser(ctx context.Context, username, password string) (
 	return u, ok, kdfRan
 }
 
-// Disable removes ALL users, opening the dashboard again.
-func (a *AuthState) Disable() error {
-	if err := a.db.RemoveAllUsers(); err != nil {
+// Disable removes ALL users, opening the dashboard again. m14: ctx threads
+// the request context — a cancelled client aborts the DELETE instead of
+// wiping every account on a hidden Background context.
+func (a *AuthState) Disable(ctx context.Context) error {
+	if err := a.db.RemoveAllUsersCtx(ctx); err != nil {
 		return err
 	}
 	a.mu.Lock()

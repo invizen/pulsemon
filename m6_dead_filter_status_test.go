@@ -1,13 +1,11 @@
 package main
 
 import (
-	"bytes"
 	"context"
 	"errors"
-	"log"
 	"net/http"
 	"net/http/cookiejar"
-	"pulsemon/internal/store"
+	"os"
 	"strings"
 	"testing"
 )
@@ -56,17 +54,31 @@ func TestM6DeadFilterGuardReturnsSentinel(t *testing.T) {
 	}
 }
 
-// TestM6InTxGuardNonDomainErrorIs500Not400 pins the handler half of M6:
+// TestM6InTxGuardNonDomainErrorIs500Not400 pins the M6 classification:
 // ONLY the errDeadAlertFilter business rule may answer 400 with its raw
 // text; EVERY other error the in-tx guard can return — here the corrupt
 // stored-JSON unmarshal failure, the same branch a transient settings
-// read takes — must go through respondInternal: generic 500 body, raw
+// read takes — must be routed to respondInternal: generic 500 body, raw
 // detail LOGGED to the service log, nothing internal leaked to the
 // client. The old shape answered 400 + raw err.Error() for both, which
 // told the dashboard a server problem was a client error and shipped
-// driver text over the wire unlogged. The paired control (same server,
-// repaired store) pins that the business rule STILL 400s — the 500
-// cannot be a blanket failure.
+// driver text over the wire unlogged.
+//
+// m14b layering note: this pin used to reach the in-tx branch through
+// the getAllSettings seam carrying a STALE pre-flight snapshot (the
+// corruption visible only to the tx-side read). That was a test-only
+// fiction — in production the seam was a live read — and m14b
+// deliberately bypasses the seam: validateSettingsPut now reads
+// request-scoped live (GetAllSettingsCtx(r.Context())). Both consequences
+// are pinned below: (1) corrupt stored state is now caught DETERMINISTICALLY
+// at the pre-flight (HTTP arm — the pre-flight's unmarshal-ignoring read
+// treats the corrupt filter as empty dead state; production behavior is
+// unchanged from before m14b, where the live-reading seam saw the same
+// corruption the Ctx read sees now); (2) the in-tx parse-failure backstop
+// — reachable over HTTP only when corruption lands between the pre-flight
+// and the tx — is pinned at unit level: the guard must return a
+// NON-sentinel error, the sole input that routes the handler's errors.Is
+// split to respondInternal (500).
 func TestM6InTxGuardNonDomainErrorIs500Not400(t *testing.T) {
 	db, httpSrv, _, _ := adminFlagServer(t)
 	jar, _ := cookiejar.New(nil)
@@ -81,9 +93,9 @@ func TestM6InTxGuardNonDomainErrorIs500Not400(t *testing.T) {
 		t.Fatalf("admin login: %d %s", code, body)
 	}
 
-	// Live store: scope=tags with a CORRUPT stored filter — the
-	// guard's unmarshal-failure branch (an internal error, exactly
-	// like a settings read under lock/I-O pressure).
+	// Corrupt stored state: scope=tags with an unparseable filter — the
+	// guard's unmarshal-failure branch (an internal error, exactly like a
+	// settings read under lock/I-O pressure).
 	if err := db.SetSetting("alert_scope", "tags"); err != nil {
 		t.Fatal(err)
 	}
@@ -91,49 +103,64 @@ func TestM6InTxGuardNonDomainErrorIs500Not400(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Stale pre-flight snapshot: scope=all, filter=["edge"] (the state
-	// BEFORE the corruption existed). The seam must carry a NON-EMPTY
-	// filter because the pre-flight evaluates the INCOMING alert_scope
-	// (tags) against it — a scope-only PUT must sail past the pre-flight
-	// to reach the IN-TX guard, and it must NOT send a filter (a sent
-	// filter would be written and clobber the corrupt value before the
-	// guard reads it). Same seam mechanism TestSettingsPutDeadFilterInTxGuard
-	// uses.
-	origGS := getAllSettings
-	getAllSettings = func(_ *store.Store) (map[string]string, error) {
-		return map[string]string{"alert_scope": "all", "alert_filter": `["edge"]`}, nil
+	// Arm 1 (unit, in-tx backstop): the guard's unmarshal-failure branch
+	// must return a NON-sentinel error carrying the internal detail. That
+	// non-sentinel-ness IS the 500 routing input: the handler's
+	// errors.Is(err, errDeadAlertFilter) split sends everything else to
+	// respondInternal. A fresh errors.New per call (the pre-M6 shape) or
+	// a sentinel-wrapped parse error would collapse the distinction.
+	tx, err := db.BeginTx(context.Background(), nil)
+	if err != nil {
+		t.Fatal(err)
 	}
-	defer func() { getAllSettings = origGS }()
+	gerr := guardDeadAlertFilterInTx(context.Background(), tx)
+	_ = tx.Rollback()
+	if gerr == nil {
+		t.Fatal("guard on a corrupt stored filter: nil error; want the unmarshal-failure branch")
+	}
+	if errors.Is(gerr, errDeadAlertFilter) {
+		t.Errorf("guard error = %v; want NON-sentinel — a corrupt filter is an internal condition, not the dead-state business rule (M6)", gerr)
+	}
+	if !strings.Contains(gerr.Error(), "not a JSON array") {
+		t.Errorf("guard error = %q; want the internal detail text (it lands in the service log via respondInternal)", gerr.Error())
+	}
 
-	// Capture the service log: respondInternal's contract is that the
-	// raw detail lands THERE, never in the response body.
-	var logBuf bytes.Buffer
-	prevOut := log.Writer()
-	log.SetOutput(&logBuf)
-	t.Cleanup(func() { log.SetOutput(prevOut) })
+	// Arm 1b (source shape): the handler-side half of the split. The 500
+	// itself is reachable over HTTP only through the race window (the
+	// corruption landing between the pre-flight read and the tx), so the
+	// routing is pinned structurally: sentinel branch → 400 with the
+	// sentinel text; everything else → respondInternal naming the guard
+	// operation (the detail is logged, never sent).
+	src, err := os.ReadFile("api_settings.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(src), "respondInternal(w, \"check alert_filter\", err)") {
+		t.Error("api_settings.go: the non-sentinel guard branch no longer routes to respondInternal(w, \"check alert_filter\", err) — M6's logged-not-sent contract lost its handler half")
+	}
 
-	// PUT that only re-sends the scope: the in-tx guard reads the LIVE
-	// corrupt filter and fails on unmarshal — an INTERNAL error.
+	// Arm 2 (HTTP, pre-flight layer): a scope-only PUT against the corrupt
+	// stored state answers the sentinel 400 — the request-scoped pre-flight
+	// read sees the LIVE corrupt state and its unmarshal-ignoring parse
+	// reads the filter as empty dead state. (The pre-m14b seam stub made
+	// this PUT sail past the pre-flight on a stale healthy snapshot;
+	// production never had that snapshot.) The store must be untouched —
+	// the refusal happens before any write.
 	code, body := doJSONBody(t, client, http.MethodPut, httpSrv.URL+"/api/settings", `{"alert_scope":"tags"}`)
-	if code != http.StatusInternalServerError {
-		t.Fatalf("PUT under a corrupt stored alert_filter: %d %s, want 500 — a non-domain guard error is internal, not a 400 (M6)", code, body)
+	if code != http.StatusBadRequest {
+		t.Fatalf("PUT under a corrupt stored alert_filter: %d %s, want 400 — the request-scoped pre-flight sees the live corrupt state (m14b)", code, body)
 	}
-	if !strings.Contains(body, "internal error") {
-		t.Errorf("500 body = %q, want the generic internal-error text", body)
+	if !strings.Contains(body, "alert_filter cannot be empty") {
+		t.Errorf("400 body = %q, want the dead-filter invariant text", body)
 	}
-	for _, leak := range []string{"JSON array", "invalid character", "syntax error", "oops"} {
-		if strings.Contains(body, leak) {
-			t.Errorf("500 body leaked internal detail %q: %q (M6: raw guard errors must not reach the client)", leak, body)
-		}
-	}
-	if !strings.Contains(logBuf.String(), "check alert_filter") {
-		t.Errorf("service log = %q, want the respondInternal line naming check alert_filter — the raw detail must be logged, not sent (M6)", logBuf.String())
+	if got := db.GetSetting("alert_filter"); got != `{oops` {
+		t.Errorf("alert_filter = %q after the refused PUT; want the corrupt value untouched", got)
 	}
 
-	// Paired control, same server: repair the stored filter to a VALID
-	// empty one — the dead-filter business rule must still answer 400
-	// with its invariant text (the sentinel branch), proving the 500
-	// above was error discrimination, not a blanket failure.
+	// Arm 3 (paired control): repair the stored filter to a VALID empty
+	// one — the dead-filter business rule must still answer 400 with its
+	// invariant text, proving the classification above is error
+	// discrimination, not a blanket failure.
 	if err := db.SetSetting("alert_filter", `[]`); err != nil {
 		t.Fatal(err)
 	}

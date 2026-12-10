@@ -14,11 +14,14 @@ package main
 //     entry — the documented "paused forever" hazard),
 //   - provider stored extras read as {} → the effective-state credentials
 //     validation degraded (the in-tx SMTP guard remains the backstop).
-// Fix: ONE fail-loud bulk pre-flight read (getAllSettings seam) feeds all
+// Fix: ONE fail-loud bulk pre-flight read (m14b: request-scoped — the PUT
+// path calls GetAllSettingsCtx directly; the seam stays for the
+// probe-worker callers) feeds all
 // pre-checks, so a read failure answers 500 before any write and every
 // pre-check observes a single commit of the settings table.
 
 import (
+	"context"
 	"errors"
 	"net/http"
 	"net/http/httptest"
@@ -28,16 +31,21 @@ import (
 	"pulsemon/internal/store"
 )
 
-// failSettingsRead swaps the bulk settings seam to a transient failure for
-// the duration of fn (the same injection style as the reload tests).
-func failSettingsRead(t *testing.T, fn func()) {
+// putSettingsCancelledCtx issues a PUT whose request context is already
+// cancelled. m14b: the pre-flight settings read is request-scoped
+// (GetAllSettingsCtx(r.Context())), so a disconnecting client's read
+// fails at the pre-flight — the same fail-loud injection the old
+// seam-swap (failSettingsRead) performed. Probe-verified on the gate box
+// (Go 1.27.4 + modernc): a pre-cancelled ctx makes ExecContext/
+// QueryContext return "context canceled" WITHOUT executing the statement.
+func putSettingsCancelledCtx(t *testing.T, srv *Server, body string) *httptest.ResponseRecorder {
 	t.Helper()
-	orig := getAllSettings
-	getAllSettings = func(db *store.Store) (map[string]string, error) {
-		return nil, errors.New("simulated transient DB failure")
-	}
-	defer func() { getAllSettings = orig }()
-	fn()
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	req := httptest.NewRequest(http.MethodPut, "/api/settings", strings.NewReader(body)).WithContext(ctx)
+	rr := httptest.NewRecorder()
+	srv.handleSettingsPut(rr, req)
+	return rr
 }
 
 func putSettings(t *testing.T, srv *Server, body string) *httptest.ResponseRecorder {
@@ -79,11 +87,9 @@ func TestFix_SettingsPutPreTxReadsFailLoud(t *testing.T) {
 		// with the store untouched. Without it, the stored scope read as
 		// "", effScope defaulted to "all", the guard skipped, and the save
 		// would PERSIST scope=tags + filter=[] — the dead-alert state.
-		failSettingsRead(t, func() {
-			if rr := putSettings(t, srv, `{"alert_filter": []}`); rr.Code != http.StatusInternalServerError {
-				t.Fatalf("PUT with failing pre-flight settings read: %d, want 500: %s", rr.Code, rr.Body.String())
-			}
-		})
+		if rr := putSettingsCancelledCtx(t, srv, `{"alert_filter": []}`); rr.Code != http.StatusInternalServerError {
+			t.Fatalf("PUT with failing pre-flight settings read: %d, want 500: %s", rr.Code, rr.Body.String())
+		}
 		if got := db.GetSetting("alert_filter"); got != `["core"]` {
 			t.Fatalf("stored alert_filter = %q after the failed pre-flight read: guard bypassed on a miscomputed scope", got)
 		}
@@ -121,11 +127,9 @@ func TestFix_SettingsPutPreTxReadsFailLoud(t *testing.T) {
 		// snapshot (currently-active = only the resumed sensor) silently
 		// replaces the restore set — the sensor still paused at entry
 		// would be left paused forever at resume.
-		failSettingsRead(t, func() {
-			if rr := putSettings(t, srv, `{"maintenance_mode": true}`); rr.Code != http.StatusInternalServerError {
-				t.Fatalf("re-enable with failing pre-flight read: %d, want 500: %s", rr.Code, rr.Body.String())
-			}
-		})
+		if rr := putSettingsCancelledCtx(t, srv, `{"maintenance_mode": true}`); rr.Code != http.StatusInternalServerError {
+			t.Fatalf("re-enable with failing pre-flight read: %d, want 500: %s", rr.Code, rr.Body.String())
+		}
 		if got := db.GetSetting("maintenance_active_ids"); got != snap0 {
 			t.Fatalf("entry snapshot = %s after the failed pre-flight read, want %s: a miscomputed maintAlreadyOn re-snapshotted the restore set", got, snap0)
 		}
@@ -152,11 +156,9 @@ func TestFix_SettingsPutPreTxReadsFailLoud(t *testing.T) {
 		// swallowed snapshot, the read saw "no stored credentials",
 		// pre-flight passed, and only the in-tx guard would stop the write
 		// (400).
-		failSettingsRead(t, func() {
-			if rr := putSettings(t, srv, `{"providers":[{"kind":"smtp","extra":{"tls_mode":"none"}}]}`); rr.Code != http.StatusInternalServerError {
-				t.Fatalf("preflight with failing settings read: %d, want 500: %s", rr.Code, rr.Body.String())
-			}
-		})
+		if rr := putSettingsCancelledCtx(t, srv, `{"providers":[{"kind":"smtp","extra":{"tls_mode":"none"}}]}`); rr.Code != http.StatusInternalServerError {
+			t.Fatalf("preflight with failing settings read: %d, want 500: %s", rr.Code, rr.Body.String())
+		}
 		if got := db.GetSetting("smtp_tls_mode"); got != "tls" {
 			t.Fatalf("stored smtp_tls_mode = %q after the failed pre-flight, want untouched", got)
 		}

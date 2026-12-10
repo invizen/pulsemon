@@ -12,7 +12,10 @@ import (
 // maintenance transition. The ctx parameter is pinned at
 // the signature level (this call does not compile without it) and
 // behaviorally: a cancelled ctx must fail the transition, leave the tx
-// roll-back-able, and persist nothing.
+// roll-back-able, and persist nothing. (M16: the transition body was
+// renamed applyMaintenanceTx → applyMaintenanceStmts when the settings
+// handler folded it into its own transaction — the pin rides the same
+// statements.)
 func TestApplyMaintenanceTxHonorsCancelledCtx(t *testing.T) {
 	db := openTestStore(t)
 	if _, err := db.Exec(`INSERT INTO sensors (id, name, target, type, interval_s, timeout_ms, loss_warn, down_after, state, status)
@@ -25,8 +28,8 @@ func TestApplyMaintenanceTxHonorsCancelledCtx(t *testing.T) {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	if err := applyMaintenanceTx(ctx, tx, true, []string{"s1"}, `["s1"]`); err == nil {
-		t.Fatal("applyMaintenanceTx succeeded with a cancelled context; the Execs must be ctx-aware")
+	if err := applyMaintenanceStmts(ctx, tx, true, []string{"s1"}, `["s1"]`); err == nil {
+		t.Fatal("applyMaintenanceStmts succeeded with a cancelled context; the Execs must be ctx-aware")
 	}
 	if err := tx.Rollback(); err != nil {
 		t.Fatalf("rollback after aborted transition: %v", err)

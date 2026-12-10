@@ -27,7 +27,7 @@ func TestRenewalCheckDoesNotStamp(t *testing.T) {
 
 	for i, call := 0, 0; i < 2; i++ {
 		call++
-		if _, ok, due, _, _ := a.SessionUserAndRenewal(tok, true); !ok || !due {
+		if _, ok, due, _, _ := a.SessionUserAndRenewal(context.Background(), tok, true); !ok || !due {
 			t.Fatalf("call %d: due=%v; want true (aged past half-TTL)", call+1, due)
 		}
 	}
@@ -54,7 +54,7 @@ func TestEmitStampsCookieIssued(t *testing.T) {
 
 	a.stampCookieIssued(tok)
 
-	if _, ok, due, _, _ := a.SessionUserAndRenewal(tok, true); !ok || due {
+	if _, ok, due, _, _ := a.SessionUserAndRenewal(context.Background(), tok, true); !ok || due {
 		t.Fatalf("after the emit-stamp: due=%v; want false", due)
 	}
 	// Unknown token: the stamp is a no-op, not an error.

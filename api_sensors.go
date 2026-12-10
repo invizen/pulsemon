@@ -301,7 +301,7 @@ func viewerRedact(target string) string {
 // View-only: the DB row is untouched, and the edit modal is admin-only, so
 // a masked value can never be saved back.
 func (s *Server) viewerTarget(r *http.Request, target string) string {
-	if s.auth.Enabled() && !s.auth.IsAdmin(s.sessionFrom(r)) {
+	if s.auth.Enabled() && !s.auth.IsAdmin(r.Context(), s.sessionFrom(r)) {
 		return viewerRedact(target)
 	}
 	return target
@@ -323,7 +323,7 @@ func (s *Server) handleSensors(w http.ResponseWriter, r *http.Request) {
 		// is per REQUEST, not per sensor: sessionFrom / IsAdmin are
 		// invariant across the loop, so compute it once instead of once
 		// per sensor.
-		redact := s.auth.Enabled() && !s.auth.IsAdmin(s.sessionFrom(r))
+		redact := s.auth.Enabled() && !s.auth.IsAdmin(r.Context(), s.sessionFrom(r))
 		views := make([]SensorView, 0, len(sensors))
 		for _, sn := range sensors {
 			v := SensorView{Sensor: sn}
@@ -1509,7 +1509,7 @@ func (s *Server) handleTags(w http.ResponseWriter, r *http.Request) {
 		// Destructive and fleet-wide: strips the tag from EVERY sensor and
 		// respawns every affected probe loop, so it is admin-only (like the
 		// other fleet-wide mutations, e.g. DELETE /api/history).
-		if s.auth.Enabled() && !s.auth.IsAdmin(s.sessionFrom(r)) {
+		if s.auth.Enabled() && !s.auth.IsAdmin(r.Context(), s.sessionFrom(r)) {
 			respondWithError(w, http.StatusForbidden, "admin only")
 			return
 		}
@@ -1648,7 +1648,7 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 		// must not be able to erase the audit/event log.
 		// The GET branch below stays open to any session:
 		// the event feed is dashboard data, not an admin surface.
-		if s.auth.Enabled() && !s.auth.IsAdmin(s.sessionFrom(r)) {
+		if s.auth.Enabled() && !s.auth.IsAdmin(r.Context(), s.sessionFrom(r)) {
 			respondWithError(w, http.StatusForbidden, "admin only")
 			return
 		}

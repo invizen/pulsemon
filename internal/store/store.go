@@ -591,11 +591,18 @@ var schemaMigrations = []schemaMigration{
 		// step's single-tx atomicity. If the envelope becomes real, the
 		// lever is a chunked startup pass, not a renumbered step.
 		//
-		// The ts backfill is exact INTEGER arithmetic (strftime %s ->
-		// seconds, %f -> .SSS): sub-millisecond storage precision is
-		// deliberately dropped — ms is the design granularity, and the
-		// old covering index dies with DROP TABLE (indexes belong to
-		// their table).
+		// The ts backfill converts via unixepoch(ts, 'subsec') * 1000
+		// (CAST truncates the REAL): sub-millisecond storage precision
+		// is deliberately dropped — ms is the design granularity. The
+		// old strftime('%s')*1000 + SUBSTR(strftime('%f'),4) shape
+		// mixed two parts that disagree at minute/hour rollovers: at
+		// X:59:59.999999999 strftime('%s') carries to the next minute
+		// while strftime('%f') stays at 59.999, so the sum OVERSHOT by
+		// ~1s (probe-verified, modernc 1.29.1, 2026-12-10). The new
+		// shape is equivalent to the old at every intra-second fraction
+		// (1001-point sweep, 0 mismatches) and carries correctly at
+		// rollovers. The old covering index dies with DROP TABLE
+		// (indexes belong to their table).
 		//
 		// Replay guard: a probes table that already has ts_ms (this step
 		// ran, or a fresh install replaying 1..N from 0 over its
@@ -654,7 +661,7 @@ var schemaMigrations = []schemaMigration{
 			}
 			if _, err := tx.Exec(`INSERT INTO probes_v2 (id, sk, ts_ms, rtt_ms, resolved_ip, http_status, dns_error, manual)
 				SELECT p.id, s.sk,
-					CAST(strftime('%s', p.ts) AS INTEGER) * 1000 + CAST(SUBSTR(strftime('%f', p.ts), 4) AS INTEGER),
+					CAST(unixepoch(p.ts, 'subsec') * 1000 AS INTEGER),
 					p.rtt_ms, p.resolved_ip, p.http_status, p.dns_error, p.manual
 				FROM probes p JOIN sensors s ON s.id = p.sensor_id`); err != nil {
 				return err
@@ -758,6 +765,15 @@ const migrationBusyRetryAttempts = 5
 // restore it (warmListedSeam is the precedent).
 var migrationConcurrentSeam func(v int)
 
+// sqliteBusySnapshot is SQLITE_BUSY_SNAPSHOT (result code 517): a DEFERRED
+// transaction that established a read snapshot, then upgrades to a write
+// after another writer committed. busy_timeout does NOT retry it — it
+// fails immediately (probe-verified, m6-migration-tx-recheck). The
+// top-level modernc.org/sqlite package does not export the code constant
+// (it lives in the internal lib bindings), so the value is named here once
+// instead of as a bare magic number at the retry check.
+const sqliteBusySnapshot = 517
+
 // applyMigration runs one numbered step inside its own transaction and
 // stamps user_version inside the SAME transaction: the step and its
 // stamp commit atomically, so a crash mid-step replays the step whole on
@@ -785,7 +801,7 @@ func (db *Store) applyMigration(v int, m schemaMigration) error {
 			return nil
 		}
 		var sqlErr *sqlite.Error
-		if !errors.As(lastErr, &sqlErr) || sqlErr.Code() != 517 {
+		if !errors.As(lastErr, &sqlErr) || sqlErr.Code() != sqliteBusySnapshot {
 			return lastErr
 		}
 	}
@@ -997,42 +1013,20 @@ const settingsTxLockKey = "\x00pulsemon-txlock"
 // maps it to 400 (the same response the pre-check raises) instead of a 500.
 var ErrNoActiveSensors = errors.New("no active sensors to pause")
 
-// EnterMaintenanceWithFreshSnapshot enters maintenance mode with the
-// active-sensor snapshot computed INSIDE the pause transaction itself: a
-// sensor activated (or created) between a pre-tx read and the pause would
-// escape the snapshot and keep probing under a mode that reads as ON
-// until the next maintenance cycle. One transaction: SELECT active ids →
-// pause them → write snapshot + mode flag. Returns the ids actually paused
-// (the handler feeds them to the SetPaused in-memory fast path). The
-// handler's earlier read survives only as a UX pre-check (400 "no active
-// sensors"); this read is authoritative.
-//
-// The mode flag is re-checked UNDER the write lock: the handler's pre-tx
-// read (maintAlreadyOn) can be stale — two concurrent enters (a
-// double-click) both read "0" and both get here, and the loser's SELECT
-// active ids sees 0 rows (the winner paused them all) and would marshal
-// "null" over the winner's good snapshot. Leaving maintenance would then
-// decode "null" as an empty restore set and resume NOTHING — the whole
-// fleet stranded paused. Already ON: no-op, the original snapshot is
-// preserved (re-snapshotting would also drop sensors the operator resumed
-// during maintenance).
-func (db *Store) EnterMaintenanceWithFreshSnapshot(ctx context.Context) ([]string, error) {
-	tx, err := db.BeginTx(ctx, nil)
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = tx.Rollback() }() // no-op after Commit succeeds
-	// Pin the write lock BEFORE the snapshot read: a deferred
-	// reader tx that upgrades after a concurrent commit fails fast with
-	// SQLITE_BUSY_SNAPSHOT, which busy_timeout does not retry. See
-	// settingsTxLockKey.
-	if _, err := tx.ExecContext(ctx, "UPDATE settings SET value = value WHERE setting_key = ?", settingsTxLockKey); err != nil {
-		return nil, err
-	}
+// EnterMaintenanceInTx runs the enter transition on the CALLER's tx — no
+// BeginTx, no lock pin, no Commit (the caller owns all three; M16 folds
+// the transition into applySettingsTx's single transaction so settings and
+// maintenance commit or roll back together). Same in-tx contract as
+// EnterMaintenanceWithFreshSnapshot: re-check the mode flag (a concurrent
+// enter that committed first wins — this call no-ops with nil ids and the
+// original snapshot stands), snapshot the active ids authoritatively, fail
+// closed with ErrNoActiveSensors on an empty snapshot, then pause +
+// snapshot + mode flag.
+func EnterMaintenanceInTx(ctx context.Context, tx *sql.Tx) ([]string, error) {
 	// In-tx re-check of the mode flag (the pre-tx handler read is stale
-	// under a concurrent enter — see the doc note).
+	// under a concurrent enter — see EnterMaintenanceWithFreshSnapshot).
 	var cur string
-	err = tx.QueryRowContext(ctx, "SELECT value FROM settings WHERE setting_key = 'maintenance_mode'").Scan(&cur)
+	err := tx.QueryRowContext(ctx, "SELECT value FROM settings WHERE setting_key = 'maintenance_mode'").Scan(&cur)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return nil, err
 	}
@@ -1068,53 +1062,138 @@ func (db *Store) EnterMaintenanceWithFreshSnapshot(ctx context.Context) ([]strin
 	if err != nil {
 		return nil, err
 	}
-	if err := applyMaintenanceTx(ctx, tx, true, ids, string(snap)); err != nil {
+	if err := applyMaintenanceStmts(ctx, tx, true, ids, string(snap)); err != nil {
 		return nil, err
 	}
 	return ids, nil
 }
 
-// LeaveMaintenanceFromSnapshot leaves maintenance mode reading the
-// restore-set snapshot INSIDE the resume transaction — the mirror of
-// EnterMaintenanceWithFreshSnapshot. Contract: pin the write lock → SELECT
-// snapshot → resume those ids → clear snapshot + mode flag, one tx;
-// returns the ids actually resumed (the handler feeds them to the
-// SetPaused in-memory fast path). A snapshot that fails to decode is a
-// HARD error with the tx rolled back — mode stays ON and the value stays
-// on disk for inspection; the restore set must never be silently guessed
-// from a failed read. A MISSING snapshot row is not an error (a DB
-// predating the restore set has nothing to lose).
-func (db *Store) LeaveMaintenanceFromSnapshot(ctx context.Context) ([]string, error) {
+// EnterMaintenanceWithFreshSnapshot enters maintenance mode with the
+// active-sensor snapshot computed INSIDE the pause transaction itself: a
+// sensor activated (or created) between a pre-tx read and the pause would
+// escape the snapshot and keep probing under a mode that reads as ON
+// until the next maintenance cycle. One transaction: SELECT active ids →
+// pause them → write snapshot + mode flag. Returns the ids actually paused
+// (the handler feeds them to the SetPaused in-memory fast path). The
+// handler's earlier read survives only as a UX pre-check (400 "no active
+// sensors"); this read is authoritative.
+//
+// The mode flag is re-checked UNDER the write lock: the handler's pre-tx
+// read (maintAlreadyOn) can be stale — two concurrent enters (a
+// double-click) both read "0" and both get here, and the loser's SELECT
+// active ids sees 0 rows (the winner paused them all) and would marshal
+// "null" over the winner's good snapshot. Leaving maintenance would then
+// decode "null" as an empty restore set and resume NOTHING — the whole
+// fleet stranded paused. Already ON: no-op, the original snapshot is
+// preserved (re-snapshotting would also drop sensors the operator resumed
+// during maintenance).
+//
+// M16: the transition body lives in EnterMaintenanceInTx so the settings
+// handler can fold the SAME statements into its own transaction; this
+// wrapper keeps the standalone entry point (lock pin + commit) intact.
+func (db *Store) EnterMaintenanceWithFreshSnapshot(ctx context.Context) ([]string, error) {
 	tx, err := db.BeginTx(ctx, nil)
 	if err != nil {
 		return nil, err
 	}
 	defer func() { _ = tx.Rollback() }() // no-op after Commit succeeds
+	// Pin the write lock BEFORE the snapshot read: a deferred
+	// reader tx that upgrades after a concurrent commit fails fast with
+	// SQLITE_BUSY_SNAPSHOT, which busy_timeout does not retry. See
+	// settingsTxLockKey.
 	if _, err := tx.ExecContext(ctx, "UPDATE settings SET value = value WHERE setting_key = ?", settingsTxLockKey); err != nil {
 		return nil, err
 	}
-	var snap string
-	err = tx.QueryRowContext(ctx, "SELECT value FROM settings WHERE setting_key = 'maintenance_active_ids'").Scan(&snap)
-	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+	ids, err := EnterMaintenanceInTx(ctx, tx)
+	if err != nil {
 		return nil, err
 	}
-	var ids []string
-	if snap != "" {
-		if err := json.Unmarshal([]byte(snap), &ids); err != nil {
-			return nil, fmt.Errorf("maintenance snapshot is not valid JSON (%q): %w", snap, err)
-		}
-	}
-	if err := applyMaintenanceTx(ctx, tx, false, ids, ""); err != nil {
+	if err := tx.Commit(); err != nil {
 		return nil, err
 	}
 	return ids, nil
 }
 
-// applyMaintenanceTx is the body of both maintenance transitions, running
-// on the caller's tx and committing it on success. ctx is threaded into
-// every Exec so a dead request context aborts the transition mid-statement
-// instead of parking on the write lock.
-func applyMaintenanceTx(ctx context.Context, tx *sql.Tx, on bool, ids []string, snapJSON string) error {
+// LeaveMaintenanceInTx runs the leave transition on the CALLER's tx — no
+// BeginTx, no lock pin, no Commit (the caller owns all three; M16). Same
+// in-tx contract as LeaveMaintenanceFromSnapshot: re-check the mode flag
+// (Already OFF: no-op, changed=false — the winner's transition stands),
+// read the restore-set snapshot, resume those ids, clear snapshot + mode.
+// A snapshot that fails to decode is a HARD error (the caller's tx rolls
+// back; mode stays ON and the value survives for inspection — the restore
+// set must never be silently guessed from a failed read). A MISSING
+// snapshot row is not an error (a DB predating the restore set has nothing
+// to lose).
+func LeaveMaintenanceInTx(ctx context.Context, tx *sql.Tx) (ids []string, changed bool, err error) {
+	// In-tx re-check of the mode flag: the pre-tx handler read is stale
+	// under a concurrent leave (see LeaveMaintenanceFromSnapshot).
+	var cur string
+	if err = tx.QueryRowContext(ctx, "SELECT value FROM settings WHERE setting_key = 'maintenance_mode'").Scan(&cur); err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return nil, false, err
+	}
+	if cur != "1" {
+		return nil, false, nil // already OFF; the winner's transition stands
+	}
+	var snap string
+	if err = tx.QueryRowContext(ctx, "SELECT value FROM settings WHERE setting_key = 'maintenance_active_ids'").Scan(&snap); err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return nil, false, err
+	}
+	if snap != "" {
+		if err := json.Unmarshal([]byte(snap), &ids); err != nil {
+			return nil, false, fmt.Errorf("maintenance snapshot is not valid JSON (%q): %w", snap, err)
+		}
+	}
+	if err := applyMaintenanceStmts(ctx, tx, false, ids, ""); err != nil {
+		return nil, false, err
+	}
+	return ids, true, nil
+}
+
+// LeaveMaintenanceFromSnapshot leaves maintenance mode reading the
+// restore-set snapshot INSIDE the resume transaction — the mirror of
+// EnterMaintenanceWithFreshSnapshot. Contract: pin the write lock →
+// re-check the mode flag → SELECT snapshot → resume those ids → clear
+// snapshot + mode flag, one tx; returns the ids actually resumed (the
+// handler feeds them to the SetPaused in-memory fast path) and whether
+// the transition RAN.
+//
+// The in-tx mode re-check is the symmetric mirror of the enter path's:
+// the handler's pre-tx read (maintAlreadyOn) can be stale — two
+// concurrent leave PUTs both read "1" and both reach here, and without
+// the re-check both commit a resume and both run the handler's
+// ResetAlertStates (the loser's reset pushes every down sensor's
+// re-alert timer a full realert_min cycle forward). Already OFF: no-op,
+// changed=false, the winner's resume + snapshot clear stand.
+//
+// M16: the transition body lives in LeaveMaintenanceInTx so the settings
+// handler can fold the SAME statements into its own transaction; this
+// wrapper keeps the standalone entry point (lock pin + commit) intact.
+func (db *Store) LeaveMaintenanceFromSnapshot(ctx context.Context) (ids []string, changed bool, err error) {
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, false, err
+	}
+	defer func() { _ = tx.Rollback() }() // no-op after Commit succeeds
+	if _, err := tx.ExecContext(ctx, "UPDATE settings SET value = value WHERE setting_key = ?", settingsTxLockKey); err != nil {
+		return nil, false, err
+	}
+	ids, changed, err = LeaveMaintenanceInTx(ctx, tx)
+	if err != nil {
+		return nil, false, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, false, err
+	}
+	return ids, changed, nil
+}
+
+// applyMaintenanceStmts runs the transition statements on the CALLER's tx
+// WITHOUT committing (M16: both the standalone wrappers and the settings
+// handler's folded transaction need the statements without a self-commit;
+// the caller owns atomicity). ctx is threaded into every Exec so a dead
+// request context aborts the transition mid-statement instead of parking
+// on the write lock.
+func applyMaintenanceStmts(ctx context.Context, tx *sql.Tx, on bool, ids []string, snapJSON string) error {
 
 	state := "paused"
 	modeVal := "1"
@@ -1166,7 +1245,7 @@ func applyMaintenanceTx(ctx context.Context, tx *sql.Tx, on bool, ids []string, 
 		return err
 	}
 
-	return tx.Commit()
+	return nil
 }
 
 // AllTags returns each distinct tag with the number of sensors using it.
@@ -1448,8 +1527,18 @@ func (db *Store) GetSettingErr(key string) (string, error) {
 // straddle that commit and install a HALF-APPLIED snapshot, while one
 // SELECT observes a single consistent commit point. Errors propagate:
 // a caller must abort, never fall back to per-key "" defaults.
+//
+// m14: the no-ctx form delegates to GetAllSettingsCtx with a Background
+// context (startup/CLI callers); request-scoped callers use the twin so a
+// client disconnect fails fast instead of reading to completion.
 func (db *Store) GetAllSettings() (map[string]string, error) {
-	rows, err := db.Query("SELECT setting_key, value FROM settings")
+	return db.GetAllSettingsCtx(context.Background())
+}
+
+// GetAllSettingsCtx is GetAllSettings bound to ctx (m14 request-context
+// threading): the bulk read runs under the caller's cancellation.
+func (db *Store) GetAllSettingsCtx(ctx context.Context) (map[string]string, error) {
+	rows, err := db.QueryContext(ctx, "SELECT setting_key, value FROM settings")
 	if err != nil {
 		return nil, err
 	}
@@ -1483,7 +1572,12 @@ func FormatTS(t time.Time) string { return t.UTC().Format(TSLayout) }
 func Now() string { return FormatTS(time.Now()) }
 
 func (db *Store) SetSetting(key, value string) error {
-	_, err := db.Exec(`INSERT INTO settings (setting_key, value, updated_at) VALUES (?, ?, ?)
+	return db.SetSettingCtx(context.Background(), key, value)
+}
+
+// SetSettingCtx is SetSetting bound to ctx (m14 request-context threading).
+func (db *Store) SetSettingCtx(ctx context.Context, key, value string) error {
+	_, err := db.ExecContext(ctx, `INSERT INTO settings (setting_key, value, updated_at) VALUES (?, ?, ?)
 		ON CONFLICT(setting_key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
 		key, value, Now())
 	return err
@@ -1513,19 +1607,33 @@ func (db *Store) UserCount() (int, error) {
 }
 
 // UserHash returns the stored bcrypt hash for a username ("", sql.ErrNoRows
-// when absent).
+// when absent). m14: the no-ctx form delegates to UserHashCtx with a
+// Background context; request-scoped callers use the twin.
 func (db *Store) UserHash(username string) (string, error) {
+	return db.UserHashCtx(context.Background(), username)
+}
+
+// UserHashCtx is UserHash bound to ctx (m14 request-context threading).
+func (db *Store) UserHashCtx(ctx context.Context, username string) (string, error) {
 	var h string
-	err := db.QueryRow("SELECT password_hash FROM users WHERE username = ?", username).Scan(&h)
+	err := db.QueryRowContext(ctx, "SELECT password_hash FROM users WHERE username = ?", username).Scan(&h)
 	if err != nil {
 		return "", err
 	}
 	return h, nil
 }
 
-// SetUserPassword overwrites a user's hash.
+// SetUserPassword overwrites a user's hash. m14: the no-ctx form delegates
+// to SetUserPasswordCtx with a Background context; request-scoped callers
+// use the twin.
 func (db *Store) SetUserPassword(username, passwordHash string) error {
-	res, err := db.Exec("UPDATE users SET password_hash = ? WHERE username = ?", passwordHash, username)
+	return db.SetUserPasswordCtx(context.Background(), username, passwordHash)
+}
+
+// SetUserPasswordCtx is SetUserPassword bound to ctx (m14 request-context
+// threading).
+func (db *Store) SetUserPasswordCtx(ctx context.Context, username, passwordHash string) error {
+	res, err := db.ExecContext(ctx, "UPDATE users SET password_hash = ? WHERE username = ?", passwordHash, username)
 	if err != nil {
 		return err
 	}
@@ -1552,9 +1660,10 @@ func (db *Store) SetUserPassword(username, passwordHash string) error {
 // running the transaction to completion on a hidden Background context. This
 // is the transactional side of the Store context rule — methods that span a
 // transaction (RemoveUser, ImmediateTx, SetSettingInTx) take a
-// context.Context; single autocommit helpers (GetSetting, SetSetting,
-// UserCount, UserHash, SetUserPassword) take none because they're short and
-// called from handlers, background goroutines, the CLI, and tests alike.
+// context.Context. The settings/users autocommit helpers carry Ctx twins
+// (m14: SetSettingCtx, UserHashCtx, SetUserPasswordCtx, RemoveAllUsersCtx,
+// GetAllSettingsCtx) for request-scoped callers; the no-ctx forms delegate
+// with context.Background() for startup/CLI/test callers.
 func (db *Store) RemoveUser(ctx context.Context, username string) error {
 	return db.ImmediateTx(ctx, func(c *sql.Conn) error {
 		res, err := c.ExecContext(ctx,
@@ -1589,8 +1698,16 @@ func (db *Store) RemoveUser(ctx context.Context, username string) error {
 }
 
 // RemoveAllUsers clears every account (the "disable authentication" path).
+// m14: the no-ctx form delegates to RemoveAllUsersCtx with a Background
+// context; request-scoped callers use the twin.
 func (db *Store) RemoveAllUsers() error {
-	_, err := db.Exec("DELETE FROM users")
+	return db.RemoveAllUsersCtx(context.Background())
+}
+
+// RemoveAllUsersCtx is RemoveAllUsers bound to ctx (m14 request-context
+// threading).
+func (db *Store) RemoveAllUsersCtx(ctx context.Context) error {
+	_, err := db.ExecContext(ctx, "DELETE FROM users")
 	return err
 }
 
@@ -1795,15 +1912,18 @@ func (s *Store) BackupTo(dst string) error {
 // opens writable — probe-verified 2026-11-25), while a `file:` DSN passes
 // the query to SQLite under SQLITE_OPEN_URI, where mode=ro takes effect.
 // No journal pragmas: journal_mode(WAL) is itself a write and fails on a
-// read-only open. The one pragma that IS set — busy_timeout(5000), carried
-// as the driver-level `_pragma` query parameter — is a connection
-// setting, not a database write: modernc applies it per connection after
-// the open (newConn → applyQueryParams), while SQLite's URI parser
-// ignores the unrecognized parameter (probe-verified go1.27.4 /
-// modernc v1.29.1, 2026-12-04). It bounds SQLITE_BUSY waits for readers
-// sharing the file with a live writer — the healthz/downgrade config read
-// runs while the server keeps writing, and a fail-closed reader must not
-// turn a transient busy into a refused update. History:
+// read-only open. Two pragmas ARE set — busy_timeout(5000) and
+// temp_store(MEMORY) — carried as driver-level `_pragma` query parameters;
+// both are connection settings, not database writes: modernc applies them
+// per connection after the open (newConn → applyQueryParams), while
+// SQLite's URI parser ignores the unrecognized parameter (probe-verified
+// go1.27.4 / modernc v1.29.1, 2026-12-04). busy_timeout bounds
+// SQLITE_BUSY waits for readers sharing the file with a live writer — the
+// healthz/downgrade config read runs while the server keeps writing, and
+// a fail-closed reader must not turn a transient busy into a refused
+// update; temp_store(MEMORY) mirrors the RW pool's dsnWithPragmas so a
+// sorter on this handle never spills to a temp dir the read-only context
+// may not have. History:
 // docs/DECISIONS.md → m10-healthz-db-read-only.
 func NewStoreReadOnly(path string) (*Store, error) {
 	// The path is a URI component: escape it, or a raw '?' in the path
@@ -1822,11 +1942,17 @@ func NewStoreReadOnly(path string) (*Store, error) {
 	// m18: ToSlash FIRST (converts Windows \ to /), THEN PathEscape —
 	// the old order escaped \ to %5C before ToSlash ran, making ToSlash
 	// dead code on Windows (a backslash path would open as %5C).
-	dsn := "file:" + url.PathEscape(filepath.ToSlash(path)) + "?mode=ro&_pragma=busy_timeout(5000)"
+	dsn := "file:" + url.PathEscape(filepath.ToSlash(path)) + "?mode=ro&_pragma=busy_timeout(5000)&_pragma=temp_store(MEMORY)"
 	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, err
 	}
+	// Pool cap: this handle exists for short healthz / downgrade-config
+	// reads that run WHILE the server keeps writing. A cap keeps a stuck
+	// or leaked reader from growing fds and memory without bound; 2
+	// covers a concurrent verifier query plus the healthz cadence (the
+	// RW pool's 10 is sized for the full request path — W3-B's region).
+	db.SetMaxOpenConns(2)
 	// Verify the file is a readable database (mode=ro must NOT create a
 	// missing file).
 	if _, err := db.Exec("SELECT 1"); err != nil {

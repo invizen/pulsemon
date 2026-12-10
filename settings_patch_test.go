@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -142,20 +143,20 @@ func TestSettingsPutSwapsAlertSnapshot(t *testing.T) {
 	}
 }
 
-// TestSettingsPutReloadsSnapshotWhenMaintenanceTxFails pins the
-// settings reload: the settings tx commits FIRST; if the maintenance-
-// mode tx (its own transaction) then fails with a 500, a handler that
-// returned BEFORE reloadAlertSettings would leave the
-// provider/routing/realert_min changes in the same PUT stale in
-// pw.alertCfg until the next successful PUT or a restart. The reload is
-// deferred at commit, so every committed save converges memory to the
-// store. Both 500 paths are pinned: entering maintenance
-// (enterMaintenance seam) and leaving (leaveMaintenance seam). The leave
-// case additionally pins the leave contract: a failed leave must touch
-// NOTHING maintenance-related — mode
-// stays ON (banner up, alerts gated) and the snapshot survives for the
-// retry.
-func TestSettingsPutReloadsSnapshotWhenMaintenanceTxFails(t *testing.T) {
+// TestSettingsPutMaintenanceFailureRollsBackSettings pins M16: the
+// maintenance transition shares applySettingsTx's transaction, so a
+// failing transition rolls the WHOLE save back — the pre-M16 shape
+// committed settings FIRST and then 500'd on the maintenance tx, which
+// left realert_min (and every other field in the same PUT) committed
+// behind an error the client reads as "nothing changed". That shape was
+// pinned by TestSettingsPutReloadsSnapshotWhenMaintenanceTxFails and is
+// inverted here. History: docs/DECISIONS.md → m16-settings-maintenance-atomic.
+//
+// The store transitions are package vars (enterMaintenanceInTx /
+// leaveMaintenanceInTx) so the in-tx failure path is forced
+// deterministically: the stub fails INSIDE applySettingsTx's tx, so the
+// deferred rollback undoes every write the same request made.
+func TestSettingsPutMaintenanceFailureRollsBackSettings(t *testing.T) {
 	srv, db := fixServerWithDB(t)
 	pw := srv.probeWorker
 
@@ -174,33 +175,37 @@ func TestSettingsPutReloadsSnapshotWhenMaintenanceTxFails(t *testing.T) {
 	}
 
 	t.Run("enter-maintenance-500", func(t *testing.T) {
-		origEnter := enterMaintenance
-		enterMaintenance = func(db *store.Store, ctx context.Context) ([]string, error) {
+		origEnter := enterMaintenanceInTx
+		enterMaintenanceInTx = func(ctx context.Context, tx *sql.Tx) ([]string, error) {
 			return nil, errors.New("simulated maintenance tx failure")
 		}
-		defer func() { enterMaintenance = origEnter }()
+		defer func() { enterMaintenanceInTx = origEnter }()
 
-		// The settings tx commits (realert_min=10); the maintenance tx 500s.
+		// The settings write and the transition are ONE tx: the failure
+		// rolls realert_min=10 back together with the mode flag.
 		req := httptest.NewRequest("PUT", "/api/settings", strings.NewReader(`{"realert_min": 10, "maintenance_mode": true}`))
 		rr := httptest.NewRecorder()
 		srv.handleSettingsPut(rr, req)
 		if rr.Code != http.StatusInternalServerError {
-			t.Fatalf("PUT with failing maintenance tx: %d, want 500: %s", rr.Code, rr.Body.String())
+			t.Fatalf("PUT with failing maintenance transition: %d, want 500: %s", rr.Code, rr.Body.String())
 		}
-		if got := db.GetSetting("realert_min"); got != "10" {
-			t.Errorf("store realert_min = %q, want \"10\" (the settings tx committed)", got)
+		if got := db.GetSetting("realert_min"); got != "30" {
+			t.Errorf("store realert_min = %q, want \"30\" (M16: the settings write rolled back with the transition)", got)
 		}
-		// The snapshot must follow the committed store even though the
-		// maintenance tx 500'd.
-		if got := pw.realertMin(); got != 10 {
-			t.Errorf("snapshot realertMin = %d after a 500 entering-maintenance PUT, want 10 (the reload must run on the committed-settings path)", got)
+		if got := db.GetSetting("maintenance_mode"); got == "1" {
+			t.Errorf("maintenance_mode = ON after the failed enter — the mode flag must not move on a failed transition")
+		}
+		// Nothing committed, so the snapshot never had anything to reload
+		// and store + memory agree at the baseline.
+		if got := pw.realertMin(); got != 30 {
+			t.Errorf("snapshot realertMin = %d after a 500 entering-maintenance PUT, want 30 (nothing committed)", got)
 		}
 	})
 
 	t.Run("leave-maintenance-500", func(t *testing.T) {
 		// Seed: maintenance ON with a real snapshot, so the leave path
-		// reaches the leave tx — and so a silent wipe of the restore set
-		// would be visible.
+		// reaches the leave transition — and so a silent wipe of the
+		// restore set would be visible.
 		if err := db.SetSetting("maintenance_mode", "1"); err != nil {
 			t.Fatal(err)
 		}
@@ -209,23 +214,23 @@ func TestSettingsPutReloadsSnapshotWhenMaintenanceTxFails(t *testing.T) {
 			t.Fatal(err)
 		}
 		pw.reloadAlertSettings()
-		origLeave := leaveMaintenance
-		leaveMaintenance = func(db *store.Store, ctx context.Context) ([]string, error) {
-			return nil, errors.New("simulated maintenance tx failure")
+		origLeave := leaveMaintenanceInTx
+		leaveMaintenanceInTx = func(ctx context.Context, tx *sql.Tx) ([]string, bool, error) {
+			return nil, false, errors.New("simulated maintenance tx failure")
 		}
-		defer func() { leaveMaintenance = origLeave }()
+		defer func() { leaveMaintenanceInTx = origLeave }()
 
 		req := httptest.NewRequest("PUT", "/api/settings", strings.NewReader(`{"realert_min": 20, "maintenance_mode": false}`))
 		rr := httptest.NewRecorder()
 		srv.handleSettingsPut(rr, req)
 		if rr.Code != http.StatusInternalServerError {
-			t.Fatalf("PUT with failing leave-maintenance tx: %d, want 500: %s", rr.Code, rr.Body.String())
+			t.Fatalf("PUT with failing leave-maintenance transition: %d, want 500: %s", rr.Code, rr.Body.String())
 		}
-		if got := db.GetSetting("realert_min"); got != "20" {
-			t.Errorf("store realert_min = %q, want \"20\" (the settings tx committed)", got)
+		if got := db.GetSetting("realert_min"); got != "30" {
+			t.Errorf("store realert_min = %q, want \"30\" (M16: the settings write rolled back with the transition)", got)
 		}
-		if got := pw.realertMin(); got != 20 {
-			t.Errorf("snapshot realertMin = %d after a 500 leave-maintenance PUT, want 20", got)
+		if got := pw.realertMin(); got != 30 {
+			t.Errorf("snapshot realertMin = %d after a 500 leave-maintenance PUT, want 30 (nothing committed)", got)
 		}
 		// M1: the failed leave must leave maintenance fully intact —
 		// mode ON and the snapshot byte-identical, so the operator

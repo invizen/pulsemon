@@ -74,10 +74,10 @@ func TestM11RotateUserSessionsDropsAllAndMints(t *testing.T) {
 	if newTok == "" || newTok == firstTok || newTok == secondTok {
 		t.Fatalf("rotated token %q: want a fresh value distinct from both prior tokens", newTok)
 	}
-	if u, ok := a.SessionUser(firstTok); ok {
+	if u, ok := a.SessionUser(context.Background(), firstTok); ok {
 		t.Errorf("first admin session still resolves to %q — M11: the rotation drops ALL of them", u)
 	}
-	if u, ok := a.SessionUser(secondTok); ok {
+	if u, ok := a.SessionUser(context.Background(), secondTok); ok {
 		t.Errorf("second admin session still resolves to %q — M11: the rotation drops ALL of them", u)
 	}
 	// Generations + cache eviction are checked BEFORE SessionUser(newTok):
@@ -93,10 +93,10 @@ func TestM11RotateUserSessionsDropsAllAndMints(t *testing.T) {
 	if cacheStill {
 		t.Error("userOKCache[admin] survived the rotation — a zombie session could ride it")
 	}
-	if u, ok := a.SessionUser(newTok); !ok || u != "admin" {
+	if u, ok := a.SessionUser(context.Background(), newTok); !ok || u != "admin" {
 		t.Errorf("rotated token: user=%q ok=%v, want admin/true", u, ok)
 	}
-	if u, ok := a.SessionUser(helperTok); !ok || u != "helper" {
+	if u, ok := a.SessionUser(context.Background(), helperTok); !ok || u != "helper" {
 		t.Errorf("helper session: user=%q ok=%v, want helper/true (other users unaffected)", u, ok)
 	}
 	if !a.SessionCookieSecure(newTok) {
@@ -151,13 +151,13 @@ func TestM11PasswordChangeRotatesCallerCookie(t *testing.T) {
 	if newTok == oldTok {
 		t.Fatal("Set-Cookie reused the old token — the rotation did not rotate")
 	}
-	if u, ok := auth.SessionUser(oldTok); ok {
+	if u, ok := auth.SessionUser(context.Background(), oldTok); ok {
 		t.Errorf("caller's OLD token still resolves to %q — the M11 defect shape", u)
 	}
-	if u, ok := auth.SessionUser(stolenTok); ok {
+	if u, ok := auth.SessionUser(context.Background(), stolenTok); ok {
 		t.Errorf("attacker's session still resolves to %q — a legitimate change drops EVERY session", u)
 	}
-	if u, ok := auth.SessionUser(newTok); !ok || u != "admin" {
+	if u, ok := auth.SessionUser(context.Background(), newTok); !ok || u != "admin" {
 		t.Errorf("rotated token: user=%q ok=%v, want admin/true", u, ok)
 	}
 	if !authedStatus(t, owner, httpSrv.URL) {

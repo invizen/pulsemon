@@ -186,7 +186,7 @@ func TestHealthzVersionGated(t *testing.T) {
 		if err := s.auth.AddUser(context.Background(), "admin", "secretpw"); err != nil {
 			t.Fatalf("AddUser: %v", err)
 		}
-		if err := s.auth.Disable(); err != nil {
+		if err := s.auth.Disable(context.Background()); err != nil {
 			t.Fatalf("Disable: %v", err)
 		}
 		// Deliberately disabled: the auth_bootstrapped latch stays, the

@@ -4,7 +4,6 @@ import (
 	"context"
 	"net/http"
 	"net/http/cookiejar"
-	"pulsemon/internal/store"
 	"strings"
 	"testing"
 )
@@ -20,11 +19,15 @@ import (
 // under the write-lock pin, so the later committer 400s with the store
 // untouched.
 //
-// The pin simulates the interleaving deterministically through the
-// getAllSettings seam: PUT B's pre-flight reads a stale snapshot from
-// before PUT A's commit (scope="all"), while the live store already
-// carries A's scope="tags". B's in-tx read must see the live state and
-// refuse.
+// m14b layering note: the pre-flight read is now request-scoped
+// (GetAllSettingsCtx(r.Context())) and reads the LIVE store, so the old
+// seam-stale simulation (B's pre-flight reading a pre-A snapshot) is no
+// longer possible — and no longer needed at this layer: this arm pins
+// that the PREFLIGHT guard refuses the filter-clearing PUT against the
+// live scope="tags" (400 + invariant text + store untouched). The race
+// arm (A commits between B's pre-flight and B's write tx) stays covered
+// by the TestGuardDeadAlertFilterInTx decision-table pin below plus the
+// txlock serialization contract in applySettingsTx.
 func TestSettingsPutDeadFilterInTxGuard(t *testing.T) {
 	db, httpSrv, _, _ := adminFlagServer(t)
 	jar, _ := cookiejar.New(nil)
@@ -48,16 +51,9 @@ func TestSettingsPutDeadFilterInTxGuard(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// PUT B's pre-read: the stale pre-A snapshot (scope="all"), so B's
-	// pre-flight guard passes.
-	origGS := getAllSettings
-	getAllSettings = func(_ *store.Store) (map[string]string, error) {
-		return map[string]string{"alert_scope": "all", "alert_filter": `["edge"]`}, nil
-	}
-	defer func() { getAllSettings = origGS }()
-
-	// B clears the filter: valid against its stale pre-read, dead against
-	// the live state — the in-tx guard must 400.
+	// B clears the filter: the pre-flight read (live, request-scoped since
+	// m14b) sees scope="tags" + the cleared filter — the dead state — and
+	// the guard must 400.
 	code, body := doJSONBody(t, client, http.MethodPut, httpSrv.URL+"/api/settings", `{"alert_filter":[]}`)
 	if code != http.StatusBadRequest {
 		t.Fatalf("PUT clearing alert_filter under a live scope=tags: %d %s, want 400 (the in-tx guard must refuse the dead state)", code, body)

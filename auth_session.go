@@ -72,13 +72,13 @@ func (a *AuthState) CreateSession(ctx context.Context, username, password string
 	// implies userExists (and fails CLOSED on a read error, the safe
 	// direction for a mint), so the separate existence query that used to
 	// precede it was a redundant second post-KDF round trip per login
-	// (m15). The query is live SQLite and a.mu is taken on every
-	// authenticated request in authGate — under write contention (15s
-	// busy_timeout) one login would stall the whole API, so it runs with
-	// the lock released.
+	// (m15). The query is live SQLite (ctx-threaded per m14b) and a.mu is
+	// taken on every authenticated request in authGate — under write
+	// contention (15s busy_timeout) one login would stall the whole API,
+	// so it runs with the lock released.
 	// History: docs/DECISIONS.md → c2-login-recreate-hash-recheck,
-	// m15-hot-path-allocations
-	if !userHashMatchesQuery(a, user, matchedHash) {
+	// m15-hot-path-allocations, m14b-request-context-threading
+	if !userHashMatchesQuery(a, ctx, user, matchedHash) {
 		return "", false, true
 	}
 	// Generation gate: loop while removeGen changed since the capture,
@@ -103,7 +103,7 @@ func (a *AuthState) CreateSession(ctx context.Context, username, password string
 		a.mu.Unlock()     // release before the re-verify
 		// One query re-verifies existence AND the matched hash — a
 		// recreate landing in this gap passes existence but not the hash.
-		if !userHashMatchesQuery(a, user, matchedHash) {
+		if !userHashMatchesQuery(a, ctx, user, matchedHash) {
 			return "", false, true
 		}
 	}
@@ -217,8 +217,8 @@ func (a *AuthState) sessionWithinMaxAge(s authSession) bool {
 // users-table query runs with NO a.mu held (IsAdmin pattern) — running it
 // under the lock would stall every concurrent authenticated request for the
 // query's duration under a 15s busy_timeout.
-func (a *AuthState) SessionUser(tok string) (string, bool) {
-	u, ok, _, _, _ := a.SessionUserAndRenewal(tok, false)
+func (a *AuthState) SessionUser(ctx context.Context, tok string) (string, bool) {
+	u, ok, _, _, _ := a.SessionUserAndRenewal(ctx, tok, false)
 	return u, ok
 }
 
@@ -230,7 +230,7 @@ func (a *AuthState) SessionUser(tok string) (string, bool) {
 // held (IsAdmin pattern); the session is re-validated after the query so a
 // logout/remove landing in the I/O window still wins. On a cache hit the
 // whole check is a single lock acquisition.
-func (a *AuthState) SessionUserAndRenewal(tok string, renew bool) (user string, ok, due, pinSecure bool, maxAge time.Duration) {
+func (a *AuthState) SessionUserAndRenewal(ctx context.Context, tok string, renew bool) (user string, ok, due, pinSecure bool, maxAge time.Duration) {
 	a.mu.Lock()
 	s, live := a.sessions[tok]
 	if !live || !time.Now().Before(s.expiry) || !a.sessionWithinMaxAge(s) {
@@ -243,7 +243,7 @@ func (a *AuthState) SessionUserAndRenewal(tok string, renew bool) (user string, 
 	queried := false
 	if t, fresh := a.userOKCache[s.user]; !fresh || time.Since(t) >= userOKTTL {
 		a.mu.Unlock()
-		exists := userExistsQuery(a, s.user)
+		exists := userExistsQuery(a, ctx, s.user)
 		a.mu.Lock()
 		queried = true
 		if !exists {

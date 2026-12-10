@@ -97,13 +97,13 @@ func TestFix_n4_ExpiredSessionDeletedOnRevalidation(t *testing.T) {
 	a.userOKCache = map[string]time.Time{} // force the re-validation query
 
 	orig := userExistsQuery
-	userExistsQuery = func(as *AuthState, username string) bool {
+	userExistsQuery = func(as *AuthState, ctx context.Context, username string) bool {
 		time.Sleep(200 * time.Millisecond)
-		return orig(as, username)
+		return orig(as, ctx, username)
 	}
 	defer func() { userExistsQuery = orig }()
 
-	if _, ok, _, _, _ := a.SessionUserAndRenewal(tok, false); ok {
+	if _, ok, _, _, _ := a.SessionUserAndRenewal(context.Background(), tok, false); ok {
 		t.Fatal("SessionUserAndRenewal succeeded on a session that expired during re-validation")
 	}
 	a.mu.Lock()

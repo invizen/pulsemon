@@ -29,8 +29,14 @@ func acceptsGzip(r *http.Request) bool {
 				name := strings.TrimSpace(enc[:i])
 				for _, p := range strings.Split(enc[i+1:], ";") {
 					p = strings.TrimSpace(p)
-					if nm, val, found := strings.Cut(p, "="); found && strings.EqualFold(nm, "q") {
-						if f, err := strconv.ParseFloat(val, 64); err == nil {
+					// m14: trim around '=' — "gzip; q = 0" is a legal
+					// q=0 decline (OWS around the parameter value).
+					// The old shape compared the untrimmed "q " and
+					// ParseFloat'd " 0" (both fail), so the decline
+					// was missed and gzip rode onto a client that
+					// refused it.
+					if nm, val, found := strings.Cut(p, "="); found && strings.EqualFold(strings.TrimSpace(nm), "q") {
+						if f, err := strconv.ParseFloat(strings.TrimSpace(val), 64); err == nil {
 							q = f
 						}
 					}
