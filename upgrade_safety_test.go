@@ -54,7 +54,7 @@ func TestInstallerPreStopDBBackup(t *testing.T) {
 	if !regexp.MustCompile(`(?m)^procedure BackupDatabasePreUpdate`).MatchString(iss) {
 		t.Fatal("installer/pulsemon.iss is missing the BackupDatabasePreUpdate() procedure")
 	}
-	if !regexp.MustCompile(`FileCopy\(DataDir \+ '\\pulsemon\.db', DataDir \+ '\\pulsemon\.db\.preupdate', True\)`).MatchString(iss) {
+	if !regexp.MustCompile(`FileCopy\(DataDir\(\) \+ '\\pulsemon\.db', DataDir\(\) \+ '\\pulsemon\.db\.preupdate', True\)`).MatchString(iss) {
 		t.Fatal("BackupDatabasePreUpdate() must FileCopy pulsemon.db -> pulsemon.db.preupdate")
 	}
 	prepare := regexp.MustCompile(`(?s)function PrepareToInstall.*?end;`).FindString(iss)

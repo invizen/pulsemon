@@ -76,12 +76,19 @@ const
 // machine. A hardcoded C:\ProgramData disagrees with the service's own
 // defaultDBPath() (os.Getenv("ProgramData")) on non-C: installs, so the
 // installer would harden a dir the service never uses (review [C2]).
-var
-  DataDir: string;
-
-procedure Initialize;
+//
+// A FUNCTION, not a var + initializer procedure (R1 blocker B1,
+// 2026-12-10): Inno Setup has no auto-called `Initialize`; its event
+// entry points are InitializeSetup/InitializeWizard/etc., so the old
+// `procedure Initialize` never ran and every reader of DataDir saw ''
+// (CreateDataDir, the icacls hardening, the .preupdate copy and its
+// cleanup all no-op'd against an empty path). A function has no
+// call-order to forget: every read resolves through ExpandConstant at
+// the point of use.
+// History: docs/DECISIONS.md -> r1-followup-c2-installer-initialize
+function DataDir: string;
 begin
-  DataDir := ExpandConstant('{commonappdata}\Pulsemon');
+  Result := ExpandConstant('{commonappdata}\Pulsemon');
 end;
 
 // Run a command to completion, hidden. Returns True on exit code 0.
@@ -104,10 +111,10 @@ end;
 
 procedure CreateDataDir;
 begin
-  if not DirExists(DataDir) then
+  if not DirExists(DataDir()) then
   begin
-    if not CreateDir(DataDir) then
-      MsgBox('Could not create the data directory:' #13#10 + DataDir, mbError, MB_OK);
+    if not CreateDir(DataDir()) then
+      MsgBox('Could not create the data directory:' #13#10 + DataDir(), mbError, MB_OK);
   end;
   // NOTE: the ACL hardening (M1/F30, 2026-10-19 review: ProgramData
   // inheritance grants BUILTIN\Users read on the SQLite DB - SMTP
@@ -135,12 +142,12 @@ begin
   // static form, and NT SERVICE\<name> resolves via the SCM, not the
   // locale table. The grant's return value IS checked: a failed
   // hardening must not pass silently.
-  if not RunHidden('icacls.exe', '"' + DataDir + '" /T /inheritance:r /grant "NT SERVICE\Pulsemon:(OI)(CI)(M)" /grant "*S-1-5-32-544:(OI)(CI)(F)"') then
+  if not RunHidden('icacls.exe', '"' + DataDir() + '" /T /inheritance:r /grant "NT SERVICE\Pulsemon:(OI)(CI)(M)" /grant "*S-1-5-32-544:(OI)(CI)(F)"') then
     MsgBox('Warning: failed to harden data directory permissions.', mbError, MB_OK);
   // Drop the explicit SYSTEM grant a pre-VSA installer left behind (fresh
   // installs have none; the /remove on a missing entry is best-effort -
   // failure here is expected and ignored).
-  RunHidden('icacls.exe', '"' + DataDir + '" /T /remove "*S-1-5-18"');
+  RunHidden('icacls.exe', '"' + DataDir() + '" /T /remove "*S-1-5-18"');
 end;
 
 procedure GrantServiceSelfAccess;
@@ -369,7 +376,7 @@ var
   healthy: Boolean;
   preupdate: string;
 begin
-  preupdate := DataDir + '\pulsemon.db.preupdate';
+  preupdate := DataDir() + '\pulsemon.db.preupdate';
   if not FileExists(preupdate) then
     Exit; // fresh install: nothing to clean
   // sc start is asynchronous: give the service a bounded window to come up
@@ -419,8 +426,8 @@ end;
 // History: docs/DECISIONS.md -> windows-upgrade-safety
 procedure BackupDatabasePreUpdate;
 begin
-  if FileExists(DataDir + '\pulsemon.db') then
-    FileCopy(DataDir + '\pulsemon.db', DataDir + '\pulsemon.db.preupdate', True);
+  if FileExists(DataDir() + '\pulsemon.db') then
+    FileCopy(DataDir() + '\pulsemon.db', DataDir() + '\pulsemon.db.preupdate', True);
 end;
 
 // Stop a running pulsemon service BEFORE the [Files] section overwrites
