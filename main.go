@@ -71,6 +71,23 @@ const (
 	dExit2
 )
 
+// cliUsage is the ONE usage text both unknown-input paths print (unknown
+// flag, unknown command) — a single literal kills the drift risk the old
+// duplicated Fprint blocks carried. Every case dispatch() handles must
+// appear here: TestUsageTextCoversEveryDispatchedCase reds on drift (the
+// old shape omitted restart and sign from BOTH copies).
+const cliUsage = "Usage:\n" +
+	"  pulsemon            start the monitor + dashboard\n" +
+	"  pulsemon update [check|rollback|watchdog|VERSION] [--restart]  self-update (check only, roll back the last update, or pin a version); --restart also restarts the service\n" +
+	"  pulsemon restart            apply a config that needs a fresh process (listener/TLS)\n" +
+	"  pulsemon sign genkey|release       release-signing maintainer tool (run on the trusted release host)\n" +
+	"  pulsemon auth-user add <user> [<password>]   create a dashboard account (first account enables auth); no <password> (or --password-stdin) reads it from stdin\n" +
+	"  pulsemon auth-user remove <user>       delete a dashboard account\n" +
+	"  pulsemon auth-user list                list dashboard accounts\n" +
+	"  pulsemon -healthz | --healthz         verify the store is usable\n" +
+	"  pulsemon -healthz-http | --healthz-http   verify the RUNNING server answers /api/healthz (container healthcheck)\n" +
+	"  pulsemon -v | -version | --version | version   print the build version and exit\n"
+
 // dispatch parses the command line and executes any non-server command.
 // Only dRunServer means "fall through and start the HTTP server". Keeping it
 // out of main() makes the arg handling testable (see cli_test.go); the one
@@ -124,7 +141,7 @@ func dispatch(args []string) dispatchKind {
 	// error.
 	if strings.HasPrefix(args[1], "-") {
 		fmt.Fprintf(os.Stderr, "pulsemon: unknown flag %q\n\n", args[1])
-		fmt.Fprint(os.Stderr, "Usage:\n  pulsemon            start the monitor + dashboard\n  pulsemon update [check|rollback|watchdog|VERSION] [--restart]  self-update (check only, roll back the last update, or pin a version); --restart also restarts the service\n  pulsemon auth-user add <user> [<password>]   create a dashboard account (first account enables auth); no <password> (or --password-stdin) reads it from stdin\n  pulsemon auth-user remove <user>       delete a dashboard account\n  pulsemon auth-user list                list dashboard accounts\n  pulsemon -healthz        verify the store is usable\n  pulsemon -healthz-http   verify the RUNNING server answers /api/healthz (container healthcheck)\n  pulsemon -version        print the build version and exit\n")
+		fmt.Fprint(os.Stderr, cliUsage)
 		if os.Getenv("PULSEMON_TEST_NOFATAL") == "" {
 			os.Exit(1)
 		}
@@ -134,7 +151,7 @@ func dispatch(args []string) dispatchKind {
 	// silently boot the server — surface usage and exit, matching the flag
 	// path above.
 	fmt.Fprintf(os.Stderr, "pulsemon: unknown command %q\n\n", args[1])
-	fmt.Fprint(os.Stderr, "Usage:\n  pulsemon            start the monitor + dashboard\n  pulsemon update [check|rollback|watchdog|VERSION] [--restart]  self-update (check only, roll back the last update, or pin a version); --restart also restarts the service\n  pulsemon auth-user add <user> [<password>]   create a dashboard account (first account enables auth); no <password> (or --password-stdin) reads it from stdin\n  pulsemon auth-user remove <user>       delete a dashboard account\n  pulsemon auth-user list                list dashboard accounts\n  pulsemon -healthz        verify the store is usable\n  pulsemon -healthz-http   verify the RUNNING server answers /api/healthz (container healthcheck)\n  pulsemon -version        print the build version and exit\n")
+	fmt.Fprint(os.Stderr, cliUsage)
 	if os.Getenv("PULSEMON_TEST_NOFATAL") == "" {
 		os.Exit(1)
 	}

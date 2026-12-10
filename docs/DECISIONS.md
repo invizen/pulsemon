@@ -7511,3 +7511,23 @@ sensor_history_single_query (handleSensorHistory untouched), healthz suite.
 
 Sabotage-verified: S2 (drop the WHERE clause → pin reds); tree MD5-verified
 restored; green-after re-run.
+
+## nits-usage-text-shared (main.go, 2026-12-10)
+
+**Decision:** main.go's two identical inline Usage: literals (the unknown-flag
+and unknown-command arms of dispatch) are replaced by ONE shared cliUsage
+constant, and the text now lists every dispatched case — including restart and
+sign, which both old copies omitted.
+**Why:** the duplicated literals carried a drift risk (they had already drifted
+from dispatch: restart and sign were missing from both). One constant + a pin
+makes silent drift impossible.
+**Pinned by:** cli_usage_test.go —
+TestUsageTextCoversEveryDispatchedCase: AST arm parses main.go, collects every
+string case dispatch() switches on, and requires each as a token of the usage
+text (reds if a case is missing — the restart/sign omission reds the old shape);
+behavior arm runs both unknown-input arms and requires identical usage text
+plus restart/sign present. Fail-closed: dispatch() anchor or <7 cases →
+t.Fatal. Existing cli_test.go dispatch pins green.
+
+Sabotage-verified: S3a (drop the restart line → pin reds), S3b (drop the sign
+line → pin reds); tree MD5-verified restored; green-after re-run.
