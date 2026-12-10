@@ -40,7 +40,9 @@ type Server struct {
 	shutdownCtx context.Context
 	// allowedHosts is the parsed PULSEMON_ALLOWED_HOSTS list (lower-cased
 	// host or host:port entries). Empty = no Host check (LAN-trust default).
-	// Enforced only on the setup-mode bootstrap POST — see authGate.
+	// Enforced on open-mode and unauthenticated-mutate requests
+	// (openModeHostOK / unauthMutateAllowed — see authGate); authenticated
+	// traffic is deliberately never host-gated.
 	allowedHosts []string
 	// tlsCert memoizes the parsed cert for tlsPayload;
 	// see tlsCertCached in tls_settings.go.

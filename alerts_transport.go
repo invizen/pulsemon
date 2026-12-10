@@ -913,18 +913,25 @@ func (pw *ProbeWorker) postJSON(url string, payload map[string]any) error {
 
 // webhookBodyDiag extracts the diagnostics from a provider error body:
 // parameters.retry_after (Telegram's flood-wait seconds, sent in the JSON
-// body when no Retry-After header is) and a truncated description for
-// logs and the TestWebhook detail. Non-JSON or foreign shapes yield
-// (0, ""). The description is capped at 200 runes: it is provider prose
-// echoed into journald and the dashboard toast, not a secret (the
-// credential rides the URL), but a verbose body must not bloat them.
+// body when no Retry-After header is) and a truncated provider description
+// for logs and the TestWebhook detail — Telegram's `description`, Discord's
+// top-level `message`, Google Chat's `error.message` (N2: the latter two
+// used to fall through, so their 4xx bodies logged nothing). Non-JSON or
+// foreign shapes yield (0, ""). The description is capped at 200 runes: it
+// is provider prose echoed into journald and the dashboard toast, not a
+// secret (the credential rides the URL), but a verbose body must not bloat
+// them.
 func webhookBodyDiag(body []byte) (retryAfterSecs int, description string) {
 	if len(body) == 0 {
 		return 0, ""
 	}
 	var env struct {
-		Description string `json:"description"`
-		Parameters  struct {
+		Description string `json:"description"` // Telegram
+		Message     string `json:"message"`     // Discord
+		Error       struct {
+			Message string `json:"message"` // Google Chat
+		} `json:"error"`
+		Parameters struct {
 			RetryAfter int `json:"retry_after"`
 		} `json:"parameters"`
 	}
@@ -932,6 +939,12 @@ func webhookBodyDiag(body []byte) (retryAfterSecs int, description string) {
 		return 0, ""
 	}
 	d := env.Description
+	if d == "" {
+		d = env.Message
+	}
+	if d == "" {
+		d = env.Error.Message
+	}
 	if utf8.RuneCountInString(d) > 200 {
 		d = string([]rune(d)[:200]) + "…"
 	}
