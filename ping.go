@@ -768,12 +768,12 @@ func EngineDead() bool {
 	return sharedEngineErr != nil || (sharedEngineInst != nil && sharedEngineInst.readerGaveUp.Load())
 }
 
-// errNoIcmpTransport is the sentinel for "neither ICMP transport could open".
-// It wraps the underlying errors so diagnostics still surface, but gives
-// healthz / tests a stable thing to match against (errors.Is).
 // errIcmpReaderDead is the Ping error once the reply reader has given up.
 var errIcmpReaderDead = errors.New("icmp: reply reader stopped (socket broken)")
 
+// errNoIcmpTransport is the sentinel for "neither ICMP transport could open".
+// It wraps the underlying errors so diagnostics still surface, but gives
+// healthz / tests a stable thing to match against (errors.Is).
 var errNoIcmpTransport = errors.New("icmp: no transport available")
 
 // dnsCacheTTL is how long a resolved ICMP target is reused before

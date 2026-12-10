@@ -1059,6 +1059,9 @@ func applyProviderUpdateInTx(ctx context.Context, tx *sql.Tx, kind string, url *
 	return nil
 }
 
+// maxProviderFieldLen caps telegram chat_id / smtp username / password (m10).
+const maxProviderFieldLen = 256
+
 // extraFields maps a provider kind to the non-URL settings keys it accepts.
 // chat_id is free-form (a numeric user/group ID or an @channel name); no URL
 // validation applies.
@@ -1068,9 +1071,6 @@ func applyProviderUpdateInTx(ctx context.Context, tx *sql.Tx, kind string, url *
 // it is stored. The extra loop below persists its keys without host
 // validation, so accepting "host" here let a client write smtp_host — e.g.
 // 127.0.0.1 or 169.254.169.254 — straight to SQLite, bypassing the check.
-// maxProviderFieldLen caps telegram chat_id / smtp username / password (m10).
-const maxProviderFieldLen = 256
-
 var extraFields = map[string]map[string]bool{
 	"telegram": {"chat_id": true},
 	"smtp": {"port": true, "from": true, "to": true,
