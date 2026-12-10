@@ -7475,3 +7475,14 @@ batch-trial-merge CI run (test + test-windows jobs). Test-only changes; no produ
 
 **Pinned by:** `TestStaleIPLogReportsRemainingBudgetNotNegative` (ping_stale_log_test.go; NON-parallel — it swaps the process-wide standard logger). Seeds an entry expired 3m ago under a dead resolver, asserts the line was actually emitted (positive control, so the negative check cannot pass vacuously), never contains `up to -`, and that the parsed remaining is ≈ staleMax−3m (7m, not just "non-negative").
 Sabotage-verified: reverting to the `time.Until(stale.expires)` form → pin red (`-3m0s`-shaped output); tree MD5-verified restored.
+
+## target-regex-punycode-trailing-dot (probe.go, 2026-12-10)
+
+**Decision:** `targetRe` (dotted-hostname branch of `validTarget`, shared by ICMP/TCP/HTTP hosts) now accepts (a) an IDN punycode A-label TLD (`xn--` + 1–59 alnum/hyphen chars, alnum at both ends, ≤63 total, case-insensitive) and (b) ONE optional trailing dot after a full dotted name (absolute FQDN form). The alphabetic TLD run is bounded to 2–63 letters (it was `{2,}`, open-ended, so an overlong TLD slipped past the 63-char label rule; only the 253 total cap stopped it).
+Inputs that mis-parsed before (rejected, now accepted): `example.xn--p1ai`, `xn--bcher-kva.xn--p1ai`, `EXAMPLE.XN--P1AI`, `example.com.`, `sub.example.xn--p1ai.`, `router.local.`. Mis-parse the other way (accepted, now rejected): `a.` + 64 letters.
+Deliberately still rejected: `example.com..`, `example..com`, `.example.com`, `.`, `..`, `nas.` (trailing dot on a SINGLE label — not widened), `1.2.3.4.`, `example.xn--`, `example.xn---a`, `example.xn--a-`, `example.xn--a_b`, numeric/digit-bearing non-xn-- TLDs (`example.123`, `example.c0m`), whitespace/junk after the dot, `host.:80`, and >253 chars total.
+
+**Why:** A punycode-TLD or FQDN-with-dot target saved fine in other tools was refused with "invalid target" at sensor-save time. Widening a validator is the risky direction, so the pin asserts the old rejections (empty/leading/double dots, edge hyphens, overlong labels, total cap) alongside the new accepts. Note the 253 cap counts the trailing dot (RFC 1035's 253 excludes it) — a 253-char name plus a dot is rejected; harmless strictness, left as is.
+
+**Pinned by:** `TestValidTargetPunycodeTLDAndTrailingDot` (target_regex_test.go) — new accepts, positive controls (`xn--` in a non-TLD label, plain names), and the rejection matrix above. Existing `TestValidTarget` still covers the pre-existing rejections.
+Sabotage-verified: reverting `targetRe` to the old `[a-zA-Z]{2,}$` form → pin red on the new accepts and on the 64-letter-TLD reject; tree MD5-verified restored.
