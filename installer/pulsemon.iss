@@ -2,7 +2,7 @@
 ;
 ; Installs the pulsemon dashboard as a native Windows service:
 ;   - pulsemon.exe  ->  {autopf}\Pulsemon
-;   - data dir      ->  C:\ProgramData\Pulsemon  (survives upgrade/uninstall)
+;   - data dir      ->  %ProgramData%\Pulsemon  (survives upgrade/uninstall)
 ;   - service       ->  "pulsemon" (NT SERVICE\Pulsemon VSA, auto-start, restart-on-failure)
 ;   - shortcuts     ->  Start Menu + optional Desktop
 ;
@@ -21,7 +21,6 @@
 #define MyAppPublisher "invizen"
 #define MyAppExeName "pulsemon.exe"
 #define MyServiceName "Pulsemon"
-#define MyDataDir "C:\ProgramData\Pulsemon"
 
 [Setup]
 ; A fixed GUID identifies the app for upgrade/uninstall bookkeeping. Do not
@@ -71,7 +70,19 @@ const
   // the name itself "Pulsemon". Service names are case-insensitive for lookup,
   // so `sc stop/start/query Pulsemon` all work against it.
   ServiceName = 'Pulsemon';
-  DataDir     = 'C:\ProgramData\Pulsemon';
+
+// The data dir resolves through {commonappdata} at RUNTIME (a const
+// cannot call ExpandConstant): %ProgramData%\Pulsemon on the installing
+// machine. A hardcoded C:\ProgramData disagrees with the service's own
+// defaultDBPath() (os.Getenv("ProgramData")) on non-C: installs, so the
+// installer would harden a dir the service never uses (review [C2]).
+var
+  DataDir: string;
+
+procedure Initialize;
+begin
+  DataDir := ExpandConstant('{commonappdata}\Pulsemon');
+end;
 
 // Run a command to completion, hidden. Returns True on exit code 0.
 function RunHidden(exe, params: string): Boolean;
@@ -114,10 +125,22 @@ begin
   // the upgrade path: a pre-VSA DB was created by the built-in-account
   // service and carries no VSA grant - without /T the VSA can create new
   // files in the dir but cannot OPEN the existing DB (crash loop).
-  RunHidden('icacls.exe', '"' + DataDir + '" /T /inheritance:r /grant "NT SERVICE\Pulsemon:(OI)(CI)(M)" /grant "BUILTIN\Administrators:(OI)(CI)(F)"');
+  // SIDs, never localized display names: icacls resolves account names
+  // against the machine's locale table, so the English well-known-name
+  // forms fail on non-English Windows (German: VORDEFINIERT\Administratoren)
+  // and silently leave the dir with inherited Users:RX - DB secrets
+  // readable by any local user (review [C2]). The * prefix forces SID
+  // resolution (locale-independent). NT SERVICE\Pulsemon stays a name:
+  // the VSA's SID is a machine-specific hash (S-1-5-80-...) with no
+  // static form, and NT SERVICE\<name> resolves via the SCM, not the
+  // locale table. The grant's return value IS checked: a failed
+  // hardening must not pass silently.
+  if not RunHidden('icacls.exe', '"' + DataDir + '" /T /inheritance:r /grant "NT SERVICE\Pulsemon:(OI)(CI)(M)" /grant "*S-1-5-32-544:(OI)(CI)(F)"') then
+    MsgBox('Warning: failed to harden data directory permissions.', mbError, MB_OK);
   // Drop the explicit SYSTEM grant a pre-VSA installer left behind (fresh
-  // installs have none; the /remove on a missing entry is best-effort).
-  RunHidden('icacls.exe', '"' + DataDir + '" /T /remove "NT AUTHORITY\SYSTEM"');
+  // installs have none; the /remove on a missing entry is best-effort -
+  // failure here is expected and ignored).
+  RunHidden('icacls.exe', '"' + DataDir + '" /T /remove "*S-1-5-18"');
 end;
 
 procedure GrantServiceSelfAccess;
@@ -225,13 +248,19 @@ begin
   // on the full-privilege rights the old registration carried.
   if not RunHidden('sc.exe',
       'create ' + ServiceName +
-      ' binPath= "' + exePath + '"' +
+      // binPath= with an escaped-inner-quote form: sc.exe strips ONE
+      // layer of outer quotes, so the bare "..." form writes an UNQUOTED
+      // ImagePath - the classic unquoted-service-path (CWE-428) local
+      // privilege escalation whenever the install path contains spaces
+      // (review [C2]). The doubled-quote form makes the registry value
+      // "C:\Program Files\Pulsemon\pulsemon.exe" (quoted).
+      ' binPath= "\"' + exePath + '\""' +
       ' start= auto' +
       ' obj= "NT SERVICE\Pulsemon"' +
       ' DisplayName= "Pulsemon"') then
   begin
     MsgBox('Failed to create the Pulsemon service. You can create it manually:' #13#10 +
-           'sc create ' + ServiceName + ' binPath= "' + exePath + '" start= auto obj= "NT SERVICE\Pulsemon" DisplayName= "Pulsemon"',
+           'sc create ' + ServiceName + ' binPath= ""' + exePath + '"" start= auto obj= "NT SERVICE\Pulsemon" DisplayName= "Pulsemon"',
            mbError, MB_OK);
     Exit;
   end;
@@ -324,6 +353,49 @@ begin
   ShellExec('open', 'http://localhost:9299', '', '', SW_SHOWNORMAL, ewNoWait, rc);
 end;
 
+// After a SUCCESSFUL upgrade the pre-upgrade safety copy (made by
+// PrepareToInstall while the service was stopped) has served its purpose:
+// the new binary is registered and running. Delete it - a kept copy is
+// (a) a second copy of every DB secret (bcrypt hashes, SMTP passwords,
+// webhook tokens) sitting next to the live DB, and (b) a stale baseline a
+// later manual restore could apply over a forward-migrated DB. On Windows
+// no watchdog runs (apiAutoRestart is false), so nothing else would ever
+// remove it (review [C2]). If the service does NOT come up healthy, the
+// copy is the rollback anchor: keep it and tell the operator.
+// History: docs/DECISIONS.md -> c2-windows-installer-acl-sids-and-preupdate-cleanup
+procedure CleanPreUpdateBackup;
+var
+  i: Integer;
+  healthy: Boolean;
+  preupdate: string;
+begin
+  preupdate := DataDir + '\pulsemon.db.preupdate';
+  if not FileExists(preupdate) then
+    Exit; // fresh install: nothing to clean
+  // sc start is asynchronous: give the service a bounded window to come up
+  // healthy (same probe and window as OpenDashboard).
+  healthy := False;
+  for i := 1 to 5 do
+  begin
+    if HealthzAlive() then
+    begin
+      healthy := True;
+      Break;
+    end;
+    Sleep(3000);
+  end;
+  if not healthy then
+  begin
+    MsgBox('The Pulsemon service did not report healthy after the upgrade. The pre-upgrade database copy was KEPT as a rollback anchor: ' #13#10 + preupdate, mbInformation, MB_OK);
+    Exit;
+  end;
+  // cmd.exe /C del via the same Exec + exit-code shape the rest of this
+  // script already relies on (best-effort: a failed delete must not block
+  // the install, but the operator must hear about the stranded secrets).
+  if not RunHidden('cmd.exe', '/C del /F /Q "' + preupdate + '"') then
+    MsgBox('Warning: could not remove the pre-upgrade database copy (' + preupdate + '). It contains database secrets - delete it manually.', mbInformation, MB_OK);
+end;
+
 procedure StopAndDeleteService;
 begin
   if not ServiceExists() then
@@ -380,6 +452,9 @@ begin
   begin
     CreateService;
     StartService;
+    // The upgrade only succeeded if the service comes up healthy: clean
+    // the pre-upgrade DB copy then (kept as the rollback anchor otherwise).
+    CleanPreUpdateBackup;
     OpenFirewallPort;
     OpenDashboard;
   end;
