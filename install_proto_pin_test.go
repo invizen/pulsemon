@@ -181,11 +181,11 @@ func TestInstallUnitQuotesPaths(t *testing.T) {
 			t.Errorf("rendered unit missing %q, got:\n%s", w, rs)
 		}
 	}
-	// Positive control for the backtick escape: the watchdog comment must
-	// render WITH its backticks (unescaped `systemd-run --scope` would
+	// Positive control for the backtick escape: the watchdog comment
+	// must render WITH its backticks (unescaped backticks would
 	// command-substitute at render time and eat the text).
-	if !strings.Contains(rs, "`systemd-run --scope`") {
-		t.Errorf("rendered unit lost the backticked systemd-run --scope comment (heredoc backticks must be escaped):\n%s", rs)
+	if !strings.Contains(rs, "`systemd-run .service`") {
+		t.Errorf("rendered unit lost the backticked systemd-run .service comment (heredoc backticks must be escaped):\n%s", rs)
 	}
 }
 

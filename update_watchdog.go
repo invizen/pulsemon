@@ -492,18 +492,21 @@ func watchdogTimeout() time.Duration {
 // health-poll until THIS process is gone.
 //
 // bus is the systemd bus detectRestart reported ("user"/"system"): on
-// systemd the watchdog is spawned through `systemd-run --scope` so it lives
-// in its own transient cgroup — a plain detach (Setsid) keeps it inside
-// pulsemon.service's cgroup, where KillMode=control-group (the default)
-// kills it with the service on the very restart it was guarding.
+// systemd the watchdog is spawned through `systemd-run` as a transient
+// .service unit so it lives in its own cgroup — a plain detach (Setsid)
+// keeps it inside pulsemon.service's cgroup, where KillMode=control-group
+// (the default) kills it with the service on the very restart it was
+// guarding. (C1: the transient unit is NOT a --scope — see
+// buildWatchdogCommand.)
 func spawnUpdateWatchdog(exe, bus string) error {
 	cmd := buildWatchdogCommand(exe, bus)
-	// systemd-run --no-block exits as soon as the scoped job is queued,
-	// so run it SYNCHRONOUSLY: dispatch is complete when Run returns.
-	// The old Start() returned before systemd-run migrated the PID out
-	// of the service cgroup, and an immediate performRestart could
-	// SIGTERM the still-cgrouped watchdog (m16). The plain (non-systemd)
-	// command IS the long-running watchdog and must stay detached.
+	// systemd-run --no-block exits as soon as the transient unit's
+	// start job is queued, so run it SYNCHRONOUSLY: dispatch is
+	// complete when Run returns. The old Start() returned before
+	// systemd-run had the unit registered at all, and an immediate
+	// performRestart could SIGTERM the not-yet-detached watchdog
+	// (m16). The plain (non-systemd) command IS the long-running
+	// watchdog and must stay detached.
 	if run := systemdRunPath(); run != "" && cmd.Path == run {
 		return cmd.Run()
 	}
@@ -524,11 +527,17 @@ func spawnUpdateWatchdog(exe, bus string) error {
 //     not fail for lack of a binary.
 //
 //  2. On systemd with a known bus it wraps the spawn in
-//     `systemd-run [--user] --scope`, placing the watchdog in an
-//     independent transient cgroup that `systemctl restart pulsemon`
-//     cannot kill (KillMode=control-group kills only the unit's own
-//     cgroup). Without systemd-run (non-systemd host) the plain command
-//     is returned and the caller's detach is all the isolation there is.
+//     `systemd-run [--user] --no-block --collect [--setenv=K=V ...] --`,
+//     creating a transient .service unit in an independent cgroup that
+//     `systemctl restart pulsemon` cannot kill (KillMode=control-group
+//     kills only the unit's own cgroup). C1: NOT `--scope` — systemd 259
+//     rejects `--scope --no-block` with an immediate rc=1 (a scope
+//     execvp's the binary in the caller's cgroup, so --no-block has
+//     nothing to defer), which made the synchronous spawn fail BEFORE
+//     any watchdog existed: the restart then proceeded with no guardian
+//     and no DB backup. Without systemd-run (non-systemd host) the
+//     plain command is returned and the caller's detach is all the
+//     isolation there is.
 //
 //  3. The bus rides into the watchdog argv (--bus) as the AUTHORITATIVE
 //     post-rollback restart target: at rollback time the service is
@@ -547,19 +556,36 @@ func buildWatchdogCommand(exe, bus string) *exec.Cmd {
 		"--timeout", watchdogTimeout().String(),
 		"--old-pid", strconv.Itoa(os.Getpid())}
 	if run := systemdRunPath(); bus != "" && run != "" {
-		// --no-block: systemd-run enqueues the scoped job and returns
-		// immediately, so spawnUpdateWatchdog can run it synchronously —
-		// dispatch is complete when Run returns. Start() (the old shape)
-		// returned before systemd-run migrated the PID out of
-		// pulsemon.service's cgroup, and an immediate performRestart
-		// could SIGTERM the still-cgrouped watchdog on units without
-		// KillMode=process (m16). --collect garbage-collects the scope
-		// unit once the watchdog exits.
-		prefix := []string{"--scope", "--no-block", "--collect"}
+		// C1: a transient .service unit, NOT --scope. systemd 259
+		// rejects `--scope --no-block` outright (immediate rc=1 —
+		// verified on the gate box), so the old shape made this
+		// synchronous spawn fail BEFORE any watchdog existed: the
+		// restart then proceeded with no guardian and no DB backup.
+		// A transient .service is what --no-block is designed for:
+		// the start job is queued, systemd-run returns, and the
+		// watchdog runs under its own unit cgroup (the m16 property
+		// — `systemctl restart pulsemon` cannot reach it).
+		// --collect garbage-collects the unit once the watchdog
+		// exits.
+		//
+		// A transient unit inherits NOTHING from the caller's
+		// environment, so the watcher's configuration env rides via
+		// --setenv: without it the watchdog's healthz host/port and
+		// DB path fall back to unit-file scans and defaults, which
+		// miss a PULSEMON_ADDR/PULSEMON_DB the SERVER got from its
+		// own environment. `--` ends the option scan so a binary
+		// path can never be parsed as a flag.
+		prefix := []string{"--no-block", "--collect"}
 		if bus == "user" {
-			prefix = []string{"--user", "--scope", "--no-block", "--collect"}
+			prefix = []string{"--user", "--no-block", "--collect"}
 		}
-		return exec.Command(run, append(prefix, append([]string{watchdogBin}, args...)...)...)
+		for _, k := range []string{"PULSEMON_DB", "PULSEMON_ADDR", "PULSEMON_CERT", "PULSEMON_KEY"} {
+			if v, ok := os.LookupEnv(k); ok {
+				prefix = append(prefix, "--setenv="+k+"="+v)
+			}
+		}
+		prefix = append(prefix, "--", watchdogBin)
+		return exec.Command(run, append(prefix, args...)...)
 	}
 	return exec.Command(watchdogBin, args...)
 }
