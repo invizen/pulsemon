@@ -985,6 +985,9 @@ func (d *dnsResolver) resolveICMP(ctx context.Context, target string) (net.IP, e
 	} else {
 		ip, err = d.lookup(ctx, target)
 	}
+	if err == nil && ip == nil {
+		err = fmt.Errorf("dns: empty lookup result for %s", target)
+	}
 	if err == nil {
 		v4 := ip.IP.To4()
 		if v4 == nil {
@@ -999,7 +1002,7 @@ func (d *dnsResolver) resolveICMP(ctx context.Context, target string) (net.IP, e
 	// Bounded staleness: re-resolution failed — serve the last good IP
 	// while it is young enough to trust. Never fall back on a parent-
 	// cancellation: shutdown/delete must abort, not probe a stale address.
-	if staleFresh && !errors.Is(ctx.Err(), context.Canceled) {
+	if staleFresh && ctx.Err() == nil {
 		d.mu.Lock()
 		if e, ok := d.cache[target]; ok && e.ip.Equal(stale.ip) {
 			if now := time.Now(); now.Sub(e.lastStaleLog) >= d.staleLog {

@@ -1054,8 +1054,11 @@ func probeHTTP(ctx context.Context, target string, timeout time.Duration, cert *
 		hostKey := req.URL.Scheme + "://" + req.URL.Host
 		cert.mu.Lock()
 		lastRead, ok := cert.readTimes[hostKey]
+		na, hasNA := cert.notAfter[hostKey]
 		cert.mu.Unlock()
-		if !ok || time.Since(lastRead) > cert.freshness {
+		// m5: an already-expired cached leaf must not ride a pooled
+		// keep-alive conn for up to the freshness window.
+		if !ok || time.Since(lastRead) > cert.freshness || (hasNA && time.Now().After(na)) {
 			// Forced fresh handshake to keep the displayed cert current.
 			// We must NOT CloseIdleConnections() here: a single unreachable
 			// or TLS-failing host never updates cert.readTimes and would

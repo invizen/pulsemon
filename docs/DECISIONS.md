@@ -6969,3 +6969,11 @@ kept) → red on body-write persistence (n=1). Tree MD5-verified restored.
 **Why:** Residual of m9-shutdown-drain-reap: once stopCtx cancels the Done arm is always ready, so select picks it at random even with jobs queued; the old arm locked alertMu, saw len(ch) > 0, unlocked and looped straight back, spinning on the lock (contending with enqueueAlert's send) until a random pick finally drained the queue. Queued jobs are still KEPT and run (they hold alertWG counts the cleanup drain joins) — the change is only the order: drain first, then the locked empty-check that preserves the idle-exit invariant. A producer that keeps enqueueing during shutdown can still loop, but each pass makes progress by running a job.
 
 **Pinned by:** alert_gate_stop_spin_test.go — TestAlertGateConsumerDrainsBeforeLockingOnStop (holds alertMu and requires the queued jobs to run anyway; 24 trials because the old shape parks on the lock with probability 1/2 per trial; sabotage-verified against HEAD: only 2/3 jobs ran).
+
+## m5-resolveicmp-deadline-and-cert-expired-pool (ping.go, http.go, 2026-12-10)
+
+**Decision:** resolveICMP serves the stale IP only while ctx.Err()==nil (was: not Canceled) and treats a nil lookup result as an error; probeHTTP forces a fresh handshake (req.Close) when the cached leaf notAfter is already past, in addition to the freshness-age gate.
+
+**Why:** A parent DeadlineExceeded means DNS burned the probe budget — serving the stale IP made pingHost/probeTCP report packet/connect loss instead of a DNS failure. The nil guard removes a nil deref on a (nil,nil) lookup. An expired pooled cert reported UP for up to the 10m freshness window.
+
+**Pinned by:** m5_residual_test.go — TestResolveICMPNoStaleFallbackOnParentDeadline, TestResolveICMPNilAddrNoPanic, TestExpiredCachedNotAfterForcesFreshDial (each sabotage-verified individually against HEAD).
