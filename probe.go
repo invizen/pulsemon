@@ -441,6 +441,20 @@ type ProbeWorker struct {
 	// the entry.
 	wasPaused map[string]bool
 
+	// recentlyRemoved maps a sensor id to the removeSeq value of its last
+	// Remove() (M9). A syncSensors pass whose read began BEFORE that
+	// Remove (seqAtRead < the entry) holds a stale row for a sensor the
+	// DELETE handler has since dropped; the entry makes the reconcile skip
+	// it even when no gens entry survives to betray the gap (Remove deletes
+	// gens, and a sensor first seen by this very pass never had one). It
+	// is a sequence — not a plain set — because a failed DELETE
+	// restores the row and the next pass MUST respawn the sensor; only
+	// passes that started before the Remove are blocked. Swept on every
+	// complete pass once the entry can no longer matter (id unseen, or
+	// the pass read after the Remove); capped as a backstop.
+	recentlyRemoved map[string]uint64
+	removeSeq       uint64
+
 	// gens is a per-sensor generation counter that closes the syncSensors
 	// read→apply TOCTOU WITHOUT holding pw.mu across a DB read. Restart and
 	// SetPaused bump it (under pw.mu); syncSensors captures a fingerprint of
@@ -733,6 +747,7 @@ func (pw *ProbeWorker) syncSensors(ctx context.Context) {
 	for id, g := range pw.gens {
 		genAtRead[id] = g
 	}
+	seqAtRead := pw.removeSeq // M9: Removes after this point are in the gap
 	pw.mu.Unlock()
 
 	// paused rows ARE read (and their state selected): the reconcile loop
@@ -820,6 +835,11 @@ func (pw *ProbeWorker) syncSensors(ctx context.Context) {
 	seen := make(map[string]bool, len(configs))
 	for _, c := range configs {
 		seen[c.id] = true
+		// M9: a Remove() that landed after this pass began owns the
+		// sensor — skip it whatever the gens say (see recentlyRemoved).
+		if rs, ok := pw.recentlyRemoved[c.id]; ok && rs > seqAtRead {
+			continue
+		}
 		if g, ok := pw.gens[c.id]; ok {
 			if g != genAtRead[c.id] {
 				// Stale read: a config change landed in the read→apply gap. Skip —
@@ -852,6 +872,14 @@ func (pw *ProbeWorker) syncSensors(ctx context.Context) {
 				pw.wasPaused = make(map[string]bool)
 			}
 			pw.wasPaused[c.id] = true
+			// M9: register the generation for a PAUSED sensor too. A
+			// sensor created paused (POST creates every sensor paused)
+			// and resumed had no gens entry, so a DELETE landing in the
+			// next pass's read→apply gap looked like "never seen" and
+			// bypassed the hadGen guard.
+			if _, hasGen := pw.gens[c.id]; !hasGen {
+				pw.bumpGen(c.id)
+			}
 			continue
 		}
 		ps, ok := pw.sensors[c.id]
@@ -903,9 +931,34 @@ func (pw *ProbeWorker) syncSensors(ctx context.Context) {
 	// statsCache (~57 KB), spawnedIDs, wasPaused, gens, lastPulse,
 	// alertOrderGates, and alertMem for the process lifetime whenever a
 	// deletion's final row-DELETE lands between two sync passes.
+	if partial {
+		return
+	}
 	for id := range pw.loops {
-		if !partial && !seen[id] {
+		if !seen[id] {
 			pw.removeSensorState(id)
+		}
+	}
+	// M9: the vanished pass above only iterates pw.loops, but a paused
+	// sensor has no loop — its wasPaused marker (set by this very pass)
+	// leaked forever when the row vanished (deleted while paused, or in
+	// the gap), and defeated recordProbe's ghost-series guard for the id.
+	// Same for a gens entry SetPaused created for an id that never
+	// reached the sync pass. Sweep both on a COMPLETE read.
+	for id := range pw.wasPaused {
+		if !seen[id] {
+			pw.removeSensorState(id)
+		}
+	}
+	for id := range pw.gens {
+		if !seen[id] {
+			pw.removeSensorState(id)
+		}
+	}
+	// Tombstones only matter to passes that started before the Remove.
+	for id, rs := range pw.recentlyRemoved {
+		if !seen[id] || rs <= seqAtRead {
+			delete(pw.recentlyRemoved, id)
 		}
 	}
 }
@@ -944,8 +997,12 @@ func (pw *ProbeWorker) SetPaused(id string, paused bool) {
 	ps, ok := pw.sensors[id]
 	if ok {
 		ps.isPaused = paused
-		pw.bumpGen(id) // invalidate an in-flight syncSensors pass's stale read
 	}
+	// M9: bump UNCONDITIONALLY. A resume of a sensor with no live state
+	// (created paused, never active — the common POST + resume flow) used
+	// to skip the bump, leaving an in-flight pass that read the freshly
+	// active row with no fingerprint to compare against.
+	pw.bumpGen(id) // invalidate an in-flight syncSensors pass's stale read
 	pw.mu.Unlock()
 	if !ok && !paused {
 		// Resume with no live state: the sync pass dropped the loop while
@@ -1046,7 +1103,22 @@ func (pw *ProbeWorker) Remove(id string) {
 	pw.mu.Lock()
 	defer pw.mu.Unlock()
 	pw.removeSensorState(id)
+	// M9: tombstone for syncSensors passes whose read predates this Remove
+	// (see recentlyRemoved). Only Remove records one — the vanished pass's
+	// own removals are for rows it did not see.
+	if pw.recentlyRemoved == nil {
+		pw.recentlyRemoved = make(map[string]uint64)
+	}
+	if len(pw.recentlyRemoved) >= recentlyRemovedMax {
+		pw.recentlyRemoved = make(map[string]uint64) // backstop: protection lapses only for in-flight passes
+	}
+	pw.removeSeq++
+	pw.recentlyRemoved[id] = pw.removeSeq
 }
+
+// recentlyRemovedMax bounds pw.recentlyRemoved between complete sync passes
+// (which sweep it). A var for tests.
+var recentlyRemovedMax = 4096
 
 // ActiveCount is the number of sensor loops currently tracked (healthz).
 func (pw *ProbeWorker) ActiveCount() int {
