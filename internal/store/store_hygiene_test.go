@@ -181,11 +181,28 @@ func TestStoreHygieneWiringSourceShape(t *testing.T) {
 	}
 
 	passBody := storeFuncBody(t, src, "func (db *Store) sqliteHygienePass(ctx context.Context) {")
-	if !strings.Contains(passBody, "PRAGMA optimize") {
-		t.Error("sqliteHygienePass does not issue PRAGMA optimize")
+	if !strings.Contains(passBody, "sqliteHygieneOnConn(") {
+		t.Error("sqliteHygienePass does not run the pass on a dedicated connection (want sqliteHygieneOnConn(...)) — the main-pool form parks the full 15s DSN busy_timeout against held readers (R1 follow-up 5a)")
 	}
-	if !strings.Contains(passBody, "PRAGMA wal_checkpoint(TRUNCATE)") {
-		t.Error("sqliteHygienePass does not issue wal_checkpoint(TRUNCATE)")
+	if !strings.Contains(passBody, "hygieneAcquireTimeout") {
+		t.Error("sqliteHygienePass does not bound its pool acquisition (want hygieneAcquireTimeout — a saturated pool must skip, not park; R1 follow-up 5b)")
+	}
+	onConnBody := storeFuncBody(t, src, "func sqliteHygieneOnConn(ctx context.Context, conn *sql.Conn, busyMs int) {")
+	if !strings.Contains(onConnBody, "PRAGMA optimize") {
+		t.Error("sqliteHygieneOnConn does not issue PRAGMA optimize")
+	}
+	if !strings.Contains(onConnBody, "PRAGMA wal_checkpoint(TRUNCATE)") {
+		t.Error("sqliteHygieneOnConn does not issue wal_checkpoint(TRUNCATE)")
+	}
+	if !strings.Contains(onConnBody, "PRAGMA busy_timeout=") {
+		t.Error("sqliteHygieneOnConn does not set/restore busy_timeout — a leftover short timeout would degrade later writers on the pooled connection (R1 follow-up 5a)")
+	}
+	if !strings.Contains(onConnBody, "mainDSNBusyMs") {
+		t.Error("sqliteHygieneOnConn does not RESTORE the busy_timeout to mainDSNBusyMs — the connection returns to the pool carrying the short pass timeout")
+	}
+	finalBody := storeFuncBody(t, src, "func (db *Store) finalSQLiteHygiene() {")
+	if !strings.Contains(finalBody, "hygieneAcquireTimeout") {
+		t.Error("finalSQLiteHygiene does not bound its pool acquisition (want hygieneAcquireTimeout — measured 30.0s parked behind a saturated pool; R1 follow-up 5b)")
 	}
 }
 
@@ -216,5 +233,49 @@ func TestStoreDoubleCloseSafe(t *testing.T) {
 	}
 	if err := st.Close(); err != nil {
 		t.Fatalf("second Close: %v", err)
+	}
+}
+
+// TestStoreCloseBoundedWithHeldReaders pins R1 follow-up concern 5b
+// (behavioral, not source-shape): Close's final hygiene pass must not park
+// behind a SATURATED pool. Measured on the gate box pre-fix: 30.0s —
+// Conn(ctx) waiting for a free connection while all MaxOpenConns were in
+// use. With the bounded acquisition budget the final pass skips and Close
+// returns promptly. The held readers also hold WAL read marks, so even a
+// pass that got a connection could not TRUNCATE — the shape R1 reproduced.
+func TestStoreCloseBoundedWithHeldReaders(t *testing.T) {
+	st, err := NewStore(filepath.Join(t.TempDir(), "hygiene-close-bounded.db"))
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	if err := st.InitSchema(); err != nil {
+		t.Fatalf("InitSchema: %v", err)
+	}
+	// Saturate the main pool: one held read transaction per connection.
+	// SELECTs (not INSERTs) — concurrent write transactions would serialize
+	// on the write lock and stall the TEST, not just the hygiene pass.
+	var txs []*sql.Tx
+	for i := 0; i < 10; i++ { // MaxOpenConns is 10 (NewStore)
+		tx, err := st.Begin()
+		if err != nil {
+			t.Fatalf("Begin %d: %v", i, err)
+		}
+		var n int
+		if err := tx.QueryRow(`SELECT COUNT(*) FROM sensors`).Scan(&n); err != nil {
+			t.Fatalf("held read %d: %v", i, err)
+		}
+		txs = append(txs, tx)
+	}
+	start := time.Now()
+	closeErr := st.Close()
+	elapsed := time.Since(start)
+	for _, tx := range txs {
+		tx.Rollback() // pool is closed; errors here are expected and ignored
+	}
+	if closeErr != nil {
+		t.Errorf("Close: %v", closeErr)
+	}
+	if elapsed >= 5*time.Second {
+		t.Fatalf("Close took %v with a saturated pool + held readers, want < 5s (R1 follow-up 5b: the final pass must skip its acquisition, not park 30s)", elapsed)
 	}
 }
