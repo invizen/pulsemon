@@ -129,11 +129,12 @@ func TestVerifySensorsClosesLiveDBBeforeRestore(t *testing.T) {
 // the restoreDatabaseFile call (the behavioral test above cannot see the
 // intra-function ordering).
 func TestVerifySensorsClosesDBBeforeRestoreInSource(t *testing.T) {
-	src, err := os.ReadFile("update_watchdog.go")
-	if err != nil {
-		t.Fatalf("read update_watchdog.go: %v", err)
-	}
-	body := string(src)
+	// readSource normalizes CRLF -> LF (7799210): the exact-string guard
+	// match below ("if db != nil {\n		db.Close()\n	}") never hit on a
+	// Windows autocrlf checkout (\r\n between every pair of lines), which
+	// reddened the pin with "must contain an early db.Close() guard".
+	// Pins test the FILE's shape, not the checkout's line-ending policy.
+	body := readSource(t, "update_watchdog.go")
 	start := strings.Index(body, "func verifySensorsIntactWatchdog(")
 	if start < 0 {
 		t.Fatal("verifySensorsIntactWatchdog not found in update_watchdog.go")
