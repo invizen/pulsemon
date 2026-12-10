@@ -44,7 +44,7 @@ func TestSessionUserQueryRunsOutsideMu(t *testing.T) {
 	expireUserOKCache(a, "admin")
 
 	restored := userExistsQuery
-	userExistsQuery = func(st *AuthState, u string) bool {
+	userExistsQuery = func(st *AuthState, ctx context.Context, u string) bool {
 		done := make(chan struct{})
 		go func() {
 			st.mu.Lock()
@@ -60,7 +60,7 @@ func TestSessionUserQueryRunsOutsideMu(t *testing.T) {
 	}
 	t.Cleanup(func() { userExistsQuery = restored })
 
-	if u, ok := a.SessionUser(tok); !ok || u != "admin" {
+	if u, ok := a.SessionUser(context.Background(), tok); !ok || u != "admin" {
 		t.Fatalf("SessionUser = %q, %v; want admin, true", u, ok)
 	}
 }
@@ -74,13 +74,13 @@ func TestSessionUserDroppedMidQueryRejected(t *testing.T) {
 	expireUserOKCache(a, "admin")
 
 	restored := userExistsQuery
-	userExistsQuery = func(st *AuthState, u string) bool {
+	userExistsQuery = func(st *AuthState, ctx context.Context, u string) bool {
 		st.DropSession(tok) // logout arrives while the query runs
 		return true
 	}
 	t.Cleanup(func() { userExistsQuery = restored })
 
-	if u, ok := a.SessionUser(tok); ok || u != "" {
+	if u, ok := a.SessionUser(context.Background(), tok); ok || u != "" {
 		t.Fatalf("SessionUser = %q, %v; want empty, false (dropped mid-query)", u, ok)
 	}
 }
@@ -93,10 +93,10 @@ func TestSessionUserDeletedUserRejected(t *testing.T) {
 	expireUserOKCache(a, "admin")
 
 	restored := userExistsQuery
-	userExistsQuery = func(st *AuthState, u string) bool { return false }
+	userExistsQuery = func(st *AuthState, ctx context.Context, u string) bool { return false }
 	t.Cleanup(func() { userExistsQuery = restored })
 
-	if u, ok := a.SessionUser(tok); ok || u != "" {
+	if u, ok := a.SessionUser(context.Background(), tok); ok || u != "" {
 		t.Fatalf("SessionUser = %q, %v; want empty, false (user gone)", u, ok)
 	}
 	a.mu.Lock()
@@ -123,7 +123,7 @@ func TestSessionUserAndRenewalOnePass(t *testing.T) {
 	a.sessions[tok] = s
 	a.mu.Unlock()
 
-	u, ok, due, pin, maxAge := a.SessionUserAndRenewal(tok, true)
+	u, ok, due, pin, maxAge := a.SessionUserAndRenewal(context.Background(), tok, true)
 	if !ok || u != "admin" || !due || pin || maxAge != authSessionTTL {
 		t.Fatalf("combined = %q, %v, due=%v, pin=%v, maxAge=%v; want admin, true, true, false, %v",
 			u, ok, due, pin, maxAge, authSessionTTL)
@@ -131,13 +131,13 @@ func TestSessionUserAndRenewalOnePass(t *testing.T) {
 	// The check must NOT stamp: an immediately-following renewal is
 	// STILL due (a stamping check would report not-due, because it had
 	// already advanced cookieIssued).
-	if _, ok, due, _, _ := a.SessionUserAndRenewal(tok, true); !ok || !due {
+	if _, ok, due, _, _ := a.SessionUserAndRenewal(context.Background(), tok, true); !ok || !due {
 		t.Fatalf("second renewal due=%v; want true (the check does not stamp; the emit does)", due)
 	}
 	// The emit stamps: after stampCookieIssued (what the gate calls
 	// alongside setAuthCookieLifetime), the renewal is no longer due.
 	a.stampCookieIssued(tok)
-	if _, ok, due, _, _ := a.SessionUserAndRenewal(tok, true); !ok || due {
+	if _, ok, due, _, _ := a.SessionUserAndRenewal(context.Background(), tok, true); !ok || due {
 		t.Fatalf("after the emit-stamp: due=%v; want false (cookieIssued stamped on emit)", due)
 	}
 	// renew=false: no due — age again, call with renew=false, then a
@@ -147,10 +147,10 @@ func TestSessionUserAndRenewalOnePass(t *testing.T) {
 	s.cookieIssued = time.Now().Add(-authSessionTTL)
 	a.sessions[tok] = s
 	a.mu.Unlock()
-	if _, ok, due, _, _ := a.SessionUserAndRenewal(tok, false); !ok || due {
+	if _, ok, due, _, _ := a.SessionUserAndRenewal(context.Background(), tok, false); !ok || due {
 		t.Fatalf("renew=false: due=%v; want false", due)
 	}
-	if _, ok, due, _, _ := a.SessionUserAndRenewal(tok, true); !ok || !due {
+	if _, ok, due, _, _ := a.SessionUserAndRenewal(context.Background(), tok, true); !ok || !due {
 		t.Fatalf("after an un-stamped age: due=%v; want true", due)
 	}
 }

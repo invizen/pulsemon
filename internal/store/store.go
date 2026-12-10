@@ -1521,8 +1521,18 @@ func (db *Store) GetSettingErr(key string) (string, error) {
 // straddle that commit and install a HALF-APPLIED snapshot, while one
 // SELECT observes a single consistent commit point. Errors propagate:
 // a caller must abort, never fall back to per-key "" defaults.
+//
+// m14: the no-ctx form delegates to GetAllSettingsCtx with a Background
+// context (startup/CLI callers); request-scoped callers use the twin so a
+// client disconnect fails fast instead of reading to completion.
 func (db *Store) GetAllSettings() (map[string]string, error) {
-	rows, err := db.Query("SELECT setting_key, value FROM settings")
+	return db.GetAllSettingsCtx(context.Background())
+}
+
+// GetAllSettingsCtx is GetAllSettings bound to ctx (m14 request-context
+// threading): the bulk read runs under the caller's cancellation.
+func (db *Store) GetAllSettingsCtx(ctx context.Context) (map[string]string, error) {
+	rows, err := db.QueryContext(ctx, "SELECT setting_key, value FROM settings")
 	if err != nil {
 		return nil, err
 	}
@@ -1556,7 +1566,12 @@ func FormatTS(t time.Time) string { return t.UTC().Format(TSLayout) }
 func Now() string { return FormatTS(time.Now()) }
 
 func (db *Store) SetSetting(key, value string) error {
-	_, err := db.Exec(`INSERT INTO settings (setting_key, value, updated_at) VALUES (?, ?, ?)
+	return db.SetSettingCtx(context.Background(), key, value)
+}
+
+// SetSettingCtx is SetSetting bound to ctx (m14 request-context threading).
+func (db *Store) SetSettingCtx(ctx context.Context, key, value string) error {
+	_, err := db.ExecContext(ctx, `INSERT INTO settings (setting_key, value, updated_at) VALUES (?, ?, ?)
 		ON CONFLICT(setting_key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
 		key, value, Now())
 	return err
@@ -1586,19 +1601,33 @@ func (db *Store) UserCount() (int, error) {
 }
 
 // UserHash returns the stored bcrypt hash for a username ("", sql.ErrNoRows
-// when absent).
+// when absent). m14: the no-ctx form delegates to UserHashCtx with a
+// Background context; request-scoped callers use the twin.
 func (db *Store) UserHash(username string) (string, error) {
+	return db.UserHashCtx(context.Background(), username)
+}
+
+// UserHashCtx is UserHash bound to ctx (m14 request-context threading).
+func (db *Store) UserHashCtx(ctx context.Context, username string) (string, error) {
 	var h string
-	err := db.QueryRow("SELECT password_hash FROM users WHERE username = ?", username).Scan(&h)
+	err := db.QueryRowContext(ctx, "SELECT password_hash FROM users WHERE username = ?", username).Scan(&h)
 	if err != nil {
 		return "", err
 	}
 	return h, nil
 }
 
-// SetUserPassword overwrites a user's hash.
+// SetUserPassword overwrites a user's hash. m14: the no-ctx form delegates
+// to SetUserPasswordCtx with a Background context; request-scoped callers
+// use the twin.
 func (db *Store) SetUserPassword(username, passwordHash string) error {
-	res, err := db.Exec("UPDATE users SET password_hash = ? WHERE username = ?", passwordHash, username)
+	return db.SetUserPasswordCtx(context.Background(), username, passwordHash)
+}
+
+// SetUserPasswordCtx is SetUserPassword bound to ctx (m14 request-context
+// threading).
+func (db *Store) SetUserPasswordCtx(ctx context.Context, username, passwordHash string) error {
+	res, err := db.ExecContext(ctx, "UPDATE users SET password_hash = ? WHERE username = ?", passwordHash, username)
 	if err != nil {
 		return err
 	}
@@ -1625,9 +1654,10 @@ func (db *Store) SetUserPassword(username, passwordHash string) error {
 // running the transaction to completion on a hidden Background context. This
 // is the transactional side of the Store context rule — methods that span a
 // transaction (RemoveUser, ImmediateTx, SetSettingInTx) take a
-// context.Context; single autocommit helpers (GetSetting, SetSetting,
-// UserCount, UserHash, SetUserPassword) take none because they're short and
-// called from handlers, background goroutines, the CLI, and tests alike.
+// context.Context. The settings/users autocommit helpers carry Ctx twins
+// (m14: SetSettingCtx, UserHashCtx, SetUserPasswordCtx, RemoveAllUsersCtx,
+// GetAllSettingsCtx) for request-scoped callers; the no-ctx forms delegate
+// with context.Background() for startup/CLI/test callers.
 func (db *Store) RemoveUser(ctx context.Context, username string) error {
 	return db.ImmediateTx(ctx, func(c *sql.Conn) error {
 		res, err := c.ExecContext(ctx,
@@ -1662,8 +1692,16 @@ func (db *Store) RemoveUser(ctx context.Context, username string) error {
 }
 
 // RemoveAllUsers clears every account (the "disable authentication" path).
+// m14: the no-ctx form delegates to RemoveAllUsersCtx with a Background
+// context; request-scoped callers use the twin.
 func (db *Store) RemoveAllUsers() error {
-	_, err := db.Exec("DELETE FROM users")
+	return db.RemoveAllUsersCtx(context.Background())
+}
+
+// RemoveAllUsersCtx is RemoveAllUsers bound to ctx (m14 request-context
+// threading).
+func (db *Store) RemoveAllUsersCtx(ctx context.Context) error {
+	_, err := db.ExecContext(ctx, "DELETE FROM users")
 	return err
 }
 

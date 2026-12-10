@@ -499,7 +499,7 @@ func (s *Server) authGate() http.Handler {
 			// A shadowing first cookie (sessionCookieValues) fails the
 			// lookup and the loop moves on to the valid one.
 			// session-cookie-shadowing.
-			if user, ok, due, pinSecure, renewAge := s.auth.SessionUserAndRenewal(tok, true); ok {
+			if user, ok, due, pinSecure, renewAge := s.auth.SessionUserAndRenewal(r.Context(), tok, true); ok {
 				r = r.WithContext(context.WithValue(r.Context(), authUserCtxKeyVal, user))
 				// Sliding cookie: the login cookie carries a fixed
 				// Max-Age=authSessionTTL (7d), so without a re-issue

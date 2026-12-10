@@ -33,10 +33,10 @@ func TestCookieSecurePinAcrossRenewal(t *testing.T) {
 	age(secureTok)
 	age(plainTok)
 
-	if _, _, due, pin, _ := a.SessionUserAndRenewal(secureTok, true); !due || !pin {
+	if _, _, due, pin, _ := a.SessionUserAndRenewal(context.Background(), secureTok, true); !due || !pin {
 		t.Fatalf("Secure-minted session lost its pin: due=%v pin=%v", due, pin)
 	}
-	if _, _, due, pin, _ := a.SessionUserAndRenewal(plainTok, true); !due || pin {
+	if _, _, due, pin, _ := a.SessionUserAndRenewal(context.Background(), plainTok, true); !due || pin {
 		t.Fatalf("plain session wrongly reported a Secure pin: due=%v pin=%v", due, pin)
 	}
 }

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"crypto/ecdsa"
 	"crypto/ed25519"
 	"crypto/rsa"
@@ -398,9 +399,10 @@ func scheduleTLSRestart() {
 }
 
 // tlsSetListenerPort persists the new HTTPS port; a var so a test can
-// force the post-install save-failure path (M16 rollback pin).
-var tlsSetListenerPort = func(db *store.Store, port int) error {
-	return db.SetSetting("listener_https_port", fmt.Sprintf("%d", port))
+// force the post-install save-failure path (M16 rollback pin). m14: ctx
+// first — the save runs under the request's cancellation.
+var tlsSetListenerPort = func(ctx context.Context, db *store.Store, port int) error {
+	return db.SetSettingCtx(ctx, "listener_https_port", fmt.Sprintf("%d", port))
 }
 
 // tlsRollbackPair restores the pair to its pre-install bytes (or removes
@@ -708,7 +710,7 @@ func (s *Server) handleTLSSettingsPut(w http.ResponseWriter, r *http.Request) {
 		// port changed): the running listener must never be left with a port
 		// that belongs to a pair it does not have.
 		if req.Port != nil {
-			if err := tlsSetListenerPort(s.db, *req.Port); err != nil {
+			if err := tlsSetListenerPort(r.Context(), s.db, *req.Port); err != nil {
 				// M16: the new pair is already on disk but the port did not
 				// save — roll the pair back to its pre-install state so disk
 				// and DB never diverge (a 500 with no restart would otherwise

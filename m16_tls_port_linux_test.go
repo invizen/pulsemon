@@ -4,6 +4,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -30,7 +31,7 @@ func TestM16TLSPortSaveFailureRollsBackPair(t *testing.T) {
 	failPortSave := func(t *testing.T) {
 		t.Helper()
 		origSet := tlsSetListenerPort
-		tlsSetListenerPort = func(db *store.Store, port int) error {
+		tlsSetListenerPort = func(ctx context.Context, db *store.Store, port int) error {
 			return errors.New("simulated port save failure")
 		}
 		t.Cleanup(func() { tlsSetListenerPort = origSet })

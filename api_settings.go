@@ -38,14 +38,16 @@ func webhookMasked(raw string) string {
 // written back as the operator's intent, overwriting the real settings.
 // A read failure is now an error: the handlers 500 and the UI shows
 // "Failed to load settings" instead of an editable form of fabrications.
-func (s *Server) settingsPayload() (map[string]any, error) {
+// m14: ctx threads the request context — the GET and the PUT-echo reads
+// fail fast on a client disconnect instead of completing on Background.
+func (s *Server) settingsPayload(ctx context.Context) (map[string]any, error) {
 	// ONE settings snapshot, not six: each GetSettingErr was its own
 	// query on its own pool connection, so a concurrent PUT
 	// /api/settings could land between reads and mix pre- and
 	// post-update values in one payload (e.g. alert_scope "tagged"
 	// beside a stale empty alert_filter). GetAllSettings is a single
 	// statement — one consistent row-set, one round trip.
-	settings, err := s.db.GetAllSettings()
+	settings, err := s.db.GetAllSettingsCtx(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("read settings: %w", err)
 	}
@@ -110,7 +112,7 @@ func (s *Server) handleSettingsGet(w http.ResponseWriter, r *http.Request) {
 		respondWithError(w, http.StatusMethodNotAllowed, "method not allowed")
 		return
 	}
-	payload, err := s.settingsPayload()
+	payload, err := s.settingsPayload(r.Context())
 	if err != nil {
 		respondInternal(w, "settings payload", err)
 		return
@@ -232,7 +234,10 @@ func (s *Server) validateSettingsPut(w http.ResponseWriter, r *http.Request, req
 	// FRESH snapshot, replacing the entry-time restore set. The bulk read
 	// also keeps every pre-check on a single commit of the settings
 	// table (same reason as the snapshot/statuses reads in alerts.go).
-	pre, err := getAllSettings(s.db)
+	// m14: the pre-flight read is request-scoped (the getAllSettings seam
+	// keeps its Background shape for the probe-worker callers — claude's
+	// alerts_transport.go owns that seam), so a disconnect aborts here.
+	pre, err := s.db.GetAllSettingsCtx(r.Context())
 	if err != nil {
 		respondInternal(w, "read current settings", err)
 		return nil, nil, false
@@ -625,7 +630,7 @@ func (s *Server) handleSettingsPut(w http.ResponseWriter, r *http.Request) {
 	// committed atomically with the settings (M16) — snapshot swap,
 	// pause flags, alert-state reset, in the transition's order.
 	s.applyMaintenanceEffects(maintRes)
-	echo, err := s.settingsPayload()
+	echo, err := s.settingsPayload(r.Context())
 	if err != nil {
 		// The save committed; only the read-back echo failed. Say so with
 		// a 500 (the write IS durable) rather than echoing fabricated

@@ -20,7 +20,7 @@ func TestCreateSessionUserExistsRunsOutsideMu(t *testing.T) {
 	a, _ := newAuthSessionFixture(t)
 
 	restored := userExistsQuery
-	userExistsQuery = func(st *AuthState, u string) bool {
+	userExistsQuery = func(st *AuthState, ctx context.Context, u string) bool {
 		done := make(chan struct{})
 		go func() {
 			st.mu.Lock()
@@ -47,7 +47,7 @@ func TestCreateSessionUserGoneRejected(t *testing.T) {
 	a, _ := newAuthSessionFixture(t)
 
 	restored := userExistsQuery
-	userExistsQuery = func(st *AuthState, u string) bool { return false }
+	userExistsQuery = func(st *AuthState, ctx context.Context, u string) bool { return false }
 	t.Cleanup(func() { userExistsQuery = restored })
 
 	tok, ok, _ := a.CreateSession(context.Background(), "admin", "secretpw", false)
@@ -70,7 +70,7 @@ func TestCreateSessionRemoveDuringQueryRejected(t *testing.T) {
 
 	restored := userExistsQuery
 	calls := 0
-	userExistsQuery = func(st *AuthState, u string) bool {
+	userExistsQuery = func(st *AuthState, ctx context.Context, u string) bool {
 		calls++
 		if calls == 1 {
 			st.dropUserSessions("admin") // the removal lands during the check
@@ -102,7 +102,7 @@ func TestCreateSessionReanchorReverifiesAfterOtherRemoval(t *testing.T) {
 
 	realHash := userHashMatchesQuery
 	hashCalls := 0
-	userHashMatchesQuery = func(st *AuthState, u, h string) bool {
+	userHashMatchesQuery = func(st *AuthState, ctx context.Context, u, h string) bool {
 		hashCalls++
 		if hashCalls == 1 {
 			if _, err := st.db.Exec("DELETE FROM users WHERE username = 'admin'"); err != nil {
@@ -111,7 +111,7 @@ func TestCreateSessionReanchorReverifiesAfterOtherRemoval(t *testing.T) {
 			st.dropUserSessions("helper") // bumps removeGen; admin's credGen untouched
 			return true                   // the stale pre-loop answer — the loop must re-verify
 		}
-		return realHash(st, u, h)
+		return realHash(st, ctx, u, h)
 	}
 	t.Cleanup(func() { userHashMatchesQuery = realHash })
 
@@ -129,7 +129,7 @@ func TestCreateSessionNoRemoveOneCheck(t *testing.T) {
 
 	restored := userExistsQuery
 	calls := 0
-	userExistsQuery = func(st *AuthState, u string) bool {
+	userExistsQuery = func(st *AuthState, ctx context.Context, u string) bool {
 		calls++
 		return true
 	}

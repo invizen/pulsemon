@@ -119,7 +119,7 @@ func TestDisableBumpsGenAndEvictsCache(t *testing.T) {
 	genBefore := a.removeGen
 	a.mu.Unlock()
 
-	if err := a.Disable(); err != nil {
+	if err := a.Disable(context.Background()); err != nil {
 		t.Fatalf("Disable: %v", err)
 	}
 

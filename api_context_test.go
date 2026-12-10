@@ -98,11 +98,13 @@ func TestFix_HandlerDBCallsHonorRequestContext(t *testing.T) {
 // contract as TestFix_HandlerDBCallsHonorRequestContext: a dead ctx means
 // the statement never runs.
 //
-// Handler-level (ActiveSensorIDs): on the maintenance-enable path it runs
-// BEFORE any ctx-aware call, so a dead-ctx request reaches it directly.
-// Running the query first would surface the 500 at the settings tx ("begin
-// settings update"); the pre-check surfaces it as
-// ("snapshot active sensors") — the label pin is precise.
+// Handler-level (ActiveSensorIDs): m14b moved the FIRST ctx-aware call on
+// the maintenance-enable path — validateSettingsPut's pre-flight settings
+// read is now request-scoped (GetAllSettingsCtx(r.Context())), so a
+// dead-ctx request fails there first, labeled ("read current settings").
+// The ActiveSensorIDs pre-check ("snapshot active sensors") is still
+// ctx-aware and still runs before the settings tx ("begin settings
+// update") — the label pin below tracks the NEW first-failure label.
 //
 // Method-level (the other three): each has a preceding ctx-aware call in
 // its handler, so a fully-dead ctx 500s before reaching them — the gap is
@@ -124,13 +126,14 @@ func TestFix_MaintenanceAndTagDeleteHonorRequestContext(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel() // simulate a client that disconnected
 
-	// 1. Maintenance enable with a dead ctx: the pre-check
-	// (ActiveSensorIDs) is the first ctx-aware call on this path — it must
-	// fail fast with its own label, not run the query and 500 later.
-	// respondInternal logs the operation label (the body is a generic
-	// "internal error"), so the label pin is on the captured log line:
-	// the pre-check label is "snapshot active sensors" (a query-first order
-	// would log "begin settings update").
+	// 1. Maintenance enable with a dead ctx: the first ctx-aware call on
+	// this path is the request-scoped pre-flight settings read (m14b) — it
+	// must fail fast with its own label, not run the maintenance machinery
+	// and 500 later. respondInternal logs the operation label (the body is
+	// a generic "internal error"), so the label pin is on the captured log
+	// line: "read current settings" (the pre-m14b shape logged the
+	// ActiveSensorIDs pre-check "snapshot active sensors" — the pre-flight
+	// read ran on a hidden Background ctx back then).
 	req := httptest.NewRequest("PUT", "/api/settings", strings.NewReader(`{"maintenance_mode":true}`)).WithContext(ctx)
 	rr := httptest.NewRecorder()
 	var logBuf bytes.Buffer
@@ -140,8 +143,8 @@ func TestFix_MaintenanceAndTagDeleteHonorRequestContext(t *testing.T) {
 	log.SetOutput(prevLog)
 	if rr.Code != http.StatusInternalServerError {
 		t.Errorf("maintenance enable with dead ctx: %d, want 500", rr.Code)
-	} else if !strings.Contains(logBuf.String(), "snapshot active sensors") {
-		t.Errorf("maintenance enable with dead ctx: 500 logged from %q — want the ActiveSensorIDs pre-check to fail first", logBuf.String())
+	} else if !strings.Contains(logBuf.String(), "read current settings") {
+		t.Errorf("maintenance enable with dead ctx: 500 logged from %q — want the request-scoped pre-flight settings read to fail first (m14b)", logBuf.String())
 	}
 	if got := db.GetSetting("maintenance_mode"); got == "1" {
 		t.Error("maintenance mode was set with a dead request ctx")

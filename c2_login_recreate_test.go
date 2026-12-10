@@ -64,7 +64,7 @@ func TestC2LoginAfterOutOfBandRecreateRejected(t *testing.T) {
 	if !ok2 || tok2 == "" {
 		t.Fatal("positive control: legitimate login after recreate must mint")
 	}
-	if u, ok3 := a.SessionUser(tok2); !ok3 || u != "admin" {
+	if u, ok3 := a.SessionUser(context.Background(), tok2); !ok3 || u != "admin" {
 		t.Fatalf("positive control session invalid: %q, %v", u, ok3)
 	}
 }
@@ -77,7 +77,7 @@ func TestC2InBandDisableAddUserRejected(t *testing.T) {
 	a, _ := newAuthSessionFixture(t)
 
 	createSessionPostVerifyHook = func(user string) {
-		if err := a.Disable(); err != nil {
+		if err := a.Disable(context.Background()); err != nil {
 			t.Error(err)
 		}
 		if err := a.AddUser(context.Background(), user, "newpassword-1"); err != nil {
@@ -118,14 +118,14 @@ func TestC2RecreateInReAnchorGapRejected(t *testing.T) {
 
 	realHash := userHashMatchesQuery
 	hashCalls := 0
-	userHashMatchesQuery = func(st *AuthState, u, h string) bool {
+	userHashMatchesQuery = func(st *AuthState, ctx context.Context, u, h string) bool {
 		hashCalls++
 		if hashCalls == 1 {
 			c2RecreateRaw(t, st, "admin", "secretpw")
 			st.dropUserSessions("helper") // bumps removeGen; admin's credGen untouched
 			return true                   // the stale pre-loop answer — the loop must re-verify
 		}
-		return realHash(st, u, h)
+		return realHash(st, ctx, u, h)
 	}
 	t.Cleanup(func() { userHashMatchesQuery = realHash })
 
@@ -142,7 +142,7 @@ func TestC2RecreateInReAnchorGapRejected(t *testing.T) {
 // not reset the sequence.
 func TestC2CredGenMonotonicOnRecreate(t *testing.T) {
 	a, _ := newAuthSessionFixture(t)
-	if err := a.Disable(); err != nil {
+	if err := a.Disable(context.Background()); err != nil {
 		t.Fatal(err)
 	}
 	if err := a.AddUser(context.Background(), "admin", "newpassword-1"); err != nil {
@@ -154,7 +154,7 @@ func TestC2CredGenMonotonicOnRecreate(t *testing.T) {
 	if g1 == 0 {
 		t.Fatal("recreated username reused credGen 0 — a pre-recreate capture would not abort (C2)")
 	}
-	if err := a.Disable(); err != nil {
+	if err := a.Disable(context.Background()); err != nil {
 		t.Fatal(err)
 	}
 	if err := a.AddUser(context.Background(), "admin", "newpassword-2"); err != nil {
