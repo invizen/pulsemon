@@ -242,6 +242,21 @@ func (a *AuthState) SessionUserAndRenewal(ctx context.Context, tok string, renew
 			a.mu.Unlock()
 			return "", false, false, false, 0
 		}
+		if ctx.Err() != nil {
+			// R1-followup2 concern 7: the request ctx died (client
+			// disconnect, or pre-cancelled) and userExists FAILED OPEN
+			// on the resulting read error. That fail-open is a
+			// DB-hiccup tradeoff for a LIVE session, not a validation
+			// verdict for a dead request: stamping userOKCache (or
+			// sliding the session) on it would extend the tradeoff to
+			// ordinary client disconnects. Fail THIS request closed —
+			// no stamp, no slide, no delete; the next live validation
+			// re-queries. The !exists arm stays first: a reliable
+			// negative (query completed before the cancel landed)
+			// still drops the session.
+			a.mu.Unlock()
+			return "", false, false, false, 0
+		}
 		// Re-validate: the session may have been dropped while the query ran.
 		s, live = a.sessions[tok]
 		if !live || !time.Now().Before(s.expiry) || !a.sessionWithinMaxAge(s) {
