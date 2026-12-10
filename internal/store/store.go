@@ -103,6 +103,21 @@ const sqliteHygieneTimeout = 30 * time.Second
 // tick or boot (best-effort by design).
 const shutdownHygieneBusyMs = 2000
 
+// mainDSNBusyMs is the busy_timeout the main pool's DSN carries
+// (NewStore → dsnWithPragmas). Named so the dedicated-connection hygiene
+// passes can RESTORE a pooled connection's timeout after their short-
+// timeout pass: a leftover 2s timeout would degrade every later writer
+// that lands on that connection (R1 follow-up, concern 5a).
+const mainDSNBusyMs = 15000
+
+// hygieneAcquireTimeout bounds the pool wait for the dedicated connection
+// a hygiene pass runs on (R1 follow-up, concern 5b — measured 30.0s on the
+// gate box: Conn(ctx) parked behind a SATURATED pool, every connection in
+// use, which is exactly when a final pass matters least). A pass that
+// cannot get a connection in time is SKIPPED — free by design: the WAL is
+// bounded by journal_size_limit and the next tick or boot reclaims it.
+const hygieneAcquireTimeout = 250 * time.Millisecond
+
 // runSQLiteHygieneLoop runs the periodic review-M5 hygiene pass until ctx is
 // done (Store.Close cancels it).
 func (db *Store) runSQLiteHygieneLoop(ctx context.Context) {
@@ -118,13 +133,43 @@ func (db *Store) runSQLiteHygieneLoop(ctx context.Context) {
 	}
 }
 
-// sqliteHygienePass issues the review-M5 hygiene pragmas on the main pool,
-// best-effort: every error is deliberately ignored — a hygiene failure must
-// never fail the caller (the WAL stays bounded by journal_size_limit and
-// the next tick retries).
+// sqliteHygienePass runs the periodic review-M5 hygiene pass on a DEDICATED
+// connection with a short busy_timeout (R1 follow-up, concern 5a — measured
+// on the gate box under -race): the previous main-pool form parked the FULL
+// 15s DSN busy_timeout against a held reader and contended writers with
+// SQLITE_BUSY for that window. A pass that cannot complete inside the bound
+// is SKIPPED (busy=1, errors ignored) — the next tick is 15 minutes away
+// and the WAL stays bounded by journal_size_limit.
 func (db *Store) sqliteHygienePass(ctx context.Context) {
 	tctx, cancel := context.WithTimeout(ctx, sqliteHygieneTimeout)
 	defer cancel()
+	// Bounded acquisition (R1 follow-up, concern 5b): a SATURATED pool must
+	// make the pass skip, not park — 250ms is ample at tick time (the pool
+	// serves a homelab fleet, not peak burst).
+	actx, acancel := context.WithTimeout(tctx, hygieneAcquireTimeout)
+	conn, err := db.DB.Conn(actx)
+	acancel()
+	if err != nil {
+		return // pool saturated or closed — a skipped tick is free
+	}
+	defer conn.Close()
+	sqliteHygieneOnConn(tctx, conn, shutdownHygieneBusyMs)
+}
+
+// sqliteHygieneOnConn runs one best-effort hygiene pass (PRAGMA optimize +
+// wal_checkpoint(TRUNCATE)) on a dedicated connection under busyMs, then
+// RESTORES the connection's busy_timeout to the main DSN value — the
+// connection returns to the pool, and a leftover short timeout would
+// degrade every later writer that lands on it (R1 follow-up, concern 5a).
+// Every error is deliberately ignored: hygiene is best-effort and must
+// never fail its caller (the WAL stays bounded by journal_size_limit and
+// the next tick retries).
+func sqliteHygieneOnConn(ctx context.Context, conn *sql.Conn, busyMs int) {
+	// The restore runs even when the pass below fails partway.
+	defer conn.ExecContext(ctx, fmt.Sprintf(`PRAGMA busy_timeout=%d`, mainDSNBusyMs))
+	if _, err := conn.ExecContext(ctx, fmt.Sprintf(`PRAGMA busy_timeout=%d`, busyMs)); err != nil {
+		return
+	}
 	// PRAGMA optimize refreshes planner stats for tables written since the
 	// last pass. Probe-verified 2026-12-10 (gate box, modernc.org/sqlite
 	// v1.29.1): INERT in every tested scenario — it neither created
@@ -132,35 +177,36 @@ func (db *Store) sqliteHygienePass(ctx context.Context) {
 	// returned no error in any case. Kept per the review finding: it is the
 	// documented mechanism, costs ~nothing, and activates if a driver update
 	// makes it bite. See docs/DECISIONS.md → review-m5-store-hygiene.
-	db.DB.ExecContext(tctx, `PRAGMA optimize`)
+	conn.ExecContext(ctx, `PRAGMA optimize`)
 	// wal_checkpoint(TRUNCATE) resets the -wal file to zero bytes — the
 	// passive autocheckpoint journal_size_limit relies on can be held off by
 	// long-running readers; this reclaims the file when they are not.
 	// busy=1 (a reader or writer held the mark) is not an error: next tick.
 	var busy, walFrames, ckptFrames int
-	db.DB.QueryRowContext(tctx, `PRAGMA wal_checkpoint(TRUNCATE)`).Scan(&busy, &walFrames, &ckptFrames)
+	conn.QueryRowContext(ctx, `PRAGMA wal_checkpoint(TRUNCATE)`).Scan(&busy, &walFrames, &ckptFrames)
 }
 
 // finalSQLiteHygiene runs one last best-effort hygiene pass on a DEDICATED
 // connection with a short busy_timeout (shutdownHygieneBusyMs) so a contended
 // database cannot stall Close for the full 15s DSN busy_timeout. The
-// connection comes from the still-open pool; any failure here (closed pool,
-// lock held past the bound) is ignored — the WAL is left for the next tick
-// or boot.
+// connection comes from the still-open pool under a bounded acquisition
+// budget (R1 follow-up, concern 5b — measured 30.0s parked behind a
+// saturated pool); any failure here (pool closed/saturated, lock held past
+// the bound) is ignored — the WAL is left for the next tick or boot.
 func (db *Store) finalSQLiteHygiene() {
-	ctx, cancel := context.WithTimeout(context.Background(), sqliteHygieneTimeout)
-	defer cancel()
-	conn, err := db.DB.Conn(ctx)
+	// Bounded acquisition (R1 follow-up, concern 5b): measured 30.0s on the
+	// gate box — Conn(ctx) parked behind a saturated pool (every connection
+	// in use). Skip instead; the WAL is reclaimed by the next boot.
+	actx, acancel := context.WithTimeout(context.Background(), hygieneAcquireTimeout)
+	conn, err := db.DB.Conn(actx)
+	acancel()
 	if err != nil {
 		return
 	}
 	defer conn.Close()
-	if _, err := conn.ExecContext(ctx, fmt.Sprintf(`PRAGMA busy_timeout=%d`, shutdownHygieneBusyMs)); err != nil {
-		return
-	}
-	conn.ExecContext(ctx, `PRAGMA optimize`)
-	var busy, walFrames, ckptFrames int
-	conn.QueryRowContext(ctx, `PRAGMA wal_checkpoint(TRUNCATE)`).Scan(&busy, &walFrames, &ckptFrames)
+	ctx, cancel := context.WithTimeout(context.Background(), sqliteHygieneTimeout)
+	defer cancel()
+	sqliteHygieneOnConn(ctx, conn, shutdownHygieneBusyMs)
 }
 
 // NewStoreForTest wraps already-opened *sql.DB handles (main + probe
@@ -213,7 +259,7 @@ func NewStore(dsn string) (*Store, error) {
 	// where a missing '?' caused a fresh seed-Store to be created beside the real
 	// one). Verified against the live 22-sensor Store: all three path forms with
 	// the '?' return sensors=22, busy_timeout=15000, journal_mode=wal.
-	fullDSN := dsnWithPragmas(dsn, 15000, -8000) // 8 MiB page cache (main reads)
+	fullDSN := dsnWithPragmas(dsn, mainDSNBusyMs, -8000) // 8 MiB page cache (main reads)
 
 	db, err := sql.Open("sqlite", fullDSN)
 	if err != nil {
