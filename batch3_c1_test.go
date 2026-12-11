@@ -37,13 +37,13 @@ func TestFlushStormPreservesNewWindowBudget(t *testing.T) {
 	T1 := time.Now().Add(-2 * stormWindow) // the window the flush was armed for
 	now := time.Now()                      // the NEW window that opened before the flush
 	pw.stormMu.Lock()
-	pw.stormWindowStart = now
-	pw.stormCount = 5
-	pw.stormFlushArmed = true
+	pw.storms[stormDirOutage].windowStart = now
+	pw.storms[stormDirOutage].count = 5
+	pw.storms[stormDirOutage].flushArmed = true
 	pw.stormMu.Unlock()
 	pw.flushStorm(stormDirOutage, T1) // armedAt = T1 != now -> must not reset
 	pw.stormMu.Lock()
-	count, ws, armed := pw.stormCount, pw.stormWindowStart, pw.stormFlushArmed
+	count, ws, armed := pw.storms[stormDirOutage].count, pw.storms[stormDirOutage].windowStart, pw.storms[stormDirOutage].flushArmed
 	pw.stormMu.Unlock()
 	if count != 5 {
 		t.Fatalf("flushStorm must preserve the new window's count (got %d, want 5)", count)
@@ -62,13 +62,13 @@ func TestFlushStormResetsOwnWindow(t *testing.T) {
 	defer done()
 	now := time.Now()
 	pw.stormMu.Lock()
-	pw.stormWindowStart = now
-	pw.stormCount = 5
-	pw.stormFlushArmed = true
+	pw.storms[stormDirOutage].windowStart = now
+	pw.storms[stormDirOutage].count = 5
+	pw.storms[stormDirOutage].flushArmed = true
 	pw.stormMu.Unlock()
 	pw.flushStorm(stormDirOutage, now) // armedAt == current window -> reset
 	pw.stormMu.Lock()
-	count, ws := pw.stormCount, pw.stormWindowStart
+	count, ws := pw.storms[stormDirOutage].count, pw.storms[stormDirOutage].windowStart
 	pw.stormMu.Unlock()
 	if count != 0 {
 		t.Fatalf("flushStorm must reset its own window's count (got %d, want 0)", count)

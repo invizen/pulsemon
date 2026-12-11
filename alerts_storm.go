@@ -41,15 +41,46 @@ func isRecoveryState(oldState, state string) bool {
 }
 
 // stormDir is the storm direction one alert rides: transitions, recoveries
-// and re-alerts each have their OWN budget/queue/flush twins. The re-alert direction is
-// the third (the old bool could only express two).
+// and re-alerts each have their OWN budget/queue/flush bucket. The re-alert
+// direction is the third (the old bool could only express two). The values
+// are iota and double as indices into ProbeWorker.storms; stormDirCount is
+// the sentinel bound.
 type stormDir int
 
 const (
 	stormDirOutage   stormDir = iota // transition INTO a non-up state
 	stormDirRecovery                 // transition OUT of error (up / partial)
 	stormDirRealert                  // sustained error -> error (re-alert cadence)
+	stormDirCount                    // sentinel: number of directions
 )
+
+// stormBucket is ONE direction's coalescing state: the window budget
+// (windowStart/count), the queue + its id index (appendStormEntry), and the
+// armed-flush flag. The ProbeWorker holds storms [stormDirCount] indexed by
+// stormDir, so the admit/arm/flush paths index instead of switching on dir.
+// History: docs/DECISIONS.md → storm-bucket-refactor
+type stormBucket struct {
+	windowStart time.Time
+	count       int
+	queue       []stormEntry
+	queueIdx    map[string]int
+	flushArmed  bool
+}
+
+// stormLimitAddrs points at the package-level budget/window vars so the
+// bucket code reads them LIVE: tests shrink them both before worker
+// creation (newStormTestWorker inside withRealertStormBudget) and
+// mid-flight (the shutdown-flush pin zeroes stormBudget on an existing
+// worker), so copying initial values into the buckets at construction
+// would break those pins.
+var stormLimitAddrs = [stormDirCount]struct {
+	budget *int
+	window *time.Duration
+}{
+	{&stormBudget, &stormWindow},
+	{&recoveryStormBudget, &recoveryStormWindow},
+	{&realertStormBudget, &realertStormWindow},
+}
 
 // stormDirFor picks one alert's direction. Re-alerts (oldState == state,
 // flagged by the caller — doProbe only fires maybeRealert for sustained
@@ -79,35 +110,19 @@ func (pw *ProbeWorker) stormAdmit(id, name, target, oldState, state string, rttM
 
 // stormAdmitLocked applies ONE direction's budget. Caller holds stormMu.
 func (pw *ProbeWorker) stormAdmitLocked(dir stormDir, e stormEntry) bool {
-	var (
-		windowStart *time.Time
-		count       *int
-		queue       *[]stormEntry
-		queueIdx    *map[string]int
-		budget      int
-		window      time.Duration
-	)
-	switch dir {
-	case stormDirRecovery:
-		windowStart, count, queue, queueIdx = &pw.recoveryStormWindowStart, &pw.recoveryStormCount, &pw.recoveryStormQueue, &pw.recoveryStormQueueIdx
-		budget, window = recoveryStormBudget, recoveryStormWindow
-	case stormDirRealert:
-		windowStart, count, queue, queueIdx = &pw.realertStormWindowStart, &pw.realertStormCount, &pw.realertStormQueue, &pw.realertStormQueueIdx
-		budget, window = realertStormBudget, realertStormWindow
-	default:
-		windowStart, count, queue, queueIdx = &pw.stormWindowStart, &pw.stormCount, &pw.stormQueue, &pw.stormQueueIdx
-		budget, window = stormBudget, stormWindow
-	}
+	b := &pw.storms[dir]
+	budget := *stormLimitAddrs[dir].budget
+	window := *stormLimitAddrs[dir].window
 	now := time.Now()
-	if now.Sub(*windowStart) >= window {
-		*windowStart = now
-		*count = 0
+	if now.Sub(b.windowStart) >= window {
+		b.windowStart = now
+		b.count = 0
 	}
-	if *count < budget {
-		*count++
+	if b.count < budget {
+		b.count++
 		return true
 	}
-	*queue = appendStormEntry(*queue, *queueIdx, e)
+	b.queue = appendStormEntry(b.queue, b.queueIdx, e)
 	pw.armStormFlushLocked(dir, now)
 	return false
 }
@@ -178,29 +193,17 @@ func (pw *ProbeWorker) stormEntryAlertable(id string, rc stormRecheck) bool {
 // of ONE direction at the end of its current storm window. Caller holds
 // stormMu.
 func (pw *ProbeWorker) armStormFlushLocked(dir stormDir, now time.Time) {
-	var (
-		armed       *bool
-		windowStart *time.Time
-		window      time.Duration
-	)
-	switch dir {
-	case stormDirRecovery:
-		armed, windowStart, window = &pw.recoveryStormFlushArmed, &pw.recoveryStormWindowStart, recoveryStormWindow
-	case stormDirRealert:
-		armed, windowStart, window = &pw.realertStormFlushArmed, &pw.realertStormWindowStart, realertStormWindow
-	default:
-		armed, windowStart, window = &pw.stormFlushArmed, &pw.stormWindowStart, stormWindow
-	}
-	if *armed {
+	b := &pw.storms[dir]
+	if b.flushArmed {
 		return
 	}
-	*armed = true
+	b.flushArmed = true
 	// capture the window this flush is armed FOR. If a new window opens
 	// before the flush runs, the flush must not reset the NEW window's budget
 	// (that doubled the burst: the old flush zeroed the new window's count,
 	// permitting a second full budget <1ms later).
-	armedAt := *windowStart
-	due := time.Until(windowStart.Add(window))
+	armedAt := b.windowStart
+	due := time.Until(b.windowStart.Add(*stormLimitAddrs[dir].window))
 	if due < 0 {
 		due = 0
 	}
@@ -228,43 +231,24 @@ func (pw *ProbeWorker) armStormFlushLocked(dir stormDir, now time.Time) {
 // window.
 func (pw *ProbeWorker) flushStorm(dir stormDir, armedAt time.Time) {
 	pw.stormMu.Lock()
-	var (
-		q           []stormEntry
-		windowStart *time.Time
-		count       *int
-		armed       *bool
-	)
-	switch dir {
-	case stormDirRecovery:
-		q = pw.recoveryStormQueue
-		pw.recoveryStormQueue = nil
-		// The id index must die WITH the queue: a stale entry would
-		// "replace" into the nilled slice (panic) and hide the sensor's
-		// next transition from the cap accounting.
-		pw.recoveryStormQueueIdx = map[string]int{}
-		windowStart, count, armed = &pw.recoveryStormWindowStart, &pw.recoveryStormCount, &pw.recoveryStormFlushArmed
-	case stormDirRealert:
-		q = pw.realertStormQueue
-		pw.realertStormQueue = nil
-		pw.realertStormQueueIdx = map[string]int{}
-		windowStart, count, armed = &pw.realertStormWindowStart, &pw.realertStormCount, &pw.realertStormFlushArmed
-	default:
-		q = pw.stormQueue
-		pw.stormQueue = nil
-		pw.stormQueueIdx = map[string]int{}
-		windowStart, count, armed = &pw.stormWindowStart, &pw.stormCount, &pw.stormFlushArmed
-	}
+	b := &pw.storms[dir]
+	q := b.queue
+	b.queue = nil
+	// The id index must die WITH the queue: a stale entry would
+	// "replace" into the nilled slice (panic) and hide the sensor's
+	// next transition from the cap accounting.
+	b.queueIdx = map[string]int{}
 	// reset the window budget ONLY if we are flushing the window that
 	// was armed (no new window opened since the arm). A new window that
 	// opened after the arm has its own budget that must survive this flush;
 	// zeroing it unconditionally permitted a second full budget immediately.
 	// The armed flag is cleared unconditionally so the surviving new window
 	// can re-arm its own flush on the next overflow.
-	if windowStart.Equal(armedAt) {
-		*windowStart = time.Time{}
-		*count = 0
+	if b.windowStart.Equal(armedAt) {
+		b.windowStart = time.Time{}
+		b.count = 0
 	}
-	*armed = false
+	b.flushArmed = false
 	pw.stormMu.Unlock()
 	if len(q) == 0 {
 		return
@@ -323,10 +307,9 @@ func (pw *ProbeWorker) flushStormsForShutdown() {
 		armedAt time.Time
 	}
 	pw.stormMu.Lock()
-	shots := [3]shot{
-		{stormDirOutage, pw.stormWindowStart},
-		{stormDirRecovery, pw.recoveryStormWindowStart},
-		{stormDirRealert, pw.realertStormWindowStart},
+	shots := make([]shot, 0, stormDirCount)
+	for d := stormDirOutage; d < stormDirCount; d++ {
+		shots = append(shots, shot{d, pw.storms[d].windowStart})
 	}
 	pw.stormMu.Unlock()
 	for _, s := range shots {

@@ -600,37 +600,27 @@ type ProbeWorker struct {
 	// emitted as ONE coalesced "storm summary" alert when the window
 	// elapses, instead of N parallel bursts that trip provider 429s and
 	// the retry schedule into a storm of their own. Recoveries (full and
-	// partial) ride a SYMMETRIC, independent budget (the recoveryStorm*
-	// twins): a mass recovery after an outage must coalesce the same way
+	// partial) ride a SYMMETRIC, independent budget (their own bucket):
+	// a mass recovery after an outage must coalesce the same way
 	// an outage storm does — N×providers concurrent deliveries for
 	// 500-1,000 sensors would slam provider 429 limits and drop most of
 	// the recoveries. Re-alerts (sustained error -> error) ride their OWN
-	// budget too (the realertStorm* twins): a sustained outage
+	// bucket too: a sustained outage
 	// re-alerts every sensor on its own cadence, and the uncoalesced
 	// fan-out outlives the provider concurrency caps and backdates into a
 	// retry herd. Guarded by stormMu.
-	stormMu                  sync.Mutex
-	stormWindowStart         time.Time
-	stormCount               int
-	stormQueue               []stormEntry
-	stormFlushArmed          bool
-	recoveryStormWindowStart time.Time
-	recoveryStormCount       int
-	recoveryStormQueue       []stormEntry
-	recoveryStormFlushArmed  bool
-	realertStormWindowStart  time.Time
-	realertStormCount        int
-	realertStormQueue        []stormEntry
-	realertStormFlushArmed   bool
-	// stormQueueIdx / recoveryStormQueueIdx / realertStormQueueIdx mirror
-	// each direction's queue: sensor id -> queue index, maintained in
-	// lockstep by appendStormEntry so a re-queued sensor REPLACES its entry
-	// in O(1) instead of a full-queue scan under stormMu. Initialized in
-	// NewProbeWorker; only appendStormEntry (stormMu held) touches them.
-	// History: docs/DECISIONS.md → storm-indexed-queue-batched-recheck
-	stormQueueIdx         map[string]int
-	recoveryStormQueueIdx map[string]int
-	realertStormQueueIdx  map[string]int
+	//
+	// storms is indexed by stormDir — one bucket per direction (window
+	// budget + queue + id index + armed flag) — so the admit/arm/flush
+	// paths index instead of switching on dir. Each bucket's id index
+	// lets appendStormEntry replace a re-queued sensor in O(1) instead of
+	// a full-queue scan under stormMu. Budgets and windows stay
+	// package-level vars read LIVE through stormLimitAddrs, so tests may
+	// shrink them before worker creation AND mid-flight.
+	// History: docs/DECISIONS.md → storm-indexed-queue-batched-recheck,
+	// storm-bucket-refactor
+	storms  [stormDirCount]stormBucket
+	stormMu sync.Mutex
 }
 
 // retentionSeconds is how long of a probe history the in-memory series keeps.
@@ -641,24 +631,28 @@ const retentionSeconds int64 = 24 * 3600
 func NewProbeWorker(db *store.Store) *ProbeWorker {
 	ctx, cancel := context.WithCancel(context.Background())
 	pw := &ProbeWorker{
-		sensors:               make(map[string]*ProbeState),
-		loops:                 make(map[string]context.CancelFunc),
-		spawnedIDs:            make(map[string]bool),
-		wasPaused:             make(map[string]bool),
-		gens:                  make(map[string]int64),
-		db:                    db,
-		syncReq:               make(chan struct{}, 1),
-		statsCache:            make(map[string]*probeSeries),
-		lastPulse:             make(map[string]time.Time),
-		pulseSem:              make(chan struct{}, pulseMaxInFlight),
-		alertOrderGates:       make(map[string]chan func()),
-		alertGateIdle:         10 * time.Minute,
-		alertMem:              make(map[string]alertMemEntry),
-		stormQueueIdx:         make(map[string]int),
-		recoveryStormQueueIdx: make(map[string]int),
-		realertStormQueueIdx:  make(map[string]int),
-		stopCtx:               ctx,
-		stopCancel:            cancel,
+		sensors:         make(map[string]*ProbeState),
+		loops:           make(map[string]context.CancelFunc),
+		spawnedIDs:      make(map[string]bool),
+		wasPaused:       make(map[string]bool),
+		gens:            make(map[string]int64),
+		db:              db,
+		syncReq:         make(chan struct{}, 1),
+		statsCache:      make(map[string]*probeSeries),
+		lastPulse:       make(map[string]time.Time),
+		pulseSem:        make(chan struct{}, pulseMaxInFlight),
+		alertOrderGates: make(map[string]chan func()),
+		alertGateIdle:   10 * time.Minute,
+		alertMem:        make(map[string]alertMemEntry),
+		// Every direction's id index starts live; the buckets are
+		// zero-value elsewhere (no window open, empty queue, not armed).
+		storms: [stormDirCount]stormBucket{
+			{queueIdx: map[string]int{}},
+			{queueIdx: map[string]int{}},
+			{queueIdx: map[string]int{}},
+		},
+		stopCtx:    ctx,
+		stopCancel: cancel,
 	}
 	// Store a safe default BEFORE the first DB load so the alert hot path
 	// never derefs a nil snapshot, then replace it with the real DB state.

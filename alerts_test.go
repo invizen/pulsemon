@@ -2005,7 +2005,7 @@ func TestShutdownAlertsFlushesPendingStormSummary(t *testing.T) {
 			t.Fatalf("relay hits = %d, want 1 — a pending storm summary due beyond the pre-drain must be flushed at shutdown, not dropped on stopCtx", hits.Load())
 		}
 		pw.stormMu.Lock()
-		q := len(pw.stormQueue)
+		q := len(pw.storms[stormDirOutage].queue)
 		pw.stormMu.Unlock()
 		if q != 0 {
 			t.Errorf("storm queue not flushed: %d entries remain", q)
@@ -2312,7 +2312,7 @@ func TestRecoveryStormDropsFlappedBack(t *testing.T) {
 			deadline := time.Now().Add(3 * time.Second)
 			for {
 				pw.stormMu.Lock()
-				n := len(pw.recoveryStormQueue)
+				n := len(pw.storms[stormDirRecovery].queue)
 				pw.stormMu.Unlock()
 				if n >= 2 || time.Now().After(deadline) {
 					break
@@ -2995,7 +2995,7 @@ func TestStormFlushTrackedByAlertWG(t *testing.T) {
 	}
 
 	pw.stormMu.Lock()
-	q := len(pw.stormQueue)
+	q := len(pw.storms[stormDirOutage].queue)
 	pw.stormMu.Unlock()
 	if q != 0 {
 		t.Errorf("flush did not run: %d entries still queued after DrainAlerts returned", q)
@@ -3405,7 +3405,7 @@ func TestRealertBypassesStormBudget(t *testing.T) {
 			}
 			// The re-alert consumed no budget and queued nothing.
 			pw.stormMu.Lock()
-			count, qlen := pw.stormCount, len(pw.stormQueue)
+			count, qlen := pw.storms[stormDirOutage].count, len(pw.storms[stormDirOutage].queue)
 			pw.stormMu.Unlock()
 			if count != 0 || qlen != 0 {
 				t.Errorf("re-alert consumed storm budget: count=%d queue=%d, want 0/0", count, qlen)
@@ -3697,7 +3697,7 @@ func TestStormFlushSilencedInMaintenance(t *testing.T) {
 		pw.sensors["m1"] = &ProbeState{id: "m1", lastStatus: "error"}
 		pw.mu.Unlock()
 		pw.stormMu.Lock()
-		pw.stormQueue = append(pw.stormQueue,
+		pw.storms[stormDirOutage].queue = append(pw.storms[stormDirOutage].queue,
 			stormEntry{id: "m0", name: "m0", target: "127.0.0.1", oldState: "up", state: "error"},
 			stormEntry{id: "m1", name: "m1", target: "127.0.0.1", oldState: "up", state: "error"},
 		)
@@ -3711,7 +3711,7 @@ func TestStormFlushSilencedInMaintenance(t *testing.T) {
 			t.Fatal("test setup: alerts must be silenced in maintenance")
 		}
 		pw.stormMu.Lock()
-		armedAt := pw.stormWindowStart
+		armedAt := pw.storms[stormDirOutage].windowStart
 		pw.stormMu.Unlock()
 		pw.flushStorm(stormDirOutage, armedAt)
 		time.Sleep(100 * time.Millisecond) // settle any (bogus) async delivery
@@ -3781,14 +3781,14 @@ func TestStormFlushDropsMovedOnSensors(t *testing.T) {
 		pw.sensors["k0"] = &ProbeState{id: "k0", lastStatus: "error"}
 		pw.mu.Unlock()
 		pw.stormMu.Lock()
-		pw.stormQueue = append(pw.stormQueue,
+		pw.storms[stormDirOutage].queue = append(pw.storms[stormDirOutage].queue,
 			stormEntry{id: "p0", name: "p0", target: "127.0.0.1", oldState: "up", state: "error"},
 			stormEntry{id: "p1", name: "p1", target: "127.0.0.1", oldState: "up", state: "warning"},
 			stormEntry{id: "k0", name: "k0", target: "127.0.0.1", oldState: "up", state: "error"},
 		)
 		pw.stormMu.Unlock()
 		pw.stormMu.Lock()
-		armedAt := pw.stormWindowStart
+		armedAt := pw.storms[stormDirOutage].windowStart
 		pw.stormMu.Unlock()
 		pw.flushStorm(stormDirOutage, armedAt)
 		// k0 is kept, so a summary is delivered; poll for it (same reason
@@ -4169,7 +4169,7 @@ func TestStormFlushDropsRecovered(t *testing.T) {
 			deadline := time.Now().Add(3 * time.Second)
 			for {
 				pw.stormMu.Lock()
-				n := len(pw.stormQueue)
+				n := len(pw.storms[stormDirOutage].queue)
 				pw.stormMu.Unlock()
 				if n >= 2 || time.Now().After(deadline) {
 					break
@@ -4277,13 +4277,13 @@ func TestStormFlushDedupesPerSensor(t *testing.T) {
 			// replaces in place via the id index, so the queue holds the
 			// latest transition only — flushStorm renders as-is (the old
 			// latest-wins dedupe inside flushStorm was dead code).
-			pw.stormQueue = appendStormEntry(pw.stormQueue, pw.stormQueueIdx,
+			pw.storms[stormDirOutage].queue = appendStormEntry(pw.storms[stormDirOutage].queue, pw.storms[stormDirOutage].queueIdx,
 				stormEntry{id: "f0", name: "f0", target: "127.0.0.1", oldState: "up", state: "error"})
-			pw.stormQueue = appendStormEntry(pw.stormQueue, pw.stormQueueIdx,
+			pw.storms[stormDirOutage].queue = appendStormEntry(pw.storms[stormDirOutage].queue, pw.storms[stormDirOutage].queueIdx,
 				stormEntry{id: "f0", name: "f0", target: "127.0.0.1", oldState: "warning", state: "error"})
 			pw.stormMu.Unlock()
 			pw.stormMu.Lock()
-			armedAt := pw.stormWindowStart
+			armedAt := pw.storms[stormDirOutage].windowStart
 			pw.stormMu.Unlock()
 			pw.flushStorm(stormDirOutage, armedAt)
 			var bodies []string
@@ -4345,13 +4345,13 @@ func TestStormFlushUsesInMemoryStatus(t *testing.T) {
 			pw.sensors["a1"] = &ProbeState{id: "a1", lastStatus: "error"} // still down
 			pw.mu.Unlock()
 			pw.stormMu.Lock()
-			pw.stormQueue = append(pw.stormQueue,
+			pw.storms[stormDirOutage].queue = append(pw.storms[stormDirOutage].queue,
 				stormEntry{id: "a0", name: "a0", target: "127.0.0.1", oldState: "up", state: "error"},
 				stormEntry{id: "a1", name: "a1", target: "127.0.0.1", oldState: "up", state: "error"},
 			)
 			pw.stormMu.Unlock()
 			pw.stormMu.Lock()
-			armedAt := pw.stormWindowStart
+			armedAt := pw.storms[stormDirOutage].windowStart
 			pw.stormMu.Unlock()
 			pw.flushStorm(stormDirOutage, armedAt)
 			// a1 is kept, so a summary is delivered; poll for it.
