@@ -1,35 +1,45 @@
-# pulsemon v1.3.6
+# pulsemon v1.3.7
 
 ## What's new
 
-A small follow-up release: six review nits deferred from the v1.3.5
-hardening batch, each fixed with a regression pin and verified against
-deliberate sabotage before landing.
+A hardening and performance release: a security toolchain bump, a
+faster storm/alert recovery path, two correctness fixes, opt-in
+measurement instrumentation, and a large test-suite reorganization.
 
-### Self-update
-- Release-host allowlist matching is now case-insensitive, so a
-  legitimate mixed-case download redirect is no longer refused, and
-  the CDN zone rule admits exactly the published asset hosts instead
-  of any subdomain of the zone.
+### Security & toolchain
+- Dependency bump to golang.org/x/net v0.64.0 and a rebuild on the Go
+  1.27.5 toolchain, closing advisory GO-2026-7052.
 
-### API & health
-- The health/sensor count no longer includes sensors that are
-  mid-deletion, so the dashboard badge and the sensor list always
-  agree.
+### Storm & alert engine
+- Storm recovery now dedupes through indexed per-sensor queues and
+  re-checks summaries in batches, cutting queue churn and database
+  writes when many sensors flap at once.
+- The per-direction storm twins are collapsed into a single
+  stormBucket; behavior is unchanged, the state model is simpler.
 
-### Probing
-- The stale-IP cache log prints the true remaining TTL instead of a
-  negative duration when an entry has already expired.
-- Target validation handles punycode hostnames and trailing dots
-  correctly, with the TLD shape bounded by an explicit pattern.
+### Correctness
+- The re-alert timer timestamp now survives state round-trips
+  correctly, so a recovered alert does not silently re-arm with a
+  zeroed clock.
+- The admin check on the events DELETE endpoint runs before the write
+  deadline is set, so unauthenticated requests get a clean 401.
 
-### CLI & internals
-- `pulsemon` usage text is generated from one shared string that
-  lists every command (including `restart` and `sign`); a pin fails
-  the build if a dispatched command is ever missing from it.
-- Dead write-deadline guards removed at all eight response-handler
-  sites, and the test suite's source pins were hardened to read files
-  through a CRLF-safe helper with fail-closed trimming.
+### Instrumentation (opt-in)
+- PULSEMON_REDIRECT_CENSUS=1 logs every in-policy redirect hop
+  (hostnames only, never URL paths) to measure how often probes
+  follow redirects; temporary instrumentation, off by default.
+- A measurement harness records the ICMP receive-to-deliver gap
+  under load; the result (sub-millisecond at fleet-realistic pacing)
+  is documented in the decision log.
+
+### Tests & docs
+- New fuzz properties for viewer redaction, the host gate, and the
+  ClientIP XFF walk.
+- The test suite was reorganized from 364 small files into ~30
+  behavior-named files; no test logic changed.
+- Documentation and comment hygiene sweep, with a build-time guard
+  that fails the build on unresolved doc references or bare review
+  IDs in production comments.
 
 No API, database-schema, or configuration changes are required to
 upgrade; existing installs self-update through the normal channel.
