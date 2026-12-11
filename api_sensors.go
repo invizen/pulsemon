@@ -1642,20 +1642,22 @@ type EventView struct {
 
 func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 	if r.Method == http.MethodDelete {
-		// fleet-wide event wipe can exceed the 30s WriteTimeout on slow
-		// storage; extend this connection's write deadline.
-		// Best-effort: the controller is never nil; a dropped error just leaves the server default write deadline standing.
-		rc := http.NewResponseController(w)
-		_ = rc.SetWriteDeadline(time.Now().Add(120 * time.Second))
 		// Fleet-wide data wipe — admin-only, exactly like DELETE
 		// /api/history (requireAdmin). A regular (lower-trust) account
-		// must not be able to erase the audit/event log.
+		// must not be able to erase the audit/event log. Checked BEFORE
+		// the write-deadline extension below: an unauthorized DELETE
+		// must not get the 120s window either.
 		// The GET branch below stays open to any session:
 		// the event feed is dashboard data, not an admin surface.
 		if s.auth.Enabled() && !s.auth.IsAdmin(r.Context(), s.sessionFrom(r)) {
 			respondWithError(w, http.StatusForbidden, "admin only")
 			return
 		}
+		// fleet-wide event wipe can exceed the 30s WriteTimeout on slow
+		// storage; extend this connection's write deadline.
+		// Best-effort: the controller is never nil; a dropped error just leaves the server default write deadline standing.
+		rc := http.NewResponseController(w)
+		_ = rc.SetWriteDeadline(time.Now().Add(120 * time.Second))
 		// Batched (purgeOld idiom): a single unbatched DELETE FROM events
 		// held the WAL write lock across the whole table, stalling probe
 		// INSERTs and every probe loop up to the 15s busy_timeout.

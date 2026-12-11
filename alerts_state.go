@@ -63,12 +63,14 @@ var alertStateSelect = func(ctx context.Context, db *store.Store, id string) (st
 // SQLite on every tick for the whole re-alert interval.
 func (pw *ProbeWorker) maybeRealert(ctx context.Context, c sensorConfig, status string, rttMs float64) {
 	now := time.Now().UTC()
-	var lastStatus, lastTs string
+	var lastStatus string
+	var lastT time.Time // in-memory hit: the stamp IS a time.Time — no FormatTS→parse round-trip
+	var lastTs string   // DB-miss path: raw last_ts text, parsed below
 	pw.alertMemMu.Lock()
 	mem, inMem := pw.alertMem[c.id]
 	pw.alertMemMu.Unlock()
 	if inMem {
-		lastStatus, lastTs = mem.status, store.FormatTS(mem.ts)
+		lastStatus, lastT = mem.status, mem.ts
 	} else {
 		ls, lt, err := alertStateSelect(ctx, pw.db, c.id)
 		if err != nil {
@@ -108,10 +110,14 @@ func (pw *ProbeWorker) maybeRealert(ctx context.Context, c sensorConfig, status 
 		// recoveries still alert via doProbe.
 		return
 	}
-	t, err := parseTSForRealert(lastTs)
-	if err != nil {
-		pw.setAlertState(ctx, c.id, status, now)
-		return
+	t := lastT
+	if t.IsZero() { // DB-miss path (or a degenerate zero stamp): parse the text
+		var err error
+		t, err = parseTSForRealert(lastTs)
+		if err != nil {
+			pw.setAlertState(ctx, c.id, status, now)
+			return
+		}
 	}
 	if now.Sub(t) < time.Duration(pw.realertMin())*time.Minute {
 		return

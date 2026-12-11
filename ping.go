@@ -793,7 +793,9 @@ const dnsCacheTTL = 30 * time.Second
 // probe becomes a loss and the whole cohort flips to "error" together
 // (one root cause, an N-sensor storm that reads as "N hosts down").
 // Serving the last good IP keeps those sensors probing the right address
-// (and up) for up to dnsStaleMaxAge past the last SUCCESSFUL resolution;
+// (and up) for up to dnsStaleMaxAge past cache EXPIRY — the code measures
+// from the entry's expires stamp, so in practice ~dnsStaleMaxAge +
+// dnsCacheTTL past the last SUCCESSFUL resolution;
 // after that the IP is too old to trust and the probe is a loss again,
 // with the DNS error surfaced on the row (probes.dns_error) instead of
 // masquerading as packet loss.
