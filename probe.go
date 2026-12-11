@@ -622,6 +622,15 @@ type ProbeWorker struct {
 	realertStormCount        int
 	realertStormQueue        []stormEntry
 	realertStormFlushArmed   bool
+	// stormQueueIdx / recoveryStormQueueIdx / realertStormQueueIdx mirror
+	// each direction's queue: sensor id -> queue index, maintained in
+	// lockstep by appendStormEntry so a re-queued sensor REPLACES its entry
+	// in O(1) instead of a full-queue scan under stormMu. Initialized in
+	// NewProbeWorker; only appendStormEntry (stormMu held) touches them.
+	// History: docs/DECISIONS.md → storm-indexed-queue-batched-recheck
+	stormQueueIdx         map[string]int
+	recoveryStormQueueIdx map[string]int
+	realertStormQueueIdx  map[string]int
 }
 
 // retentionSeconds is how long of a probe history the in-memory series keeps.
@@ -632,21 +641,24 @@ const retentionSeconds int64 = 24 * 3600
 func NewProbeWorker(db *store.Store) *ProbeWorker {
 	ctx, cancel := context.WithCancel(context.Background())
 	pw := &ProbeWorker{
-		sensors:         make(map[string]*ProbeState),
-		loops:           make(map[string]context.CancelFunc),
-		spawnedIDs:      make(map[string]bool),
-		wasPaused:       make(map[string]bool),
-		gens:            make(map[string]int64),
-		db:              db,
-		syncReq:         make(chan struct{}, 1),
-		statsCache:      make(map[string]*probeSeries),
-		lastPulse:       make(map[string]time.Time),
-		pulseSem:        make(chan struct{}, pulseMaxInFlight),
-		alertOrderGates: make(map[string]chan func()),
-		alertGateIdle:   10 * time.Minute,
-		alertMem:        make(map[string]alertMemEntry),
-		stopCtx:         ctx,
-		stopCancel:      cancel,
+		sensors:               make(map[string]*ProbeState),
+		loops:                 make(map[string]context.CancelFunc),
+		spawnedIDs:            make(map[string]bool),
+		wasPaused:             make(map[string]bool),
+		gens:                  make(map[string]int64),
+		db:                    db,
+		syncReq:               make(chan struct{}, 1),
+		statsCache:            make(map[string]*probeSeries),
+		lastPulse:             make(map[string]time.Time),
+		pulseSem:              make(chan struct{}, pulseMaxInFlight),
+		alertOrderGates:       make(map[string]chan func()),
+		alertGateIdle:         10 * time.Minute,
+		alertMem:              make(map[string]alertMemEntry),
+		stormQueueIdx:         make(map[string]int),
+		recoveryStormQueueIdx: make(map[string]int),
+		realertStormQueueIdx:  make(map[string]int),
+		stopCtx:               ctx,
+		stopCancel:            cancel,
 	}
 	// Store a safe default BEFORE the first DB load so the alert hot path
 	// never derefs a nil snapshot, then replace it with the real DB state.

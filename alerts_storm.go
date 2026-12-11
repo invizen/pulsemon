@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"log"
 	"sync"
@@ -82,18 +83,19 @@ func (pw *ProbeWorker) stormAdmitLocked(dir stormDir, e stormEntry) bool {
 		windowStart *time.Time
 		count       *int
 		queue       *[]stormEntry
+		queueIdx    *map[string]int
 		budget      int
 		window      time.Duration
 	)
 	switch dir {
 	case stormDirRecovery:
-		windowStart, count, queue = &pw.recoveryStormWindowStart, &pw.recoveryStormCount, &pw.recoveryStormQueue
+		windowStart, count, queue, queueIdx = &pw.recoveryStormWindowStart, &pw.recoveryStormCount, &pw.recoveryStormQueue, &pw.recoveryStormQueueIdx
 		budget, window = recoveryStormBudget, recoveryStormWindow
 	case stormDirRealert:
-		windowStart, count, queue = &pw.realertStormWindowStart, &pw.realertStormCount, &pw.realertStormQueue
+		windowStart, count, queue, queueIdx = &pw.realertStormWindowStart, &pw.realertStormCount, &pw.realertStormQueue, &pw.realertStormQueueIdx
 		budget, window = realertStormBudget, realertStormWindow
 	default:
-		windowStart, count, queue = &pw.stormWindowStart, &pw.stormCount, &pw.stormQueue
+		windowStart, count, queue, queueIdx = &pw.stormWindowStart, &pw.stormCount, &pw.stormQueue, &pw.stormQueueIdx
 		budget, window = stormBudget, stormWindow
 	}
 	now := time.Now()
@@ -105,7 +107,7 @@ func (pw *ProbeWorker) stormAdmitLocked(dir stormDir, e stormEntry) bool {
 		*count++
 		return true
 	}
-	*queue = appendStormEntry(*queue, e)
+	*queue = appendStormEntry(*queue, *queueIdx, e)
 	pw.armStormFlushLocked(dir, now)
 	return false
 }
@@ -117,40 +119,56 @@ func (pw *ProbeWorker) stormAdmitLocked(dir stormDir, e stormEntry) bool {
 var stormQueueMax = 2000
 
 // appendStormEntry adds e to the coalescing queue, keeping at most ONE
-// entry per sensor: a flapping sensor re-queues every transition, and
-// flushStorm only ever renders the LATEST entry per id (first-seen order),
-// so replacing in place is behavior-identical to the old unbounded append
-// but keeps the queue O(distinct sensors) instead of O(transitions).
-func appendStormEntry(q []stormEntry, e stormEntry) []stormEntry {
-	for i := range q {
-		if q[i].id == e.id {
-			q[i] = e
-			return q
-		}
+// entry per sensor: idx (sensor id -> queue index, maintained in lockstep
+// by this function) replaces a re-queued sensor's entry in O(1) instead of
+// scanning the queue, so the queue stays O(distinct sensors) even for a
+// flapping fleet, and flushStorm renders it as-is relying on that
+// uniqueness. The cap bounds DISTINCT sensors: an id already queued is a
+// replacement and never hits the capacity check.
+func appendStormEntry(q []stormEntry, idx map[string]int, e stormEntry) []stormEntry {
+	if i, ok := idx[e.id]; ok {
+		q[i] = e
+		return q
 	}
 	if len(q) >= stormQueueMax {
 		log.Printf("alert: storm queue full (%d sensors); %s omitted from the coalesced summary", len(q), logSafe(e.id))
 		return q
 	}
+	idx[e.id] = len(q)
 	return append(q, e)
 }
+
+// stormRecheck is the batched fire-time scope data for deliverStormSummary:
+// ONE SensorStatesFor + ONE SensorTagsFor pass over the whole queue
+// (chunked at InQueryChunk), so a 2,000-sensor storm costs a constant
+// number of queries instead of two per entry. A non-nil stateErr/tagsErr
+// disables the corresponding check — fail open, the policy the per-entry
+// queries had (a missed outage is worse than a spurious line).
+type stormRecheck struct {
+	states   map[string]string
+	stateErr error
+	tags     map[string][]string
+	tagsErr  error
+}
+
+// errStormNoDB disables both re-check legs when the worker has no database
+// (the old per-entry stormEntryAlertable returned true for a nil db).
+var errStormNoDB = errors.New("storm re-check: no database")
 
 // stormEntryAlertable is the fire-time scope gate for a queued summary
 // line (the storm analog of alertRetryMayFire): a sensor paused or
 // mid-delete during the 30s window + retry delay, or taken out of the
-// alert routing scope/filter, must not be named in the summary. A MISSING
-// sensor row is kept (flushStorm's contract: the operator should still see
-// the sensor the storm took down); read errors fail open for the same
-// reason a missed outage is worse than a spurious line.
-func (pw *ProbeWorker) stormEntryAlertable(id string) bool {
-	if pw.db == nil {
-		return true
+// alert routing scope/filter, must not be named in the summary. An ABSENT
+// state row is kept (flushStorm's contract: the operator should still see
+// the sensor the storm took down); a failed batch read fails open for the
+// same reason a missed outage is worse than a spurious line.
+func (pw *ProbeWorker) stormEntryAlertable(id string, rc stormRecheck) bool {
+	if rc.stateErr == nil {
+		if state, ok := rc.states[id]; ok && state != "active" {
+			return false
+		}
 	}
-	var state string
-	if err := pw.db.QueryRowContext(pw.stopCtx, `SELECT state FROM sensors WHERE id = ?`, id).Scan(&state); err == nil && state != "active" {
-		return false
-	}
-	if tags, err := pw.db.SensorTags(pw.stopCtx, id); err == nil && !pw.shouldAlert(id, tags) {
+	if rc.tagsErr == nil && !pw.shouldAlert(id, rc.tags[id]) {
 		return false
 	}
 	return true
@@ -220,14 +238,20 @@ func (pw *ProbeWorker) flushStorm(dir stormDir, armedAt time.Time) {
 	case stormDirRecovery:
 		q = pw.recoveryStormQueue
 		pw.recoveryStormQueue = nil
+		// The id index must die WITH the queue: a stale entry would
+		// "replace" into the nilled slice (panic) and hide the sensor's
+		// next transition from the cap accounting.
+		pw.recoveryStormQueueIdx = map[string]int{}
 		windowStart, count, armed = &pw.recoveryStormWindowStart, &pw.recoveryStormCount, &pw.recoveryStormFlushArmed
 	case stormDirRealert:
 		q = pw.realertStormQueue
 		pw.realertStormQueue = nil
+		pw.realertStormQueueIdx = map[string]int{}
 		windowStart, count, armed = &pw.realertStormWindowStart, &pw.realertStormCount, &pw.realertStormFlushArmed
 	default:
 		q = pw.stormQueue
 		pw.stormQueue = nil
+		pw.stormQueueIdx = map[string]int{}
 		windowStart, count, armed = &pw.stormWindowStart, &pw.stormCount, &pw.stormFlushArmed
 	}
 	// reset the window budget ONLY if we are flushing the window that
@@ -253,19 +277,10 @@ func (pw *ProbeWorker) flushStorm(dir stormDir, armedAt time.Time) {
 	if !pw.alertsEnabled() {
 		return
 	}
-	// Dedupe by sensor first: a sensor that flapped more than once inside
-	// the window (up -> error, then warning -> error) leaves one queue
-	// entry per transition. Only the latest transition per sensor is
-	// actionable — the older line is stale by definition — so keep the
-	// latest entry, in first-seen order for stable summaries.
-	latest := make(map[string]stormEntry, len(q))
-	order := make([]string, 0, len(q))
-	for _, e := range q {
-		if _, seen := latest[e.id]; !seen {
-			order = append(order, e.id)
-		}
-		latest[e.id] = e
-	}
+	// The queue holds ONE entry per sensor by construction (appendStormEntry
+	// replaces in place through its id index), so entries render as-is —
+	// the old latest-wins dedupe here was dead code once the append-side
+	// dedupe landed.
 	// Drop entries whose sensor has MOVED ON since the transition was queued:
 	// a summary line for a sensor that recovered (now "up") would contradict
 	// the recovery alert it raced, and one that degraded further (entry
@@ -280,11 +295,11 @@ func (pw *ProbeWorker) flushStorm(dir stormDir, armedAt time.Time) {
 	// lastStatus the freshest source, and it avoids one SQLite round-trip
 	// per queued entry.
 	still := q[:0]
-	for _, id := range order {
-		if s, err := pw.currentStatus(pw.stopCtx, id); err == nil && s != latest[id].state {
+	for _, e := range q {
+		if s, err := pw.currentStatus(pw.stopCtx, e.id); err == nil && s != e.state {
 			continue
 		}
-		still = append(still, latest[id])
+		still = append(still, e)
 	}
 	if len(still) == 0 {
 		return
@@ -335,8 +350,23 @@ func (pw *ProbeWorker) deliverStormSummary(entries []stormEntry, dir stormDir, r
 	// — a sensor that moved on in the gap would be listed under a state it no
 	// longer holds, contradicting the individual alert the per-sensor gate
 	// ordered ahead of this summary (which bypasses that gate). The re-check
-	// narrows the race to the instant before the post. currentStatus is
-	// in-memory for an actively-probed sensor, so this is cheap.
+	// narrows the race to the instant before the post. The status leg stays
+	// per-entry (currentStatus is in-memory for an actively-probed sensor —
+	// no SQLite); the paused / mid-delete / routing-scope leg is BATCHED:
+	// one SensorStatesFor + one SensorTagsFor pass over the whole queue
+	// (chunked at InQueryChunk), so the query count is constant in the
+	// queue size instead of two per entry.
+	rc := stormRecheck{}
+	if pw.db == nil {
+		rc.stateErr, rc.tagsErr = errStormNoDB, errStormNoDB
+	} else {
+		ids := make([]string, len(entries))
+		for i, e := range entries {
+			ids[i] = e.id
+		}
+		rc.states, rc.stateErr = pw.db.SensorStatesFor(pw.stopCtx, ids)
+		rc.tags, rc.tagsErr = pw.db.SensorTagsFor(pw.stopCtx, ids)
+	}
 	still := make([]stormEntry, 0, len(entries))
 	for _, e := range entries {
 		if s, err := pw.currentStatus(pw.stopCtx, e.id); err == nil && s != e.state {
@@ -345,7 +375,7 @@ func (pw *ProbeWorker) deliverStormSummary(entries []stormEntry, dir stormDir, r
 		// also drop sensors paused / mid-delete / out of routing scope
 		// since the entry was queued (the retry path re-enters here after
 		// a 60-90s delay).
-		if !pw.stormEntryAlertable(e.id) {
+		if !pw.stormEntryAlertable(e.id, rc) {
 			continue
 		}
 		still = append(still, e)

@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -553,5 +554,58 @@ func TestSeedSensorsAtomic(t *testing.T) {
 	}
 	if count != 2 {
 		t.Fatalf("sensors after the replayed seed = %d, want 2", count)
+	}
+}
+
+// TestSensorStatesForBatches pins SensorStatesFor's chunking and the
+// absent-id contract the batched storm re-check depends on: 1,200 ids
+// (> InQueryChunk=500) must all come back across the chunks, an id with no
+// row must be ABSENT from the map (callers KEEP absent ids — the operator
+// still sees the sensor a storm took down), and empty ids → empty map.
+func TestSensorStatesForBatches(t *testing.T) {
+	db := openTestStore(t)
+	now := Now()
+	const n = 1200
+	placeholders := make([]string, 0, n)
+	args := make([]any, 0, n*3)
+	for i := 0; i < n; i++ {
+		placeholders = append(placeholders, "(?, ?, ?, 30, 1000, 25, 2, ?, 'up', ?)")
+		state := "active"
+		if i%7 == 0 {
+			state = "paused"
+		}
+		args = append(args, fmt.Sprintf("b%d", i), fmt.Sprintf("b%d", i), "10.0.0.1", state, now)
+	}
+	if _, err := db.Exec("INSERT INTO sensors (id, name, target, interval_s, timeout_ms, loss_warn, down_after, state, status, created_at) VALUES "+
+		strings.Join(placeholders, ","), args...); err != nil {
+		t.Fatalf("seed: %v", err)
+	}
+	ids := make([]string, 0, n+1)
+	for i := 0; i < n; i++ {
+		ids = append(ids, fmt.Sprintf("b%d", i))
+	}
+	ids = append(ids, "missing")
+	got, err := db.SensorStatesFor(context.Background(), ids)
+	if err != nil {
+		t.Fatalf("SensorStatesFor: %v", err)
+	}
+	if len(got) != n {
+		t.Fatalf("map size = %d, want %d (chunked across >InQueryChunk ids)", len(got), n)
+	}
+	if _, ok := got["missing"]; ok {
+		t.Fatal("absent id must not appear in the map (callers keep absent ids)")
+	}
+	for i := 0; i < n; i++ {
+		want := "active"
+		if i%7 == 0 {
+			want = "paused"
+		}
+		if got[fmt.Sprintf("b%d", i)] != want {
+			t.Fatalf("b%d state = %q, want %q", i, got[fmt.Sprintf("b%d", i)], want)
+		}
+	}
+	empty, err := db.SensorStatesFor(context.Background(), nil)
+	if err != nil || len(empty) != 0 {
+		t.Fatalf("empty ids: map=%v err=%v, want empty map, nil", empty, err)
 	}
 }

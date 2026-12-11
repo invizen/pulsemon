@@ -11,6 +11,7 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"database/sql"
+	"database/sql/driver"
 	"encoding/json"
 	"encoding/pem"
 	"errors"
@@ -3089,35 +3090,45 @@ func TestTruncateSummaryLinesNoFooterWhenAllFit(t *testing.T) {
 // (latest wins, first-seen position), and the queue never exceeds the cap.
 func TestStormQueueDedupesAndCaps(t *testing.T) {
 	var q []stormEntry
+	idx := map[string]int{}
 	for i := 0; i < 50; i++ {
 		st := "error"
 		if i%2 == 1 {
 			st = "up"
 		}
-		q = appendStormEntry(q, stormEntry{id: "flappy", name: "flappy", oldState: "x", state: st})
+		q = appendStormEntry(q, idx, stormEntry{id: "flappy", name: "flappy", oldState: "x", state: st})
 	}
 	if len(q) != 1 || q[0].state != "up" {
 		t.Fatalf("flapping sensor: queue=%+v, want 1 entry holding the latest state", q)
 	}
-	q = appendStormEntry(q, stormEntry{id: "other", state: "error"})
+	q = appendStormEntry(q, idx, stormEntry{id: "other", state: "error"})
 	if len(q) != 2 || q[0].id != "flappy" || q[1].id != "other" {
 		t.Fatalf("first-seen order broken: %+v", q)
+	}
+	// The index mirrors the queue: one entry per distinct id, positions in
+	// lockstep (appendStormEntry's O(1) replace depends on it).
+	if len(idx) != 2 || idx["flappy"] != 0 || idx["other"] != 1 {
+		t.Fatalf("index out of sync with queue: %+v", idx)
 	}
 
 	old := stormQueueMax
 	stormQueueMax = 3
 	defer func() { stormQueueMax = old }()
 	q = nil
+	idx = map[string]int{}
 	for i := 0; i < 10; i++ {
-		q = appendStormEntry(q, stormEntry{id: fmt.Sprintf("s%d", i), state: "error"})
+		q = appendStormEntry(q, idx, stormEntry{id: fmt.Sprintf("s%d", i), state: "error"})
 	}
 	if len(q) != 3 {
 		t.Fatalf("queue len = %d, want cap 3", len(q))
 	}
 	// A known id still updates when the queue is full.
-	q = appendStormEntry(q, stormEntry{id: "s0", state: "warning"})
+	q = appendStormEntry(q, idx, stormEntry{id: "s0", state: "warning"})
 	if len(q) != 3 || q[0].state != "warning" {
 		t.Fatalf("full queue must still update a known sensor in place: %+v", q)
+	}
+	if len(idx) != 3 {
+		t.Fatalf("cap-phase replacement must not grow the index: %+v", idx)
 	}
 }
 
@@ -3167,6 +3178,106 @@ func TestStormSummaryRechecksPausedAndScope(t *testing.T) {
 			t.Errorf("header must count only the surviving sensor:\n%s", b)
 		}
 	})
+}
+
+// stormQueryCount counts SQLite queries issued through the counting driver
+// below. TestStormSummaryQueryCountConstant resets it around the call it
+// measures; deliverStormSummary is synchronous up to the provider fan-out,
+// which that test never reaches (no providers configured), so a plain
+// counter needs no locking beyond the atomic the pool itself may touch.
+var stormQueryCount int64
+
+// countingConnector wraps the registered "sqlite" driver (modernc.org/sqlite,
+// obtained via a lazy *sql.DB's Driver() handle — the package exports no
+// driver constructor) and counts every Query/Exec the pool issues through
+// it, so a test can assert a query count is CONSTANT in the input size.
+// The store is then built on the wrapped pool via NewStoreForTest.
+type countingConnector struct {
+	d   driver.Driver
+	dsn string
+}
+
+func (c countingConnector) Connect(ctx context.Context) (driver.Conn, error) {
+	conn, err := c.d.Open(c.dsn)
+	if err != nil {
+		return nil, err
+	}
+	return countingConn{Conn: conn}, nil
+}
+
+func (c countingConnector) Driver() driver.Driver { return c.d }
+
+type countingConn struct{ driver.Conn }
+
+// BeginTx delegates to the underlying conn's ConnBeginTx (the store's tx
+// paths — InitSchema migrations, SetSetting — need it); exposing it here
+// keeps database/sql on the tx-capable path through the wrapper.
+func (c countingConn) BeginTx(ctx context.Context, opts driver.TxOptions) (driver.Tx, error) {
+	if b, ok := c.Conn.(driver.ConnBeginTx); ok {
+		return b.BeginTx(ctx, opts)
+	}
+	return nil, driver.ErrSkip
+}
+
+func (c countingConn) QueryContext(ctx context.Context, q string, args []driver.NamedValue) (driver.Rows, error) {
+	atomic.AddInt64(&stormQueryCount, 1)
+	if qc, ok := c.Conn.(driver.QueryerContext); ok {
+		return qc.QueryContext(ctx, q, args)
+	}
+	// ErrSkip: database/sql falls back to its own prepare/Query path.
+	return nil, driver.ErrSkip
+}
+
+func (c countingConn) ExecContext(ctx context.Context, q string, args []driver.NamedValue) (driver.Result, error) {
+	atomic.AddInt64(&stormQueryCount, 1)
+	if ec, ok := c.Conn.(driver.ExecerContext); ok {
+		return ec.ExecContext(ctx, q, args)
+	}
+	return nil, driver.ErrSkip
+}
+
+// TestStormSummaryQueryCountConstant pins the batched fire-time re-check:
+// a 2,000-entry storm summary issues a CONSTANT number of queries (two
+// chunked batch reads at InQueryChunk=500 → 4+4), not two per entry —
+// the old per-entry stormEntryAlertable shape cost ~4,000 here. Counted
+// through countingConnector wrapping the registered sqlite driver. Sensor
+// rows are absent on purpose: the batch reads still run, and absent rows
+// are KEPT (the fail-open contract), so all 2,000 entries survive the
+// re-check. The statuses leg stays per-entry and in-memory (currentStatus)
+// — seeded below so it never falls back to SQLite.
+func TestStormSummaryQueryCountConstant(t *testing.T) {
+	dsn := filepath.Join(t.TempDir(), "storm.db")
+	realDB, err := sql.Open("sqlite", dsn)
+	if err != nil {
+		t.Fatalf("sql.Open: %v", err)
+	}
+	defer realDB.Close()
+	sqlDB := sql.OpenDB(countingConnector{d: realDB.Driver(), dsn: dsn})
+	defer sqlDB.Close()
+	db := store.NewStoreForTest(sqlDB, sqlDB)
+	if err := db.InitSchema(); err != nil {
+		t.Fatalf("InitSchema: %v", err)
+	}
+	pw := NewProbeWorker(db)
+	defer pw.StopAlerts()
+	const n = 2000
+	entries := make([]stormEntry, 0, n)
+	pw.mu.Lock()
+	for i := 0; i < n; i++ {
+		id := fmt.Sprintf("s%d", i)
+		pw.sensors[id] = &ProbeState{id: id, lastStatus: "error"}
+		entries = append(entries, stormEntry{id: id, name: id, target: "127.0.0.1", oldState: "up", state: "error"})
+	}
+	pw.mu.Unlock()
+	atomic.StoreInt64(&stormQueryCount, 0)
+	pw.deliverStormSummary(entries, stormDirOutage, false)
+	got := atomic.LoadInt64(&stormQueryCount)
+	// Floor = the two batch reads' chunk count (proof the batches ran);
+	// ceiling = a small constant for the settings/destination reads. The
+	// pre-batch shape would have been ~2n ≈ 4,000.
+	if got < 8 || got > 40 {
+		t.Fatalf("storm summary queries = %d, want a constant 8-40 (batched), not O(entries)", got)
+	}
 }
 
 // ---- consolidated from storm_summary_edge_test.go ----
@@ -4162,10 +4273,14 @@ func TestStormFlushDedupesPerSensor(t *testing.T) {
 			pw.sensors["f0"] = &ProbeState{id: "f0", lastStatus: "error"}
 			pw.mu.Unlock()
 			pw.stormMu.Lock()
-			pw.stormQueue = append(pw.stormQueue,
-				stormEntry{id: "f0", name: "f0", target: "127.0.0.1", oldState: "up", state: "error"},
-				stormEntry{id: "f0", name: "f0", target: "127.0.0.1", oldState: "warning", state: "error"},
-			)
+			// Built through the PRODUCTION dedupe path: appendStormEntry
+			// replaces in place via the id index, so the queue holds the
+			// latest transition only — flushStorm renders as-is (the old
+			// latest-wins dedupe inside flushStorm was dead code).
+			pw.stormQueue = appendStormEntry(pw.stormQueue, pw.stormQueueIdx,
+				stormEntry{id: "f0", name: "f0", target: "127.0.0.1", oldState: "up", state: "error"})
+			pw.stormQueue = appendStormEntry(pw.stormQueue, pw.stormQueueIdx,
+				stormEntry{id: "f0", name: "f0", target: "127.0.0.1", oldState: "warning", state: "error"})
 			pw.stormMu.Unlock()
 			pw.stormMu.Lock()
 			armedAt := pw.stormWindowStart

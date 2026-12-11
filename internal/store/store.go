@@ -1146,6 +1146,55 @@ func (db *Store) SensorTagsFor(ctx context.Context, ids []string) (map[string][]
 	return out, nil
 }
 
+// SensorStatesFor fetches the lifecycle state (sensors.state — active,
+// paused, mid-delete) for a batch of sensors. It runs in InQueryChunk-sized
+// batches so an unbounded id list can't exceed the SQLite host-parameter
+// limit, mirroring SensorTagsFor. The batch fire-time re-check (the storm
+// summary path) owns the failure policy: an id ABSENT from the result (row
+// deleted mid-storm) must be KEPT — the operator should still see the
+// sensor the storm took down — and a chunk error must fail open. Corrupt
+// rows are skipped with a log (the id then reads as absent → kept). Empty
+// ids → empty map.
+func (db *Store) SensorStatesFor(ctx context.Context, ids []string) (map[string]string, error) {
+	out := make(map[string]string, len(ids))
+	if len(ids) == 0 {
+		return out, nil
+	}
+	fetchChunk := func(chunk []string) error {
+		q := make([]string, len(chunk))
+		args := make([]any, len(chunk))
+		for j, id := range chunk {
+			q[j] = "?"
+			args[j] = id
+		}
+		rows, err := db.QueryContext(ctx, "SELECT id, state FROM sensors WHERE id IN ("+
+			strings.Join(q, ",")+")", args...)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var id, state string
+			if err := rows.Scan(&id, &state); err != nil {
+				log.Printf("db: sensor state batch skipping corrupt row: %v", err)
+				continue
+			}
+			out[id] = state
+		}
+		return rows.Err()
+	}
+	for i := 0; i < len(ids); i += InQueryChunk {
+		end := i + InQueryChunk
+		if end > len(ids) {
+			end = len(ids)
+		}
+		if err := fetchChunk(ids[i:end]); err != nil {
+			return nil, err
+		}
+	}
+	return out, nil
+}
+
 // SetSensorTags atomically replaces a sensor's tags: DELETE then INSERTs in
 // ONE transaction, so a mid-loop error (or a crash) rolls back cleanly and
 // the sensor is never left with a partial/empty tag set. A torn tag set is
