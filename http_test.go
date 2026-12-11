@@ -11,12 +11,15 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"math/big"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
 	"pulsemon/internal/store"
+	"regexp"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1206,5 +1209,1878 @@ func TestUARoundTripperDoesNotMutateRequest(t *testing.T) {
 	_, _ = rt.RoundTrip(r)
 	if ua := r.Header.Get("User-Agent"); ua != "" {
 		t.Fatalf("RoundTrip mutated the caller's request: stamped User-Agent %q", ua)
+	}
+}
+
+// ---- consolidated from c3_dial_bound_test.go ----
+
+// C3: every probe TCP dial is bounded. net/http strips the request
+// deadline from the dial context (probe-verified on Go 1.27.4: the dial
+// ctx carries no deadline and request cancellation does not fire its Done
+// while the dial is in flight), so the bound must ride as a context VALUE
+// plus an explicit dialer ceiling. These pins fail behaviorally when any
+// layer regresses: the value plumbing, the min(timeout, ceiling) rule,
+// the dialer's own Timeout, or the end-to-end guarantee that a blackholed
+// dial dies with the probe.
+
+// c3RecordingDialer is a seam dialer that records the deadline (if any)
+// the dial context carries, then fails the dial immediately — the bound is
+// observable without waiting for it.
+type c3RecordingDialer struct {
+	mu    sync.Mutex
+	calls int
+	dls   []time.Time // deadlines seen on dial contexts
+}
+
+func (d *c3RecordingDialer) DialContext(ctx context.Context, network, addr string) (net.Conn, error) {
+	d.mu.Lock()
+	d.calls++
+	if dl, ok := ctx.Deadline(); ok {
+		d.dls = append(d.dls, dl)
+	}
+	d.mu.Unlock()
+	return nil, errors.New("c3: synthetic dial failure")
+}
+
+func (d *c3RecordingDialer) lastDeadline() (dl time.Time, ok bool, calls int) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if len(d.dls) == 0 {
+		return time.Time{}, false, d.calls
+	}
+	return d.dls[len(d.dls)-1], true, d.calls
+}
+
+func (d *c3RecordingDialer) reset() {
+	d.mu.Lock()
+	d.calls = 0
+	d.dls = nil
+	d.mu.Unlock()
+}
+
+// withC3Dialer swaps the probe dialer seam for the duration of a test.
+func withC3Dialer(t *testing.T) *c3RecordingDialer {
+	t.Helper()
+	d := &c3RecordingDialer{}
+	old := probeDialer
+	probeDialer = d
+	t.Cleanup(func() { probeDialer = old })
+	return d
+}
+
+// TestC3DialBoundCarriesProbeTimeout pins dialWithProbeTimeout's bound
+// rule at BOTH dial sites (probeDial and probeDialTLS): the dial context
+// must carry min(probeTimeout, probeDialBound) as a deadline — the probe
+// timeout when it is below the ceiling, the ceiling otherwise, including
+// when no value or a non-positive value is present.
+func TestC3DialBoundCarriesProbeTimeout(t *testing.T) {
+	d := withC3Dialer(t)
+	cases := []struct {
+		name     string
+		value    time.Duration // probeTimeoutKey value (0 = absent from ctx)
+		expected time.Duration
+	}{
+		{"probe timeout below ceiling", 2 * time.Second, 2 * time.Second},
+		{"probe timeout above ceiling clamps", 45 * time.Second, probeDialBound},
+		{"no value falls back to ceiling", 0, probeDialBound},
+		{"non-positive value falls back to ceiling", -time.Second, probeDialBound},
+	}
+	sites := []struct {
+		name string
+		call func(context.Context) error
+	}{
+		{"probeDial", func(ctx context.Context) error { _, err := probeDial(ctx, "tcp", "192.0.2.1:80"); return err }},
+		{"probeDialTLS", func(ctx context.Context) error { _, err := probeDialTLS(ctx, "tcp", "192.0.2.1:80"); return err }},
+	}
+	for _, tc := range cases {
+		for _, site := range sites {
+			t.Run(tc.name+"/"+site.name, func(t *testing.T) {
+				d.reset()
+				ctx := context.Background()
+				if tc.value != 0 {
+					ctx = context.WithValue(ctx, probeTimeoutKey{}, tc.value)
+				}
+				start := time.Now()
+				if err := site.call(ctx); err == nil {
+					t.Fatal("synthetic dial should fail")
+				}
+				dl, ok, calls := d.lastDeadline()
+				if calls == 0 {
+					t.Fatal("dial seam was not called")
+				}
+				if !ok {
+					t.Fatal("dial context carried NO deadline — the bound did not reach the dialer (C3 regression)")
+				}
+				got := dl.Sub(start)
+				// The deadline is drawn at dial time: allow scheduling
+				// lag upward, and a half-second downward so a ceiling
+				// mix-up (30s vs 2s) can never slip through.
+				if got < tc.expected-500*time.Millisecond || got > tc.expected+2*time.Second {
+					t.Fatalf("dial bound = %v, want %v", got.Round(100*time.Millisecond), tc.expected)
+				}
+			})
+		}
+	}
+}
+
+// TestC3ProbeHTTPBoundsDialToProbeTimeout pins the end-to-end plumbing:
+// probeHTTP must set the probe-timeout VALUE so the dial hooks can bound
+// the dial — the transport strips the deadline, so without the value the
+// dial would run to the 30s ceiling instead of the probe's 2s.
+func TestC3ProbeHTTPBoundsDialToProbeTimeout(t *testing.T) {
+	d := withC3Dialer(t)
+	start := time.Now()
+	res := probeHTTP(context.Background(), "http://192.0.2.1:9/", 2*time.Second, newCertTracker())
+	if !res.Lost {
+		t.Fatalf("probe against a failing dial seam should be a loss: %+v", res)
+	}
+	dl, ok, calls := d.lastDeadline()
+	if calls == 0 {
+		t.Fatal("dial seam was not called — probeHTTP never dialed")
+	}
+	if !ok {
+		t.Fatal("dial context carried NO deadline — probeHTTP did not plumb the probe timeout to the dial (C3 regression)")
+	}
+	if got := dl.Sub(start); got < 1500*time.Millisecond || got > 4*time.Second {
+		t.Fatalf("dial bound = %v, want ~2s (the probe's own timeout, not the 30s ceiling)", got.Round(100*time.Millisecond))
+	}
+}
+
+// c3BlackholeDialer blocks on the dial context's Done channel — the shape
+// of a blackholed target, whose SYN never completes — with a safety cap so
+// a regression cannot hang the suite. capped=true means it returned via
+// the cap (the dial ctx carried no deadline), not via the ctx.
+type c3BlackholeDialer struct {
+	mu       sync.Mutex
+	returned bool
+	elapsed  time.Duration
+	capped   bool
+}
+
+func (d *c3BlackholeDialer) DialContext(ctx context.Context, network, addr string) (net.Conn, error) {
+	start := time.Now()
+	select {
+	case <-ctx.Done():
+		d.mu.Lock()
+		d.returned, d.elapsed, d.capped = true, time.Since(start), false
+		d.mu.Unlock()
+		return nil, ctx.Err()
+	case <-time.After(10 * time.Second):
+		d.mu.Lock()
+		d.returned, d.elapsed, d.capped = true, time.Since(start), true
+		d.mu.Unlock()
+		return nil, errors.New("c3: blackhole dial ran to the safety cap — the dial context carried no deadline")
+	}
+}
+
+func (d *c3BlackholeDialer) snapshot() (returned bool, elapsed time.Duration, capped bool) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.returned, d.elapsed, d.capped
+}
+
+// TestC3BlackholedDialDiesWithTheProbe is the defect shape itself: with
+// the OLD unbounded dialer the stuck dial outlived the probe (the OS
+// SYN-retry timeout, ~127s; redirect_rebinding_test.go hit a ~2-min hang).
+// The bound must kill the dial at the probe's own timeout. Deterministic:
+// the dialer returns via its ctx deadline, and the test polls for the
+// return rather than sleeping a fixed window.
+func TestC3BlackholedDialDiesWithTheProbe(t *testing.T) {
+	d := &c3BlackholeDialer{}
+	old := probeDialer
+	probeDialer = d
+	t.Cleanup(func() { probeDialer = old })
+
+	const probeTimeout = 1 * time.Second
+	start := time.Now()
+	res := probeHTTP(context.Background(), "http://192.0.2.1:9/", probeTimeout, newCertTracker())
+	probeElapsed := time.Since(start)
+	if !res.Lost {
+		t.Fatalf("blackholed probe should be a loss: %+v", res)
+	}
+	if probeElapsed > 3*time.Second {
+		t.Fatalf("probe took %v — the probe itself must return at its timeout", probeElapsed.Round(100*time.Millisecond))
+	}
+	// The dial must die WITH the probe's bound, not outlive it.
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		returned, elapsed, capped := d.snapshot()
+		if returned {
+			if capped {
+				t.Fatalf("dial ran to the 10s safety cap — the dial context carried no deadline: an unbounded dial outlives the probe (C3 regression; ran %v)", elapsed.Round(100*time.Millisecond))
+			}
+			if elapsed > 3*time.Second {
+				t.Fatalf("dial returned after %v — outlived the probe's 1s bound (C3 regression)", elapsed.Round(100*time.Millisecond))
+			}
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("dial had not returned within 3s of the probe's 1s bound — an unbounded dial outlives the probe (C3 regression)")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+// TestC3ProductionDialerHasUpperBound pins the production dialer's own
+// ceiling: no test swaps probeDialer without restoring it (none call
+// t.Parallel), so the global holds its production value here. A reverted
+// &net.Dialer{} has Timeout 0 — red on this assertion.
+func TestC3ProductionDialerHasUpperBound(t *testing.T) {
+	d, ok := probeDialer.(*net.Dialer)
+	if !ok {
+		t.Fatalf("probeDialer is %T, not *net.Dialer — a test leaked its seam; the production dialer must carry an upper bound", probeDialer)
+	}
+	if d.Timeout <= 0 {
+		t.Error("production probeDialer has no Timeout — a blackholed target blocks the dial for the OS SYN-retry timeout (~127s on Linux); C3 regression")
+	}
+	if d.Timeout > probeDialBound {
+		t.Errorf("production probeDialer Timeout = %v, above the %v ceiling", d.Timeout, probeDialBound)
+	}
+	if d.KeepAlive <= 0 {
+		t.Error("production probeDialer has no KeepAlive — pooled conns to a dead peer are never reaped")
+	}
+}
+
+// TestC3HealthyProbeStillSucceeds is the positive control: the bounded
+// dialer and the value plumbing must not disturb a healthy probe (the
+// production dialer dials the loopback test server fine).
+func TestC3HealthyProbeStillSucceeds(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+	res := probeHTTP(context.Background(), srv.URL, 5*time.Second, newCertTracker())
+	if res.Lost {
+		t.Fatalf("healthy probe lost after the dial-bound change: %+v", res)
+	}
+	if res.Status == nil || *res.Status != 200 {
+		t.Fatalf("healthy probe status = %v, want 200", res.Status)
+	}
+}
+
+// ---- consolidated from close_idle_conns_test.go ----
+
+// TestHealthzClientsCloseIdleConnections pins the idle-conn close contract: the two
+// short-lived healthz poll clients (waitHealthyWithTimeout,
+// waitSensorCount) must close their transport's idle TLS connections on
+// the way out. A bare &http.Client{} keeps its idle conns until GC, so a
+// poll run against a TLS port leaves a half-open TLS session on the box
+// for an unbounded time.
+//
+// Source-shape pin, not behavioral: the old shape's idle conn is reaped
+// by the GC eventually, so a "server observes the close" test is racy —
+// the deferred call IS the fix. Line-anchored so a comment naming the
+// call cannot satisfy the pin.
+func TestHealthzClientsCloseIdleConnections(t *testing.T) {
+	src := readSource(t, "update_install.go")
+	pat := regexp.MustCompile(`(?m)^\tdefer client\.CloseIdleConnections\(\)$`)
+	matches := pat.FindAllString(src, -1)
+	if len(matches) != 2 {
+		t.Fatalf("want exactly 2 `defer client.CloseIdleConnections()` lines (waitHealthyWithTimeout + waitSensorCount), got %d", len(matches))
+	}
+}
+
+// ---- consolidated from host_allowed_test.go ----
+
+// Finding 23 (hostAllowed bracketed IPv6): the allowlist match used
+// net.SplitHostPort on the entry, which REJECTS a bracketed no-port value,
+// so a PULSEMON_ALLOWED_HOSTS entry stored as [::1] never matched a request
+// to [::1]:9299 (only the bare ::1 form worked). These pins lock the
+// bracket-agnostic match.
+
+func TestHostAllowedBracketedIPv6(t *testing.T) {
+	// Bracketed entry matches the bracketed request host (with and without port).
+	s := &Server{allowedHosts: []string{"[::1]"}}
+	if !s.hostAllowed("[::1]:9299") {
+		t.Fatal("bracketed entry [::1] should match [::1]:9299")
+	}
+	if !s.hostAllowed("[::1]") {
+		t.Fatal("bracketed entry [::1] should match [::1]")
+	}
+	// A different IPv6 must NOT match.
+	if s.hostAllowed("[::2]:9299") {
+		t.Fatal("[::2]:9299 must not match the [::1] entry")
+	}
+
+	// Bare entry form still works (the pre-existing behavior).
+	s2 := &Server{allowedHosts: []string{"::1"}}
+	if !s2.hostAllowed("[::1]:9299") {
+		t.Fatal("bare entry ::1 should match [::1]:9299")
+	}
+
+	// Hostname entries are unaffected by the IPv6 change.
+	s3 := &Server{allowedHosts: []string{"pulsemon.example.com"}}
+	if !s3.hostAllowed("pulsemon.example.com:9299") {
+		t.Fatal("hostname entry should match host:port")
+	}
+	if s3.hostAllowed("other.example.com") {
+		t.Fatal("a different hostname must not match")
+	}
+
+	// A port-bearing entry must match exactly (the port is part of the match).
+	s4 := &Server{allowedHosts: []string{"example.com:9299"}}
+	if !s4.hostAllowed("example.com:9299") {
+		t.Fatal("port-bearing entry should match the exact host:port")
+	}
+	if s4.hostAllowed("example.com:9300") {
+		t.Fatal("a different port must not match a port-bearing entry")
+	}
+}
+
+// TestSplitHostPortLenient pins the helper the bracketed-IPv6 fix depends on:
+// it accepts a bracketed IPv6 with NO port ("[::1]") — which net.SplitHostPort
+// rejects — and returns the bare host, port, and a hasPort flag.
+func TestSplitHostPortLenient(t *testing.T) {
+	cases := []struct {
+		in          string
+		wantHost    string
+		wantPort    string
+		wantHasPort bool
+	}{
+		{"[::1]", "::1", "", false},
+		{"[::1]:9299", "::1", "9299", true},
+		{"[2001:db8::1]:80", "2001:db8::1", "80", true},
+		{"example.com", "example.com", "", false},
+		{"example.com:9299", "example.com", "9299", true},
+		{"10.0.0.5:8080", "10.0.0.5", "8080", true},
+		{"127.0.0.1", "127.0.0.1", "", false},
+		{"[::1", "[::1", "", false}, // unbalanced bracket: returned as-is (garbage in, no crash)
+	}
+	for _, c := range cases {
+		host, port, hasPort := splitHostPortLenient(c.in)
+		if host != c.wantHost || port != c.wantPort || hasPort != c.wantHasPort {
+			t.Errorf("splitHostPortLenient(%q) = (%q,%q,%v), want (%q,%q,%v)",
+				c.in, host, port, hasPort, c.wantHost, c.wantPort, c.wantHasPort)
+		}
+	}
+}
+
+// ---- consolidated from http_downgrade_test.go ----
+
+// Tests for the HTTPS->HTTP downgrade refusal:
+// the cleartext hop is refused in CheckRedirect BEFORE it is dialed, so a
+// token in the URL's path/query never goes out in plaintext, and the probe
+// still reports the same lost shape (3xx status + presented cert).
+
+// TestHTTPSDowngradeRefusedBeforeDial is the end-to-end proof: a trusted
+// HTTPS origin (self-signed cert matching the target host — accepted by
+// verifyHTTPCert's self-signed match) 301s to a cleartext http URL carrying
+// a token. The cleartext server must receive ZERO requests — following
+// the redirect would deliver one, with the token — and the probe must
+// report loss with the
+// 301 status and the presented cert intact.
+func TestHTTPSDowngradeRefusedBeforeDial(t *testing.T) {
+	ct := newCertTracker()
+	const originHost = "downgrade-origin.example.test"
+	cert := selfSignedTLSForHost(t, originHost)
+
+	var clearReq int32
+	clearSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&clearReq, 1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer clearSrv.Close()
+
+	origin := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, clearSrv.URL+"/clear?token=sekrit", http.StatusMovedPermanently)
+	}))
+	origin.TLS = &tls.Config{Certificates: []tls.Certificate{cert}}
+	origin.StartTLS()
+	defer origin.Close()
+	originPort := origin.Listener.Addr().(*net.TCPAddr).Port
+
+	startFakeDNS(t, "10.99.99.50") // originHost resolves RFC1918: guard allows
+	oldDialer := probeDialer
+	probeDialer = loopbackDialer{} // pinned IP -> where the test servers live
+	t.Cleanup(func() { probeDialer = oldDialer })
+
+	// Probe the HOSTNAME (not the 127.0.0.1 literal): the cert is for
+	// originHost, and the fake DNS + loopback dialer route it to the
+	// in-process server — the same shape as production (host → checked IP).
+	res := probeHTTP(context.Background(), fmt.Sprintf("https://%s:%d/", originHost, originPort), 5*time.Second, ct)
+	if !res.Lost {
+		t.Fatalf("downgrade probe marked up, want loss: %+v", res)
+	}
+	if n := atomic.LoadInt32(&clearReq); n != 0 {
+		t.Fatalf("cleartext http target received %d request(s) — the downgrade hop was dialed and the URL token went out in plaintext", n)
+	}
+	if res.Status == nil || *res.Status != http.StatusMovedPermanently {
+		t.Fatalf("status = %v, want 301 (the redirect that was refused)", res.Status)
+	}
+	if res.Err == nil || !strings.Contains(res.Err.Error(), "redirected to plain http") {
+		t.Fatalf("err = %v, want the downgrade refusal", res.Err)
+	}
+	if res.CertExpiry == nil {
+		t.Fatal("cert expiry missing — the presented cert must still be reported on the card")
+	}
+}
+
+// TestCheckRedirectDowngradeClassification pins the classifier: an https
+// origin redirected to http is refused with ErrUseLastResponse AND the
+// downgrade flag set in the per-probe pins (same- and cross-host);
+// same-scheme and upgrade hops leave the flag unset; a first request (no
+// via) never matches the rule. IP literals keep the cross-host cases
+// DNS-free.
+func TestCheckRedirectDowngradeClassification(t *testing.T) {
+	mk := func(rawurl string, pins *redirectPins) *http.Request {
+		var ctx context.Context = context.Background()
+		if pins != nil {
+			ctx = context.WithValue(ctx, pinsKey{}, pins)
+		}
+		r, err := http.NewRequestWithContext(ctx, http.MethodGet, rawurl, nil)
+		if err != nil {
+			t.Fatalf("NewRequest(%s): %v", rawurl, err)
+		}
+		return r
+	}
+	cases := []struct {
+		name    string
+		from    string // the original request (via[0])
+		to      string // the redirect target
+		wantErr bool
+	}{
+		{"same-host https->http downgrade", "https://h.example:443/x", "http://h.example:80/x", true},
+		{"cross-host https->http downgrade", "https://192.0.2.1:443/x", "http://192.0.2.2:80/x", true},
+		{"same-host https->https", "https://h.example:443/x", "https://h.example:443/y", false},
+		{"cross-host https->https", "https://192.0.2.1:443/x", "https://192.0.2.2:443/y", false},
+		{"same-host http->https upgrade", "http://h.example:80/x", "https://h.example:443/x", false},
+		{"same-host http->http", "http://h.example:80/x", "http://h.example:80/y", false},
+	}
+	for _, tc := range cases {
+		pins := &redirectPins{m: make(map[string][]net.IP)}
+		err := httpClient.CheckRedirect(mk(tc.to, pins), []*http.Request{mk(tc.from, nil)})
+		pins.mu.Lock()
+		flag := pins.downgrade
+		pins.mu.Unlock()
+		if tc.wantErr {
+			if err != http.ErrUseLastResponse {
+				t.Fatalf("%s: CheckRedirect = %v, want ErrUseLastResponse", tc.name, err)
+			}
+			if !flag {
+				t.Fatalf("%s: downgrade flag not set in the per-probe pins", tc.name)
+			}
+			continue
+		}
+		if err != nil {
+			t.Fatalf("%s: CheckRedirect = %v, want nil", tc.name, err)
+		}
+		if flag {
+			t.Fatalf("%s: downgrade flag set on a non-downgrade hop", tc.name)
+		}
+	}
+	// No via (a first request, never a redirect) must not match the
+	// downgrade rule — the len(via) > 0 guard (IP literal: no DNS).
+	pins := &redirectPins{m: make(map[string][]net.IP)}
+	if err := httpClient.CheckRedirect(mk("http://192.0.2.1:80/x", pins), nil); err != nil || pins.downgrade {
+		t.Fatalf("no-via request: err=%v flag=%v, want nil + no flag", err, pins.downgrade)
+	}
+}
+
+// ---- consolidated from http_pool_pin_test.go ----
+
+// TestStaleCertProbeDoesNotEvictFleetPool pins the fleet-pool isolation.
+// A probe of sensor
+// A whose cert is stale must NOT CloseIdleConnections on any other
+// sensor's pooled connection. Calling
+// probeTransport.CloseIdleConnections() from a stale gate unconditionally would
+// wipe sensor B's idle pool every 10-min cycle — at fleet scale, one unreachable HTTPS
+// sensor wipes the whole pool every probe tick.
+//
+// Setup: sensors A and B on the same process. Probe A once (real handshake),
+// probe B twice (real handshake then keep-alive reuse — one distinct client
+// connection). Backdate A's cert entry past ct.freshness. Probe A again:
+// the forced fresh handshake must not touch B. Then probe B: if the pool
+// survived, B still sees one distinct connection.
+func TestStaleCertProbeDoesNotEvictFleetPool(t *testing.T) {
+	ct := newCertTracker()
+	var mu sync.Mutex
+	bSeen := map[string]bool{}
+	srvB := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		bSeen[r.RemoteAddr] = true
+		mu.Unlock()
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("ok"))
+	}))
+	defer srvB.Close()
+	srvA := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("ok"))
+	}))
+	defer srvA.Close()
+
+	t.Cleanup(func() {
+		probeTransport.CloseIdleConnections()
+	})
+
+	hostKeyA := "https://" + srvA.Listener.Addr().String()
+
+	hostKeyB := "https://" + srvB.Listener.Addr().String()
+	// Seed a fresh cert entry for B so its first probe passes the fresh
+	// gate and reuses the pooled conn.
+	ct.readTimes[hostKeyB] = time.Now()
+
+	// Probe A once: no entry -> fresh dial, ct.readTimes[A] = now.
+	if res := probeHTTP(context.Background(), srvA.URL, 5*time.Second, ct); res.Lost {
+		t.Fatalf("probe A 1 lost: %+v", res)
+	}
+	// Probe B twice: with a seeded fresh cert entry, both reuse (fresh gate passes).
+	if res := probeHTTP(context.Background(), srvB.URL, 5*time.Second, ct); res.Lost {
+		t.Fatalf("probe B 1 lost: %+v", res)
+	}
+	if res := probeHTTP(context.Background(), srvB.URL, 5*time.Second, ct); res.Lost {
+		t.Fatalf("probe B 2 lost: %+v", res)
+	}
+	mu.Lock()
+	if n := len(bSeen); n != 1 {
+		t.Fatalf("B before A's stale probe: saw %d distinct conns, want 1", n)
+	}
+	mu.Unlock()
+
+	// Backdate A's cert entry past freshness; the renewal is NOT happening
+	// (same cert), so no pool eviction may follow.
+	ct.readTimes[hostKeyA] = time.Now().Add(-ct.freshness - time.Second)
+
+	// Probe A: stale -> forced fresh handshake. Same cert throughout.
+	if res := probeHTTP(context.Background(), srvA.URL, 5*time.Second, ct); res.Lost {
+		t.Fatalf("probe A stale lost: %+v", res)
+	}
+
+	// Probe B again: if the stale-A probe wiped the idle pool, this
+	// re-dials B (second distinct connection).
+	if res := probeHTTP(context.Background(), srvB.URL, 5*time.Second, ct); res.Lost {
+		t.Fatalf("probe B 3 lost: %+v", res)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if n := len(bSeen); n != 1 {
+		t.Fatalf("B after A's stale probe: saw %d distinct conns, want 1 — the stale cert gate must not CloseIdleConnections fleet-wide", n)
+	}
+}
+
+// TestMultiCertHostDoesNotEvictFleetPool pins the [m2] fix: a host behind a
+// load balancer / CDN that serves DIFFERENT certs (different serials) at the
+// SAME expiry must NOT evict the fleet's idle pool. The old serial|expiry
+// fingerprint flipped on every 10-min forced handshake and called
+// probeTransport.CloseIdleConnections() fleet-wide — one multi-cert host
+// drained every HTTP sensor's pool. The fix evicts only when the new expiry
+// is LATER than the last one seen (a genuine renewal), so a same-expiry
+// rotation stays quiet.
+func TestMultiCertHostDoesNotEvictFleetPool(t *testing.T) {
+	ct := newCertTracker()
+	// Two certs, the SAME expiry, different serials — the LB/CDN rotation.
+	expiry := time.Now().Add(72 * time.Hour)
+	certA := testSelfSignedSerial(t, 1, expiry)
+	certB := testSelfSignedSerial(t, 2, expiry)
+	leafA, err := x509.ParseCertificate(certA.Certificate[0])
+	if err != nil {
+		t.Fatalf("parse certA: %v", err)
+	}
+	leafB, err := x509.ParseCertificate(certB.Certificate[0])
+	if err != nil {
+		t.Fatalf("parse certB: %v", err)
+	}
+	if leafA.SerialNumber.Cmp(leafB.SerialNumber) == 0 {
+		t.Fatal("test certs share a serial — the fixture would not exercise the multi-cert path")
+	}
+
+	var mu sync.Mutex
+	bSeen := map[string]bool{}
+	srvB := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		bSeen[r.RemoteAddr] = true
+		mu.Unlock()
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("ok"))
+	}))
+	defer srvB.Close()
+	srvA := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("ok"))
+	}))
+	srvA.TLS = &tls.Config{Certificates: []tls.Certificate{certA}}
+	srvA.StartTLS()
+	defer srvA.Close()
+	t.Cleanup(func() {
+		probeTransport.CloseIdleConnections()
+	})
+
+	hostKeyA := "https://" + srvA.Listener.Addr().String()
+	hostKeyB := "https://" + srvB.Listener.Addr().String()
+	// Seed a fresh cert entry for B so it reuses its pooled conn.
+	ct.readTimes[hostKeyB] = time.Now()
+
+	ctx := context.Background()
+	// Probe A: fresh dial, records A's expiry (certA).
+	if res := probeHTTP(ctx, srvA.URL, 5*time.Second, ct); res.Lost {
+		t.Fatalf("probe A 1 lost: %+v", res)
+	}
+	// Probe B: pools its conn (one distinct connection).
+	if res := probeHTTP(ctx, srvB.URL, 5*time.Second, ct); res.Lost {
+		t.Fatalf("probe B 1 lost: %+v", res)
+	}
+	// The host now serves certB (same expiry, different serial) and the
+	// freshness window elapses.
+	srvA.TLS.Certificates = []tls.Certificate{certB}
+	ct.readTimes[hostKeyA] = time.Now().Add(-ct.freshness - time.Second)
+	// Probe A: stale -> forced fresh handshake, sees certB (same expiry).
+	if res := probeHTTP(ctx, srvA.URL, 5*time.Second, ct); res.Lost {
+		t.Fatalf("probe A 2 lost: %+v", res)
+	}
+	// Probe B: if A's same-expiry cert rotation evicted the pool, B re-dials
+	// (second distinct connection).
+	if res := probeHTTP(ctx, srvB.URL, 5*time.Second, ct); res.Lost {
+		t.Fatalf("probe B 2 lost: %+v", res)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if n := len(bSeen); n != 1 {
+		t.Fatalf("B after A's multi-cert handshake: saw %d distinct conns, want 1 — a same-expiry cert rotation must not CloseIdleConnections fleet-wide", n)
+	}
+}
+
+// ---- consolidated from http_rtt_test.go ----
+
+// pins the RTT contract: Elapsed must not include the TLS handshake. For
+// HTTPS a full-request measurement includes the per-probe fresh TLS
+// handshake, while HTTP rides the pooled keep-alive conn — an HTTPS
+// sensor's latency would read 2-3x an HTTP sensor's for the same server,
+// and the two would not be comparable. The reported RTT is measured from
+// the final connection's establishment (httptrace.GotConn) to the response
+// headers.
+
+// slowHandshakeConn delays the server's FIRST read of a connection. The
+// TLS server cannot complete the handshake until it has read the
+// ClientHello, so the client-side handshake takes at least `delay`.
+type slowHandshakeConn struct {
+	net.Conn
+	delay time.Duration
+	once  sync.Once
+}
+
+func (c *slowHandshakeConn) Read(b []byte) (int, error) {
+	c.once.Do(func() { time.Sleep(c.delay) })
+	return c.Conn.Read(b)
+}
+
+// slowHandshakeListener wraps a TCP listener so every accepted
+// connection reads through slowHandshakeConn.
+type slowHandshakeListener struct {
+	net.Listener
+	delay time.Duration
+}
+
+func (l *slowHandshakeListener) Accept() (net.Conn, error) {
+	c, err := l.Listener.Accept()
+	if err != nil {
+		return nil, err
+	}
+	return &slowHandshakeConn{Conn: c, delay: l.delay}, nil
+}
+
+// TestProbeHTTPRTTExcludesHandshake pins the handshake-exclusion
+// contract: a TLS
+// handshake slowed to 500ms (via the server's first-read delay) must NOT
+// show up in the reported Elapsed — the number is the server's response
+// time after the connection is established, so an HTTPS sensor stays
+// comparable to an HTTP sensor. A fresh handshake (forced when the cert
+// is stale) still happens (the wall time proves it); it just no longer
+// inflates the metric.
+func TestProbeHTTPRTTExcludesHandshake(t *testing.T) {
+	ct := newCertTracker()
+	cert := testSelfSigned(t, time.Now().Add(48*time.Hour))
+	const handshakeDelay = 500 * time.Millisecond
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("ok"))
+	}))
+	// StartTLS wraps s.Listener in tls.NewListener — the slow listener
+	// sits UNDER the TLS layer, so the server's first read (the
+	// ClientHello) is delayed and the client-side handshake takes at
+	// least handshakeDelay.
+	srv.Listener = &slowHandshakeListener{Listener: ln, delay: handshakeDelay}
+	srv.TLS = &tls.Config{Certificates: []tls.Certificate{cert}}
+	srv.StartTLS()
+	defer srv.Close()
+
+	start := time.Now()
+	r := probeHTTP(context.Background(), srv.URL, 10*time.Second, ct)
+	wall := time.Since(start)
+
+	if r.Lost {
+		t.Fatalf("probe lost: %+v", r)
+	}
+	// Sanity: the handshake really was slow (the delay is in effect).
+	if wall < handshakeDelay {
+		t.Fatalf("wall time %v < handshake delay %v — the delay was not in effect", wall, handshakeDelay)
+	}
+	// The reported RTT excludes the 500ms handshake: it is the server's
+	// response time (a few ms on loopback), far below the delay.
+	if r.Elapsed >= handshakeDelay/2 {
+		t.Errorf("reported Elapsed = %v, want < %v (the TLS handshake must not count toward the RTT)",
+			r.Elapsed, handshakeDelay/2)
+	}
+}
+
+// TestProbeHTTPRTTIsServerResponseTime pins the plain-HTTP half: the
+// reported RTT is connection-established -> response headers, i.e. the
+// server's response time. A handler that sleeps 300ms produces a
+// reported RTT around 300ms (connection setup excluded).
+func TestProbeHTTPRTTIsServerResponseTime(t *testing.T) {
+	ct := newCertTracker()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		time.Sleep(300 * time.Millisecond)
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("ok"))
+	}))
+	defer srv.Close()
+
+	// Warm the pooled connection so the measured probe is handler delay
+	// and nothing else.
+	if r := probeHTTP(context.Background(), srv.URL, 5*time.Second, ct); r.Lost {
+		t.Fatalf("warm-up probe lost: %+v", r)
+	}
+	r := probeHTTP(context.Background(), srv.URL, 5*time.Second, ct)
+	if r.Lost {
+		t.Fatalf("probe lost: %+v", r)
+	}
+	if r.Elapsed < 200*time.Millisecond || r.Elapsed > 1500*time.Millisecond {
+		t.Errorf("reported Elapsed = %v, want ~300ms (server response time)", r.Elapsed)
+	}
+}
+
+// ---- consolidated from http_validate_pin_test.go ----
+
+// --- m14: strict URL/TCP port + host validation + Type allowlist ---
+
+func TestValidURLRejectsDotHost(t *testing.T) {
+	if validURL("http://.") {
+		t.Error("validURL(http://.) must be false")
+	}
+}
+
+func TestValidURLRejectsOutOfRangePort(t *testing.T) {
+	if validURL("http://example.com:99999") {
+		t.Error("validURL with port 99999 must be false")
+	}
+	if validURL("http://example.com:notaport") {
+		t.Error("validURL with port 'notaport' must be false")
+	}
+	if validURL("http://example.com:0") {
+		t.Error("validURL with port 0 must be false")
+	}
+	if !validURL("http://example.com:65535") {
+		t.Error("validURL with port 65535 must be true")
+	}
+}
+
+func TestValidTCPTargetRejectsAtoiForms(t *testing.T) {
+	for _, s := range []string{"127.0.0.1:+80", "127.0.0.1:0080", "127.0.0.1:0", "127.0.0.1:65536", "127.0.0.1:99999"} {
+		if validTCPTarget(s) {
+			t.Errorf("validTCPTarget(%q) must be false", s)
+		}
+	}
+	if !validTCPTarget("127.0.0.1:80") {
+		t.Error("validTCPTarget(127.0.0.1:80) must be true")
+	}
+}
+
+func TestValidateCrossFieldRejectsUnknownType(t *testing.T) {
+	s := &sensorSpec{Type: "bogus", Target: "127.0.0.1", IntervalS: 60, TimeoutMS: 1000, DownAfter: 2}
+	err := s.validateCrossField()
+	if err == nil {
+		t.Fatal("validateCrossField with unknown Type must error")
+	}
+	if !strings.Contains(err.Error(), "unknown sensor type") {
+		t.Errorf("error %v should mention unknown sensor type", err)
+	}
+}
+
+func TestValidateCrossFieldRejectsEmptyType(t *testing.T) {
+	s := &sensorSpec{Type: "", Target: "127.0.0.1", IntervalS: 60, TimeoutMS: 1000, DownAfter: 2}
+	err := s.validateCrossField()
+	if err == nil {
+		t.Fatal("validateCrossField with empty Type must error")
+	}
+}
+
+// ---- consolidated from m13_dial_fallback_test.go ----
+
+// M13 regression pins (Gemini review v1.2.8): multi-IP dial fallback
+// never reached the secondary IPs. webhookDialer has Timeout: 0, and
+// dialChecked/dialCheckedCleartext passed the FULL parent context to
+// every IP in the loop: on a dual-stack host with a blackholed ips[0]
+// (broken IPv6 route), the first IP consumed the entire 10s/15s
+// deadline and the healthy ips[1] was dialed with an already-expired
+// context — DialContext checks ctx.Err() first, so no SYN ever left for
+// the address that would have worked. All 3 alert retries failed.
+//
+// Fix shape (mirrors stdlib net.partialDeadline): slice the remaining
+// deadline across the remaining addresses, capped at 3s per attempt
+// EXCEPT the last address (which keeps the uncapped remainder so the
+// full budget stays usable on the final chance). The pinning contract
+// is untouched: every IP is still blocklist-CHECKED before any dial,
+// and only checked IPs are ever dialed.
+//
+// Deterministic: the blackholed IP's fake dial waits on the attempt
+// context's Done channel (the slice expiry IS the clock — no wall-clock
+// races), and the healthy IP's fake returns a pipe conn instantly.
+
+type m13Attempt struct {
+	host string
+	rem  time.Duration // remaining deadline on the attempt ctx at dial time
+}
+
+// m13FakeDialer is a per-IP tcpDialer fake: hosts in black wait for the
+// attempt context to expire (the blackhole), hosts in conns get the
+// conn, everything else fails fast — so a test can observe WHICH ips
+// were dialed and with WHAT deadline without any real network.
+type m13FakeDialer struct {
+	mu       sync.Mutex
+	attempts []m13Attempt
+	black    map[string]bool
+	conns    map[string]net.Conn
+}
+
+func (f *m13FakeDialer) DialContext(ctx context.Context, _, addr string) (net.Conn, error) {
+	host, _, _ := net.SplitHostPort(addr)
+	rem := time.Duration(1 << 62) // no deadline: unbounded sentinel
+	if dl, ok := ctx.Deadline(); ok {
+		rem = time.Until(dl)
+	}
+	f.mu.Lock()
+	f.attempts = append(f.attempts, m13Attempt{host: host, rem: rem})
+	f.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return nil, err // a real dialer refuses an expired ctx before any SYN
+	}
+	if f.black[host] {
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+	if c, ok := f.conns[host]; ok {
+		return c, nil
+	}
+	return nil, fmt.Errorf("m13: unexpected dial to %s", host)
+}
+
+func (f *m13FakeDialer) attemptList() []m13Attempt {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	out := make([]m13Attempt, len(f.attempts))
+	copy(out, f.attempts)
+	return out
+}
+
+func m13Pipe(t *testing.T) net.Conn {
+	t.Helper()
+	c, p := net.Pipe()
+	t.Cleanup(func() { c.Close(); p.Close() })
+	return c
+}
+
+// TestM13DialFallsBackPastBlackholedIP is the load-bearing pin: with a
+// blackholed ips[0] and a healthy ips[1], the dial must FALL BACK to
+// ips[1] and return its conn. On the old shape the full parent deadline
+// went to ips[0], the blackhole ate all of it, and ips[1] was dialed
+// with an expired context (the fake refuses it exactly like a real
+// dialer) — the call failed with DeadlineExceeded without ever trying
+// the address that worked. Both dial sites are pinned (the card cites
+// dialChecked AND dialCheckedCleartext; they shared the defect).
+func TestM13DialFallsBackPastBlackholedIP(t *testing.T) {
+	withFakeResolver(t, map[string][]net.IP{
+		"dual.example": {net.ParseIP("10.0.0.1"), net.ParseIP("10.0.0.2")},
+	})
+	orig := webhookDialer
+	t.Cleanup(func() { webhookDialer = orig })
+
+	run := func(name string, fn func(ctx context.Context) (net.Conn, error)) {
+		t.Run(name, func(t *testing.T) {
+			healthy := m13Pipe(t)
+			d := &m13FakeDialer{
+				black: map[string]bool{"10.0.0.1": true},
+				conns: map[string]net.Conn{"10.0.0.2": healthy},
+			}
+			webhookDialer = d
+			// Fresh 1s budget per call: the blackholed first IP gets a
+			// 500ms slice, the healthy second IP the remainder.
+			ctx, cancel := context.WithTimeout(context.Background(), 1*time.Second)
+			defer cancel()
+			conn, err := fn(ctx)
+			if err != nil {
+				t.Fatalf("%s with blackholed ips[0]: %v, want fallback to the healthy ips[1]", name, err)
+			}
+			if conn != healthy {
+				t.Fatal("fallback returned the wrong conn")
+			}
+			attempts := d.attemptList()
+			if len(attempts) != 2 || attempts[0].host != "10.0.0.1" || attempts[1].host != "10.0.0.2" {
+				t.Fatalf("attempts = %+v, want [10.0.0.1 10.0.0.2] in order", attempts)
+			}
+		})
+	}
+	run("dialChecked", func(ctx context.Context) (net.Conn, error) {
+		return dialChecked(ctx, "tcp", "dual.example:443")
+	})
+	run("dialCheckedCleartext", func(ctx context.Context) (net.Conn, error) {
+		return dialCheckedCleartext(ctx, "tcp", "dual.example:80")
+	})
+}
+
+// TestM13PerAttemptDeadlineCapped pins the slicing shape itself: the
+// first of two IPs gets min(remaining/2, 3s) — here 10s/2 = 5s capped
+// to ~3s — and the LAST ip keeps the uncapped remainder (~7s) so the
+// full budget stays usable on the final chance. On the old shape the
+// first attempt ran with the FULL parent deadline (no slicing at all).
+func TestM13PerAttemptDeadlineCapped(t *testing.T) {
+	withFakeResolver(t, map[string][]net.IP{
+		"dual.example": {net.ParseIP("10.0.0.1"), net.ParseIP("10.0.0.2")},
+	})
+	healthy := m13Pipe(t)
+	d := &m13FakeDialer{conns: map[string]net.Conn{"10.0.0.2": healthy}}
+	// 10.0.0.1 has no conn → fails fast after recording its attempt
+	// slice; no waiting, the cap assertion is pure arithmetic.
+	orig := webhookDialer
+	webhookDialer = d
+	t.Cleanup(func() { webhookDialer = orig })
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	conn, err := dialChecked(ctx, "tcp", "dual.example:443")
+	if err != nil || conn != healthy {
+		t.Fatalf("dialChecked = (%v, %v), want the fallback conn", conn, err)
+	}
+	attempts := d.attemptList()
+	if len(attempts) != 2 {
+		t.Fatalf("attempts = %+v, want 2", attempts)
+	}
+	if attempts[0].rem > 3500*time.Millisecond || attempts[0].rem < 2500*time.Millisecond {
+		t.Errorf("first attempt deadline = %v, want the ~3s per-attempt cap (old shape: the FULL parent deadline, no slicing)", attempts[0].rem)
+	}
+	if attempts[1].rem <= 3500*time.Millisecond {
+		t.Errorf("last attempt deadline = %v, want the uncapped remainder (> 3.5s of the 10s budget)", attempts[1].rem)
+	}
+}
+
+// TestM13BlockedIPNeverDialed is the pinning guard: the M13 fallback
+// must not weaken the DNS-rebinding defense — a blocked record aborts
+// BEFORE any dial, so the fake dialer sees zero attempts. (Passes on
+// both shapes by design; it exists so a future "fix" that dials first
+// cannot slip through.)
+func TestM13BlockedIPNeverDialed(t *testing.T) {
+	withFakeResolver(t, map[string][]net.IP{
+		"rebind.example": {net.ParseIP("127.0.0.1"), net.ParseIP("10.0.0.2")},
+	})
+	d := &m13FakeDialer{conns: map[string]net.Conn{"10.0.0.2": m13Pipe(t)}}
+	orig := webhookDialer
+	webhookDialer = d
+	t.Cleanup(func() { webhookDialer = orig })
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	_, err := dialChecked(ctx, "tcp", "rebind.example:443")
+	if err == nil || !strings.Contains(err.Error(), "blocked") {
+		t.Fatalf("dialChecked with a blocked record = %v, want the blocklist refusal", err)
+	}
+	if attempts := d.attemptList(); len(attempts) != 0 {
+		t.Fatalf("dialer dialed %+v despite a blocked record — check-before-dial pinning must survive the M13 fallback", attempts)
+	}
+}
+
+// ---- consolidated from redirect_close_test.go ----
+
+// TestRedirectPolicyClosesEveryHTTPSHop pins the hop-close contract: the
+// probe client's redirect policy must set req.Close on EVERY HTTPS hop,
+// not only hops that change host or scheme.
+// A SAME-host HTTPS redirect (https://h/a -> https://h/b) reuses the pooled
+// conn a previous probe's redirect hop left behind (the shared transport
+// keeps idle conns for IdleConnTimeout = 10 min), so the hop reports the
+// cert from that conn's ORIGINAL handshake — a renewed cert stays invisible
+// in the displayed expiry, and verifyHTTPCert judges the stale cert.
+// Plain-HTTP hops carry no cert data, so they may keep reusing pooled conns.
+// An https->http flip is NOT a pooling case: it is refused outright
+// (ErrUseLastResponse + the downgrade flag in the per-probe pins)
+// before the cleartext hop is dialed.
+func TestRedirectPolicyClosesEveryHTTPSHop(t *testing.T) {
+	mk := func(scheme, host string) *http.Request {
+		r, err := http.NewRequest(http.MethodGet, scheme+"://"+host+"/x", nil)
+		if err != nil {
+			t.Fatalf("NewRequest(%s://%s): %v", scheme, host, err)
+		}
+		return r
+	}
+	cases := []struct {
+		name       string
+		scheme     string // the redirect TARGET hop
+		host       string
+		prevScheme string // the previous hop (via[len-1])
+		prevHost   string
+		wantClose  bool
+		wantErr    bool
+	}{
+		{"same-host https hop (the original gap)", "https", "h.example:443", "https", "h.example:443", true, false},
+		{"cross-host https hop", "https", "192.0.2.2:443", "https", "192.0.2.1:443", true, false},
+		{"http->https scheme flip", "https", "h.example:443", "http", "h.example:80", true, false},
+		{"same-host http hop keeps pooling", "http", "h.example:80", "http", "h.example:80", false, false},
+		{"https->http flip is refused (downgrade, never dialed)", "http", "h.example:80", "https", "h.example:443", false, true},
+	}
+	for _, tc := range cases {
+		req := mk(tc.scheme, tc.host)
+		req.Close = false
+		via := []*http.Request{mk(tc.prevScheme, tc.prevHost)}
+		err := httpClient.CheckRedirect(req, via)
+		if tc.wantErr {
+			if err != http.ErrUseLastResponse {
+				t.Fatalf("%s: CheckRedirect = %v, want ErrUseLastResponse (downgrade refused before the dial)", tc.name, err)
+			}
+			continue
+		}
+		if err != nil {
+			t.Fatalf("%s: CheckRedirect = %v, want nil (same-host cases short-circuit the target guard; IP literals need no DNS)", tc.name, err)
+		}
+		if req.Close != tc.wantClose {
+			t.Fatalf("%s: req.Close = %v, want %v", tc.name, req.Close, tc.wantClose)
+		}
+	}
+
+	// The redirect cap and the target guard must be intact: an over-limit
+	// chain is refused with ErrUseLastResponse, and a cross-host hop to a
+	// BLOCKED address (loopback) is refused before any Close decision.
+	over := mk("https", "h.example:443")
+	via := make([]*http.Request, 0, maxHTTPRedirects+1)
+	for i := 0; i <= maxHTTPRedirects; i++ {
+		via = append(via, mk("https", "h.example:443"))
+	}
+	if err := httpClient.CheckRedirect(over, via); err != http.ErrUseLastResponse {
+		t.Fatalf("over-limit chain: CheckRedirect = %v, want ErrUseLastResponse", err)
+	}
+	loop := mk("https", "127.0.0.1:443")
+	if err := httpClient.CheckRedirect(loop, []*http.Request{mk("https", "192.0.2.1:443")}); err == nil {
+		t.Fatal("cross-host hop to loopback: CheckRedirect = nil, want a refusal (redirectTargetAllowed)")
+	}
+}
+
+// roundTripFunc adapts a func to http.RoundTripper (routing pins).
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+// TestReqCloseRoutesFlaggedRequests pins the uaRoundTripper routing: every
+// req.Close-flagged request goes to the no-reuse (fresh) transport, every
+// unflagged request to the pooled (base) transport. req.Close alone does
+// NOT force a dial on a pooled transport — Transport.getConn serves an
+// idle conn regardless of the flag (verified on Go 1.26) — so the flag is
+// only a signal that this router must act on.
+func TestReqCloseRoutesFlaggedRequests(t *testing.T) {
+	var baseN, freshN int
+	rt := uaRoundTripper{
+		base:  roundTripFunc(func(*http.Request) (*http.Response, error) { baseN++; return nil, nil }),
+		fresh: roundTripFunc(func(*http.Request) (*http.Response, error) { freshN++; return nil, nil }),
+	}
+	mk := func(closeFlag bool) *http.Request {
+		r, err := http.NewRequest(http.MethodGet, "https://h.example/", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		r.Close = closeFlag
+		return r
+	}
+	for _, closeFlag := range []bool{false, true, true, false} {
+		_, _ = rt.RoundTrip(mk(closeFlag))
+	}
+	if baseN != 2 || freshN != 2 {
+		t.Fatalf("routing: base=%d fresh=%d, want 2/2 (req.Close routes to the no-reuse transport)", baseN, freshN)
+	}
+}
+
+// TestPinnedRedirectHopDialsFreshConn is the end-to-end proof of the same
+// invariant on the live probe client: a PINNED cross-host HTTPS redirect hop
+// must DIAL, not ride the pooled conn its target left behind. The pool is
+// pre-warmed with an idle conn for the redirect target (two direct probes:
+// fresh-dial+closed, then keep-alive+pooled), the origin 302s to that same
+// host:port, and the target must see a THIRD client connection. Riding the
+// pooled conn would dial WITHOUT the checked pin (that conn's IP was
+// resolved under the sensor's own lookup, not this probe's) — the exact
+// shape the pin map exists to close.
+func TestPinnedRedirectHopDialsFreshConn(t *testing.T) {
+	ct := newCertTracker()
+	const targetHost = "pinned-hop-target.example.test"
+	cert := selfSignedTLSForHost(t, targetHost)
+
+	var mu sync.Mutex
+	seen := map[string]bool{}
+	tlsSrv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		seen[r.RemoteAddr] = true
+		mu.Unlock()
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("ok"))
+	}))
+	tlsSrv.TLS = &tls.Config{Certificates: []tls.Certificate{cert}}
+	tlsSrv.StartTLS()
+	defer tlsSrv.Close()
+	targetPort := tlsSrv.Listener.Addr().(*net.TCPAddr).Port
+
+	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, fmt.Sprintf("https://%s:%d/", targetHost, targetPort), http.StatusFound)
+	}))
+	defer origin.Close()
+
+	startFakeDNS(t, "10.99.99.50") // target resolves RFC1918: guard allows, pin records
+	oldDialer := probeDialer
+	probeDialer = loopbackDialer{} // pinned IP -> where the test servers live
+	t.Cleanup(func() {
+		probeDialer = oldDialer
+		httpClient.Transport.(uaRoundTripper).base.(*http.Transport).CloseIdleConnections()
+	})
+
+	ctx := context.Background()
+	targetURL := fmt.Sprintf("https://%s:%d/", targetHost, targetPort)
+	// Warm the pool for the redirect target: probe 1 forces a fresh
+	// handshake (no cert entry) and its conn is closed (req.Close), probe 2
+	// has a fresh cert -> keep-alive conn lands in the idle pool.
+	if res := probeHTTP(ctx, targetURL, 5*time.Second, ct); res.Lost {
+		t.Fatalf("warm probe 1 lost: %+v", res)
+	}
+	if res := probeHTTP(ctx, targetURL, 5*time.Second, ct); res.Lost {
+		t.Fatalf("warm probe 2 lost: %+v", res)
+	}
+	mu.Lock()
+	warm := len(seen)
+	mu.Unlock()
+	if warm != 2 {
+		t.Fatalf("warm-up opened %d connections, want 2 (dial+close, then dial+pooled)", warm)
+	}
+
+	// The redirect hop is flagged req.Close by CheckRedirect (pinned +
+	// HTTPS): it must open a NEW conn, so the target sees 3 in total.
+	if res := probeHTTP(ctx, origin.URL, 5*time.Second, ct); res.Lost {
+		t.Fatalf("origin probe (redirect chain) lost: %+v", res)
+	}
+	mu.Lock()
+	total := len(seen)
+	mu.Unlock()
+	if total != 3 {
+		t.Fatalf("target saw %d connections over warm-up + redirect, want 3 — the flagged hop rode the pooled conn (req.Close did not force a dial)", total)
+	}
+}
+
+// ---- consolidated from redirect_pin_multiip_test.go ----
+
+// M13 (2026-12-10 review): a cross-host redirect hop pins EVERY vetted IP,
+// not just addrs[0]; the dial hooks fall through them in order.
+
+type pinRecordingDialer struct {
+	mu    sync.Mutex
+	tried []string
+	// fail reports whether an address should refuse; ok conns land on a
+	// local listener.
+	fail   func(host string) bool
+	target string
+}
+
+func (d *pinRecordingDialer) DialContext(ctx context.Context, network, addr string) (net.Conn, error) {
+	host, _, _ := net.SplitHostPort(addr)
+	d.mu.Lock()
+	d.tried = append(d.tried, host)
+	d.mu.Unlock()
+	if d.fail(host) {
+		return nil, errors.New("connect: network is unreachable")
+	}
+	return (&net.Dialer{}).DialContext(ctx, network, d.target)
+}
+
+func (d *pinRecordingDialer) triedList() []string {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return append([]string(nil), d.tried...)
+}
+
+// TestRedirectTargetAllowedReturnsEveryCheckedIP: dual-stack answer keeps
+// both addresses in resolver order; one blocked address among them still
+// refuses the whole hop (the all-addresses vetting is unchanged).
+func TestRedirectTargetAllowedReturnsEveryCheckedIP(t *testing.T) {
+	orig := redirectLookup
+	t.Cleanup(func() { redirectLookup = orig })
+	redirectLookup = func(ctx context.Context, host string) ([]net.IPAddr, error) {
+		switch host {
+		case "dual.example":
+			return []net.IPAddr{{IP: net.ParseIP("2001:db8::7")}, {IP: net.ParseIP("203.0.113.9")}}, nil
+		case "poisoned.example":
+			return []net.IPAddr{{IP: net.ParseIP("203.0.113.9")}, {IP: net.ParseIP("127.0.0.1")}}, nil
+		}
+		return nil, errors.New("nxdomain")
+	}
+	ips, err := redirectTargetAllowed(context.Background(), "dual.example", "orig.example")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(ips) != 2 || !ips[0].Equal(net.ParseIP("2001:db8::7")) || !ips[1].Equal(net.ParseIP("203.0.113.9")) {
+		t.Fatalf("want both vetted IPs in resolver order, got %v", ips)
+	}
+	if _, err := redirectTargetAllowed(context.Background(), "poisoned.example", "orig.example"); err == nil {
+		t.Fatal("a loopback address among the answers must still refuse the hop")
+	}
+}
+
+// TestPinnedRedirectDialFallsThroughToSecondIP: the IPv6-first answer on an
+// IPv4-only host. The old pin kept only addrs[0], so the hop failed 100% of
+// the time without ever trying the already-vetted IPv4 address.
+func TestPinnedRedirectDialFallsThroughToSecondIP(t *testing.T) {
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			c.Close()
+		}
+	}()
+	d := &pinRecordingDialer{fail: func(h string) bool { return h == "2001:db8::7" }, target: ln.Addr().String()}
+	orig := probeDialer
+	probeDialer = d
+	t.Cleanup(func() { probeDialer = orig })
+
+	pins := &redirectPins{m: map[string][]net.IP{
+		"dual.example": {net.ParseIP("2001:db8::7"), net.ParseIP("203.0.113.9")},
+	}}
+	ctx := context.WithValue(context.Background(), pinsKey{}, pins)
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+
+	for name, dial := range map[string]func(context.Context, string, string) (net.Conn, error){
+		"probeDial": probeDial,
+	} {
+		d.mu.Lock()
+		d.tried = nil
+		d.mu.Unlock()
+		conn, err := dial(ctx, "tcp", "dual.example:80")
+		if err != nil {
+			t.Fatalf("%s: dial failed although the second vetted IP is reachable: %v (tried %v)", name, err, d.triedList())
+		}
+		conn.Close()
+		got := d.triedList()
+		if len(got) != 2 || got[0] != "2001:db8::7" || got[1] != "203.0.113.9" {
+			t.Fatalf("%s: dial order = %v, want [2001:db8::7 203.0.113.9]", name, got)
+		}
+	}
+
+	// All pinned IPs failing returns the error (and never dials anything
+	// outside the pinned set).
+	d.fail = func(string) bool { return true }
+	d.mu.Lock()
+	d.tried = nil
+	d.mu.Unlock()
+	if _, err := probeDial(ctx, "tcp", "dual.example:80"); err == nil {
+		t.Fatal("every pinned IP refused: want an error")
+	}
+	for _, h := range d.triedList() {
+		if h != "2001:db8::7" && h != "203.0.113.9" {
+			t.Fatalf("dialed %q outside the vetted pin set", h)
+		}
+	}
+
+	// An unpinned host still dials the hostname through the resolver path.
+	d.fail = func(string) bool { return false }
+	d.mu.Lock()
+	d.tried = nil
+	d.mu.Unlock()
+	conn, err := probeDial(ctx, "tcp", "plain.example:80")
+	if err != nil {
+		t.Fatal(err)
+	}
+	conn.Close()
+	if got := d.triedList(); len(got) != 1 || got[0] != "plain.example" {
+		t.Fatalf("unpinned dial = %v, want the hostname untouched", got)
+	}
+}
+
+// ---- consolidated from redirect_rebinding_test.go ----
+
+// Probe redirect guard + DNS-rebinding TOCTOU: same-host hops pass, cross-host
+// pivots into loopback/link-local/metadata are refused, and the dial is pinned to
+// the checked IP while the hostname is kept for SNI/cert verification.
+
+// TestRedirectTargetAllowed locks the probe redirect guard: same-host hops
+// pass (router.local/ -> /login shape), cross-host pivots into loopback /
+// link-local metadata are refused, and LAN cross-host hops stay allowed.
+func TestRedirectTargetAllowed(t *testing.T) {
+	cases := []struct {
+		host, orig string
+		wantErr    bool
+		why        string
+	}{
+		{"router.local", "router.local", false, "same-host hop"},
+		{"ROUTER.local", "router.local", false, "same-host case-insensitive"},
+		{"127.0.0.1", "example.com", true, "cross-host loopback"},
+		{"169.254.169.254", "example.com", true, "cloud metadata"},
+		{"0.1.2.3", "example.com", true, "0.0.0.0/8 local route"},
+		{"100.64.0.1", "example.com", true, "carrier NAT"},
+		{"10.99.99.50", "example.com", false, "LAN redirect stays allowed"},
+		{"10.0.0.7", "example.com", false, "RFC1918 redirect allowed"},
+		{"::ffff:169.254.169.254", "example.com", true, "IPv4-mapped metadata literal"},
+		{"::ffff:127.0.0.1", "example.com", true, "IPv4-mapped loopback literal"},
+		{"::7f00:1", "example.com", true, "IPv4-EMBEDDED loopback literal (a hand-copied judge misses embeddedIPv4)"},
+		{"::a9fe:a9fe", "example.com", true, "IPv4-EMBEDDED metadata literal"},
+		{"::127.0.0.1", "example.com", true, "dotted-quad embedded loopback literal"},
+		{"fe80::1%eth0", "example.com", true, "zoned link-local literal"},
+		{"fe80::1%25eth0", "example.com", true, "zoned literal, percent-encoded zone (URL.Hostname form)"},
+		{"203.0.113.5", "example.com", false, "public literal stays allowed"},
+		{"2001:db8::1", "example.com", false, "public IPv6 literal stays allowed"},
+		{"", "example.com", true, "empty host"},
+	}
+	for _, c := range cases {
+		_, err := redirectTargetAllowed(context.Background(), c.host, c.orig)
+		if c.wantErr && err == nil {
+			t.Errorf("redirectTargetAllowed(%q, %q) = nil, want refusal (%s)", c.host, c.orig, c.why)
+		}
+		if !c.wantErr && err != nil {
+			t.Errorf("redirectTargetAllowed(%q, %q) = %v, want allow (%s)", c.host, c.orig, err, c.why)
+		}
+	}
+}
+
+// TestProbeHTTPCrossHostMetadataRedirectIsLoss drives the real probe client
+// end to end: a public-ish (here: httptest, loopback) server that 302s to a
+// literal link-local address must NOT have that hop fetched — the probe
+// records a loss, and no request reaches the metadata stand-in.
+//
+// Note the first hop here is loopback itself: the INITIAL request is the
+// operator's configured target and is deliberately unguarded, so the guard
+// must reject the CROSS-HOP to 169.254.169.254 while never dialing it.
+
+// TestProbeHTTPCrossHostMetadataRedirectIsLoss drives the real probe client
+// end to end: a public-ish (here: httptest, loopback) server that 302s to a
+// literal link-local address must NOT have that hop fetched — the probe
+// records a loss, and no request reaches the metadata stand-in.
+//
+// Note the first hop here is loopback itself: the INITIAL request is the
+// operator's configured target and is deliberately unguarded, so the guard
+// must reject the CROSS-HOP to 169.254.169.254 while never dialing it.
+func TestProbeHTTPCrossHostMetadataRedirectIsLoss(t *testing.T) {
+	ct := newCertTracker()
+	metadataHit := false
+	meta := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		metadataHit = true
+	}))
+	defer meta.Close()
+	meta.Close() // free the port; 127.0.0.1:<port> now refuses instead of answering
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// Cross-host pivot to the link-local metadata range.
+		http.Redirect(w, r, "http://169.254.169.254/latest/meta-data/", http.StatusFound)
+	}))
+	defer srv.Close()
+
+	res := probeHTTP(context.Background(), srv.URL, 5*time.Second, ct)
+	if !res.Lost {
+		t.Fatalf("metadata redirect marked up, want loss (guard failed): %+v", res)
+	}
+	if metadataHit {
+		t.Fatal("probe actually fetched the metadata-stand-in URL")
+	}
+}
+
+// TestProbeHTTPRedirectRebindingClosed proves the check-then-dial TOCTOU is
+// closed: a hostname that resolves to a public IP at check time
+// (redirectTargetAllowed passes) but to a loopback IP at dial time (DNS
+// rebinding) must NOT have the probe dial the loopback address. The fix
+// rewrites the redirect URL to the checked IP, so the transport dials the
+// public IP directly (no re-resolution) and the loopback stand-in is never
+// reached.
+
+// TestProbeHTTPRedirectRebindingClosed proves the check-then-dial TOCTOU is
+// closed: a hostname that resolves to a public IP at check time
+// (redirectTargetAllowed passes) but to a loopback IP at dial time (DNS
+// rebinding) must NOT have the probe dial the loopback address. The fix
+// rewrites the redirect URL to the checked IP, so the transport dials the
+// public IP directly (no re-resolution) and the loopback stand-in is never
+// reached.
+func TestProbeHTTPRedirectRebindingClosed(t *testing.T) {
+	ct := newCertTracker()
+	// Rebinding stand-in: a server on loopback. If the dial goes to
+	// 127.0.0.1:<port> (the rebinding IP), this server receives the
+	// request. If the dial goes to 203.0.113.1:<port> (the checked IP),
+	// it does not.
+	rebindingHit := int32(0)
+	rebindingSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.StoreInt32(&rebindingHit, 1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer rebindingSrv.Close()
+	rebindingPort := rebindingSrv.Listener.Addr().(*net.TCPAddr).Port
+
+	// Minimal DNS-over-UDP responder: returns 203.0.113.1 on the first
+	// lookup (the check) and 127.0.0.1 on the second (the dial, if it
+	// happens). With the fix, only the first lookup occurs.
+	udpConn, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	if err != nil {
+		t.Skipf("cannot bind UDP for DNS responder: %v", err)
+	}
+	defer udpConn.Close()
+	dnsAddr := udpConn.LocalAddr().(*net.UDPAddr)
+
+	var callCount int32
+	go func() {
+		buf := make([]byte, 512)
+		for {
+			n, from, err := udpConn.ReadFrom(buf)
+			if err != nil {
+				return
+			}
+			// Walk the question name to find the end of the question
+			// section (name + 2-byte qtype + 2-byte qclass).
+			i := 12
+			questionEnd := -1
+			for i+3 < n && buf[i] != 0 {
+				l := int(buf[i])
+				if i+l+1 > n {
+					break
+				}
+				i += l + 1
+			}
+			if i < n && buf[i] == 0 && i+5 <= n {
+				questionEnd = i + 1 + 4
+			}
+			if questionEnd < 0 {
+				continue
+			}
+			call := atomic.AddInt32(&callCount, 1)
+			var ipBytes []byte
+			if call == 1 {
+				ipBytes = []byte{203, 0, 113, 1} // public (check passes)
+			} else {
+				ipBytes = []byte{127, 0, 0, 1} // loopback (rebinding)
+			}
+			resp := append([]byte(nil), buf[0:2]...)
+			resp = append(resp, 0x81, 0x80, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00)
+			resp = append(resp, buf[12:questionEnd]...)
+			resp = append(resp,
+				0x00,
+				0x00, 0x01, 0x00, 0x01,
+				0x00, 0x00, 0x00, 0x00,
+				0x00, 0x04,
+			)
+			resp = append(resp, ipBytes...)
+			udpConn.WriteTo(resp, from)
+		}
+	}()
+
+	oldResolver := net.DefaultResolver
+	// Bound the seam dialer: the hop dials 203.0.113.1 (blackholed), and
+	// Go 1.26's getConn DETACHES the dial ctx from the request ctx ("the
+	// dial should proceed even if the request is canceled"), so the
+	// un-timeouted probeDialer would keep the transport's dialConn dialing
+	// ~2min past the 5s probe timeout — past this test's deferred
+	// restores and later tests' probeDialer/resolver writes (the -race
+	// hit). A short Timeout lands the dial failure inside
+	// the pending-request window, so the result delivery synchronizes the
+	// dialConn with this test goroutine (happens-before) before any
+	// global is restored.
+	oldProbeDialer := probeDialer
+	probeDialer = &net.Dialer{Timeout: 2 * time.Second}
+	net.DefaultResolver = &net.Resolver{
+		PreferGo: true,
+		Dial: func(ctx context.Context, network, _ string) (net.Conn, error) {
+			if network == "tcp" {
+				return nil, fmt.Errorf("resolver: no TCP DNS in this test")
+			}
+			d := &net.Dialer{}
+			c, err := d.DialContext(ctx, "udp4", dnsAddr.String())
+			if err != nil {
+				return nil, err
+			}
+			return c, nil
+		},
+	}
+	defer func() {
+		httpClient.Transport.(uaRoundTripper).base.(*http.Transport).CloseIdleConnections()
+		time.Sleep(50 * time.Millisecond) // let any in-flight dialer goroutine finish
+		net.DefaultResolver = oldResolver
+		probeDialer = oldProbeDialer
+	}()
+
+	// Source server 302s to the rebinding hostname on the stand-in's port.
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, fmt.Sprintf("http://rebind.example.com:%d/", rebindingPort), http.StatusFound)
+	}))
+	defer srv.Close()
+
+	res := probeHTTP(context.Background(), srv.URL, 5*time.Second, ct)
+	if !res.Lost {
+		t.Fatalf("probe marked up, want loss (203.0.113.1 is not a real server): %+v", res)
+	}
+	if atomic.LoadInt32(&rebindingHit) != 0 {
+		t.Fatal("probe dialed the rebinding loopback address — TOCTOU not closed")
+	}
+}
+
+// loopbackDialer dials every address to 127.0.0.1 (the httptest servers'
+// host), preserving the port and network. It lets a cross-host redirect hop
+// — whose pinned IP is a non-loopback RFC1918 address the redirect guard
+// requires — actually reach a loopback test server.
+
+// loopbackDialer dials every address to 127.0.0.1 (the httptest servers'
+// host), preserving the port and network. It lets a cross-host redirect hop
+// — whose pinned IP is a non-loopback RFC1918 address the redirect guard
+// requires — actually reach a loopback test server.
+type loopbackDialer struct{}
+
+func (loopbackDialer) DialContext(ctx context.Context, network, addr string) (net.Conn, error) {
+	_, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		return nil, err
+	}
+	return (&net.Dialer{}).DialContext(ctx, network, net.JoinHostPort("127.0.0.1", port))
+}
+
+// TestProbeHTTPCrossHostRedirectKeepsHostname proves the cross-host redirect
+// fix end to end: a redirect hop to a DIFFERENT hostname must (a) dial the
+// checked IP (closing the DNS-rebinding TOCTOU) and (b) keep the hostname
+// for SNI and cert verification — a cert issued for the DNS name (no IP SAN)
+// verifies correctly. Rewriting the URL to the IP in CheckRedirect
+// would let probeDialTLS see an IP literal: Go blanks the SNI and verifyHTTPCert
+// judges the cert against the IP, failing this DNS-name cert (a permanent
+// loss for https://host → https://other.host redirects). The httptest servers
+// bind loopback — which the guard refuses for cross-host hops — so the test
+// stubs the resolver (target → RFC1918 IP) and the dialer (pinned IP →
+// loopback) to exercise the hop.
+
+// TestProbeHTTPCrossHostRedirectKeepsHostname proves the cross-host redirect
+// fix end to end: a redirect hop to a DIFFERENT hostname must (a) dial the
+// checked IP (closing the DNS-rebinding TOCTOU) and (b) keep the hostname
+// for SNI and cert verification — a cert issued for the DNS name (no IP SAN)
+// verifies correctly. Rewriting the URL to the IP in CheckRedirect
+// would let probeDialTLS see an IP literal: Go blanks the SNI and verifyHTTPCert
+// judges the cert against the IP, failing this DNS-name cert (a permanent
+// loss for https://host → https://other.host redirects). The httptest servers
+// bind loopback — which the guard refuses for cross-host hops — so the test
+// stubs the resolver (target → RFC1918 IP) and the dialer (pinned IP →
+// loopback) to exercise the hop.
+func TestProbeHTTPCrossHostRedirectKeepsHostname(t *testing.T) {
+	ct := newCertTracker()
+	const targetHost = "redirect-target.example.test"
+	cert := selfSignedTLSForHost(t, targetHost)
+
+	// TLS server on loopback serving the target-host cert; it REQUIRES the
+	// SNI to be the target hostname (proves the client sent it — an IP-literal
+	// dial would blank the SNI and the handshake would fail here).
+	var gotSNI atomic.Value
+	tlsSrv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("ok"))
+	}))
+	tlsSrv.TLS = &tls.Config{
+		GetCertificate: func(hi *tls.ClientHelloInfo) (*tls.Certificate, error) {
+			gotSNI.Store(hi.ServerName)
+			if hi.ServerName != targetHost {
+				return nil, fmt.Errorf("server requires SNI=%s, got %q", targetHost, hi.ServerName)
+			}
+			return &cert, nil
+		},
+	}
+	tlsSrv.StartTLS()
+	defer tlsSrv.Close()
+	targetPort := tlsSrv.Listener.Addr().(*net.TCPAddr).Port
+
+	// Origin server 302s to the target hostname (cross-host). The target
+	// resolves (fake DNS) to a non-loopback RFC1918 IP, so the redirect guard
+	// allows the hop and records a pin.
+	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, fmt.Sprintf("https://%s:%d/", targetHost, targetPort), http.StatusFound)
+	}))
+	defer origin.Close()
+
+	// Fake DNS: every hostname → 10.99.99.50 (RFC1918, passes the guard).
+	startFakeDNS(t, "10.99.99.50")
+
+	// Fake dialer: pinned IP (or loopback) → 127.0.0.1, where the servers live.
+	oldDialer := probeDialer
+	probeDialer = loopbackDialer{}
+	t.Cleanup(func() { probeDialer = oldDialer })
+
+	res := probeHTTP(context.Background(), origin.URL, 5*time.Second, ct)
+	if res.Lost {
+		t.Fatalf("cross-host redirect marked loss, want 200 (SNI/cert broken): %+v", res)
+	}
+	if res.Status == nil || *res.Status != 200 {
+		t.Fatalf("status = %v, want 200", res.Status)
+	}
+	if got, _ := gotSNI.Load().(string); got != targetHost {
+		t.Fatalf("SNI = %q, want %q (the dial must keep the hostname for SNI)", got, targetHost)
+	}
+}
+
+// TestValidVersionToken locks the fetchRelease URL-path guard: normal tags
+// (incl. pre-release) pass, traversal and whitespace/control junk fail.
+
+// TestRedirectGuardRefusesEmptyAnswer: LookupIPAddr may return an
+// empty slice WITHOUT an error (an empty DNS answer); the guard must refuse
+// it (nothing to vet, pin or dial) instead of passing it through.
+// Behavioral since M13 introduced the redirectLookup seam (this was a
+// source-shape pin while the path was untriggerable through the global
+// resolver).
+func TestRedirectGuardRefusesEmptyAnswer(t *testing.T) {
+	orig := redirectLookup
+	t.Cleanup(func() { redirectLookup = orig })
+	redirectLookup = func(ctx context.Context, host string) ([]net.IPAddr, error) { return nil, nil }
+	ips, err := redirectTargetAllowed(context.Background(), "empty.example", "orig.example")
+	if err == nil || len(ips) != 0 {
+		t.Fatalf("empty DNS answer: got ips=%v err=%v, want refusal", ips, err)
+	}
+}
+
+// ---- consolidated from release_host_allowlist_test.go ----
+
+// nits-api item 1 pins (releaseHostAllowed case+wildcard). Two shapes the
+// old code got wrong: (a) the allowlist was case-SENSITIVE — DNS names are
+// case-insensitive, so a mixed-case redirect to an allowed host (e.g.
+// Objects.GitHubUserContent.com) was refused and a legitimate update would
+// have failed; (b) the githubusercontent.com CDN zone was admitted by
+// DOTTED-SUFFIX match — any *.githubusercontent.com subdomain passed, not
+// just the two hosts that actually serve release assets.
+func TestReleaseHostAllowedCaseInsensitive(t *testing.T) {
+	allowed := []string{
+		"github.com", "GitHub.com", "GITHUB.COM",
+		"api.github.com", "API.GitHub.com",
+		"codeload.github.com", "CodeLoad.github.COM",
+		"objects.githubusercontent.com", "Objects.GitHubUserContent.com",
+		"release-assets.githubusercontent.com", "RELEASE-ASSETS.GITHUBUSERCONTENT.COM",
+	}
+	for _, h := range allowed {
+		if !releaseHostAllowed(h) {
+			t.Errorf("releaseHostAllowed(%q) = false; want true (DNS is case-insensitive)", h)
+		}
+	}
+}
+
+func TestReleaseHostAllowedNoZoneWildcard(t *testing.T) {
+	refused := []string{
+		// Real githubusercontent.com subdomains that are NOT asset hosts:
+		// the old dotted-suffix rule admitted all of them.
+		"raw.githubusercontent.com",
+		"private-user-images.githubusercontent.com",
+		"any-random-sub.githubusercontent.com",
+		// The zone apex serves no release asset.
+		"githubusercontent.com",
+		// Lookalike + suffix-attack shapes (refused before AND after).
+		"evilgithubusercontent.com",
+		"objects.githubusercontent.com.evil.com",
+		"evil.example.com",
+		"",
+	}
+	for _, h := range refused {
+		if releaseHostAllowed(h) {
+			t.Errorf("releaseHostAllowed(%q) = true; want false (the CDN zone is not wildcarded)", h)
+		}
+	}
+}
+
+func TestReleaseURLAllowedCaseVariant(t *testing.T) {
+	// The same rule rides the initial-asset-URL path: url.Parse does NOT
+	// lowercase the host, so the case-insensitivity must live in
+	// releaseHostAllowed.
+	if !releaseURLAllowed("https://RELEASE-ASSETS.GITHUBUSERCONTENT.COM/invizen/pulsemon/releases/download/v1.3.6/pulsemon") {
+		t.Error("releaseURLAllowed must accept a mixed-case asset host")
+	}
+	if releaseURLAllowed("https://random.githubusercontent.com/asset") {
+		t.Error("releaseURLAllowed must refuse a non-asset githubusercontent.com subdomain")
+	}
+	// Positive controls: the unchanged shapes still behave.
+	if !releaseURLAllowed("https://api.github.com/repos/x/y/releases/latest") {
+		t.Error("releaseURLAllowed must accept api.github.com")
+	}
+	if releaseURLAllowed("http://objects.githubusercontent.com/assets/123") {
+		t.Error("releaseURLAllowed must refuse cleartext")
+	}
+}
+
+// ---- consolidated from tcp_test.go ----
+
+func TestValidTCPTarget(t *testing.T) {
+	cases := []struct {
+		target string
+		ok     bool
+	}{
+		{"10.0.0.5:5432", true},
+		{"192.168.1.1:22", true},
+		{"nas:5432", true},       // bare single-label LAN name
+		{"example.com:80", true}, // dotted hostname
+		{"127.0.0.1:1", true},
+		{"127.0.0.1:65535", true},
+		{"10.0.0.5", false},           // no port
+		{"nas", false},                // no port
+		{"10.0.0.5:0", false},         // port out of range
+		{"10.0.0.5:65536", false},     // port out of range
+		{"10.0.0.5:abc", false},       // non-numeric port
+		{"10.0.0.5:-1", false},        // negative port
+		{"999.999.999.999:80", false}, // out-of-range octets
+		{"[::1]:80", false},           // IPv6 (product is IPv4-only)
+		{"", false},
+		{" 10.0.0.5:80", false}, // leading space is not trimmed (input hygiene)
+	}
+	for _, c := range cases {
+		if got := validTCPTarget(c.target); got != c.ok {
+			t.Errorf("validTCPTarget(%q) = %v, want %v", c.target, got, c.ok)
+		}
+	}
+}
+
+// listenTCP starts a throwaway TCP listener on loopback and returns its
+// address plus a cleanup.
+func listenTCP(t *testing.T) (addr string, cleanup func()) {
+	t.Helper()
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	return l.Addr().String(), func() { l.Close() }
+}
+
+func TestProbeTCPOpenPort(t *testing.T) {
+	addr, cleanup := listenTCP(t)
+	defer cleanup()
+
+	r := probeTCP(context.Background(), addr, 2*time.Second)
+	if r.Lost {
+		t.Fatalf("probe to open port lost: %v", r.Err)
+	}
+	// Windows' monotonic clock ticks at ~0.5-15ms, so a loopback connect
+	// (microseconds) legitimately measures 0 there; elsewhere it must be > 0.
+	if r.Elapsed < 0 || (runtime.GOOS != "windows" && r.Elapsed == 0) {
+		t.Errorf("elapsed = %v, want > 0 (>= 0 on windows: clock granularity)", r.Elapsed)
+	}
+	if r.IP != "127.0.0.1" {
+		t.Errorf("ip = %q, want 127.0.0.1", r.IP)
+	}
+	if r.DNS {
+		t.Error("loopback IP literal misclassified as DNS")
+	}
+}
+
+func TestProbeTCPClosedPort(t *testing.T) {
+	// Grab a free port, then close the listener so the dial is refused.
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	addr := l.Addr().String()
+	l.Close()
+
+	r := probeTCP(context.Background(), addr, 2*time.Second)
+	if !r.Lost {
+		t.Fatal("probe to closed port not lost")
+	}
+	if r.DNS {
+		t.Error("connection refusal misclassified as DNS failure")
+	}
+	if r.IP != "127.0.0.1" {
+		t.Errorf("ip = %q, want 127.0.0.1", r.IP)
+	}
+}
+
+func TestProbeTCPTimeout(t *testing.T) {
+	// TEST-NET-1 (RFC 5737): documentation space, not routed on a LAN —
+	// the connect runs out its budget. (An environment that answers with
+	// an immediate no-route error is fine too: the assertion is Lost.)
+	r := probeTCP(context.Background(), "192.0.2.1:80", 400*time.Millisecond)
+	if !r.Lost {
+		t.Fatal("probe to unroutable IP not lost")
+	}
+	if r.DNS {
+		t.Error("IP literal misclassified as DNS failure")
+	}
+}
+
+func TestProbeTCPDNSFailure(t *testing.T) {
+	// RFC 2606 .invalid: guaranteed not to resolve (same pattern as
+	// ping_test.go's resolver tests).
+	r := probeTCP(context.Background(), "nonexistent-host-pulsemon-test.invalid:5432", 2*time.Second)
+	if !r.Lost {
+		t.Fatal("unresolvable host not lost")
+	}
+	if !r.DNS {
+		t.Error("DNS failure not classified (the dns_error column would be empty)")
+	}
+	if r.IP != "" {
+		t.Errorf("ip = %q, want empty (no target IP was known)", r.IP)
+	}
+}
+
+func TestProbeTargetDispatchesTCP(t *testing.T) {
+	addr, cleanup := listenTCP(t)
+	defer cleanup()
+
+	o := realProbeTarget(context.Background(), "tcp", addr, 2*time.Second)
+	if o.lost {
+		t.Fatalf("dispatched tcp probe lost: ip=%q", o.ip)
+	}
+	if o.rttMs < 0 || (runtime.GOOS != "windows" && o.rttMs == 0) { // windows: clock granularity, see TestProbeTCPOpenPort
+		t.Errorf("rttMs = %v, want > 0 (>= 0 on windows)", o.rttMs)
+	}
+	if o.ip != "127.0.0.1" {
+		t.Errorf("ip = %q, want 127.0.0.1", o.ip)
+	}
+	if o.httpCode != nil || o.certExpiry != nil {
+		t.Error("tcp outcome carries http fields")
+	}
+	if o.dnsErr != "" {
+		t.Errorf("dnsErr = %q, want empty", o.dnsErr)
+	}
+}
+
+func TestNormalizeProbeTypeTCP(t *testing.T) {
+	for _, in := range []string{"tcp", "TCP", " Tcp "} {
+		if got := normalizeProbeType(in); got != "tcp" {
+			t.Errorf("normalizeProbeType(%q) = %q, want tcp", in, got)
+		}
+	}
+}
+
+func TestSensorSpecValidateTCP(t *testing.T) {
+	full := func(target string) sensorSpec {
+		return sensorSpec{Name: "pg", Target: target, Type: "tcp", IntervalS: 60, TimeoutMS: 1000, LossWarn: 25, DownAfter: 2, SpikeMult: 5}
+	}
+	check := func(target string, wantErr bool) {
+		t.Helper()
+		s := full(target) // a func-call result is not addressable; materialize before the pointer-receiver validate
+		err := s.validate()
+		if (err != nil) != wantErr {
+			t.Errorf("validate(%q) = %v, wantErr=%v", target, err, wantErr)
+		}
+	}
+	check("10.0.0.5:5432", false)
+	check("example.com:5432", false)
+	check("nas:22", false)
+	check("10.0.0.5", true)                   // portless
+	check("10.0.0.5:70000", true)             // out of range
+	check("https://example.com/health", true) // an http URL is not a tcp target
+}
+
+// TestProbeTCPIPv6LiteralIsCleanLoss pins the probeTCP nil-IP guard: an IPv6
+// literal (a hand-edited row; save-time validation rejects these) resolves to
+// no IPv4 (resolveICMP returns nil, nil). Before the fix probeTCP dialed
+// ":port" (an empty host is localhost); now it is a clean loss.
+func TestProbeTCPIPv6LiteralIsCleanLoss(t *testing.T) {
+	res := probeTCP(context.Background(), "[2001:db8::1]:80", time.Second)
+	if !res.Lost {
+		t.Fatalf("probeTCP on an IPv6 literal: want Lost, got %+v", res)
+	}
+	if res.IP != "" {
+		t.Fatalf("probeTCP on an IPv6 literal: want empty IP, got %q", res.IP)
+	}
+	if res.Err == nil || !strings.Contains(res.Err.Error(), "no IPv4 address") {
+		t.Fatalf("probeTCP on an IPv6 literal: want a 'no IPv4 address' error, got %v", res.Err)
 	}
 }
