@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net"
 	"net/http"
 	"net/http/httptrace"
@@ -17,6 +18,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -537,6 +539,21 @@ var probeFreshTransport = func() *http.Transport {
 // the loss Err with the last 3xx response's status + presented cert.
 var errHTTPSDowngrade = errors.New("https target redirected to plain http (TLS endpoint not healthy)")
 
+// Redirect census (BATCH 4.1 measurement, temporary): PULSEMON_REDIRECT_CENSUS=1
+// makes CheckRedirect log every in-policy redirect hop (from host -> to host).
+// A day of fleet logs then answers "do sensors redirect on every probe?" — the
+// premise behind forcing a fresh conn on every HTTPS redirect hop (see
+// cert-freshness-conn-reuse). Few/none redirecting keeps the current policy;
+// many redirecting motivates the conditional staleness gate. Hosts only: URL
+// paths can carry tokens and must never reach the log. Remove with the census.
+// Host granularity stands in for sensor id: the probe seam (probeFunc) carries
+// no sensor identity, and one sensor per target host is the fleet norm.
+var redirectCensusOn atomic.Bool
+
+func init() {
+	redirectCensusOn.Store(os.Getenv("PULSEMON_REDIRECT_CENSUS") == "1")
+}
+
 // httpClient is shared by every HTTP sensor: the transport reuses
 // keep-alive connections per host, so N sensors hitting one host pay one
 // TCP handshake. HTTPS probes reuse the pooled connection while the cert
@@ -563,6 +580,14 @@ var httpClient = &http.Client{
 		// requests already made; the next one would be the (len+1)th.
 		if len(via) > maxHTTPRedirects {
 			return http.ErrUseLastResponse
+		}
+		// Redirect census (see redirectCensusOn): one line per in-policy
+		// hop — from host, to host, hop number. Downgrade-refused hops are
+		// counted too (they are redirects the server issued); the scheme is
+		// visible from the hosts themselves.
+		if len(via) > 0 && redirectCensusOn.Load() {
+			log.Printf("pulsemon: redirect census: %s -> %s (hop %d)",
+				via[0].URL.Hostname(), req.URL.Hostname(), len(via))
 		}
 		// An HTTPS target redirected to plain HTTP is a loss, and the
 		// http hop is refused BEFORE it is dialed: the target's URL token
