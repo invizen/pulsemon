@@ -3023,9 +3023,11 @@ func TestSyncSensorsRestoredSensorRespawns(t *testing.T) {
 // once the row goes away).
 func TestSyncSensorsSkipsSensorRemovedInGap(t *testing.T) {
 	_, pw, _ := seedSensorWithHistory(t, "gapdel", "gapdel")
+	syncCtx, cancelSync := context.WithCancel(context.Background())
+	t.Cleanup(cancelSync) // spawned loops derive from syncCtx; none may outlive the test
 
 	// A normal pass first: the sensor gets a live loop.
-	pw.syncSensors(context.Background())
+	pw.syncSensors(syncCtx)
 	// Gen entries only exist after a bumpGen (Restart/SetPaused) — create
 	// one so the gap-deletion is detectable through the fingerprint (the
 	// exact pre-state of a long-running sensor).
@@ -3045,7 +3047,7 @@ func TestSyncSensorsSkipsSensorRemovedInGap(t *testing.T) {
 	syncSensorsGapHook = func(p *ProbeWorker) { p.Remove("gapdel") }
 	t.Cleanup(func() { syncSensorsGapHook = old })
 
-	pw.syncSensors(context.Background())
+	pw.syncSensors(syncCtx)
 
 	pw.mu.Lock()
 	_, loop := pw.loops["gapdel"]
@@ -3069,6 +3071,8 @@ func TestSyncSensorsSkipsSensorRemovedInGap(t *testing.T) {
 // spawn. (The M1 skip must not swallow new sensors.)
 func TestSyncSensorsSpawnsSensorCreatedInGap(t *testing.T) {
 	db, pw, _ := seedSensorWithHistory(t, "gapnew", "gapnew")
+	syncCtx, cancelSync := context.WithCancel(context.Background())
+	t.Cleanup(cancelSync) // spawned loops derive from syncCtx; none may outlive the test
 
 	// No loop yet (first pass not run).
 	old := syncSensorsGapHook
@@ -3085,8 +3089,8 @@ func TestSyncSensorsSpawnsSensorCreatedInGap(t *testing.T) {
 	// One pass: the read happened BEFORE the hook inserted gapnew2, so this
 	// pass does not see it. The NEXT pass must spawn it (no gen at read, no
 	// gen now => fresh, not a gap-deletion).
-	pw.syncSensors(context.Background())
-	pw.syncSensors(context.Background())
+	pw.syncSensors(syncCtx)
+	pw.syncSensors(syncCtx)
 
 	pw.mu.Lock()
 	_, loop := pw.loops["gapnew2"]

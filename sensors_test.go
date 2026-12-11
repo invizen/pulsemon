@@ -2662,6 +2662,8 @@ func TestSensorTagsForLogsQueryFailure(t *testing.T) {
 // failed read) never alerts under alert_scope="tags".
 func TestSensorTagRecoveryRespawnsWithTagRouting(t *testing.T) {
 	db := newTestDB(t)
+	syncCtx, cancelSync := context.WithCancel(context.Background())
+	t.Cleanup(cancelSync) // spawned loops derive from syncCtx; none may outlive the test
 	if _, err := db.Exec(`INSERT INTO sensors (id, name, target, type, interval_s, timeout_ms, loss_warn, down_after, spike_mult, state, status, created_at)
 		VALUES ('tagrec-1', 'tagrec-1', '127.0.0.1', 'icmp', 60, 1000, 25, 2, 3, 'active', 'up', ?)`, store.Now()); err != nil {
 		t.Fatal(err)
@@ -2680,7 +2682,7 @@ func TestSensorTagRecoveryRespawnsWithTagRouting(t *testing.T) {
 
 	pw := NewProbeWorker(db)
 	// Failure pass: nothing spawns.
-	pw.syncSensors(context.Background())
+	pw.syncSensors(syncCtx)
 	pw.mu.Lock()
 	loops := len(pw.loops)
 	pw.mu.Unlock()
@@ -2695,7 +2697,7 @@ func TestSensorTagRecoveryRespawnsWithTagRouting(t *testing.T) {
 	if _, err := db.Exec(`INSERT INTO sensor_tags (sensor_id, tag) VALUES ('tagrec-1', 'prod')`); err != nil {
 		t.Fatal(err)
 	}
-	pw.syncSensors(context.Background())
+	pw.syncSensors(syncCtx)
 	pw.mu.Lock()
 	cancel, ok := pw.loops["tagrec-1"]
 	pw.mu.Unlock()
