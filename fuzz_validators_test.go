@@ -8,6 +8,8 @@ package main
 // their seed corpus as normal tests).
 
 import (
+	"net"
+	"net/http"
 	"net/url"
 	"regexp"
 	"strings"
@@ -320,5 +322,222 @@ func FuzzEtagMatches(f *testing.F) {
 	}
 	f.Fuzz(func(t *testing.T, header string) {
 		_ = etagMatches(header, tag) // must not panic
+	})
+}
+
+// ---- review batch 3: security-parser fuzz targets ----
+
+// FuzzViewerRedactNoLeak pins the viewer-redaction leak property (batch
+// 3.1): for any target passing validURL, viewerRedact's output after
+// "://" must contain none of @ / ? # — no userinfo, path, query or
+// fragment may reach a non-admin viewer. The redaction cuts the authority
+// at the first /?# and the userinfo at the LAST @, so the property holds
+// by construction; the fuzz guards future refactors of that construction
+// (MINOR-4's first implementation leaked the userinfo).
+func FuzzViewerRedactNoLeak(f *testing.F) {
+	leak := func(out string) (string, bool) {
+		i := strings.Index(out, "://")
+		if i < 0 {
+			return "", false
+		}
+		tail := out[i+3:]
+		return tail, strings.ContainsAny(tail, "@/?#")
+	}
+	seeds := []string{
+		"https://user:***@host:8443/api/abc/health?token=x#f",
+		"http://a@b@c/",
+		"https://u:***@[::1]:9299/api/tok123/health?x=1#frag",
+		"http://admin:***@192.168.1.10:9299/a/b?c#d",
+		"https://host:8443/plain",
+	}
+	for _, s := range seeds {
+		f.Add(s)
+		if !validURL(s) {
+			continue // property scoped to validURL inputs
+		}
+		if tail, bad := leak(viewerRedact(s)); bad {
+			f.Errorf("viewerRedact(%q) = %q leaks %q after ://", s, viewerRedact(s), tail)
+		}
+	}
+	f.Fuzz(func(t *testing.T, s string) {
+		if !validURL(s) {
+			return
+		}
+		out := viewerRedact(s)
+		if strings.Index(out, "://") < 0 {
+			t.Fatalf("viewerRedact(%q) = %q lost the scheme prefix (validURL input)", s, out)
+		}
+		if tail, bad := leak(out); bad {
+			t.Fatalf("viewerRedact(%q) = %q leaks %q after ://", s, out, tail)
+		}
+	})
+}
+
+// FuzzHostGateAgreesWithNetURL pins the Host-gate differential (batch
+// 3.2): for any Host value net/url accepts verbatim (url.Parse with
+// "http://"+h succeeds and u.Host == h), either the gate EXTRACTS a host
+// that equals u.Hostname() (case-insensitively — the gate lowercases by
+// design, hostAllowed matches case-insensitively), or the gate DECLINED
+// to extract — the whole value back (splitHostPortLenient's m2
+// fall-through: trailing text after ']' and SplitHostPort-rejected shapes
+// come back unclipped) or an EMPTY host (":"-style shapes) — both match
+// no sane allowlist entry, fail closed.
+// The m2-host-ip-parser-hygiene bug ("[::1].evil.com" clipped down to
+// "::1") is exactly the divergence class this catches: a clipped
+// extraction must agree with net/url or the differential fails.
+func FuzzHostGateAgreesWithNetURL(f *testing.F) {
+	agree := func(s string) bool {
+		u, err := url.Parse("http://" + s)
+		if err != nil || u.Host != s {
+			return true // precondition not met — vacuously agreeing
+		}
+		if strings.TrimSpace(s) != s {
+			// The gate deliberately trims surrounding whitespace first
+			// (legacy leniency in splitHostPortLenient); net/url does not.
+			// The differential covers verbatim shapes only.
+			return true
+		}
+		gateHost, _, _ := splitHostPortLenient(s)
+		if strings.EqualFold(gateHost, u.Hostname()) {
+			return true
+		}
+		// Declined to extract, or extracted empty: the whole value (m2
+		// fall-through) or "" (":"-style shapes SplitHostPort accepts with
+		// an empty host, e.g. "\u0085:" after the gate's trim). Both match
+		// no sane allowlist entry — fail closed, not divergences.
+		return gateHost == strings.ToLower(strings.TrimSpace(s)) || gateHost == ""
+	}
+	seeds := []string{
+		"[::1].evil.com",
+		"[localhost]evil.com",
+		"nas.local.:9299",
+		"LOCALHOST.",
+		"[fe80::1%25eth0]:80",
+		"[::1]:9299",
+		"[::1]",
+		"192.168.1.5",
+		"example.com",
+		"nas.local",
+		"]:",       // fuzz counterexample: url accepts, gate declines (fail closed)
+		"]::",      // url quirk variant
+		"]:80",     // SplitHostPort succeeds: gate host "]" == u.Hostname()
+		"[::1]x",   // trailing text after ']': whole-value fall-through
+		":",        // empty host+port: SplitHostPort accepts
+		"\u0085:",  // fuzz counterexample: NEL trims to ":", gate extracts "" (fail closed)
+		"\u00850:", // fuzz counterexample: gate trims NEL, extracts "0" — trim-leniency zone
+	}
+	for _, s := range seeds {
+		f.Add(s)
+		if !agree(s) {
+			f.Errorf("host gate diverges from net/url for %q", s)
+		}
+	}
+	f.Fuzz(func(t *testing.T, s string) {
+		if !agree(s) {
+			t.Fatalf("host gate diverges from net/url for %q", s)
+		}
+	})
+}
+
+// FuzzClientIPXFFWalk pins the ClientIP XFF walk (batch 3.3) against a
+// fixed trusted-proxy set (10.0.0.0/8). Encoding: "<peer>|<xff>" —
+// everything after the first "|" is the X-Forwarded-For value.
+//
+//	P1: the result is the peer address or a parseable IP.
+//	P2: a trusted result (≠ peer) is exactly the walk's prediction: the
+//	    leftmost hop of the trusted run adjacent to the XFF's RIGHT end
+//	    (the walk stops at the first garbage or untrusted hop). Both
+//	    literal readings of the finding miss the walk-stop semantics: a
+//	    trusted peer whose XFF dies on garbage returns the PEER, and a
+//	    trusted run's left edge can have untrusted hops left of it
+//	    ("0.0.0.0,,10.0.0.1" → 10.0.0.1) the walk never reaches. This
+//	    is the property that keeps the throttle bucket independent of
+//	    attacker-chosen hops: nothing left of the first garbage can
+//	    ever become the bucket.
+//	P3: appending a client-controlled hop to the LEFT never changes the
+//	    result — asserted when the base walk stops at an untrusted
+//	    parseable hop (the only shape where a left-append could otherwise
+//	    matter; with a garbage or all-trusted base the walk legitimately
+//	    continues into the prefix).
+func FuzzClientIPXFFWalk(f *testing.F) {
+	a := &AuthState{trustedProxies: parseTrustedProxies("10.0.0.0/8")}
+	reqFor := func(peer, xff string) *http.Request {
+		r := &http.Request{RemoteAddr: peer + ":5555", Header: http.Header{}}
+		if xff != "" {
+			r.Header["X-Forwarded-For"] = []string{xff}
+		}
+		return r
+	}
+	hopIP := func(hop string) net.IP {
+		if h, _, err := net.SplitHostPort(hop); err == nil {
+			hop = h
+		}
+		return parseIPLoose(hop)
+	}
+	walkStopsAtUntrusted := func(xff string) bool {
+		parts := strings.Split(xff, ",")
+		for i := len(parts) - 1; i >= 0; i-- {
+			ip := hopIP(strings.TrimSpace(parts[i]))
+			if ip == nil {
+				return false // garbage stops the walk — a left-append matters
+			}
+			if !a.trustedIP(ip) {
+				return true
+			}
+		}
+		return false // all trusted or empty — a left-append matters
+	}
+	seeds := []string{
+		"203.0.113.5|198.51.100.7",
+		"10.0.0.1|203.0.113.9, 10.0.0.2",
+		"10.0.0.1|10.0.0.2,10.0.0.3",
+		"10.0.0.1|",
+		"10.0.0.1|garbage,203.0.113.9",
+		"10.0.0.1|10.0.0.2, garbage",
+		"10.0.0.1|203.0.113.9:54321",
+		"10.0.0.1|10.0.0.2,10.0.0.3,203.0.113.9",
+		"10.0.0.0|0.0.0.0,,10.0.0.1", // fuzz counterexample: garbage stops the walk; untrusted hop left of it never counts
+	}
+	for _, s := range seeds {
+		f.Add(s)
+	}
+	f.Fuzz(func(t *testing.T, s string) {
+		peer, xff, ok := strings.Cut(s, "|")
+		if !ok {
+			return
+		}
+		r := reqFor(peer, xff)
+		peerGot := peerIP(r)
+		out := a.ClientIP(r)
+		// P1: peer or parseable IP.
+		if out != peerGot && parseIPLoose(out) == nil {
+			t.Fatalf("ClientIP(%q) = %q: neither the peer %q nor a parseable IP", s, out, peerGot)
+		}
+		// P2: trusted result ⇒ the walk's prediction: leftmost hop of
+		// the trusted run adjacent to the right end. Rebuild the run.
+		if ip := parseIPLoose(out); ip != nil && a.trustedIP(ip) && out != peerGot {
+			parts := strings.Split(xff, ",")
+			runLeft := len(parts)
+			for i := len(parts) - 1; i >= 0; i-- {
+				h := hopIP(strings.TrimSpace(parts[i]))
+				if h == nil || !a.trustedIP(h) {
+					runLeft = i + 1
+					break
+				}
+				runLeft = i
+			}
+			if runLeft >= len(parts) {
+				t.Fatalf("ClientIP(%q) = trusted %q but the rightmost XFF hop is not trusted (walk returns peer)", s, out)
+			}
+			if h := hopIP(strings.TrimSpace(parts[runLeft])); h == nil || h.String() != out {
+				t.Fatalf("ClientIP(%q) = trusted %q, walk predicts %q", s, out, strings.TrimSpace(parts[runLeft]))
+			}
+		}
+		// P3: left-append never changes a stopped-at-untrusted walk.
+		if walkStopsAtUntrusted(xff) {
+			if out2 := a.ClientIP(reqFor(peer, "203.0.113.250,"+xff)); out2 != out {
+				t.Fatalf("left-appended hop changed ClientIP(%q): %q -> %q", s, out, out2)
+			}
+		}
 	})
 }
