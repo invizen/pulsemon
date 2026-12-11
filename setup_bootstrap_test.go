@@ -3,12 +3,306 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"pulsemon/internal/store"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 )
+
+// TestFix_FirstUserConcurrentSingleAdmin pins the single first-admin
+// invariant on the production path: N concurrent bootstrap POSTs (the
+// fresh-install surface is open to the whole LAN) must yield exactly ONE
+// account — the winner's AddUserMode runs COUNT + INSERT +
+// auth_bootstrapped in one BEGIN IMMEDIATE transaction, the losers see
+// user_count > 0 inside the transaction and get 409. A DB-level
+// (*store.Store).AddUser helper duplicating this invariant as a
+// non-atomic autocommit COUNT-then-INSERT would let a concurrent pair on
+// an empty table both read n==0 and mint two "first" admins, and would
+// never set auth_bootstrapped — the API and CLI therefore both go
+// through AuthState.AddUserMode, and this test pins the atomic path that
+// owns the invariant.
+func TestFix_FirstUserConcurrentSingleAdmin(t *testing.T) {
+	db := newTestDB(t)
+	srv := NewServer(db, NewProbeWorker(db))
+	httpSrv := httptest.NewServer(srv.authGate())
+	defer httpSrv.Close()
+
+	const N = 8
+	var wg sync.WaitGroup
+	codes := make([]int, N)
+	for i := 0; i < N; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			body := fmt.Sprintf(`{"username":"user%d","password":"secretpw%d"}`, i, i)
+			resp, err := httpSrv.Client().Post(httpSrv.URL+"/api/auth/users", "application/json", strings.NewReader(body))
+			if err != nil {
+				t.Errorf("bootstrap POST %d: %v", i, err)
+				return
+			}
+			resp.Body.Close()
+			codes[i] = resp.StatusCode
+		}(i)
+	}
+	wg.Wait()
+
+	var ok, conflict, unauthorized, throttled int
+	for i, c := range codes {
+		switch c {
+		case http.StatusOK:
+			ok++
+		case http.StatusConflict:
+			conflict++
+		case http.StatusTooManyRequests:
+			// The setup path is per-IP throttled:
+			// N simultaneous KDF-paying attempts from one address can
+			// exceed the window, so a latecomer may be refused BEFORE
+			// bcrypt. Same single-admin invariant — still a rejection,
+			// just an earlier door.
+			throttled++
+		case http.StatusUnauthorized:
+			// Latecomer: the winner's commit has already flipped
+			// Enabled() (user_count > 0), so the auth gate rejects
+			// the anonymous POST before it reaches the handler.
+			// Same single-admin invariant, just a later door.
+			unauthorized++
+		default:
+			t.Errorf("bootstrap POST %d: status %d, want 200, 409, or 401", i, c)
+		}
+	}
+	if ok != 1 {
+		t.Errorf("concurrent bootstraps: %d x 200 (%d x 409), want exactly 1 x 200 (the first-admin invariant): codes=%v", ok, conflict, codes)
+	}
+	if n, err := db.UserCount(); err != nil || n != 1 {
+		t.Fatalf("user count = %d (err %v), want 1 (one and only one first account)", n, err)
+	}
+	var isAdmin int
+	if err := db.QueryRow("SELECT COUNT(*) FROM users WHERE is_admin = 1").Scan(&isAdmin); err != nil {
+		t.Fatal(err)
+	}
+	if isAdmin != 1 {
+		t.Errorf("admin count = %d, want 1 (the single first account is the admin)", isAdmin)
+	}
+	if db.GetSetting("auth_bootstrapped") != "1" {
+		t.Error("auth_bootstrapped not set with the first account (must commit atomically with it)")
+	}
+}
+
+// ---- consolidated from main_server_test.go ----
+
+// Pin the production server timeouts — slowloris protection
+// (read/idle/header caps) plus a server-level WriteTimeout that bounds a
+// client that never reads its response. The slow writers (the ~60s POST
+// /api/update, a max-timeout 30s sensor ping, a settings test on a hanging
+// relay) each extend their own deadline (see handleUpdate), so the 30s
+// server default does not cut them off.
+func TestNewHTTPServerTimeouts(t *testing.T) {
+	h := http.NewServeMux()
+	srv, _, _ := newHTTPServer(h)
+
+	if srv.Handler != h {
+		t.Fatalf("Handler = %v, want the given handler", h)
+	}
+	if srv.ReadHeaderTimeout != 5*time.Second {
+		t.Errorf("ReadHeaderTimeout = %v, want 5s", srv.ReadHeaderTimeout)
+	}
+	if srv.ReadTimeout != 30*time.Second {
+		t.Errorf("ReadTimeout = %v, want 30s", srv.ReadTimeout)
+	}
+	if srv.IdleTimeout != 120*time.Second {
+		t.Errorf("IdleTimeout = %v, want 120s", srv.IdleTimeout)
+	}
+	if srv.MaxHeaderBytes != 64<<10 {
+		t.Errorf("MaxHeaderBytes = %d, want %d", srv.MaxHeaderBytes, 64<<10)
+	}
+	if srv.WriteTimeout != 30*time.Second {
+		t.Errorf("WriteTimeout = %v, want 30s (the slow handlers extend their own deadlines)", srv.WriteTimeout)
+	}
+}
+
+// ---- consolidated from open_mode_host_shape_test.go ----
+
+// TestSetupHostSafeTable pins the default (PULSEMON_ALLOWED_HOSTS unset)
+// shape heuristic for the unauthenticated open surfaces: LAN-shaped Hosts
+// (IP literals, localhost, single-label names, reserved-suffix names) are
+// served, while public multi-label DNS names — the only shape a remote
+// DNS-rebinding page can present in Host — are refused.
+func TestSetupHostSafeTable(t *testing.T) {
+	for _, tc := range []struct {
+		in   string
+		want bool
+	}{
+		// IP literals (the direct-LAN access shape).
+		{"192.168.1.50", true},
+		{"192.168.1.50:9299", true},
+		{"10.0.0.1:8080", true},
+		{"[::1]", true},
+		{"[2001:db8::5]:9299", true},
+		// localhost.
+		{"localhost", true},
+		{"localhost:9299", true},
+		{"LOCALHOST", true}, // case-insensitive (splitHostPortLenient lowers)
+		// Single-label LAN names (search domain / mDNS).
+		{"zentest", true},
+		{"zentest:9299", true},
+		// Reserved suffixes (not registrable on the public Internet).
+		{"pulsemon.local", true},
+		{"pulsemon.local:9299", true},
+		{"pulsemon.local.", true}, // trailing dot
+		{"node.lan", true},
+		{"host.home.arpa", true},
+		{"svc.internal", true},
+		{"box.localdomain", true},
+		// Public multi-label names: a rebinding page's only shape.
+		{"evil.example", false},
+		{"rebind.example:9299", false},
+		{"sub.evil.example", false},
+		{"pulsemon.invizen.com", false}, // reverse-proxy public hostname
+		// Suffix matching is anchored to the tail.
+		{"notlocal.com", false},
+		{"evil.local.evil.com", false},
+		// Degenerate Host-less (HTTP/1.0) case: non-browser, stays open
+		// (matches the pre-gate behavior; no browser sends it).
+		{"", true},
+	} {
+		if got := setupHostSafe(tc.in); got != tc.want {
+			t.Errorf("setupHostSafe(%q) = %v, want %v", tc.in, got, tc.want)
+		}
+	}
+}
+
+// TestSetupModeDefaultShapeGate pins the default (no PULSEMON_ALLOWED_HOSTS)
+// bootstrap gate end-to-end: a rebinding-style public-zone Host is refused
+// with 421 and no account is created, while LAN-shaped Hosts bootstrap
+// normally.
+func TestSetupModeDefaultShapeGate(t *testing.T) {
+	t.Setenv("PULSEMON_ALLOWED_HOSTS", "")
+
+	// Public-zone Host (the rebinding page's shape): refused, no account.
+	{
+		db := newTestDB(t)
+		srv := NewServer(db, NewProbeWorker(db))
+		if c := setupBootstrapPost(t, srv, "rebind.example:9299"); c != http.StatusMisdirectedRequest {
+			t.Fatalf("rebind bootstrap (default): %d, want 421", c)
+		}
+		if n, err := db.UserCount(); err != nil || n != 0 {
+			t.Fatalf("user count after rejected bootstrap = %d (err %v), want 0", n, err)
+		}
+	}
+
+	// LAN-shaped Hosts: bootstrap normally.
+	for _, host := range []string{"192.168.1.50:9299", "pulsemon.local:9299", "zentest:9299"} {
+		db := newTestDB(t)
+		srv := NewServer(db, NewProbeWorker(db))
+		if c := setupBootstrapPost(t, srv, host); c != http.StatusOK {
+			t.Fatalf("LAN-shaped bootstrap (Host %s): %d, want 200", host, c)
+		}
+	}
+}
+
+// TestAuthOffDefaultShapeGate pins the default (no PULSEMON_ALLOWED_HOSTS)
+// auth-off gate end-to-end: /api/ reads AND writes from a public-zone Host
+// are refused with 421 (nothing is persisted), while LAN-shaped Hosts are
+// served; healthz and the static UI stay open to every host in every state.
+func TestAuthOffDefaultShapeGate(t *testing.T) {
+	t.Setenv("PULSEMON_ALLOWED_HOSTS", "")
+	srv := newAuthOffServer(t)
+
+	// The data endpoints a rebinding page reads: refused by default.
+	for _, path := range []string{"/api/sensors", "/api/settings"} {
+		if c := authOffGet(t, srv, path, "rebind.example:9299"); c != http.StatusMisdirectedRequest {
+			t.Fatalf("%s from public-zone host: %d, want 421", path, c)
+		}
+	}
+	// A reverse proxy's public hostname is the same shape: refused.
+	if c := authOffGet(t, srv, "/api/sensors", "pulsemon.invizen.com:9299"); c != http.StatusMisdirectedRequest {
+		t.Fatalf("proxy-hostname read: %d, want 421", c)
+	}
+
+	// LAN-shaped Hosts: served.
+	for _, host := range []string{"192.168.1.206:9299", "zentest:9299"} {
+		if c := authOffGet(t, srv, "/api/sensors", host); c != http.StatusOK {
+			t.Fatalf("GET /api/sensors from %s: %d, want 200", host, c)
+		}
+	}
+
+	// healthz (container healthcheck) and the static UI: open to every
+	// host in every state.
+	if c := authOffGet(t, srv, "/api/healthz", "rebind.example:9299"); c != http.StatusOK {
+		t.Fatalf("healthz from public-zone host: %d, want 200 (always open)", c)
+	}
+	if c := authOffGet(t, srv, "/", "rebind.example:9299"); c != http.StatusOK {
+		t.Fatalf("static UI from public-zone host: %d, want 200 (always open)", c)
+	}
+
+	// A mutation from a public-zone Host is refused too, and nothing is
+	// written.
+	req := httptest.NewRequest(http.MethodPost, "/api/sensors",
+		strings.NewReader(`{"name":"r","target":"127.0.0.1","type":"icmp","tags":[],"interval_s":60,"timeout_ms":1000,"loss_warn":25,"down_after":2,"spike_mult":5}`))
+	req.Header.Set("Content-Type", "application/json")
+	req.Host = "rebind.example:9299"
+	req.Header.Set("Origin", "http://rebind.example:9299") // Origin==Host: passes the CSRF gate, so the 421 is the shape gate, not CSRF
+	rr := httptest.NewRecorder()
+	srv.authGate().ServeHTTP(rr, req)
+	if rr.Code != http.StatusMisdirectedRequest {
+		t.Fatalf("mutation from public-zone host: %d, want 421", rr.Code)
+	}
+	if got := len(srv.fetchSensors(context.Background())); got != 0 {
+		t.Fatalf("sensor count after rejected mutation = %d, want 0", got)
+	}
+}
+
+// TestAuthOnNotHostGated pins the invariant that the open-mode Host gate
+// applies ONLY to unauthenticated surfaces: once an account exists,
+// session-authenticated traffic is served from any Host — the session
+// cookie is the credential, and r.Host is client-controlled, so a gate
+// here would lock out legitimate use while protecting no one.
+func TestAuthOnNotHostGated(t *testing.T) {
+	db := newTestDB(t)
+	srv := NewServer(db, NewProbeWorker(db))
+	httpSrv := httptest.NewServer(srv.authGate())
+	defer httpSrv.Close()
+
+	client := &http.Client{}
+	// bootstrapAdmin posts to the httptest server's own Host (a loopback
+	// IP literal — LAN-shaped), so it passes the default gate.
+	bootstrapAdmin(t, client, httpSrv.URL)
+
+	resp, err := client.Post(httpSrv.URL+"/api/auth/login", "application/json",
+		strings.NewReader(`{"username":"admin","password":"secretpw"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	var cookie *http.Cookie
+	for _, c := range resp.Cookies() {
+		if c.Name == authSessionName {
+			cookie = c
+		}
+	}
+	if cookie == nil {
+		t.Fatalf("no session cookie on login: %v", resp.Cookies())
+	}
+
+	// Authenticated read from a public-zone Host: served, not 421.
+	req, _ := http.NewRequest(http.MethodGet, httpSrv.URL+"/api/sensors", nil)
+	req.Host = "evil.example:9299"
+	req.AddCookie(cookie)
+	r2, err := client.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r2.Body.Close()
+	if r2.StatusCode != http.StatusOK {
+		t.Fatalf("authenticated read from public-zone Host: %d, want 200 (no host gate when authed)", r2.StatusCode)
+	}
+}
+
+// ---- consolidated from setup_mode_test.go ----
 
 // TestSetupModeBootstrapOnly locks the pre-bootstrap gate: with zero users in
 // the DB, only the bootstrap surface is reachable — static UI assets,
