@@ -1600,7 +1600,17 @@ func TestM11HandleUpdateKeepsLocksUntilRestartSucceeds(t *testing.T) {
 	if iFail < 0 {
 		t.Fatal("performRestart-failure branch not found")
 	}
-	if seg := api[iFail : iFail+700]; !strings.Contains(seg, "removeStalePreUpdateBackup()") {
+	// Clamp the 700-byte scan window at EOF: the anchor sits near the end
+	// of update_api.go, so a comment-length change before the anchor can
+	// push the raw slice past the end and panic the test. The window's
+	// intent (the backup drop lives in the failed-restart branch, not
+	// somewhere later in the file) survives the clamp — the call sits
+	// ~450 bytes after the anchor.
+	end := iFail + 700
+	if end > len(api) {
+		end = len(api)
+	}
+	if seg := api[iFail:end]; !strings.Contains(seg, "removeStalePreUpdateBackup()") {
 		t.Error("the failed-restart branch must drop the stranded safety copy (M11)")
 	}
 }

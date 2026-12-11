@@ -82,7 +82,7 @@ func handleRestart(exe string, restart bool) int {
 		// did not take, even if the old binary comes back healthy).
 		uErr("service restarted but is not answering healthz yet (" + detail + ")")
 		uErr("rolling back to the previous binary (" + exe + ".prev) and restarting...")
-		// rollbackBinaryFile, not rollbackBinary (m16): on Windows a
+		// rollbackBinaryFile, not rollbackBinary: on Windows a
 		// rename over the still-mapped image fails, and the platform
 		// helper stops the service best-effort first — the same
 		// primitive the watchdog's rollback sites use. On non-Windows
@@ -168,7 +168,7 @@ func handleRollbackRestart(exe string, restart bool) int {
 // detectRestart and performRestart are vars (not plain funcs) so tests can
 // stub them: a unit test must NEVER run systemctl against the host it runs
 // on. The real implementations shell out to systemctl; the stubs in
-// update_restart_test.go just record what would have run.
+// update_test.go's harnesses just record what would have run.
 //
 // performRestart's noBlock argument: ONLY the in-process POST /api/update
 // handler passes true (a blocking restart from inside the server deadlocks
@@ -334,7 +334,7 @@ func userUnitCandidates() []string {
 }
 
 // systemUnitDir is the system unit directory — a var so tests can inject a
-// temp dir (/etc/systemd/system is not writable in tests) [m17]#1.
+// temp dir (/etc/systemd/system is not writable in tests).
 var systemUnitDir = "/etc/systemd/system"
 
 func systemUnitCandidates() []string {
@@ -369,14 +369,14 @@ func sortedDropIns(dir string) []string {
 // wins (callers check it first); this is the fallback. Parses systemd's
 // Environment= shapes quote-aware (a value with spaces survives intact).
 //
-// Scope (review [m17]#1): the scan stops at the ACTIVE unit's bus.
+// Scope: the scan stops at the ACTIVE unit's bus.
 // detectRestartSystemd prefers "user" (install.sh's default) over "system"
 // when both buses report a live pulsemon — a flat last-wins scan across
 // BOTH scopes let a system unit's Environment= silently override the user
-// unit the restart actually targets (the priority inversion n6's
+// unit the restart actually targets (a priority inversion an earlier
 // last-wins change introduced). With no active service detectable
 // (detached run, non-systemd host, transitional state), the full
-// last-wins scan is the fallback (the pre-[m17] behavior). Within a scope,
+// last-wins scan is the fallback (the earlier behavior). Within a scope,
 // last-wins across the main unit + its drop-ins matches systemd's override
 // semantics. EnvironmentFile= lines remain out of scope (recorded residual
 // in DECISIONS — the card's fix is the priority, not new parse surface).

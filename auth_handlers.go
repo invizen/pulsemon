@@ -203,7 +203,7 @@ func (s *Server) handleAuthLogin(w http.ResponseWriter, r *http.Request) {
 	// Per-username lockout: the per-IP throttle above can't see a multi-IP
 	// attacker hammering one account, so this second gate checks the
 	// account's own failure budget — AFTER the per-IP gate.
-	// beginUserAttempt RESERVES the attempt before the KDF (C3: the
+	// beginUserAttempt RESERVES the attempt before the KDF (the
 	// read-only check let N concurrent requests all pass before any of
 	// them recorded); a refused admission skips the KDF. reserved=false
 	// for a known-good exempt pair — its budget is the per-IP layer's.
@@ -251,7 +251,7 @@ func (s *Server) handleAuthLogin(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		// The account's budget was reserved by beginUserAttempt BEFORE
-		// the KDF (C3) — no counting here; this charges the known-good
+		// the KDF — no counting here; this charges the known-good
 		// exemption's revocation counter (no-op for a non-exempt pair).
 		// Unknown names count TOO (the reservation is name-keyed): a
 		// userExists gate would leak an enumeration oracle (a multi-IP
@@ -529,7 +529,7 @@ func (s *Server) reauthCurrentPassword(w http.ResponseWriter, r *http.Request, c
 	// can't see a multi-IP holder of a valid session (a bearer token)
 	// spraying current_password, so the shared failure budget applies —
 	// AFTER the per-IP gate. beginUserAttempt reserves BEFORE the KDF
-	// (C3); the KDF is skipped on the 429.
+	// the KDF is skipped on the 429.
 	admitted, wait, userReserved := s.auth.beginUserAttempt(caller, key)
 	if !admitted {
 		// Refund the per-IP admission: no KDF ran (mirror of the login
@@ -559,7 +559,7 @@ func (s *Server) reauthCurrentPassword(w http.ResponseWriter, r *http.Request, c
 			}
 			return false
 		}
-		// The budget was reserved by beginUserAttempt pre-KDF (C3) — no
+		// The budget was reserved by beginUserAttempt pre-KDF — no
 		// counting here; this charges the known-good exemption's
 		// revocation counter (no-op for a non-exempt pair). The caller
 		// holds a live session, so the account exists by construction

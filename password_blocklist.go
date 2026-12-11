@@ -16,7 +16,7 @@ import "strings"
 // boundary: the hourly login budget (auth.go: loginHourFailMax) is the
 // binding runtime cap. Extend commonPasswords to add entries.
 func isCommonPassword(pw string) bool {
-	// n2: trim so a padded common password ("password ") doesn't slip past
+	// trim so a padded common password ("password ") doesn't slip past
 	// the exact-match blocklist.
 	return commonPasswords[strings.ToLower(strings.TrimSpace(pw))]
 }

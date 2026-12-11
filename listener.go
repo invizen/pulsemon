@@ -58,7 +58,7 @@ func loadListenerCfg(db *store.Store) listenerCfg {
 
 // loadListenerCfgFrom is the db-read-free core of loadListenerCfg: it takes
 // the already-fetched listener_https_port so a settings GET can reuse its
-// single snapshot (m14). tlsDir ignores its arg (env-derived), so nil is
+// single snapshot. tlsDir ignores its arg (env-derived), so nil is
 // fine here.
 func loadListenerCfgFrom(port string) listenerCfg {
 	c := listenerCfg{httpsPort: defaultHTTPSPort}

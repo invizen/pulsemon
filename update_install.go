@@ -161,7 +161,7 @@ func rollbackBinary(exe string) error {
 	// here — the CLI process has exe mapped as its own image, so a plain
 	// prev→exe rename always fails on Windows; update.go routes that
 	// path through rollbackSelf (update_rollback_windows.go), which
-	// sets the mapped image aside as .old first (review-M12).
+	// sets the mapped image aside as .old first.
 	if err := os.Rename(prev, exe); err != nil {
 		return fmt.Errorf("restore previous binary over %s: %w", exe, err)
 	}
@@ -260,7 +260,7 @@ func downgradeGuard(db *store.Store, tag string, allow bool) error {
 func healthzHostPort() (string, string) {
 	addr := os.Getenv("PULSEMON_ADDR")
 	if addr == "" {
-		addr = unitEnvVar("PULSEMON_ADDR") // F16: unit env fallback
+		addr = unitEnvVar("PULSEMON_ADDR") // unit env fallback
 	}
 	switch {
 	case addr == "":
@@ -308,7 +308,7 @@ func healthzTarget() string {
 // defaultHTTPSPort.
 //
 // plainFirst stably moves the http:// candidates ahead of the https://
-// ones (M15): on a plain-HTTP install (no cert configured) the https:443
+// ones: on a plain-HTTP install (no cert configured) the https:443
 // probe burns its timeout on a port nothing listens on before the plain
 // port is ever tried — with Docker's 8s healthcheck budget that is most
 // of the budget. The updater's waitHealthy/waitSensorCount keep the

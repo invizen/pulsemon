@@ -161,7 +161,7 @@ type probeSeries struct {
 	lost24  int
 
 	// partialUntil (unix seconds; 0 = complete) marks a series warmed from
-	// the LIMIT-60 fallback after its Phase-1 24h chunk failed twice (m6):
+	// the LIMIT-60 fallback after its Phase-1 24h chunk failed twice:
 	// its 24h counters cover only the last 60 probes, not a 24h window.
 	// Past this instant the live window is a full 24h and the mark lapses.
 	partialUntil int64
@@ -170,7 +170,7 @@ type probeSeries struct {
 // isPartial reports whether the 24h counters are still a truncated warm
 // fallback at nowUnix. Caller holds ps.mu (read). Internal marker only:
 // surfacing it in the SensorStats JSON would touch api_sensors.go/web/,
-// which are outside lane B (see DECISIONS m6).
+// which are outside lane B (see DECISIONS).
 func (ps *probeSeries) isPartial(nowUnix int64) bool { return ps.partialUntil > nowUnix }
 
 // warmListedSeam is a test seam, called right after warmStats'
@@ -324,7 +324,7 @@ func (pw *ProbeWorker) warmStats(ctx context.Context) {
 			// ts_ms (epoch ms) -> the series' epoch-seconds unit.
 			e := probeEntry{ts: tsMS / 1000, tsMS: tsMS, rtt: float32(math.NaN()), manual: mRaw == 1}
 			// rttFinite: a corrupt REAL (±Inf, above MaxFloat32) stays the
-			// NaN sentinel instead of casting to +Inf (m7).
+			// NaN sentinel instead of casting to +Inf.
 			if rtt != nil && rttFinite(*rtt) {
 				e.rtt = float32(*rtt)
 			}
@@ -337,7 +337,7 @@ func (pw *ProbeWorker) warmStats(ctx context.Context) {
 		}
 		if readErr != nil {
 			log.Printf("stats warm: 24h chunk read ended early: %v", readErr)
-			// m8: the chunk's Phase-1 series is PARTIAL — drop it so the
+			// the chunk's Phase-1 series is PARTIAL — drop it so the
 			// slow split re-queues these sensors for the last-60 backfill
 			// (a complete superset read, or skipped on its own failure).
 			// Publishing a truncated window as complete is the defect.
@@ -348,7 +348,7 @@ func (pw *ProbeWorker) warmStats(ctx context.Context) {
 		}
 		return true
 	}
-	// m6: a failed chunk is retried ONCE with the same 24h query before the
+	// a failed chunk is retried ONCE with the same 24h query before the
 	// sensors fall to the LIMIT-60 backfill, which is a superset only for
 	// slow sensors — for a fast sensor it would publish 60 rows as the
 	// 24h window. Sensors whose retry also fails are recorded in
@@ -423,7 +423,7 @@ func (pw *ProbeWorker) warmStats(ctx context.Context) {
 		}
 		if readErr != nil {
 			log.Printf("stats warm: last-60 backfill read ended early for %s: %v", k.id, readErr)
-			// m8: keep the Phase-1 series (a complete 24h window) — a
+			// keep the Phase-1 series (a complete 24h window) — a
 			// truncated tail must not overwrite it; the sensor stays on
 			// its Phase-1 data (or out of the cache, same as no history).
 			return
@@ -522,7 +522,7 @@ func (pw *ProbeWorker) warmStats(ctx context.Context) {
 		// fresher entry while this chunk query was in flight. Carry the
 		// newer tail over so the warm snapshot never goes backwards
 		// (append keeps counters coherent).
-		// m9: carry `old` forward even when the warm snapshot is EMPTY — a
+		// carry `old` forward even when the warm snapshot is EMPTY — a
 		// sensor with no historical probes must not be wiped by an empty
 		// snapshot if a live PingNow landed in statsCache during the warm
 		// read. Take the WRITE lock (not RLock) so the carry-over is mutually
@@ -729,7 +729,7 @@ func (pw *ProbeWorker) ResetStatsFor(id string) {
 		ps.fastRetry = false
 		ps.lastHTTPStatus = nil
 		ps.lastCertExpiry = nil
-		ps.gen++ // m9: invalidate any in-flight doProbe status write
+		ps.gen++ // invalidate any in-flight doProbe status write
 	}
 	pw.mu.Unlock()
 	pw.statsMu.Lock()
@@ -749,7 +749,7 @@ func (pw *ProbeWorker) ResetStatsAll() {
 		ps.fastRetry = false
 		ps.lastHTTPStatus = nil
 		ps.lastCertExpiry = nil
-		ps.gen++ // m9: invalidate any in-flight doProbe status write
+		ps.gen++ // invalidate any in-flight doProbe status write
 	}
 	pw.mu.Unlock()
 	pw.statsMu.Lock()
@@ -920,7 +920,7 @@ func computeSensorStats(entries []probeEntry, nowUnix int64, total24, lost24 int
 		hasRTT bool
 		hasAny bool
 	}
-	var buckets [60]bmin // m15: stack, not a 960B heap alloc per sensor per poll
+	var buckets [60]bmin // stack, not a 960B heap alloc per sensor per poll
 	nowMin := nowUnix / 60 * 60
 	for _, e := range entries[i1:] {
 		if e.manual {

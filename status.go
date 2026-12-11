@@ -150,7 +150,7 @@ func (pw *ProbeWorker) deriveStatus(ctx context.Context, c sensorConfig, lastSta
 			break
 		}
 	}
-	// n8: require at least one consecutive failure — a hand-edited
+	// require at least one consecutive failure — a hand-edited
 	// down_after = 0 row must not mark succeeding probes (consec = 0) as
 	// "error" via 0 >= 0. Normal down_after >= 1 is unchanged (consec >= 1
 	// implies consec > 0).

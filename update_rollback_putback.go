@@ -6,12 +6,12 @@ import (
 )
 
 // rollbackSelfSetAside is the platform-neutral body of the MANUAL
-// `pulsemon update rollback` restore (review-M12): set the current image
+// `pulsemon update rollback` restore: set the current image
 // aside, rename prev into the freed slot, and PUT THE SET-ASIDE IMAGE
 // BACK if that rename fails — a failed rollback must never leave the exe
 // path missing.
 //
-// renameFn is a seam (R1 follow-up nit on 8090b4f) so the prev->exe-
+// renameFn is a seam so the prev->exe-
 // FAILS path can be executed BEHAVIORALLY on the Linux gate box instead
 // of source-shape-only: the Windows build passes os.Rename; a test
 // injects the mapped-image failure. os.Remove stays direct — removing a

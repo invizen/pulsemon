@@ -902,3 +902,262 @@ func TestSettingsTestExtendsWriteDeadline(t *testing.T) {
 		t.Errorf("settings-test write deadline = %v from now, want ~45s", rem)
 	}
 }
+
+// TestDocCommentRefsResolve pins the comment policy (DECISIONS
+// comment-policy-slug-pointers, 2026-12-11): docs and production comments
+// cite test FUNCTION names (stable across file consolidations), never a
+// nonexistent *_test.go, and production comments never carry bare
+// review-batch IDs. Every cited Test* name must resolve to a real test
+// function, a unique prefix of exactly one real test, or a production
+// method (ProbeWorker.TestWebhook); historical names in old DECISIONS
+// entries live in docRefAllowlist. Positive controls assert the scanners
+// see the real tree, so a broken scanner cannot pass vacuously.
+func TestDocCommentRefsResolve(t *testing.T) {
+	var prodGo, testGo, docs []string
+	filepath.WalkDir(".", func(path string, d os.DirEntry, err error) error {
+		if err != nil {
+			return nil
+		}
+		if d.IsDir() {
+			if d.Name() == ".git" || d.Name() == "data" || d.Name() == "node_modules" {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		switch {
+		case strings.HasSuffix(path, "_test.go"):
+			testGo = append(testGo, path)
+		case strings.HasSuffix(path, ".go"):
+			prodGo = append(prodGo, path)
+		case strings.HasPrefix(path, "docs"+string(filepath.Separator)) && strings.HasSuffix(path, ".md"):
+			docs = append(docs, path)
+		}
+		return nil
+	})
+	sort.Strings(prodGo)
+	sort.Strings(testGo)
+	sort.Strings(docs)
+	if len(prodGo) == 0 || len(testGo) == 0 || len(docs) == 0 {
+		t.Fatalf("scan saw no files (prod=%d test=%d docs=%d)", len(prodGo), len(testGo), len(docs))
+	}
+
+	testRe := regexp.MustCompile(`(?m)^func (Test[A-Za-z0-9_]*)\(`)
+	methRe := regexp.MustCompile(`(?m)^func \([^)]*\) (Test[A-Za-z0-9_]*)\(`)
+	realTests := map[string]bool{}
+	for _, p := range testGo {
+		for _, m := range testRe.FindAllStringSubmatch(readSource(t, p), -1) {
+			realTests[m[1]] = true
+		}
+	}
+	prodMethods := map[string]bool{}
+	for _, p := range prodGo {
+		for _, m := range methRe.FindAllStringSubmatch(readSource(t, p), -1) {
+			prodMethods[m[1]] = true
+		}
+	}
+	if len(realTests) < 1000 {
+		t.Fatalf("only %d test funcs found — scanner broken?", len(realTests))
+	}
+	if !prodMethods["TestWebhook"] {
+		t.Fatalf("method scanner missed ProbeWorker.TestWebhook")
+	}
+	sample := extractGoComments(`s := "// not a comment" // real comment`)
+	if len(sample) != 1 || !strings.Contains(sample[0], "real comment") {
+		t.Fatalf("extractGoComments broken: %q", sample)
+	}
+
+	resolves := func(name string) bool {
+		if realTests[name] || prodMethods[name] {
+			return true
+		}
+		count, hit := 0, ""
+		for r := range realTests {
+			if strings.HasPrefix(r, name) && r != name {
+				count++
+				if count > 1 {
+					return false
+				}
+				hit = r
+			}
+		}
+		return count == 1 && hit != ""
+	}
+
+	refRe := regexp.MustCompile(`\bTest[A-Z][A-Za-z0-9_]*`)
+	fileRe := regexp.MustCompile(`[A-Za-z0-9_]+_test\.go`)
+	idRe := regexp.MustCompile(`\b(M[0-9]{1,2}|m[0-9]{1,2}|n[0-9]{1,2}|N[0-9]|F[0-9]{1,2}|C[0-9]|W2-A|R1)\b`)
+
+	existingFiles := map[string]bool{}
+	for _, p := range testGo {
+		existingFiles[filepath.Base(p)] = true
+	}
+
+	var bad []string
+	docsRefs := 0
+	for _, p := range docs {
+		src := readSource(t, p)
+		for _, m := range refRe.FindAllString(src, -1) {
+			docsRefs++
+			if !resolves(m) && !docRefAllowlist[m] {
+				bad = append(bad, p+" cites "+m+" (no such test)")
+			}
+		}
+	}
+	if docsRefs < 500 {
+		t.Fatalf("docs scan only saw %d Test refs — scanner broken?", docsRefs)
+	}
+	for _, p := range prodGo {
+		src := readSource(t, p)
+		for _, m := range refRe.FindAllString(src, -1) {
+			if !resolves(m) {
+				bad = append(bad, p+" cites "+m+" (no such test or method)")
+			}
+		}
+		for _, m := range fileRe.FindAllString(src, -1) {
+			if !existingFiles[m] {
+				bad = append(bad, p+" cites nonexistent "+m)
+			}
+		}
+		for _, c := range extractGoComments(src) {
+			for _, im := range idRe.FindAllStringIndex(c, -1) {
+				// Slug form (M8-per-series-rwmutex) is allowed: the ID is
+				// followed by a dash or word char. A bare ID is followed by
+				// anything else (or ends the comment).
+				if im[1] < len(c) {
+					b := c[im[1]]
+					if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' {
+						continue
+					}
+				}
+				bad = append(bad, p+" comment carries bare review ID "+c[im[0]:im[1]])
+			}
+		}
+	}
+	if len(bad) > 0 {
+		sort.Strings(bad)
+		t.Errorf("%d unresolved doc/comment refs:\n%s", len(bad), strings.Join(bad, "\n"))
+	}
+}
+
+// extractGoComments returns the // and /* */ comments in src, skipping
+// string, rune, and raw-string literals (a // inside a string is data).
+func extractGoComments(src string) []string {
+	var out []string
+	i, n := 0, len(src)
+	for i < n {
+		c := src[i]
+		switch {
+		case c == '"' || c == '\'':
+			q := c
+			i++
+			for i < n && src[i] != q {
+				if src[i] == '\\' {
+					i++
+				}
+				i++
+			}
+			i++
+		case c == '`':
+			i++
+			for i < n && src[i] != '`' {
+				i++
+			}
+			i++
+		case c == '/' && i+1 < n && src[i+1] == '/':
+			j := i
+			for i < n && src[i] != '\n' {
+				i++
+			}
+			out = append(out, src[j:i])
+		case c == '/' && i+1 < n && src[i+1] == '*':
+			j := i
+			i += 2
+			for i+1 < n && !(src[i] == '*' && src[i+1] == '/') {
+				i++
+			}
+			if i > n {
+				i = n
+			} else {
+				i += 2
+			}
+			out = append(out, src[j:i])
+		default:
+			i++
+		}
+	}
+	return out
+}
+
+// docRefAllowlist: Test names cited in historical DECISIONS entries for
+// tests since renamed or removed. The guard resolves current names only;
+// every entry here was unresolved at policy adoption (2026-12-11).
+var docRefAllowlist = map[string]bool{
+	"TestAdminGate":                         true,
+	"TestAlertGate":                         true,
+	"TestApplyProviderUpdate":               true,
+	"TestAuth":                              true,
+	"TestAuthOffRebindingUnsetStaysOpen":    true,
+	"TestAuthRefund":                        true,
+	"TestAuthThrottleEdge":                  true,
+	"TestCGNAT":                             true,
+	"TestCheckWebhookIP":                    true,
+	"TestCookie":                            true,
+	"TestCookieRenewal":                     true,
+	"TestDialCheckedCleartext":              true,
+	"TestEnabled":                           true,
+	"TestExpired":                           true,
+	"TestFix_M10a":                          true,
+	"TestGzip":                              true,
+	"TestHourlyBudget":                      true,
+	"TestHttps":                             true,
+	"TestInstaller":                         true,
+	"TestKnownGood":                         true,
+	"TestListener":                          true,
+	"TestLoginThrottle":                     true,
+	"TestLoginThrottleHardCapWipesUserMaps": true,
+	"TestLoginUnknownUserDoesNotRecordUserFail": true,
+	"TestLossWarn": true,
+	"TestM11UnhealthyPathDropsBackupWhenRestoreImpossible": true,
+	"TestMaintenanceZeroActiveSensors":                     true,
+	"TestNewHTTPServer":                                    true,
+	"TestOriginGate":                                       true,
+	"TestPerformRestartWindowsExternalBranch":              true,
+	"TestPerformRestartWindowsServiceBranch":               true,
+	"TestPingNow":                                          true,
+	"TestProbeHTTP":                                        true,
+	"TestProbeHTTPS":                                       true,
+	"TestProbeM14bCancelledCtx":                            true,
+	"TestProbesCoveringIndexMigration":                     true,
+	"TestR1RollbackSelfSetAside":                           true,
+	"TestRedirect":                                         true,
+	"TestResolveICMPTargetSweep":                           true,
+	"TestReviewM12WindowsRollbackSelfSetAsideShape":        true,
+	"TestRunUpdate_":                                       true,
+	"TestSMTP":                                             true,
+	"TestSelfRestartRefusesWithoutRecovery":                true,
+	"TestSelfUpdateBacksUpDBBeforeSwap":                    true,
+	"TestSendSMTP":                                         true,
+	"TestSession":                                          true,
+	"TestSessionCookieSlide":                               true,
+	"TestSessionUser":                                      true,
+	"TestSettingsPutReloadsSnapshotWhenMaintenanceTxFails": true,
+	"TestSetupModeAllowedHostsUnset":                       true,
+	"TestShutdownAlerts":                                   true,
+	"TestSmtp":                                             true,
+	"TestStartListener":                                    true,
+	"TestStormPartialRecoveryAlwaysAdmitted":               true,
+	"TestStormRecoveryAlwaysAdmitted":                      true,
+	"TestTLS":                                              true,
+	"TestTestWebhook":                                      true,
+	"TestThrottle":                                         true,
+	"TestUpdate":                                           true,
+	"TestUpdate_":                                          true,
+	"TestUserLock":                                         true,
+	"TestValidSession":                                     true,
+	"TestValidateWebhook":                                  true,
+	"TestVerifyDownloadedAsset_":                           true,
+	"TestVerifyReleaseSignature_":                          true,
+	"TestWindows":                                          true,
+	"TestWindowsRecoveryRestart":                           true,
+	"TestWindowsSelfRestartHelper":                         true,
+}

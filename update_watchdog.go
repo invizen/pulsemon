@@ -43,7 +43,7 @@ func runWatchdog(prev, dst, bus string, timeout time.Duration, oldPid int) int {
 	if oldPid > 0 && !waitForProcessExit(oldPid, wdOldProcTimeout) {
 		uErr("watchdog: old server process " + strconv.Itoa(oldPid) +
 			" still alive after " + wdOldProcTimeout.String() + "; exiting without touching the binary (its health is not the new one's)")
-		// M11: early exit — the spawning server never died (its restart
+		// early exit — the spawning server never died (its restart
 		// failed or hung), so no consumer will ever run: drop the safety
 		// copy instead of stranding a full plaintext DB copy on disk.
 		removeStalePreUpdateBackup()
@@ -59,7 +59,7 @@ func runWatchdog(prev, dst, bus string, timeout time.Duration, oldPid int) int {
 		}
 		if !errors.Is(err, errUpdateLockHeld) || !time.Now().Before(lockDeadline) {
 			uErr("watchdog: update lock: " + err.Error())
-			// M11: same dead end as the old-PID timeout — this watchdog
+			// same dead end as the old-PID timeout — this watchdog
 			// will not run, so the safety copy must not be stranded.
 			// (If a concurrent update holds the lock it writes its own
 			// backup atomically; the worst case here is a skipped later
@@ -79,7 +79,7 @@ func runWatchdog(prev, dst, bus string, timeout time.Duration, oldPid int) int {
 		// incident left a HEALTHY service with its sensors wiped. This
 		// is the belt-and-suspenders check (DB restore + binary rollback
 		// if the live sensor count dropped below the pre-update one).
-		// M11: the verifier reports its own outcome — a restore or
+		// the verifier reports its own outcome — a restore or
 		// rollback failure exits 1 (the box needs a human) instead of
 		// a silent 0.
 		if !verifySensorsIntactWatchdog(db, prev, dst, bus) {
@@ -91,15 +91,15 @@ func runWatchdog(prev, dst, bus string, timeout time.Duration, oldPid int) int {
 	if db != nil {
 		db.Close()
 	}
-	// M11: the unhealthy path must not strand pulsemon.db.preupdate
+	// the unhealthy path must not strand pulsemon.db.preupdate
 	// (a full plaintext copy of the DB secrets) silently, and rolling
 	// the binary back over a DB the broken release migrated forward can
 	// crash-loop the rolled-back binary. When a backup exists, restore
 	// it under the same confirmed-stopped contract the verifier uses
 	// (stop if needed, then re-read the state — a restore under a live
 	// writer corrupts data). When the restore is IMPOSSIBLE, the backup
-	// is KEPT (tightened to 0600) as the manual-restore anchor — R1
-	// follow-up adjudication: dropping it interacted with M14's
+	// is KEPT (tightened to 0600) as the manual-restore anchor —
+	// adjudicated: dropping it interacted with the
 	// refuse-newer-schema guard (rolled-back OLD binary + forward-
 	// migrated DB + no backup = crash-loop with no recovery artifact);
 	// the same secrets already live in the live DB in the same
@@ -137,10 +137,10 @@ func runWatchdog(prev, dst, bus string, timeout time.Duration, oldPid int) int {
 			if sErr != nil {
 				why += ", err=" + sErr.Error()
 			}
-			// KEEP + loud log (R1 follow-up; see the block comment):
+			// KEEP + loud log (see the block comment):
 			// no restore under a live writer, but the copy stays as
 			// the operator's recovery anchor — the rolled-back binary
-			// may refuse a forward-migrated schema (M14) and this is
+			// may refuse a forward-migrated schema and this is
 			// then the only artifact that matches it.
 			uErr("watchdog: cannot confirm the service is stopped (" + why + ") — KEPT the pre-update backup " + bkp + " (0600) as the manual-restore anchor instead of restoring under a live writer; if the rolled-back binary refuses the database schema, stop the service and restore " + bkp + " over the data DB manually")
 			if cerr := os.Chmod(bkp, 0o600); cerr != nil {
@@ -177,7 +177,7 @@ func runWatchdog(prev, dst, bus string, timeout time.Duration, oldPid int) int {
 		uInfo("watchdog: service restarted with the previous binary")
 	}
 	if restoreIncomplete {
-		// M11: the DB restore was owed and failed — the box needs a
+		// the DB restore was owed and failed — the box needs a
 		// human (the binary rollback still ran; see the message above).
 		return 1
 	}
@@ -188,7 +188,7 @@ func runWatchdog(prev, dst, bus string, timeout time.Duration, oldPid int) int {
 // the pre-update DB and rolls the binary back: a live process must not have
 // the DB open (the restore removes -wal/-shm and rewrites the file) nor be
 // holding the binary image. Platform default (Linux): systemctl stop on the
-// SPAWN-TIME bus (the bus the watchdog was launched with — C4: re-detecting
+// SPAWN-TIME bus (the bus the watchdog was launched with — re-detecting
 // via detectRestartSystemd() reports "" for every transitional state, so a
 // mid-activating/deactivating service was undetectable and the stop
 // refused; the spawn-time bus is the one the service actually runs on).
@@ -218,7 +218,7 @@ var stopForRestoreFn = func(bus string) error {
 // know whether a live process is holding the DB open BEFORE it rewrites
 // the file (a restore under a live writer corrupts the data). Platform
 // default (Linux): systemctl is-active on the SPAWN-TIME bus (the bus the
-// watchdog was launched with). C4: the pre-fix version re-detected the bus
+// watchdog was launched with). The pre-fix version re-detected the bus
 // via detectRestartSystemd(), which exits non-zero for EVERY non-active
 // state — so a service mid-activating/deactivating (both holding the DB:
 // InitSchema, WAL flush) detected as "no bus" and was reported "stopped",
@@ -342,7 +342,7 @@ func restoreDatabaseFile(backup, live string) error {
 	// The staged temp file is complete and synced — only now may the live
 	// -wal/-shm be removed (they replay over the snapshot otherwise) and the
 	// temp file renamed into place.
-	// Removal failures are fatal BEFORE the rename (m16): a surviving
+	// Removal failures are fatal BEFORE the rename: a surviving
 	// -wal would replay stale frames over the restored DB on the next
 	// open. ErrNotExist is the normal case (no sidecars) and passes.
 	if err := os.Remove(live + "-wal"); err != nil && !errors.Is(err, os.ErrNotExist) {
@@ -381,7 +381,7 @@ func restoreDatabaseFile(backup, live string) error {
 // would vanish: every finding also goes to pulsemon-watchdog.log next to
 // the DB — the operator's only post-mortem record.
 //
-// M11: the return value is the self-heal's outcome — false when a DB
+// the return value is the self-heal's outcome — false when a DB
 // restore or binary rollback FAILED or could not proceed (stop denied,
 // state unconfirmed): runWatchdog then exits 1 (the box needs a human).
 // Clean skips (no backup, empty baseline, intact sensors, unverifiable
@@ -432,7 +432,7 @@ func verifySensorsIntactWatchdog(db *store.Store, prevBin, dstBin, bus string) b
 		logLine("no sensors in the pre-update backup — nothing to verify")
 		// The backup is a full DB copy (secrets included) and this is
 		// the healthy path's terminal point: nothing will consume it
-		// (m16). An empty baseline carries no restore value anyway.
+		// An empty baseline carries no restore value anyway.
 		if err := os.Remove(backup); err != nil && !errors.Is(err, os.ErrNotExist) {
 			logLine("note: unused pre-update backup %s could not be removed (%v)", backup, err)
 		}
@@ -485,7 +485,7 @@ func verifySensorsIntactWatchdog(db *store.Store, prevBin, dstBin, bus string) b
 		// ones included) the state must be CONFIRMED stopped before the
 		// file is touched: systemctl stop returns only once the unit is
 		// fully down, so a clean stop re-reads as "inactive" — anything
-		// else means a writer may still be alive (C4).
+		// else means a writer may still be alive.
 		state, sErr = serviceStateFn(bus)
 		if sErr != nil || state != "stopped" {
 			logLine("refusing DB restore: service state=%q err=%v — a live service would hold the DB open, so nothing was restored; check the pulsemon service, then restore the DB from %s and the binary from %s if needed", state, sErr, backup, prevBin)
@@ -581,7 +581,7 @@ func watchdogTimeout() time.Duration {
 // .service unit so it lives in its own cgroup — a plain detach (Setsid)
 // keeps it inside pulsemon.service's cgroup, where KillMode=control-group
 // (the default) kills it with the service on the very restart it was
-// guarding. (C1: the transient unit is NOT a --scope — see
+// guarding. (The transient unit is NOT a --scope — see
 // buildWatchdogCommand.)
 func spawnUpdateWatchdog(exe, bus string) error {
 	cmd := buildWatchdogCommand(exe, bus)
@@ -590,7 +590,7 @@ func spawnUpdateWatchdog(exe, bus string) error {
 	// complete when Run returns. The old Start() returned before
 	// systemd-run had the unit registered at all, and an immediate
 	// performRestart could SIGTERM the not-yet-detached watchdog
-	// (m16). The plain (non-systemd) command IS the long-running
+	// The plain (non-systemd) command IS the long-running
 	// watchdog and must stay detached.
 	if run := systemdRunPath(); run != "" && cmd.Path == run {
 		return cmd.Run()
@@ -615,7 +615,7 @@ func spawnUpdateWatchdog(exe, bus string) error {
 //     `systemd-run [--user] --no-block --collect [--setenv=K=V ...] --`,
 //     creating a transient .service unit in an independent cgroup that
 //     `systemctl restart pulsemon` cannot kill (KillMode=control-group
-//     kills only the unit's own cgroup). C1: NOT `--scope` — systemd 259
+//     kills only the unit's own cgroup). NOT `--scope` — systemd 259
 //     rejects `--scope --no-block` with an immediate rc=1 (a scope
 //     execvp's the binary in the caller's cgroup, so --no-block has
 //     nothing to defer), which made the synchronous spawn fail BEFORE
@@ -641,15 +641,15 @@ func buildWatchdogCommand(exe, bus string) *exec.Cmd {
 		"--timeout", watchdogTimeout().String(),
 		"--old-pid", strconv.Itoa(os.Getpid())}
 	if run := systemdRunPath(); bus != "" && run != "" {
-		// C1: a transient .service unit, NOT --scope. systemd 259
+		// a transient .service unit, NOT --scope. systemd 259
 		// rejects `--scope --no-block` outright (immediate rc=1 —
 		// verified on the gate box), so the old shape made this
 		// synchronous spawn fail BEFORE any watchdog existed: the
 		// restart then proceeded with no guardian and no DB backup.
 		// A transient .service is what --no-block is designed for:
 		// the start job is queued, systemd-run returns, and the
-		// watchdog runs under its own unit cgroup (the m16 property
-		// — `systemctl restart pulsemon` cannot reach it).
+		// watchdog runs under its own unit cgroup (the property
+		// `systemctl restart pulsemon` cannot reach it).
 		// --collect garbage-collects the unit once the watchdog
 		// exits.
 		//

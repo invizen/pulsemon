@@ -20,7 +20,7 @@ import (
 // winDgram: unprivileged SOCK_DGRAM ICMP on Windows — the same socket kind
 // ping.exe uses as a normal user (no admin, no CAP_NET_RAW). The Windows IP
 // driver demuxes echo replies to the socket by the ICMP identifier, so we set
-// a per-engine random ID (winDgram.id, m4) in every request; replies are then
+// a per-engine random ID (winDgram.id) in every request; replies are then
 // dispatched by seq + source IP (the source-IP check in Engine.deliver stops cross-sensor
 // misattribution — the same invariant as the Linux datagram path).
 //
@@ -29,7 +29,7 @@ import (
 // WSAENOTSOCK), so no Poll loop is needed here. This is simpler than the Linux
 // path and sidesteps the SIGURG/EINTR trap entirely.
 //
-// m4: fd is a RAW windows.Handle — unlike Linux's *icmp.PacketConn it has no
+// fd is a RAW windows.Handle — unlike Linux's *icmp.PacketConn it has no
 // reference-counted fdMutex, so a Closesocket racing a Sendto could hit a
 // REUSED handle value (another socket the process opened in between).
 // mu + closed serialize them: send holds RLock across Sendto, close takes the

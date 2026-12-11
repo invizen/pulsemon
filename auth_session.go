@@ -72,7 +72,7 @@ func (a *AuthState) CreateSession(ctx context.Context, username, password string
 	// implies userExists (and fails CLOSED on a read error, the safe
 	// direction for a mint), so the separate existence query that used to
 	// precede it was a redundant second post-KDF round trip per login
-	// (m15). The query is live SQLite (ctx-threaded per m14b) and a.mu is
+	// The query is live SQLite (ctx-threaded per m14b) and a.mu is
 	// taken on every authenticated request in authGate — under write
 	// contention (15s busy_timeout) one login would stall the whole API,
 	// so it runs with the lock released.
@@ -133,7 +133,7 @@ func (a *AuthState) CreateSession(ctx context.Context, username, password string
 			if s.user != user {
 				continue
 			}
-			// m1: prune this user's EXPIRED sessions inline before counting.
+			// prune this user's EXPIRED sessions inline before counting.
 			// The opportunistic sweep only runs past 64 sessions, so below
 			// that a user's idle-expired entries still counted toward the
 			// cap and the "oldest" eviction could take a still-valid
@@ -252,7 +252,7 @@ func (a *AuthState) SessionUserAndRenewal(ctx context.Context, tok string, renew
 			return "", false, false, false, 0
 		}
 		if ctx.Err() != nil {
-			// R1-followup2 concern 7: the request ctx died (client
+			// the request ctx died (client
 			// disconnect, or pre-cancelled) and userExists FAILED OPEN
 			// on the resulting read error. That fail-open is a
 			// DB-hiccup tradeoff for a LIVE session, not a validation

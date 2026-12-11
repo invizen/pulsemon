@@ -124,7 +124,7 @@ func fetchRelease(ctx context.Context, client *http.Client, version string) (*gh
 	if err := json.NewDecoder(io.LimitReader(resp.Body, 2<<20)).Decode(&rel); err != nil {
 		return nil, err
 	}
-	// Validate the RESPONSE tag, not just the request (m16): an empty
+	// Validate the RESPONSE tag, not just the request: an empty
 	// or control-char tag must not ride into releaseSelection and the
 	// asset URLs, and an explicit pin must come back as itself — a
 	// /tags/vX.Y.Z endpoint answering with a different tag is not the
@@ -201,7 +201,7 @@ func fetchChecksumSidecar(ctx context.Context, client *http.Client, url string) 
 	// The API asset endpoint (the a.URL fallback for an empty
 	// BrowserDownloadURL) serves JSON metadata UNLESS this Accept
 	// header is set — releaseAsset.URL documents the same contract
-	// (m16). Without it the sidecar fetch decodes JSON as checksums.
+	// Without it the sidecar fetch decodes JSON as checksums.
 	req.Header.Set("Accept", "application/octet-stream")
 	req.Header.Set("Accept-Encoding", "identity")
 	resp, err := client.Do(req)
@@ -243,7 +243,7 @@ func downloadAsset(ctx context.Context, url, dir string) (string, error) {
 	// gets its own 90s budget (with ResponseHeaderTimeout) separate from the
 	// short fetchRelease client: handleUpdate's write deadline is 90s, and a
 	// 30s client timeout would cut off a slow WAN transfer despite that.
-	// m5: clone http.DefaultTransport instead of a bare &http.Transport{} —
+	// clone http.DefaultTransport instead of a bare &http.Transport{} —
 	// the bare one has Proxy: nil (breaking HTTPS_PROXY, which fetchRelease
 	// honors), no TLSHandshakeTimeout, no IdleConnTimeout, and no HTTP/2.
 	// The clone carries the environment proxy + sane TLS/idle timeouts; we
@@ -387,7 +387,7 @@ func verifyDownloadedAsset(ctx context.Context, client *http.Client, sel release
 		if err != nil {
 			// %w: preserve the errReleaseFetch chain — handleUpdate keys
 			// off it to redact upstream URL/DNS/proxy detail from the 502
-			// body (%v broke the chain and leaked it, M3).
+			// body (%v broke the chain and leaked it).
 			return "", fmt.Errorf("no trusted SHA-256 available (sidecar fetch failed: %w)", err)
 		}
 		verifySHA = sidecar
@@ -434,7 +434,7 @@ func fetchReleaseSignature(ctx context.Context, client *http.Client, url string)
 	}
 	req.Header.Set("User-Agent", userAgent())
 	// Same contract as fetchChecksumSidecar: the API asset endpoint
-	// serves JSON metadata without this Accept header (m16).
+	// serves JSON metadata without this Accept header.
 	req.Header.Set("Accept", "application/octet-stream")
 	req.Header.Set("Accept-Encoding", "identity")
 	resp, err := client.Do(req)

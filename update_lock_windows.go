@@ -8,7 +8,7 @@ import (
 	"golang.org/x/sys/windows"
 )
 
-// tryFlock is the Windows analog of the Unix flock (F19): an exclusive
+// tryFlock is the Windows analog of the Unix flock: an exclusive
 // non-blocking byte-range lock via LockFileEx. Returns (false, nil) when
 // another process holds the lock, (false, err) on a real failure. Like
 // flock, a LockFileEx lock is released when the handle closes (process

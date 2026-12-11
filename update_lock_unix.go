@@ -9,7 +9,7 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// tryFlock takes an exclusive NON-BLOCKING flock on f (F19). Returns
+// tryFlock takes an exclusive NON-BLOCKING flock on f. Returns
 // (false, nil) when another process holds the lock, (false, err) on a real
 // failure. flock is the natural cross-process lock on Unix: it is tied to
 // the open file description, so it releases automatically on close or

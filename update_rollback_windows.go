@@ -28,7 +28,7 @@ func rollbackBinaryFile(prev, dst string) error {
 }
 
 // rollbackSelf restores <exe>.prev over <exe> for the MANUAL
-// `pulsemon update rollback` path (review-M12). The CLI process itself
+// `pulsemon update rollback` path. The CLI process itself
 // has <exe> mapped as its loaded image, and a rename OVER a mapped image
 // (MoveFileExW REPLACE_EXISTING) fails with a sharing violation
 // (ERROR_ACCESS_DENIED / ERROR_USER_MAPPED_FILE) even with the service
@@ -41,8 +41,8 @@ func rollbackBinaryFile(prev, dst string) error {
 // exe path missing. The .old file is garbage-collected by
 // cleanupStaleBinary() on the next pulsemon boot.
 //
-// The body lives in the tagless rollbackSelfSetAside (R1 follow-up nit
-// on 8090b4f) so the prev→exe-fails path executes BEHAVIORALLY on the
+// The body lives in the tagless rollbackSelfSetAside (on 8090b4f) so the
+// prev→exe-fails path executes BEHAVIORALLY on the
 // Linux gate box via the renameFn seam; the Win32 rename semantics
 // themselves are reasoned, not executed (no Windows runner on the gate
 // box): see docs/DECISIONS.md → review-M12-windows-rollback-self.

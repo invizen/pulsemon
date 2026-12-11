@@ -170,7 +170,7 @@ func pemBlockFromUpload(in string, wantTypes ...string) (*pem.Block, error) {
 		return nil, fmt.Errorf("no PEM types given")
 	}
 	// 1. Direct PEM decode (text with headers, or with CRLF/whitespace junk).
-	// m14: WALK the blocks, not just the first — `openssl ecparam
+	// WALK the blocks, not just the first — `openssl ecparam
 	// -genkey` emits an EC PARAMETERS block BEFORE the EC PRIVATE KEY
 	// block, and the first-block-only shape rejected that standard
 	// export with "unexpected PEM type". Non-matching blocks are
@@ -199,7 +199,7 @@ func pemBlockFromUpload(in string, wantTypes ...string) (*pem.Block, error) {
 	// 2. Base64 of PEM text (file pasted as one line). TrimSpace
 	// first: pasted base64 carries trailing spaces/tabs and
 	// StdEncoding.DecodeString is strict about everything but \r\n.
-	// Same block walk as step 1 (m14).
+	// Same block walk as step 1.
 	trimmed := strings.TrimSpace(in)
 	if dec, err := base64.StdEncoding.DecodeString(trimmed); err == nil {
 		rest = dec
@@ -360,7 +360,7 @@ var tlsRestartPending int32
 // Tests use it to drain in-flight fires DETERMINISTICALLY: the 200ms fire
 // delay can outlive a cleanup's fixed sleep under load, and a fire landing
 // after the flag clear would set tlsRestarting and 503 the NEXT test's TLS
-// mutation for up to tlsRestartExpiry — the CI flake that hit the M16
+// mutation for up to tlsRestartExpiry — the CI flake that hit the
 // first-install pin on 2026-12-11 (runner load + Go 1.27.5 timing).
 var tlsRestartFires int32
 
@@ -369,7 +369,7 @@ var tlsRestartFn = requestRestart
 // tlsRestarting marks a restart as IN FLIGHT: the restart goroutine sets
 // it under tlsSettingsMu when tlsRestartFn reports the process is being
 // replaced (restarted=true). Concurrent TLS mutations fail with 503
-// instead of renaming files under a restart already underway (M8).
+// instead of renaming files under a restart already underway.
 // Guarded by tlsSettingsMu.
 var tlsRestarting bool
 
@@ -378,7 +378,7 @@ var tlsRestarting bool
 // reports restarted=true as soon as the DETACHED helper process starts —
 // if the helper's `systemctl restart` then fails, the process is never
 // replaced, and a bare flag would stick forever, 503-ing every TLS
-// mutation until a manual restart (R1-followup2 concern 4). Every
+// mutation until a manual restart. Every
 // genuine restarted=true path replaces the process well inside
 // tlsRestartExpiry (SIGTERM from systemctl's stop phase, container
 // self-SIGTERM, re-exec + self-SIGTERM), so by the deadline a
@@ -402,7 +402,8 @@ const tlsRestartExpiry = 60 * time.Second
 // after it — a concurrent TLS PUT/DELETE that acquires the lock while
 // the restart is underway sees tlsRestarting and gets a 503 instead of
 // renaming a new pair under the restart (the mismatched-pair boot race
-// the mutex exists to prevent). History: docs/DECISIONS.md → M8.
+// the mutex exists to prevent). History: docs/DECISIONS.md →
+// tls-upload-delete-race-and-data-dir-hardening.
 func scheduleTLSRestart() {
 	atomic.AddInt32(&tlsRestartFires, 1)
 	go func() {
@@ -419,7 +420,7 @@ func scheduleTLSRestart() {
 			// 503 instead of mutating disk under it. The deadline is
 			// stamped WITH the flag: a detached helper whose restart
 			// never lands must not pin the flag forever
-			// (R1-followup2 concern 4 — tlsRestartGate).
+			// (tlsRestartGate).
 			tlsRestarting = true
 			tlsRestartingUntil = time.Now().Add(tlsRestartExpiry)
 		} else {
@@ -441,7 +442,7 @@ func scheduleTLSRestart() {
 // (the systemd helper's `systemctl restart` failed — the process is
 // still here): the flag and deadline clear, the dedupe flag re-arms so
 // this request's restart can actually schedule, and the mutation
-// proceeds (R1-followup2 concern 4: a failed helper must not 503 the
+// proceeds (a failed helper must not 503 the
 // endpoint forever).
 func tlsRestartGate() bool {
 	if !tlsRestarting {
@@ -459,7 +460,7 @@ func tlsRestartGate() bool {
 }
 
 // tlsSetListenerPort persists the new HTTPS port; a var so a test can
-// force the post-install save-failure path (M16 rollback pin). m14: ctx
+// force the post-install save-failure path (rollback pin). ctx
 // first — the save runs under the request's cancellation.
 var tlsSetListenerPort = func(ctx context.Context, db *store.Store, port int) error {
 	return db.SetSettingCtx(ctx, "listener_https_port", fmt.Sprintf("%d", port))
@@ -467,7 +468,7 @@ var tlsSetListenerPort = func(ctx context.Context, db *store.Store, port int) er
 
 // tlsRollbackPair restores the pair to its pre-install bytes (or removes
 // it when this request installed the first pair) after a post-rename
-// failure — M16: a port save that fails AFTER install() renamed the new
+// failure — a port save that fails AFTER install() renamed the new
 // pair into place must not leave disk and DB diverged (new pair on disk,
 // old port in the DB, no restart to reconcile). Best effort by design:
 // each step logs on failure and the handler's 500 names the save error;
@@ -540,7 +541,7 @@ func (s *Server) handleTLSSettingsPut(w http.ResponseWriter, r *http.Request) {
 			respondWithError(w, http.StatusBadRequest, "invalid certificate/key pair: "+err.Error())
 			return
 		}
-		// m14: the full-chain canonicalization is pure CPU over the
+		// the full-chain canonicalization is pure CPU over the
 		// uploaded bytes — it belongs in the UPFRONT validation pass
 		// with tlsValidatePair. The old shape ran it inside
 		// tlsSettingsMu AFTER the preflight bind probe, so a malformed
@@ -592,7 +593,7 @@ func (s *Server) handleTLSSettingsPut(w http.ResponseWriter, r *http.Request) {
 	// PUT/DELETE (tlsSettingsMu) — see the mutex's doc comment. The
 	// response WRITE (respondWithJSON + Flush) happens AFTER the unlock:
 	// client network I/O must not block concurrent TLS mutations or the
-	// restart goroutine (M8). The critical section runs in a closure so
+	// restart goroutine. The critical section runs in a closure so
 	// its defers (temp-fd cleanup) stay panic-safe inside the lock.
 	var (
 		failOp     string // set after the section → respondInternal(failOp, failErr)
@@ -619,7 +620,7 @@ func (s *Server) handleTLSSettingsPut(w http.ResponseWriter, r *http.Request) {
 		c := loadListenerCfg(s.db)
 		restartNow = c.certPath != "" || cert != ""
 
-		// M16: snapshot the pre-install pair BEFORE any rename lands — if
+		// snapshot the pre-install pair BEFORE any rename lands — if
 		// the port save below fails AFTER install() renamed the new pair
 		// into place, disk and DB must not diverge: the pair goes back to
 		// these bytes (or is removed entirely on a first install).
@@ -631,7 +632,7 @@ func (s *Server) handleTLSSettingsPut(w http.ResponseWriter, r *http.Request) {
 
 		if cert != "" {
 			// What lands on disk: the FULL chain (leaf + every intermediate),
-			// canonical PEM — computed in the upfront validation pass (m14).
+			// canonical PEM — computed in the upfront validation pass.
 			certFile := chainPEM
 			dir := tlsDir(s.db)
 			// Owner-only: key.pem is a private key and the dir lives next to
@@ -641,7 +642,7 @@ func (s *Server) handleTLSSettingsPut(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			certPath, keyPath := filepath.Join(dir, "cert.pem"), filepath.Join(dir, "key.pem")
-			// Rollback snapshot (M16): read failures are fatal HERE —
+			// Rollback snapshot: read failures are fatal HERE —
 			// before the renames touch disk — not during the rollback.
 			if b, err := os.ReadFile(certPath); err == nil {
 				oldCert, hadCert = b, true
@@ -771,7 +772,7 @@ func (s *Server) handleTLSSettingsPut(w http.ResponseWriter, r *http.Request) {
 		// that belongs to a pair it does not have.
 		if req.Port != nil {
 			if err := tlsSetListenerPort(r.Context(), s.db, *req.Port); err != nil {
-				// M16: the new pair is already on disk but the port did not
+				// the new pair is already on disk but the port did not
 				// save — roll the pair back to its pre-install state so disk
 				// and DB never diverge (a 500 with no restart would otherwise
 				// leave the listener serving the OLD config against a NEW
@@ -790,7 +791,7 @@ func (s *Server) handleTLSSettingsPut(w http.ResponseWriter, r *http.Request) {
 			"tls":        s.tlsPayload(),
 		}
 	}()
-	// M8: the response write happens OUTSIDE tlsSettingsMu — the
+	// the response write happens OUTSIDE tlsSettingsMu — the
 	// critical section's defers have run and the lock is released, so
 	// client network I/O cannot block a concurrent TLS mutation or the
 	// restart goroutine.
@@ -828,7 +829,7 @@ func (s *Server) handleTLSSettingsPut(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleTLSSettingsDelete(w http.ResponseWriter, r *http.Request) {
 	// Same mutex as the PUT path: a DELETE interleaved with an install's
 	// renames is exactly the certA+keyB mismatch (plus a double restart).
-	// The response WRITE happens AFTER the unlock (M8) — client network
+	// The response WRITE happens AFTER the unlock — client network
 	// I/O must not block concurrent TLS mutations or the restart
 	// goroutine; the critical section runs in a closure.
 	var (
@@ -878,7 +879,7 @@ func (s *Server) handleTLSSettingsDelete(w http.ResponseWriter, r *http.Request)
 			"restarting": autoRestarts(),
 		}
 	}()
-	// M8: the response write happens OUTSIDE tlsSettingsMu (see the PUT
+	// the response write happens OUTSIDE tlsSettingsMu (see the PUT
 	// path's note).
 	switch {
 	case failErr != nil:
@@ -984,7 +985,7 @@ func countPEMBlocks(text string) int {
 // keyPEMType returns the PEM type the uploaded key block had, so the
 // written file keeps the format OpenSSL and Go both expect.
 func keyPEMType(in string) string {
-	// m14: the same block walk as pemBlockFromUpload — an ecparam
+	// the same block walk as pemBlockFromUpload — an ecparam
 	// export leads with an EC PARAMETERS block, and the old
 	// first-block-only shape reported that lead-in type, writing the
 	// key file under a label it does not carry. Skip everything that

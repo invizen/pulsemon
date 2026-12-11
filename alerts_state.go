@@ -116,13 +116,13 @@ func (pw *ProbeWorker) maybeRealert(ctx context.Context, c sensorConfig, status 
 	if now.Sub(t) < time.Duration(pw.realertMin())*time.Minute {
 		return
 	}
-	// M4: stamp BEFORE sending and only send when the stamp persisted. A
+	// stamp BEFORE sending and only send when the stamp persisted. A
 	// failed write (SQLITE_BUSY, disk full, read-only FS) leaves last_ts
 	// stale, so sending anyway re-alerts again on the very next tick
 	// (duplicate on a transient error, a per-tick flood on a sustained
 	// one — realert_min ignored). Bail and retry next tick instead; also
 	// covers a sensor deleted mid-tick (rowsAffected == 0).
-	// History: docs/DECISIONS.md -> m4-realert-persist-before-send
+	// History: docs/DECISIONS.md → m4-realert-persist-before-send
 	if !pw.setAlertState(ctx, c.id, status, now) {
 		return
 	}
@@ -134,7 +134,7 @@ func (pw *ProbeWorker) maybeRealert(ctx context.Context, c sensorConfig, status 
 			case pw.shouldRetryDelivery(out):
 				pw.scheduleAlertRetry(c.id, status) // transient failure everywhere: try again soon, not in 30 min
 			case out == deliveryPermanent:
-				// M3: every provider refused permanently (535 bad
+				// every provider refused permanently (535 bad
 				// credentials, 401/403/404, ...). Backdating the stamp
 				// would re-send it every ~minute; the stamp already
 				// written above keeps it on the realert_min cadence.
@@ -169,7 +169,7 @@ func (pw *ProbeWorker) maybeRealert(ctx context.Context, c sensorConfig, status 
 // atomic, so there is no delete/upsert TOCTOU.
 //
 // Returns true iff the row was durably written (err == nil && rowsAffected
-// > 0); maybeRealert gates the re-alert send on it (M4).
+// > 0); maybeRealert gates the re-alert send on it.
 func (pw *ProbeWorker) setAlertState(ctx context.Context, id, status string, ts time.Time) bool {
 	res, err := pw.db.ProbeExecContext(ctx, `INSERT INTO alert_state (sensor_id, status, last_ts)
 		SELECT id, ?, ? FROM sensors WHERE id = ?
@@ -208,7 +208,7 @@ var alertRetryAfter = time.Minute
 // same status guard): maybeRealert reads alertMem first, so a DB-only
 // backdate would be invisible and the ~1-minute retry would never fire.
 func (pw *ProbeWorker) scheduleAlertRetry(id, status string) {
-	// n9: on shutdown, don't backdate alert_state right before db.Close() —
+	// on shutdown, don't backdate alert_state right before db.Close() —
 	// the process is going away, and the write would race the close.
 	if pw.stopCtx.Err() != nil {
 		return
@@ -217,7 +217,7 @@ func (pw *ProbeWorker) scheduleAlertRetry(id, status string) {
 	if m == 0 {
 		return
 	}
-	// M8: jitter the backdate so a mass failure (N sensors drop at once)
+	// jitter the backdate so a mass failure (N sensors drop at once)
 	// does not re-alert in lockstep — the zero-jitter herd hammered the
 	// providers at one instant. retryJitter adds 0-50% of the base, so
 	// each sensor's ~1-minute retry is spread over ~1-1.5 minutes.
@@ -227,15 +227,15 @@ func (pw *ProbeWorker) scheduleAlertRetry(id, status string) {
 	}
 	backdated := time.Now().UTC().Add(-back)
 	// ExecContext on stopCtx: the entry check above cannot cover a cancel
-	// landing MID-statement — a write racing db.Close() is exactly what n9
-	// guards against, and the context aborts it too.
+	// landing MID-statement — a write racing db.Close() is exactly what the
+	// stopCtx ExecContext guards against: it aborts the write mid-statement.
 	res, err := pw.db.ExecContext(pw.stopCtx, `UPDATE alert_state SET last_ts = ? WHERE sensor_id = ? AND status = ?`,
 		store.FormatTS(backdated), id, status)
 	if err != nil {
-		// m11#4: a swallowed write error leaves the sensor on the full
+		// a swallowed write error leaves the sensor on the full
 		// re-alert interval with nothing in the log to say why (setAlertState
 		// logs its own). A shutdown abort (stopCtx cancelling the statement)
-		// is the expected n9 path, not a fault — stay quiet for it.
+		// is the expected shutdown-abort path, not a fault — stay quiet for it.
 		if pw.stopCtx.Err() == nil {
 			log.Printf("alert: failed to schedule retry for %s: %v", id, err)
 		}
@@ -273,17 +273,18 @@ func retryJitter(base time.Duration) time.Duration {
 }
 
 // alertRetryMayFire is the UNIFIED fire-time gate for both delayed alert
-// retries (m12): the sensor must still be ACTIVE (not paused, not mid-
+// retries: the sensor must still be ACTIVE (not paused, not mid-
 // delete), still in newStatus (a flap-back means the newer transition
 // owns the chat), alerts must still be enabled (maintenance), and the
-// sensor's CURRENT tags must still be in routing scope (n9's check, now
+// sensor's CURRENT tags must still be in routing scope (the scope check, now
 // symmetric across both directions — scheduleErrorRetry used to omit it).
 // The state+status check is ONE query so a paused or mid-delete sensor
 // cannot pass on a matching status alone (the old currentStatus read
 // neither state, and its in-memory fast path could not see state at all).
 // Fail-closed on a state/status read error (matches the old guard); the
 // tags read fails OPEN (a missed recovery is worse than a spurious one —
-// matches n9). History: docs/DECISIONS.md → m12-alert-retry-fire-gate
+// the same fail-open call the storm summary makes). History: docs/DECISIONS.md
+// → m12-alert-retry-fire-gate
 func (pw *ProbeWorker) alertRetryMayFire(id, newStatus string) bool {
 	var state, status string
 	if err := pw.db.QueryRowContext(pw.stopCtx,
@@ -350,14 +351,14 @@ func (pw *ProbeWorker) scheduleRecoveryRetry(id, name, target, oldStatus, newSta
 }
 
 // scheduleErrorRetry gives a failed INITIAL up->error transition a
-// dedicated jittered one-shot retry, independent of realert_min (M13).
+// dedicated jittered one-shot retry, independent of realert_min.
 // The recovery direction has scheduleRecoveryRetry; the error
 // direction routed through scheduleAlertRetry, which returns
 // immediately when realert_min==0 ("alert once only"), silently
 // losing the outage alert on any brief egress failure. Symmetric with
 // scheduleRecoveryRetry: BOTH run the unified alertRetryMayFire gate at
 // fire time (state=active, status==newStatus, alerts enabled, routing
-// scope — m12), so a flap-back, a pause, a mid-delete, a maintenance
+// scope), so a flap-back, a pause, a mid-delete, a maintenance
 // window, or a routing change suppresses the stale line.
 func (pw *ProbeWorker) scheduleErrorRetry(id, name, target, oldStatus, newStatus string, rttMs float64) {
 	delay := retryJitter(recoveryRetryDelay)

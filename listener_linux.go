@@ -146,7 +146,7 @@ func reexec() error {
 // shared by startRestartHelper (CLI) and requestRestart (server, which adds
 // the reaping Wait): the helper must NOT inherit SYSTEMD_EXEC_PID (it acts
 // as an external caller, not the service) and runs in its own session — one
-// spawn shape so the two paths cannot drift (N1).
+// spawn shape so the two paths cannot drift.
 func newRestartHelperCmd() *exec.Cmd {
 	exe, _ := os.Executable()
 	cmd := exec.Command(exe, "restart")

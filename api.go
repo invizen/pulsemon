@@ -34,7 +34,7 @@ type Server struct {
 	// shutdownCtx is the server-lifetime context (the http.Server's
 	// BaseContext): it survives a client disconnect (not derived from
 	// r.Context()) but is cancelled by baseCancel on shutdown, so a slow
-	// DELETE cascade aborts before the deferred db.Close() (m13).
+	// DELETE cascade aborts before the deferred db.Close().
 	// NewServer defaults it to Background; runServer replaces it with the
 	// real baseCtx.
 	shutdownCtx context.Context
@@ -81,8 +81,8 @@ func (s *Server) routes() {
 	// gate (authGate) enforces sessions on /api/ as well, so the wrappers
 	// are defense-in-depth, not the primary line: a handler must never
 	// depend on the gate having run to be safe on its own (the
-	// sessionFrom contract). api_routes_auth_test.go audits this rule at
-	// the source level.
+	// sessionFrom contract). TestAPIRoutesAllSessionWrapped audits this
+	// rule at the source level.
 	// GET /api/update-check is requireAuth, NOT requireAdmin: the result is
 	// read-only, its response (running/latest versions) is
 	// non-secret — rendered in the header pill for every user — it hits
@@ -228,7 +228,7 @@ func (s *Server) handleStatic(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	path := r.URL.Path
-	// m14: an /api/ path reaching the static catch-all is an
+	// an /api/ path reaching the static catch-all is an
 	// unregistered endpoint (registered ones never fall through — the
 	// mux answers its own method mismatches with 405). API clients get
 	// the JSON error envelope here, not the text/plain 404 page a
@@ -281,7 +281,7 @@ func (s *Server) handleStatic(w http.ResponseWriter, r *http.Request) {
 	default:
 		w.Header().Set("Content-Type", "application/octet-stream")
 	}
-	// m14: r.Header.Get returns only the FIRST If-None-Match field
+	// r.Header.Get returns only the FIRST If-None-Match field
 	// line; a client may send the revalidation set as multiple lines
 	// (RFC 9110 treats them as equivalent to one comma-joined list).
 	// Any match 304s.
@@ -291,7 +291,7 @@ func (s *Server) handleStatic(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	// m14: HEAD is bodyless, but the response still carries the
+	// HEAD is bodyless, but the response still carries the
 	// representation's metadata. The old shape called w.Write on a
 	// HEAD writer — net/http returns ErrBodyNotAllowed (which the call
 	// ignored) and leaves Content-Length UNSET, so clients and caches

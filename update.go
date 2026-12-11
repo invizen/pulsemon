@@ -237,7 +237,7 @@ type ghRelease struct {
 // on a Pi 4/5 or RK3588); Windows assets carry the .exe extension (the
 // release workflow uploads pulsemon-windows-amd64.exe), so the name is
 // platform-shaped, not a bare os/arch join. The arch override is the
-// DEDICATED $PULSEMON_UPDATE_ARCH (review [m17]#2) — NOT ambient $GOARCH:
+// DEDICATED $PULSEMON_UPDATE_ARCH — NOT ambient $GOARCH:
 // a stray GOARCH exported in a server/CI shell silently fetched and
 // installed a wrong-arch binary (it IS the official asset, so the SHA
 // check passes and it fails only at exec). The sidecar checksum asset is
@@ -398,7 +398,7 @@ func runUpdate(args []string) int {
 			return 1
 		}
 		defer lockFile.Close()
-		// rollbackSelf (review-M12): the platform seam for the MANUAL
+		// rollbackSelf: the platform seam for the MANUAL
 		// rollback — the CLI process has exe mapped as its own image,
 		// which a plain prev→exe rename cannot overwrite on Windows.
 		if err := rollbackSelf(exe); err != nil {
@@ -445,7 +445,7 @@ func runUpdate(args []string) int {
 		uWarn("new version available: " + rel.TagName + " (running " + Version + "). Run 'pulsemon update' to install.")
 		return 2
 	}
-	// m16: refuse a container install UP FRONT. The binary in a running image
+	// refuse a container install UP FRONT. The binary in a running image
 	// is unchanged, so downloading and running installBinary would only mutate
 	// the container layer before handleRestart warns and no-ops. Detecting it
 	// here (exe == "/pulsemon", the image's fixed path) skips the download and
@@ -503,7 +503,7 @@ func runUpdate(args []string) int {
 	}
 	uInfo("sha256:  " + digest + " ✓")
 
-	// M10: the CLI path does NOT spawn the in-process watchdog, so there
+	// the CLI path does NOT spawn the in-process watchdog, so there
 	// is no consumer for a .preupdate safety copy. Writing one would
 	// strand a full DB copy (bcrypt hashes, webhook tokens, SMTP
 	// passwords) on disk forever AND leave a stale baseline a later
@@ -571,7 +571,7 @@ func runSignRelease(args []string) int {
 		// MANIFEST form ONLY (4 args): sign
 		// "pulsemon-release-v1\n<tag>\n<asset>\n<sha256>\n", binding the
 		// signature to the release tag, asset name and digest. The legacy
-		// 2-arg raw-bytes form was REMOVED per review [m17]#4:
+		// 2-arg raw-bytes form was REMOVED:
 		// verifyReleaseSignature refuses legacy signatures, so a
 		// legacy-signed release was uninstallable by every manifest
 		// client — the form could only produce broken releases.

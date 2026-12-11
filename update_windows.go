@@ -261,7 +261,7 @@ var stopWindowsServiceFn = func(_ string) error {
 		if err == windows.ERROR_SERVICE_NOT_ACTIVE {
 			return nil
 		}
-		// ERROR_SERVICE_CANNOT_ACCEPT_CTRL (m16) means the service is
+		// ERROR_SERVICE_CANNOT_ACCEPT_CTRL means the service is
 		// ALREADY STOP_PENDING — someone else initiated the stop. The
 		// goal state is SERVICE_STOPPED, so fall through to the wait
 		// loop below instead of failing a stop already in progress.

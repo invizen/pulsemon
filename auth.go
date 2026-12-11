@@ -229,7 +229,7 @@ type AuthState struct {
 	// next request; the TTL bounds out-of-band CLI changes.
 	adminCache map[string]adminEntry
 	// adminCacheGen counts clears; an in-flight IsAdmin write-back that
-	// spans a clear is dropped instead of reviving a stale answer (m17).
+	// spans a clear is dropped instead of reviving a stale answer.
 	adminCacheGen uint64
 
 	// enabledCache: whether auth is enabled (user count > 0), memoized for
@@ -363,7 +363,7 @@ type adminEntry struct {
 // cross-process source of truth for session validity. A read error is
 // treated as "exists" (fail open for the session): a transient DB hiccup
 // must not log the operator out, the same tradeoff Enabled() makes.
-// m14: ctx threads the caller's request context — a cancelled client
+// ctx threads the caller's request context — a cancelled client
 // fails the query into this same fail-open branch (a disconnect must not
 // mint-or-kill decisions differently than a hiccup).
 func (a *AuthState) userExists(ctx context.Context, username string) bool {
@@ -389,7 +389,7 @@ var userExistsQuery = func(a *AuthState, ctx context.Context, username string) b
 // fail-open keeps live sessions alive: a login is retryable, and minting
 // on a row that cannot be verified is the escalation this prevents.
 // History: docs/DECISIONS.md → c2-login-recreate-hash-recheck
-// m14: ctx threads the request context; a cancelled client fails the
+// ctx threads the request context; a cancelled client fails the
 // re-check CLOSED (a login is retryable — minting on an unverifiable row
 // is the escalation this prevents, cancel or not).
 func (a *AuthState) userHashMatches(ctx context.Context, username, passwordHash string) bool {
@@ -760,7 +760,7 @@ func (a *AuthState) IsAdmin(ctx context.Context, username string) bool {
 	}
 	admin := n > 0
 	a.mu.Lock()
-	if a.adminCacheGen == gen { // a concurrent clear wins (m17)
+	if a.adminCacheGen == gen { // a concurrent clear wins
 		a.adminCache[username] = adminEntry{at: time.Now(), admin: admin}
 	}
 	a.mu.Unlock()
@@ -886,7 +886,7 @@ func (a *AuthState) VerifyUser(ctx context.Context, username, password string) (
 	return u, ok, kdfRan
 }
 
-// Disable removes ALL users, opening the dashboard again. m14: ctx threads
+// Disable removes ALL users, opening the dashboard again. ctx threads
 // the request context — a cancelled client aborts the DELETE instead of
 // wiping every account on a hidden Background context.
 func (a *AuthState) Disable(ctx context.Context) error {

@@ -49,7 +49,7 @@ func (pw *ProbeWorker) enqueueAlert(id string, job func()) bool {
 }
 
 // alertGateConsumer drains one sensor's alert FIFO and exits after idleDur
-// with no queued jobs (or promptly on stopCtx once the queue is empty — m9
+// with no queued jobs (or promptly on stopCtx once the queue is empty —
 // shutdown reaping), reaping consumers of quiet sensors — the channel is
 // never closed (a send on a closed channel panics), so a plain `range ch`
 // consumer would leak one goroutine per deleted sensor.
@@ -98,7 +98,7 @@ func (pw *ProbeWorker) alertGateConsumer(id string, ch chan func(), idleDur time
 			pw.alertMu.Unlock()
 			idle.Reset(idleDur)
 		case <-pw.stopCtx.Done():
-			// m9: shutdown reaps idle consumers deterministically instead
+			// shutdown reaps idle consumers deterministically instead
 			// of waiting out idleDur (10 minutes in production). Queued
 			// jobs are KEPT: they hold alertWG counts the cleanup drain
 			// joins (sendWebhook Adds per job). The exit check runs under
@@ -106,7 +106,7 @@ func (pw *ProbeWorker) alertGateConsumer(id string, ch chan func(), idleDur time
 			// so len(ch) == 0 here means no job is queued AND no send is
 			// in flight (the idle-exit invariant, same lock).
 			//
-			// m7: run the queued jobs BEFORE taking alertMu. With the
+			// run the queued jobs BEFORE taking alertMu. With the
 			// stopCtx arm permanently ready, `select` picks it at random
 			// even while jobs are queued; locking alertMu, seeing
 			// len(ch) > 0 and looping straight back spun on the lock (and
@@ -241,7 +241,7 @@ func (pw *ProbeWorker) reloadAlertSettings() {
 	if pw.db == nil {
 		return
 	}
-	// m10: serialize the load+store so concurrent settings PUTs cannot store
+	// serialize the load+store so concurrent settings PUTs cannot store
 	// snapshots out of commit order (a stale S1 over a fresher S2). The
 	// reader (alertSettings) stays lock-free on the atomic pointer.
 	pw.alertCfgReloadMu.Lock()
@@ -414,7 +414,7 @@ var (
 // aborts what is genuinely hung at its next read; the short cleanup drain
 // reaps the aborting jobs.
 func shutdownAlerts(pw *ProbeWorker) {
-	// m9: flush non-empty storm queues FIRST — a summary due after the
+	// flush non-empty storm queues FIRST — a summary due after the
 	// pre-drain would drop on stopCtx, permanently for the recovery
 	// direction (alert_state already says "up"; no re-alert tick comes for
 	// a sensor that is up). The flushes deliver via launchAlert (tracked

@@ -61,8 +61,8 @@ const maxHTTPRedirects = 5
 // 100.64/10 entry skipped under the PULSEMON_ALLOW_CGNAT opt-out (a
 // tailnet host is a legitimate redirect target there).
 //
-// The check-then-dial TOCTOU is closed: EVERY checked IP is returned (M13 —
-// all of them were vetted, so all of them may be dialed; keeping only
+// The check-then-dial TOCTOU is closed: EVERY checked IP is returned (all
+// of them were vetted, so all of them may be dialed; keeping only
 // addrs[0] broke dual-stack redirects on hosts without IPv6 routing and
 // multi-A failover), CheckRedirect records them in a per-probe pin map
 // (redirectPins), and the dial hooks dial those IPs directly, in order
@@ -109,7 +109,7 @@ func redirectTargetAllowed(ctx context.Context, host, origHost string) ([]net.IP
 		}
 		return []net.IP{ip}, nil
 	}
-	// Resolve under the probe's context (g5): a slow DNS lookup must not
+	// Resolve under the probe's context: a slow DNS lookup must not
 	// be able to outlive the probe timeout.
 	addrs, err := redirectLookup(ctx, host)
 	if err != nil {
@@ -263,7 +263,7 @@ func splitPinnedAddr(ctx context.Context, addr string) (host, port string, ips [
 // transport strips the request ctx's deadline from the dial context. A
 // duration (probeTimeoutKey) hands every dial — and every redirect hop's
 // dial — a FRESH budget; the absolute deadline makes the TCP dial and the
-// TLS handshake draw from ONE shared remaining budget (M2).
+// TLS handshake draw from ONE shared remaining budget.
 type probeDeadlineKey struct{}
 
 // remainingProbeBudget returns min(capDur, time remaining until the probe's
@@ -371,7 +371,7 @@ func probeDialTLS(ctx context.Context, network, addr string) (net.Conn, error) {
 	if err != nil {
 		return nil, err
 	}
-	// M2: the handshake draws from what is LEFT of the probe's absolute
+	// the handshake draws from what is LEFT of the probe's absolute
 	// budget (capped at probeTLSHandshakeTimeout), not a fresh 10s per hop.
 	// Against a TCP-open / TLS-stalling endpoint the request returns on its
 	// own deadline, but net/http's dialConn goroutine stays inside this
@@ -405,7 +405,7 @@ func probeDialTLS(ctx context.Context, network, addr string) (net.Conn, error) {
 	// can surface its expiry on the card. hasUserinfo (tlsUserinfoKey)
 	// tells verifyHTTPCert the target carries credentials — self-signed
 	// certs are refused for such targets.
-	// m3: the peer IP (conn.RemoteAddr()) is what isPublicProbeIP needs for
+	// the peer IP (conn.RemoteAddr()) is what isPublicProbeIP needs for
 	// a hostname target — the name alone is not enough to judge
 	// public/private (isPublicProbeIP returns false for any hostname, so a
 	// self-signed cert served from a globally routable IP on a public
@@ -490,7 +490,7 @@ func intermediatePool(presented []*x509.Certificate) *x509.CertPool {
 // probeTransport is the probe client's pooled (keep-alive) transport: N HTTP
 // sensors hitting one host pay one TCP handshake.
 var probeTransport = &http.Transport{
-	// M5: the idle pool is shared across ALL hosts. A cap of 100 meant that
+	// the idle pool is shared across ALL hosts. A cap of 100 meant that
 	// beyond 100 distinct HTTP(S) hosts every cycle evicted the pool (0%
 	// keep-alive reuse, a full TCP+TLS handshake + verifyHTTPCert per tick).
 	// Default 512, PULSEMON_PROBE_MAX_IDLE_CONNS overrides it.
@@ -548,8 +548,9 @@ var errHTTPSDowngrade = errors.New("https target redirected to plain http (TLS e
 // always force a fresh conn — the redirect
 // target's cert is what we capture. Handshake time is EXCLUDED from
 // reported latency (measured from connection-established), so HTTPS
-// numbers stay comparable to HTTP ones. The pool stays bounded (100 conns
-// total / 32 per host / 10 min idle) regardless. Redirects are followed
+// numbers stay comparable to HTTP ones. The pool stays bounded (default
+// 512 idle conns, PULSEMON_PROBE_MAX_IDLE_CONNS-tunable; 32 per host;
+// 10 min idle) regardless. Redirects are followed
 // (up to maxHTTPRedirects): a target that 301/302s to its real
 // destination is judged where it ends up. TLS is verified DURING the
 // handshake, before any request byte is written — see probeDialTLS; a
@@ -677,7 +678,7 @@ var httpClient = &http.Client{
 // the set of LIVE sensor hosts. Without any prune, edited or deleted
 // sensor targets would accumulate forever.
 type certTracker struct {
-	mu        sync.RWMutex // m15: every probe reads, only fresh handshakes write
+	mu        sync.RWMutex // every probe reads, only fresh handshakes write
 	readTimes map[string]time.Time
 	notAfter  map[string]time.Time
 	lastPrune time.Time
@@ -782,11 +783,11 @@ func initProbeCA() error {
 //
 // host is the target's hostname (e.g. "10.0.0.5" or "router.local"). An IP
 // literal is normalized so x509 matches it against IP SANs, not DNS names.
-// An empty presented slice FAILS CLOSED (m3): this runs only inside the TLS
+// An empty presented slice FAILS CLOSED: this runs only inside the TLS
 // dial, where zero peer certificates means the handshake proved nothing.
 func verifyHTTPCert(presented []*x509.Certificate, host string, peerIP net.IP, hasUserinfo bool) error {
 	if len(presented) == 0 {
-		// m3 (W2-A): the only caller is probeDialTLS, which ALWAYS ran a
+		// the only caller is probeDialTLS, which ALWAYS ran a
 		// TLS handshake — zero peer certificates there is not "plain
 		// HTTP, nothing to verify", it is a handshake that proved
 		// nothing. Fail closed.
@@ -798,13 +799,13 @@ func verifyHTTPCert(presented []*x509.Certificate, host string, peerIP net.IP, h
 	if ip := net.ParseIP(host); ip != nil {
 		host = ip.String()
 	}
-	// m3: for a hostname target, judge public/private by the RESOLVED peer
+	// for a hostname target, judge public/private by the RESOLVED peer
 	// IP (conn.RemoteAddr()), not the name — isPublicProbeIP returns false
 	// for any hostname, so a self-signed cert served from a globally
 	// routable IP on a public hostname would otherwise slip through branch
 	// (b). An IP-literal host is judged as before.
 	effHost := host
-	// m3 (W2-A): a HOSTNAME target whose peer address is unknown (a
+	// a HOSTNAME target whose peer address is unknown (a
 	// non-TCP RemoteAddr) cannot be judged public/private at all —
 	// isPublicProbeIP(hostname) is false, which used to fail OPEN into the
 	// homelab self-signed acceptance. Unknown peer = no self-signed
@@ -909,7 +910,7 @@ func isPublicProbeIP(host string) bool {
 	if ip == nil {
 		return false
 	}
-	// m3 (W2-A): the cloud metadata services are never "private homelab
+	// the cloud metadata services are never "private homelab
 	// devices", whatever range they sit in — the Alibaba one is inside
 	// CGNAT (private under PULSEMON_ALLOW_CGNAT) and the AWS IPv6 one
 	// inside ULA. Judge them public BEFORE those exemptions so no
@@ -1018,7 +1019,7 @@ func probeHTTP(ctx context.Context, target string, timeout time.Duration, cert *
 	// the strip, so this is how dialWithProbeTimeout bounds each dial to
 	// the probe's own budget (min(timeout, probeDialBound)).
 	ctx = context.WithValue(ctx, probeTimeoutKey{}, timeout)
-	// ...and the ABSOLUTE deadline too (M2): the duration alone gives every
+	// ...and the ABSOLUTE deadline too: the duration alone gives every
 	// dial and redirect hop a fresh budget; this makes TCP dial + TLS
 	// handshake across the whole chain share one.
 	ctx = context.WithValue(ctx, probeDeadlineKey{}, time.Now().Add(timeout))
@@ -1050,7 +1051,7 @@ func probeHTTP(ctx context.Context, target string, timeout time.Duration, cert *
 	// connAt stamps that same final GotConn: it is the start of the
 	// reported RTT (see the Elapsed note on httpProbeResult) — the
 	// handshake/DNS/TCP cost that precedes it is deliberately excluded
-	// so HTTP and HTTPS sensors are comparable (F12).
+	// so HTTP and HTTPS sensors are comparable.
 	//
 	// The httptrace docs allow hooks on other goroutines (h2 does); a
 	// small mutex makes the captures future-proof even though h1 + the
@@ -1131,7 +1132,7 @@ func probeHTTP(ctx context.Context, target string, timeout time.Duration, cert *
 		lastRead, ok := cert.readTimes[hostKey]
 		na, hasNA := cert.notAfter[hostKey]
 		cert.mu.RUnlock()
-		// m5: an already-expired cached leaf must not ride a pooled
+		// an already-expired cached leaf must not ride a pooled
 		// keep-alive conn for up to the freshness window.
 		if !ok || time.Since(lastRead) > cert.freshness || (hasNA && time.Now().After(na)) {
 			// Forced fresh handshake to keep the displayed cert current.
@@ -1231,7 +1232,7 @@ func probeHTTP(ctx context.Context, target string, timeout time.Duration, cert *
 			cert.readTimes[hostKey] = now
 			prevNA, havePrev := cert.notAfter[hostKey]
 			cert.notAfter[hostKey] = firstHopCertNA
-			// m8: evict the whole idle pool on ANY expiry change (not just a
+			// evict the whole idle pool on ANY expiry change (not just a
 			// later one): the pool holds the conn handshaken against the
 			// PREVIOUS cert, which must not be reused after a replacement —
 			// including replacing a long-lived cert with a shorter-lived one

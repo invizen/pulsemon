@@ -36,7 +36,7 @@ func truncateSummaryLines(header string, lines []string, maxRunes int) string {
 	b.WriteString(header)
 	runes := utf8.RuneCountInString(header)
 	shown := 0
-	// m8: when everything fits, no footer is needed — so no footer space is
+	// when everything fits, no footer is needed — so no footer space is
 	// reserved. Reserving it unconditionally (even for the last line)
 	// dropped a line that fit and wrote "… and 1 more" for it.
 	if maxRunes > 0 {
@@ -70,7 +70,7 @@ func truncateSummaryLines(header string, lines []string, maxRunes int) string {
 
 // stormSummaryLine renders one entry as a readable transition for the
 // non-Markdown summary paths (Telegram HTML, SMTP plain), with the same
-// hygiene as the per-sensor cards: credentials stripped (F22). Mention
+// hygiene as the per-sensor cards: credentials stripped. Mention
 // tokens are NOT neutralized here: those paths carry the name verbatim, and
 // the invisible \u200b discordMentionSafe injects is pointless there and
 // corrupts copy-paste in email clients / renders as tofu in non-UTF-8
@@ -88,7 +88,7 @@ func stormSummaryLine(e stormEntry, dir stormDir) string {
 	return fmt.Sprintf("%s: %s → %s (%s)", e.name, e.oldState, e.state, target)
 }
 
-// stormLineTargetMax caps the target shown on ONE storm-summary line (m8).
+// stormLineTargetMax caps the target shown on ONE storm-summary line.
 // validURL admits 2048-byte targets: a single such line alone exceeds
 // Discord's 2000-char cap, so truncateSummaryLines emitted "… and N more"
 // with ZERO sensor names — the operator's only outage alert named nobody.
@@ -242,7 +242,7 @@ var statusIcons = map[string]string{"up": "✅", "warning": "⚠️", "error": "
 // '@' left a password fragment in the card).
 // parse-failure redaction, target-query-redaction.
 func alertTarget(target string) string {
-	// n9: trim leading whitespace so a legacy whitespace-prefixed URL still
+	// trim leading whitespace so a legacy whitespace-prefixed URL still
 	// strips its credentials (authorityStart expects the scheme at offset 0).
 	target = strings.TrimLeft(target, " \t")
 	prefix := authorityStart(target)
@@ -329,7 +329,7 @@ func discordMentionSafe(s string) string {
 // <users/all>, <https://evil|text>, a|b, [x](y), *, <b>bold</b> all parse
 // and pass the save-time gate), so the render path is the gate.
 // Percent-encoding keeps the URL valid and auto-linkable — unlike mdEscape's
-// backslashes, which break the link (n4) — and is display-only: the stored
+// backslashes, which break the link — and is display-only: the stored
 // target and the probe target are untouched. Telegram (HTML-escaped) and
 // SMTP (plain text) keep alertTarget: their carriers have no Markdown
 // parser, and the Telegram pins require the raw <b> to arrive escaped as
@@ -447,8 +447,8 @@ func cardForBody(oldState, state, name, target string, rttMs float64, reAlert bo
 
 // Discord uses Markdown (**bold**, no *italic* emphasis); the card is plain
 // content. Same information, Discord-flavored. name/target are sanitized
-// first: credentials stripped (F22), mention tokens neutralized (F23) and
-// markup percent-encoded (m10).
+// first: credentials stripped, mention tokens neutralized and
+// markup percent-encoded.
 func discordCard(oldState, state, name, target string, rttMs float64) string {
 	return fitCardTarget(discordMentionSafe(alertDisplayTarget(target)), discordContentMax,
 		func(t string) string { return discordCardBody(oldState, state, name, t, rttMs, false) })

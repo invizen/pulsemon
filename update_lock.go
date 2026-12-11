@@ -16,10 +16,10 @@ var errUpdateLockHeld = errors.New("update already in progress (another process 
 var lockFallbackOnce sync.Once
 
 // updateLockPath is the cross-process update lock file:
-// <binary dir>/.update.lock (F19).
+// <binary dir>/.update.lock.
 //
 // The lock is anchored to the EXECUTABLE's directory — not the DB directory
-// — because that is where the race actually lives: installBinary renames the
+// because that is where the race actually lives: installBinary renames the
 // new binary over <exe> and keeps the old one at <exe>.prev, so the
 // cross-process contention is on files beside the binary. Anchoring there
 // also guarantees the CLI (`pulsemon update`) and the server

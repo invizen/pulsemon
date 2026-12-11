@@ -23,7 +23,7 @@ func binaryOwner(dst string) (uid, gid uint32, ok bool) {
 	return 0, 0, false
 }
 
-// backupBinary keeps the running binary at prev (the M4 rollback artifact)
+// backupBinary keeps the running binary at prev (the rollback artifact)
 // before swapBinary. On Linux a HARDLINK, not a rename: a
 // "rename dst→prev, then rename tmp→dst" would leave a window in which dst
 // does NOT exist — a power loss between the two renames would boot an

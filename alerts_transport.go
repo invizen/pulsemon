@@ -25,7 +25,7 @@ import (
 // snapshot — swallowing one key let a transient lock silently DROP a
 // provider from an installed snapshot (the half-read state the snapshot
 // design forbids). (The old resolveDestinationsFromDB wrapper had no
-// callers and was removed — W2-A N2.)
+// callers and was removed.)
 func resolveDestsGet(get settingGet) ([]dest, error) {
 	var dests []dest
 	for _, p := range providerList {
@@ -159,7 +159,7 @@ func providerByKey(kind string) (providerMeta, bool) {
 // wins; explicitly disabled ("0") wins; with no flag, a present URL
 // (dashboard or env) keeps it active so an upgrade changes nothing. Fresh
 // install: no URL, no flag → off. (The swallow-to-"" twins the test suite
-// uses live in provider_predicates_test.go — every
+// uses live in settings_test.go — every
 // production read uses these *Get predicates so a settings read failure
 // aborts the caller instead of reading as "provider unset", closing the
 // Enabled/HasURL half of the chat_id read-error class.)
@@ -296,7 +296,7 @@ func (pw *ProbeWorker) providerStatuses() ([]providerStatus, error) {
 // providerStatusesFrom is the read-free core of providerStatuses: it reads
 // every provider's fields from an ALREADY-FETCHED settings map so a
 // settings GET can reuse its single GetAllSettings snapshot instead of
-// issuing a second bulk read (m14).
+// issuing a second bulk read.
 func providerStatusesFrom(m map[string]string) ([]providerStatus, error) {
 	get := func(k string) (string, error) { return m[k], nil }
 	out := []providerStatus{}
@@ -335,7 +335,7 @@ func providerStatusesFrom(m map[string]string) ([]providerStatus, error) {
 	return out, nil
 }
 
-// deliveryOutcome is the tri-state result of delivering one alert (M3).
+// deliveryOutcome is the tri-state result of delivering one alert.
 // A bare bool erased the permanent-vs-transient classification that
 // postJSON and sendSMTPWithRetry already make (SMTP 535/550, HTTP 3xx and
 // non-429 4xx are permanent), so every outer retry loop re-sent a
@@ -436,7 +436,7 @@ func (pw *ProbeWorker) sendWebhook(id, name, target, oldState, state string, rtt
 		return deliveryOK
 	}
 	done := make(chan deliveryOutcome, 1)
-	// m9: the JOB holds its own alertWG count from enqueue until the
+	// the JOB holds its own alertWG count from enqueue until the
 	// consumer finishes it. The caller's count releases on stopCtx while
 	// the job may still be queued or unwinding, so without this the
 	// cleanup drain could report "deliveries drained" with deliveries
@@ -444,7 +444,7 @@ func (pw *ProbeWorker) sendWebhook(id, name, target, oldState, state string, rtt
 	// with Wait: every production sendWebhook caller runs inside a
 	// launchAlert goroutine (probe.go doProbe, alerts_state.go retries),
 	// which holds a count until sendWebhook returns — the same reasoning
-	// as the storm-arm Add (storm_flush_wg_test.go).
+	// as the storm-arm Add (TestStormFlushTrackedByAlertWG).
 	pw.alertWG.Add(1)
 	if !pw.enqueueAlert(id, func() {
 		defer pw.alertWG.Done()
@@ -510,7 +510,8 @@ func (pw *ProbeWorker) resolveDestinations() ([]dest, bool) {
 }
 
 // deliverDestinations is the seam the delivery job uses to resolve
-// destinations; a var so the panic-recovery test (sendwebhook_panic_test.go)
+// destinations; a var so the panic-recovery test
+// (TestSendWebhookReturnsOnPanickedJob)
 // can force a JOB-LEVEL panic in sendWebhookDeliver — the done-channel
 // guarantee — independent of the per-provider recovers. Production is a
 // plain snapshot read.
@@ -618,7 +619,7 @@ func (pw *ProbeWorker) deliverOne(d dest, name, target, oldState, state string, 
 
 // sendSMTPWithRetry delivers via sendSMTPWith, retrying transient failures
 // through the shared retry loop. A configuration gap, a local config
-// verdict (m17), and a permanent 5xx refusal (535 auth, 550, 554) cannot
+// verdict, and a permanent 5xx refusal (535 auth, 550, 554) cannot
 // succeed on retry — a 535 re-hit is a fail2ban/lockout factory. SMTP has
 // no Retry-After: 0 keeps the fixed alertRetryDelays. Used by BOTH the
 // single-sensor delivery path and the coalesced storm summary
@@ -635,7 +636,7 @@ func (pw *ProbeWorker) sendSMTPWithRetry(cfg smtpConfig, url, subject, body stri
 		return err != nil, 0, err
 	})
 	if err != nil {
-		log.Printf("smtp alert to %s: %v", logSafe(url), logSafe(err.Error())) // n9: log-forging guard
+		log.Printf("smtp alert to %s: %v", logSafe(url), logSafe(err.Error())) // log-forging guard
 		if permanent {
 			return deliveryPermanent
 		}
@@ -716,7 +717,7 @@ func (pw *ProbeWorker) TestWebhook(ctx context.Context, kind string) (bool, stri
 		if err != nil {
 			return false, "database error reading provider settings"
 		}
-		// n9: an empty chat_id would POST to Telegram and 400 — surface it
+		// an empty chat_id would POST to Telegram and 400 — surface it
 		// as "not configured" instead of a cryptic provider error.
 		if strings.TrimSpace(chatID) == "" {
 			return false, "telegram chat_id not configured"
@@ -888,7 +889,7 @@ func (pw *ProbeWorker) postJSON(url string, payload map[string]any) error {
 			retryAfter := parseRetryAfter(header.Get("Retry-After"), time.Now())
 			if retryAfter == 0 {
 				if secs, _ := webhookBodyDiag(respBody); secs > 0 {
-					// n9: cap the provider-supplied flood-wait before the
+					// cap the provider-supplied flood-wait before the
 					// Duration multiply — a huge retry_after (e.g. 3e10) would
 					// overflow int64 nanoseconds and yield a negative/absurd delay.
 					if secs > 3600 {
@@ -906,7 +907,7 @@ func (pw *ProbeWorker) postJSON(url string, payload map[string]any) error {
 		return false, 0, nil
 	})
 	if err != nil {
-		log.Printf("webhook: send failed: %v", logSafe(err.Error())) // n9: log-forging guard
+		log.Printf("webhook: send failed: %v", logSafe(err.Error())) // log-forging guard
 	}
 	return err
 }
@@ -915,7 +916,7 @@ func (pw *ProbeWorker) postJSON(url string, payload map[string]any) error {
 // parameters.retry_after (Telegram's flood-wait seconds, sent in the JSON
 // body when no Retry-After header is) and a truncated provider description
 // for logs and the TestWebhook detail — Telegram's `description`, Discord's
-// top-level `message`, Google Chat's `error.message` (N2: the latter two
+// top-level `message`, Google Chat's `error.message` (the latter two
 // used to fall through, so their 4xx bodies logged nothing). Non-JSON or
 // foreign shapes yield (0, ""). The description is capped at 200 runes: it
 // is provider prose echoed into journald and the dashboard toast, not a

@@ -433,7 +433,7 @@ type ProbeWorker struct {
 	spawnedIDs map[string]bool
 
 	// lastRespawnCap is the first-tick window (ns) the most recent
-	// respawned loop was handed (M5), stored by sensorLoopCap itself.
+	// respawned loop was handed, stored by sensorLoopCap itself.
 	// Atomic so tests and diagnostics read it lock-free.
 	lastRespawnCap atomic.Int64
 
@@ -448,7 +448,7 @@ type ProbeWorker struct {
 	wasPaused map[string]bool
 
 	// recentlyRemoved maps a sensor id to the removeSeq value of its last
-	// Remove() (M9). A syncSensors pass whose read began BEFORE that
+	// Remove(). A syncSensors pass whose read began BEFORE that
 	// Remove (seqAtRead < the entry) holds a stale row for a sensor the
 	// DELETE handler has since dropped; the entry makes the reconcile skip
 	// it even when no gens entry survives to betray the gap (Remove deletes
@@ -489,7 +489,7 @@ type ProbeWorker struct {
 	// this, cancelling the context makes Run return the instant it sees
 	// ctx.Done() while N sensor loops are still alive — one of them may be
 	// inside doProbe, between its INSERT and its status UPDATE. See
-	// shutdown_probe_test.go for the regression this guards.
+	// TestRunAbortsInFlightProbesOnCancel for the regression this guards.
 	wg sync.WaitGroup
 
 	// alertWG tracks in-flight alert deliveries (sendAlert/sendRealert,
@@ -753,7 +753,7 @@ func (pw *ProbeWorker) syncSensors(ctx context.Context) {
 	for id, g := range pw.gens {
 		genAtRead[id] = g
 	}
-	seqAtRead := pw.removeSeq // M9: Removes after this point are in the gap
+	seqAtRead := pw.removeSeq // Removes after this point are in the gap
 	pw.mu.Unlock()
 
 	// paused rows ARE read (and their state selected): the reconcile loop
@@ -848,7 +848,7 @@ func (pw *ProbeWorker) syncSensors(ctx context.Context) {
 	nResumed := 0
 	for _, c := range configs {
 		seen[c.id] = true
-		// M9: a Remove() that landed after this pass began owns the
+		// a Remove() that landed after this pass began owns the
 		// sensor — skip it whatever the gens say (see recentlyRemoved).
 		if rs, ok := pw.recentlyRemoved[c.id]; ok && rs > seqAtRead {
 			continue
@@ -885,7 +885,7 @@ func (pw *ProbeWorker) syncSensors(ctx context.Context) {
 				pw.wasPaused = make(map[string]bool)
 			}
 			pw.wasPaused[c.id] = true
-			// M9: register the generation for a PAUSED sensor too. A
+			// register the generation for a PAUSED sensor too. A
 			// sensor created paused (POST creates every sensor paused)
 			// and resumed had no gens entry, so a DELETE landing in the
 			// next pass's read→apply gap looked like "never seen" and
@@ -936,7 +936,7 @@ func (pw *ProbeWorker) syncSensors(ctx context.Context) {
 			}
 		}
 	}
-	// M5: launch AFTER the loop so the respawn window can scale with the
+	// launch AFTER the loop so the respawn window can scale with the
 	// size of this pass's RESPAWN batch (a whole fleet leaving maintenance
 	// mode is one batch). Still under pw.mu (deferred unlock), exactly like
 	// the in-loop spawn it replaces.
@@ -963,7 +963,7 @@ func (pw *ProbeWorker) syncSensors(ctx context.Context) {
 			pw.removeSensorState(id)
 		}
 	}
-	// M9: the vanished pass above only iterates pw.loops, but a paused
+	// the vanished pass above only iterates pw.loops, but a paused
 	// sensor has no loop — its wasPaused marker (set by this very pass)
 	// leaked forever when the row vanished (deleted while paused, or in
 	// the gap), and defeated recordProbe's ghost-series guard for the id.
@@ -1022,7 +1022,7 @@ func (pw *ProbeWorker) SetPaused(id string, paused bool) {
 	if ok {
 		ps.isPaused = paused
 	}
-	// M9: bump UNCONDITIONALLY. A resume of a sensor with no live state
+	// bump UNCONDITIONALLY. A resume of a sensor with no live state
 	// (created paused, never active — the common POST + resume flow) used
 	// to skip the bump, leaving an in-flight pass that read the freshly
 	// active row with no fingerprint to compare against.
@@ -1127,7 +1127,7 @@ func (pw *ProbeWorker) Remove(id string) {
 	pw.mu.Lock()
 	defer pw.mu.Unlock()
 	pw.removeSensorState(id)
-	// M9: tombstone for syncSensors passes whose read predates this Remove
+	// tombstone for syncSensors passes whose read predates this Remove
 	// (see recentlyRemoved). Only Remove records one — the vanished pass's
 	// own removals are for rows it did not see.
 	if pw.recentlyRemoved == nil {
@@ -1156,7 +1156,7 @@ func (pw *ProbeWorker) sensorLoop(ctx context.Context, c sensorConfig, resumed b
 }
 
 // sensorLoopCap is sensorLoop with an explicit respawn first-tick window
-// (syncSensors passes respawnCapFor(batch size); see M5).
+// (syncSensors passes respawnCapFor(batch size); see).
 func (pw *ProbeWorker) sensorLoopCap(ctx context.Context, c sensorConfig, resumed bool, respawnCap time.Duration) {
 	interval := time.Duration(c.intervalS) * time.Second
 	if interval <= 0 {
@@ -1182,7 +1182,7 @@ func (pw *ProbeWorker) sensorLoopCap(ctx context.Context, c sensorConfig, resume
 	defer timer.Stop()
 	var nextDelay time.Duration
 
-	// M5: ps.kick is immutable for this loop's life — Restart/Remove/the
+	// ps.kick is immutable for this loop's life — Restart/Remove/the
 	// sync pass cancel the loop (ctx) and delete the state together, and a
 	// replacement state is only ever paired with a replacement loop — so it
 	// is read ONCE here, not under pw.mu on every tick. A nil kick
@@ -1303,8 +1303,8 @@ func firstTickPhase(id string, interval time.Duration, resumed bool) time.Durati
 	return firstTickPhaseCap(id, interval, resumed, respawnFirstTickCap)
 }
 
-// firstTickPhaseCap is firstTickPhase with an explicit respawn window (M5:
-// syncSensors scales it with the batch size via respawnCapFor).
+// firstTickPhaseCap is firstTickPhase with an explicit respawn window
+// (syncSensors scales it with the batch size via respawnCapFor).
 func firstTickPhaseCap(id string, interval time.Duration, resumed bool, respawnCap time.Duration) time.Duration {
 	if resumed && interval > respawnCap {
 		// Hash into the capped window, never clamp to the cap: a hard
@@ -1330,7 +1330,7 @@ func firstTickPhaseCap(id string, interval time.Duration, resumed bool, respawnC
 const respawnFirstTickCap = time.Second
 
 // respawnPerSensor / respawnMaxCap scale the respawn window with the batch
-// (M5): a fleet leaving maintenance mode respawned into a fixed 1s window —
+// a fleet leaving maintenance mode respawned into a fixed 1s window —
 // a simultaneous burst of probes, DNS, dials and single-conn SQLite INSERTs.
 // Budget ~5ms of window per respawning sensor (so up to 200 sensors keep the
 // historic 1s), bounded at 15s so the resume delay stays short.
@@ -1693,7 +1693,7 @@ func (pw *ProbeWorker) doProbe(ctx context.Context, c sensorConfig) {
 	// table + fresh series, or re-create the deleted sensor's stats entry
 	// (recordProbe's liveness guard is the second line; without this the
 	// DB row would still land).
-	// M10: the FULL stateUnchanged identity (pointer, gen, liveness, ctx) —
+	// the FULL stateUnchanged identity (pointer, gen, liveness, ctx) —
 	// a respawn mid-probe makes a fresh ProbeState whose gen 0 matches the
 	// captured gen 0, so the old gen-only check let the stale probe write
 	// its row and series entry into the new state.
@@ -1797,7 +1797,7 @@ func (pw *ProbeWorker) doProbe(ctx context.Context, c sensorConfig) {
 	// respawned state (empty lastStatus → DB fallback), or the sensor is gone
 	// and the loop exits.
 	// Only once the new status + event are durable — and check + write in ONE
-	// critical section (M10).
+	// critical section.
 	if !pw.rememberStatusIfUnchanged(ctx, c.id, origPS, gen, newStatus) {
 		return
 	}
@@ -1813,7 +1813,7 @@ func (pw *ProbeWorker) doProbe(ctx context.Context, c sensorConfig) {
 		pw.launchAlert(func() {
 			out := pw.sendAlert(c.id, c.name, c.target, oldStatus, newStatus, rttMs)
 			if out == deliveryPermanent {
-				// M3: a permanent refusal (535 / 401 / 403 / 404 on every
+				// a permanent refusal (535 / 401 / 403 / 404 on every
 				// provider) cannot succeed on a delayed re-offer — it
 				// would only re-hit the credential.
 				log.Printf("alert: %s alert for sensor %s failed permanently on every provider; not retrying", newStatus, logSafe(c.id))
@@ -1872,7 +1872,7 @@ func (pw *ProbeWorker) stateUnchanged(ctx context.Context, id string, origPS *Pr
 // sensor's state is still the one this probe captured (the stateUnchanged
 // identity: same pointer, same gen, live, ctx not cancelled) and reports
 // whether it did. The check and the write share ONE pw.mu critical section
-// (M10): as two sections (stateUnchanged, then an unconditional
+// as two sections (stateUnchanged, then an unconditional
 // rememberStatus) a history clear (ResetStatsFor/All) or a Restart respawn
 // landing in the unlock gap had its cleared lastStatus overwritten with the
 // stale pre-clear value — e.g. "error" — and the next good tick fired a
@@ -1959,7 +1959,7 @@ func (pw *ProbeWorker) purgeOld(ctx context.Context) {
 	// probes: per-sensor (the tail exemption needs the (sk, ts_ms) index).
 	total := int64(0)
 	for _, k := range keys {
-		// M5: skip a sensor with nothing older than the cutoff — the DELETE
+		// skip a sensor with nothing older than the cutoff — the DELETE
 		// below (with its correlated NOT IN tail subquery) would otherwise
 		// run once per sensor per hour just to affect 0 rows. A read error
 		// falls through to the DELETE (fail toward purging).

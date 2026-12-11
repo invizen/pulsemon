@@ -12,7 +12,7 @@ func rollbackBinaryFile(prev, dst string) error {
 }
 
 // rollbackSelf is the manual `pulsemon update rollback` seam
-// (review-M12). On non-Windows platforms a plain rename over a mapped
+// On non-Windows platforms a plain rename over a mapped
 // executable is fine (the old inode stays mapped for the running
 // process), so this is exactly rollbackBinary. The Windows variant
 // (update_rollback_windows.go) sets the mapped image aside as .old

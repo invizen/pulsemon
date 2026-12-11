@@ -38,7 +38,7 @@ func webhookMasked(raw string) string {
 // written back as the operator's intent, overwriting the real settings.
 // A read failure is now an error: the handlers 500 and the UI shows
 // "Failed to load settings" instead of an editable form of fabrications.
-// m14: ctx threads the request context — the GET and the PUT-echo reads
+// ctx threads the request context — the GET and the PUT-echo reads
 // fail fast on a client disconnect instead of completing on Background.
 func (s *Server) settingsPayload(ctx context.Context) (map[string]any, error) {
 	// ONE settings snapshot, not six: each GetSettingErr was its own
@@ -122,7 +122,7 @@ func (s *Server) handleSettingsGet(w http.ResponseWriter, r *http.Request) {
 
 // enterMaintenanceInTx / leaveMaintenanceInTx: the two maintenance-mode
 // store transitions as vars so a test can force the in-tx failure path
-// (M16: the transitions run INSIDE applySettingsTx's transaction — a
+// (the transitions run INSIDE applySettingsTx's transaction — a
 // failure rolls the whole save back, so a 400/500 never leaves a partial
 // commit). Production is a plain store call (same seam pattern as
 // deliverDestinations in alerts.go).
@@ -234,7 +234,7 @@ func (s *Server) validateSettingsPut(w http.ResponseWriter, r *http.Request, req
 	// FRESH snapshot, replacing the entry-time restore set. The bulk read
 	// also keeps every pre-check on a single commit of the settings
 	// table (same reason as the snapshot/statuses reads in alerts.go).
-	// m14: the pre-flight read is request-scoped (the getAllSettings seam
+	// the pre-flight read is request-scoped (the getAllSettings seam
 	// keeps its Background shape for the probe-worker callers — claude's
 	// alerts_transport.go owns that seam), so a disconnect aborts here.
 	pre, err := s.db.GetAllSettingsCtx(r.Context())
@@ -314,7 +314,7 @@ func (s *Server) validateSettingsPut(w http.ResponseWriter, r *http.Request, req
 // applySettingsTx writes the validated settings in ONE transaction
 // (provider writes first, then only the routing fields that were sent;
 // nil means keep, so a partial save no longer resets routing) AND the
-// maintenance-mode transition (M16), then commits — settings +
+// maintenance-mode transition, then commits — settings +
 // maintenance commit or roll back together, so a refused or failed
 // transition can never leave the other fields committed. It pins the
 // write lock before any read so a concurrent PUT
@@ -331,7 +331,7 @@ func (s *Server) applySettingsTx(w http.ResponseWriter, r *http.Request, req *se
 	// The whole apply phase is ONE transaction: validation can't rule out a
 	// mid-sequence write failure (disk full, SQLITE_BUSY), and the old
 	// autocommit writes left a partial save behind a 500. The maintenance
-	// transition joins the SAME transaction (M16): the old shape committed
+	// transition joins the SAME transaction: the old shape committed
 	// settings first and ran the transition afterwards, so a transition
 	// that 400'd (stale pre-check: the last active sensor paused/deleted
 	// in between) or 500'd left the other fields committed — violating the
@@ -450,7 +450,7 @@ func (s *Server) applySettingsTx(w http.ResponseWriter, r *http.Request, req *se
 			return maintenanceOutcome{}, false
 		}
 	}
-	// M16: the maintenance transition runs in THIS transaction — settings
+	// the maintenance transition runs in THIS transaction — settings
 	// and maintenance commit or roll back together. The write lock is
 	// already pinned above, so the InTx transitions don't re-pin; their
 	// in-tx mode re-checks are authoritative over the pre-flight read.
@@ -502,7 +502,7 @@ func (s *Server) applySettingsTx(w http.ResponseWriter, r *http.Request, req *se
 }
 
 // maintenanceOutcome is what the in-tx maintenance transition COMMITTED
-// inside applySettingsTx (M16) — the post-commit effects run on it once
+// inside applySettingsTx — the post-commit effects run on it once
 // the tx is durable. ran=false covers the no-op shapes: an in-tx mode
 // re-check finding the winner already transitioned (concurrent
 // double-click), and PUTs that don't touch the mode flag.
@@ -514,7 +514,7 @@ type maintenanceOutcome struct {
 
 // applyMaintenanceEffects runs the post-commit maintenance effects — the
 // in-memory mirror of the transition applySettingsTx committed atomically
-// with the settings (M16). Ordering is the transition's contract:
+// with the settings. Ordering is the transition's contract:
 //
 // ENTERING swaps the alert-settings snapshot BEFORE the pauses are
 // visible — the probe worker's in-flight HTTP probes call
@@ -536,7 +536,7 @@ type maintenanceOutcome struct {
 //
 // Nothing here needs a response path: reloadAlertSettings keeps the last
 // good snapshot on a read failure, SetPaused/ResetAlertStates are
-// in-memory. The pre-M16 shape answered a failed maintenance tx with its
+// in-memory. An earlier shape answered a failed maintenance tx with its
 // own 500/400 here — after the settings had already committed; now a
 // transition failure rolls the whole save back inside applySettingsTx, so
 // there is no committed state to reconcile.
@@ -587,7 +587,7 @@ func (s *Server) handleSettingsPut(w http.ResponseWriter, r *http.Request) {
 	// opens: "no active sensors to pause" is a derived check, and a 400
 	// must leave the store exactly as it was. The ids read here are a
 	// UX pre-check only; the authoritative snapshot is taken inside
-	// applySettingsTx's transaction (M16), where a stale pre-check
+	// applySettingsTx's transaction, where a stale pre-check
 	// (the last active sensor paused/deleted in between) 400s WITH the
 	// whole save rolled back — settings and maintenance commit or roll
 	// back together.
@@ -627,7 +627,7 @@ func (s *Server) handleSettingsPut(w http.ResponseWriter, r *http.Request) {
 	// re-read of the same committed state.
 	defer s.probeWorker.reloadAlertSettings()
 	// Post-commit in-memory effects of the maintenance transition that
-	// committed atomically with the settings (M16) — snapshot swap,
+	// committed atomically with the settings — snapshot swap,
 	// pause flags, alert-state reset, in the transition's order.
 	s.applyMaintenanceEffects(maintRes)
 	echo, err := s.settingsPayload(r.Context())
@@ -720,7 +720,7 @@ func validateProviderUpdateInternal(ctx context.Context, kind string, url *strin
 			return fmt.Errorf("unknown field %q for %s", k, kind)
 		}
 		vv := strings.TrimSpace(v)
-		// m10: bound the free-text provider fields (chat id, SMTP creds).
+		// bound the free-text provider fields (chat id, SMTP creds).
 		if (k == "chat_id" || k == "username" || k == "password") && len(vv) > maxProviderFieldLen {
 			return fmt.Errorf("%s %s: too long (max %d bytes)", kind, k, maxProviderFieldLen)
 		}
@@ -775,7 +775,7 @@ func validateProviderUpdateInternal(ctx context.Context, kind string, url *strin
 		// still a credential and must block tls_mode=none. (eff stays
 		// trimmed — it also reads tls_mode, which is format-validated in
 		// trimmed form.)
-		// m14: the UI's password mask ("••••••••") means "keep the
+		// The UI's password mask ("••••••••") means "keep the
 		// stored value" — parity with guardSMTPNoCredsOverTLSInTx and
 		// the write path (applyProviderUpdateInTx skips a masked value).
 		// The old shape read the mask LITERALLY as a credential, so a
@@ -984,7 +984,7 @@ func settingInTx(ctx context.Context, tx *sql.Tx, key string) (string, error) {
 
 // applyProviderUpdate persists one provider's URL / enabled flag in its own
 // transaction — the standalone entry point the provider tests drive
-// (smtp_test.go, telegram_settings_test.go). handleSettingsPut uses
+// (smtp_test.go, telegram_test.go). handleSettingsPut uses
 // applyProviderUpdateInTx directly so every provider and the routing field
 // commit atomically. URL is a pointer so nil = "don't touch this field" (the
 // dashboard only sends what changed); an empty string clears; a non-empty
@@ -1088,7 +1088,7 @@ func applyProviderUpdateInTx(ctx context.Context, tx *sql.Tx, kind string, url *
 	return nil
 }
 
-// maxProviderFieldLen caps telegram chat_id / smtp username / password (m10).
+// maxProviderFieldLen caps telegram chat_id / smtp username / password.
 const maxProviderFieldLen = 256
 
 // extraFields maps a provider kind to the non-URL settings keys it accepts.

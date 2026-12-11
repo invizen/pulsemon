@@ -314,7 +314,7 @@ func (s *Server) authGate() http.Handler {
 		if strings.HasPrefix(r.URL.Path, "/api/") && r.URL.Path != "/api/update" {
 			// The body MAY depend on Accept-Encoding (the gzip wrap
 			// below): caches must not serve one variant to a client of
-			// the other. Vary goes on EVERY /api/ response — m14: the
+			// the other. Vary goes on EVERY /api/ response — the
 			// old shape only tagged the gzip arm, so an identity
 			// response (a client without Accept-Encoding: gzip)
 			// carried no Vary and a cache could key it independently
@@ -526,7 +526,7 @@ func (s *Server) authGate() http.Handler {
 				// Set-Cookies for one name, and a re-issued token for a
 				// session about to die. Self-delete (DELETE
 				// /api/auth/users/<this user>) is the third session-ender:
-				// the handler clears the cookie after RemoveUser. m8: the
+				// the handler clears the cookie after RemoveUser. The
 				// check above must NOT stamp cookieIssued for these
 				// requests — a FAILED disable/self-delete leaves the
 				// session live, and a stamped check would delay the next
@@ -538,7 +538,7 @@ func (s *Server) authGate() http.Handler {
 						noRenew = true
 					}
 				}
-				// M6: the password change is the fourth session-ender: the
+				// the password change is the fourth session-ender: the
 				// handler rotates (old token dropped, ONE new Set-Cookie).
 				// A renewal here would emit a second Set-Cookie carrying
 				// the dying token ahead of the rotated one.
@@ -575,7 +575,8 @@ func (s *Server) authGate() http.Handler {
 			// PULSEMON_ALLOWED_HOSTS is set and the Host isn't listed
 			// An allowed logout must be FORWARDED
 			// to the handler — falling through to the 401 below would
-			// break every sessionless logout (csrf_test.go pins this).
+			// break every sessionless logout
+			// (TestOriginGateBlocksCrossPortSameIP pins the allowed cases).
 			if r.URL.Path == "/api/auth/logout" {
 				if s.unauthMutateAllowed(r) {
 					s.mux.ServeHTTP(w, r)
@@ -610,7 +611,7 @@ func stripDefaultPort(host, scheme string) string {
 		return host
 	}
 	if (scheme == "https" && p == "443") || (scheme == "http" && p == "80") {
-		// M7: SplitHostPort strips the IPv6 brackets; put them back so a
+		// SplitHostPort strips the IPv6 brackets; put them back so a
 		// default-port Host compares equal to the browser's portless
 		// Origin ("[2001:db8::1]" is what the no-port spelling keeps).
 		if strings.Contains(h, ":") {

@@ -231,7 +231,7 @@ var cgnetRange = func() *net.IPNet {
 func throttleKey(ip string) string {
 	// parseIPLoose accepts zone IDs (fe80::1%eth0) and strips them — a
 	// zoned peer fell through to the as-is path and fragmented the /64
-	// bucket per interface (m17) — and brackets without a port.
+	// bucket per interface — and brackets without a port.
 	p := parseIPLoose(ip)
 	if p == nil {
 		return ip
@@ -323,7 +323,7 @@ func (a *AuthState) beginAttempt(ip string) (bool, time.Duration) {
 		a.sweepThrottle(now)
 		a.loginThrottle.nextSweep = now.Add(throttleSweepInterval)
 	}
-	// m17: the hard-cap memory wipes run OUTSIDE the nextSweep gate so a
+	// the hard-cap memory wipes run OUTSIDE the nextSweep gate so a
 	// distributed flood during the 30s sweep cooldown can't grow a layer
 	// unbounded (each layer still fails open on its own cap).
 	// Spray-proof memory bound: if a sweep still leaves a map huge
@@ -425,7 +425,7 @@ func (a *AuthState) loginSuccess(username, ip string) {
 // is cleared here so the next attempt starts fresh. Tests and observability
 // use it; PRODUCTION GATES MUST USE beginUserAttempt — a read-only
 // check-then-KDF-then-record shape let N concurrent requests all pass
-// before any of them recorded (C3).
+// before any of them recorded.
 //
 // ipBucket is the request's throttle bucket (throttleKey of the client IP);
 // a known-good (username, bucket) pair is exempt (see knownGoodKey).
@@ -458,7 +458,7 @@ func (a *AuthState) checkUserLock(username, ipBucket string) (bool, time.Duratio
 // shape (checkUserLock + recordUserFail) let N parallel requests (N =
 // source IPs × the per-IP cap) all pass before any of them recorded a
 // failure, so a multi-IP burst ran the KDF N times against one account in
-// one wave instead of the intended 7/60s + 30/hr cadence (C3).
+// one wave instead of the intended 7/60s + 30/hr cadence.
 //
 // Returns (admitted, wait, reserved):
 //   - (false, until-the-lockout-lifts, false) when locked out, or when the
@@ -558,7 +558,7 @@ func (a *AuthState) clearIPThrottle(ip string) {
 
 // recordUserFail runs AFTER a failed credential check (post-KDF). The
 // account's budget was already reserved by beginUserAttempt BEFORE the KDF
-// (C3: the read-only check-then-KDF-then-record gate let N concurrent
+// (the read-only check-then-KDF-then-record gate let N concurrent
 // requests all pass before any of them recorded), so this hook no longer
 // counts — it only charges the known-good exemption's revocation counter:
 // a fail from a KNOWN-GOOD (username, bucket) pair is charged to the
@@ -623,7 +623,7 @@ func (a *AuthState) refundAttempt(ip string) {
 	if len(f) > 0 {
 		f = f[:len(f)-1]
 		if len(f) == 0 {
-			// m17: don't leave an empty slice in the map — delete the key
+			// don't leave an empty slice in the map — delete the key
 			// (a long tail of refunds otherwise leaks one entry per IP).
 			delete(a.loginThrottle.fails, ip)
 		} else {

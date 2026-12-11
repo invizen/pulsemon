@@ -186,7 +186,7 @@ var errSMTPNotConfigured = errors.New("smtp: not configured")
 // succeed on retry (unknown tls_mode, plaintext mode with credentials,
 // control characters in stored addresses). sendSMTPWith checks them
 // BEFORE the sem queue, dial, TLS and AUTH, and sendSMTPWithRetry
-// classifies them like errSMTPNotConfigured (m17) — previously these
+// classifies them like errSMTPNotConfigured — previously these
 // surfaced only mid-conversation and the retry loop burned 3 attempts
 // (+12s) on a config that could never work.
 var errSMTPPermanentConfig = errors.New("smtp: permanent config error")
@@ -289,7 +289,7 @@ func (pw *ProbeWorker) sendSMTPWith(ctx context.Context, cfg smtpConfig, subject
 	if cfg.To == "" {
 		return fmt.Errorf("%w: no recipient", errSMTPNotConfigured)
 	}
-	// m17: local config verdicts BEFORE the sem queue, dial, TLS and
+	// local config verdicts BEFORE the sem queue, dial, TLS and
 	// AUTH — none of these can succeed on retry.
 	switch cfg.TLS {
 	case "starttls", "auto", "none", "tls":
@@ -306,7 +306,7 @@ func (pw *ProbeWorker) sendSMTPWith(ctx context.Context, cfg smtpConfig, subject
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	// M8: one absolute budget (smtpConnDeadline) covers the semaphore
+	// one absolute budget (smtpConnDeadline) covers the semaphore
 	// wait AND dial AND the whole conversation. Previously the budget
 	// started AFTER the smtpSem select, so a send queued behind 8
 	// in-flight SMTP jobs had no time bound on the queue wait (ctx may
@@ -413,7 +413,7 @@ func (pw *ProbeWorker) sendSMTPWith(ctx context.Context, cfg smtpConfig, subject
 	// credential leak, not a relay preference: fail clearly (the operator
 	// must set tls_mode=starttls or remove the credentials). "none" is the
 	// explicit plaintext choice; new saves of none+credentials are refused at
-	// save time (F27), so this guard only fires for legacy stored configs.
+	// save time, so this guard only fires for legacy stored configs.
 	if !tlsOn && cfg.User != "" {
 		return fmt.Errorf("%w: credentials are configured but the connection to %s is plaintext (no STARTTLS); set tls_mode=starttls or remove the username/password", errSMTPPermanentConfig, cfg.Host)
 	}
@@ -422,7 +422,7 @@ func (pw *ProbeWorker) sendSMTPWith(ctx context.Context, cfg smtpConfig, subject
 	}
 
 	if cfg.User != "" {
-		// m9: the client only speaks AUTH PLAIN. A relay that advertises no
+		// the client only speaks AUTH PLAIN. A relay that advertises no
 		// AUTH, or only LOGIN/CRAM-MD5, can never succeed — classify it as
 		// a permanent config error instead of burning the retry budget.
 		if ok, params := c.Extension("AUTH"); !ok || !smtpAuthPlain(params) {
@@ -473,7 +473,7 @@ func (pw *ProbeWorker) sendSMTPWith(ctx context.Context, cfg smtpConfig, subject
 	}
 	msgID := hex.EncodeToString(msgIDBytes)
 
-	// m9: quoted-printable body — the 8bit shape put a 2048-byte target on
+	// quoted-printable body — the 8bit shape put a 2048-byte target on
 	// one line (RFC 5321 §4.5.3.1.6 caps lines at 998 octets); QP soft-wraps
 	// at 76 and keeps UTF-8 intact.
 	var qp bytes.Buffer

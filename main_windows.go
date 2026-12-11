@@ -24,14 +24,14 @@ const serviceName = "Pulsemon"
 
 // defaultDBPath is the Windows data location: %ProgramData%\Pulsemon, the
 // machine-wide (not per-user) store a service should use. The data dir's
-// ACL is the installer's (NT SERVICE\Pulsemon + Administrators — see M1 in
+// ACL is the installer's (NT SERVICE\Pulsemon + Administrators — see
 // installer/pulsemon.iss) and survives user logoffs.
 func defaultDBPath() string {
 	return filepath.Join(os.Getenv("ProgramData"), "Pulsemon", "pulsemon.db")
 }
 
 // ensureDataDir creates the Windows data dir if missing. The Inno
-// installer also creates it (and locks its ACL down — see M1 in
+// installer also creates it (and locks its ACL down — see
 // installer/pulsemon.iss); this makes a manual/console run work without
 // it. It operates on the directory of the DB actually in use
 // (dbPathFromEnv — PULSEMON_DB when set): a hardcoded defaultDBPath()
@@ -102,7 +102,7 @@ var runICACLS = func(dir string, grants ...string) (string, error) {
 		args = append(args, "/grant", g)
 	}
 	// System32-resolved absolute path: PATH resolution could hand a
-	// writable-directory "icacls" (m17). The empty-SystemRoot fallback
+	// writable-directory "icacls". The empty-SystemRoot fallback
 	// keeps the old PATH behavior for exotic environments.
 	icacls := "icacls"
 	if root := os.Getenv("SystemRoot"); root != "" {
@@ -184,11 +184,11 @@ func runMain() {
 type pulsemonHandler struct{}
 
 func (h *pulsemonHandler) Execute(args []string, r <-chan svc.ChangeRequest, s chan<- svc.Status) (bool, uint32) {
-	// m13: WaitHint 30s while StartPending. Startup (InitSchema, warmStats,
+	// WaitHint 30s while StartPending. Startup (InitSchema, warmStats,
 	// the 45s reexec bind deadline) can exceed the SCM's default startup
 	// window; with WaitHint 0 a slow-but-progressing startup was killed with
 	// Error 1053. The CheckPoint ticks below re-arm the window while work
-	// proceeds. History: docs/DECISIONS.md -> m13-scm-startup-waithint-checkpoint
+	// proceeds. History: docs/DECISIONS.md → m13-scm-startup-waithint-checkpoint
 	s <- svc.Status{State: svc.StartPending, WaitHint: 30000}
 
 	stop := make(chan struct{})
@@ -203,7 +203,7 @@ func (h *pulsemonHandler) Execute(args []string, r <-chan svc.ChangeRequest, s c
 		defer close(done)
 		runServer(stop, func() { close(ready) })
 	}()
-	// m13: the startup wait consumes SCM change requests and emits
+	// the startup wait consumes SCM change requests and emits
 	// CheckPoints. Pre-fix this was a bare two-case select: a Stop/Shutdown
 	// during startup was never read (the SCM retries, then kills with 1053),
 	// and no checkpoint extended the startup window.
@@ -258,12 +258,12 @@ func (h *pulsemonHandler) Execute(args []string, r <-chan svc.ChangeRequest, s c
 		case <-tick.C:
 			if !stopRequested {
 				checkpoint++
-				// R1 follow-up (m13): the checkpoint tick must RE-ARM
+				// the checkpoint tick must RE-ARM
 				// the wait hint, not reset it — x/sys/svc copies
 				// WaitHint verbatim, so a bare status here wrote 0
 				// over the 30000 hint after the first tick and the
 				// SCM's default window then killed a slow-but-
-				// progressing startup (Error 1053 — the exact m13
+				// progressing startup (Error 1053 — the exact
 				// failure, one tick late).
 				s <- svc.Status{State: svc.StartPending, WaitHint: 30000, CheckPoint: checkpoint}
 			}

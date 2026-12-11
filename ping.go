@@ -62,7 +62,7 @@ func newRawEchoID() uint16 {
 // probePayload is the ICMP echo payload: a fixed human-readable identifier.
 // Its size is bounded by payloadSize (enforced in init) so the on-wire
 // echo request stays well under any MTU concern.
-var probePayload = []byte("PULSEMON-PING-0123456789ABCDEF") // 28 bytes, <= payloadSize
+var probePayload = []byte("PULSEMON-PING-0123456789ABCDEF") // 30 bytes, <= payloadSize
 
 func init() {
 	// Enforce the payload cap at startup: a future edit that lengthens the
@@ -122,7 +122,7 @@ type pendingPing struct {
 // probe that actually sent to that destination.
 type pingKey struct {
 	seq uint16
-	dst netip.Addr // normalized (v4 as 4-byte, v6 as 16-byte); comparable, no per-ping alloc (n10)
+	dst netip.Addr // normalized (v4 as 4-byte, v6 as 16-byte); comparable, no per-ping alloc
 }
 
 // mkKey builds the map key, normalizing the IP to its 4-byte form so a
@@ -529,7 +529,7 @@ func (e *Engine) readRaw() {
 		}
 		em, isEcho := rm.Body.(*icmp.Echo)
 		// rawEchoID, not probeID: the raw reader must match the ID
-		// the raw transport SENTS, which is the per-process random value.
+		// the raw transport sends, which is the per-process random value.
 		if !isEcho || em.ID != int(rawEchoID) {
 			continue // not ours
 		}
@@ -564,7 +564,7 @@ func (e *Engine) Ping(ctx context.Context, dst net.IP, timeout time.Duration) Pi
 	// loss (Broken=false), which deriveStatus treats as real packet loss:
 	// the whole ICMP fleet flips to "error" and alerts. Report it as the
 	// broken-probe path instead (hold/degrade to warning, banner stays up).
-	// History: docs/DECISIONS.md -> m1-ping-reader-gave-up
+	// History: docs/DECISIONS.md → m1-ping-reader-gave-up
 	if e.readerGaveUp.Load() {
 		probeErrCount.Add(1)
 		return PingResult{Lost: true, Error: errIcmpReaderDead, Broken: true}
@@ -825,7 +825,7 @@ type dnsCacheEntry struct {
 // cache — without mutating shared state, which is what lets the DNS tests
 // run in parallel. Production uses the shared defaultDNS.
 type dnsResolver struct {
-	mu       sync.RWMutex // m15: read-heavy cache — hits take RLock
+	mu       sync.RWMutex // read-heavy cache — hits take RLock
 	cache    map[string]dnsCacheEntry
 	sf       singleflight.Group
 	resolve  func(ctx context.Context, host string, timeout time.Duration) (*net.IPAddr, error)
@@ -902,7 +902,7 @@ func (d *dnsResolver) lookup(ctx context.Context, target string) (*net.IPAddr, e
 // not from resolveICMP after the wait: when every waiting caller has timed
 // out on its sub-budget (a slow-but-healthy resolver outlives 500ms), a
 // caller-side write never happens and the next probe repeats the stall for
-// the whole dnsStaleMaxAge window (m11). IPv4-only, per the resolveICMP
+// the whole dnsStaleMaxAge window. IPv4-only, per the resolveICMP
 // invariant: an IPv6-only answer is re-resolved next probe (caching it
 // would pin the loss for the TTL).
 // History: docs/DECISIONS.md → m11-dns-callback-cache
@@ -997,7 +997,7 @@ func (d *dnsResolver) resolveICMP(ctx context.Context, target string) (net.IP, e
 		// The cache write (and the rate-limited sweep) happens INSIDE the
 		// singleflight callback (storeCache), before this caller's wait
 		// even ends — a successful background result is never discarded
-		// when every caller timed out on its sub-budget (m11).
+		// when every caller timed out on its sub-budget.
 		return v4, nil
 	}
 	// Bounded staleness: re-resolution failed — serve the last good IP
@@ -1011,7 +1011,7 @@ func (d *dnsResolver) resolveICMP(ctx context.Context, target string) (net.IP, e
 				d.cache[target] = e
 				// Log the REMAINING staleness budget, not the total —
 				// "up to 10m0s more" was wrong after the first minutes
-				// of a stale window (N2). stale.expires is in the PAST (the
+				// of a stale window. stale.expires is in the PAST (the
 				// entry is expired — that is why we are here), so the
 				// remaining budget is staleMax minus the time since expiry,
 				// the same arithmetic as staleFresh above; time.Until here

@@ -110,14 +110,14 @@ func (pw *ProbeWorker) stormAdmitLocked(dir stormDir, e stormEntry) bool {
 	return false
 }
 
-// stormQueueMax bounds one direction's coalescing queue (m8). With the
+// stormQueueMax bounds one direction's coalescing queue. With the
 // per-sensor dedupe in appendStormEntry the queue is bounded by the
 // distinct-sensor count anyway; the cap is a backstop for fleets far
 // beyond design scale. A var for tests.
 var stormQueueMax = 2000
 
 // appendStormEntry adds e to the coalescing queue, keeping at most ONE
-// entry per sensor (m8): a flapping sensor re-queues every transition, and
+// entry per sensor: a flapping sensor re-queues every transition, and
 // flushStorm only ever renders the LATEST entry per id (first-seen order),
 // so replacing in place is behavior-identical to the old unbounded append
 // but keeps the queue O(distinct sensors) instead of O(transitions).
@@ -136,7 +136,7 @@ func appendStormEntry(q []stormEntry, e stormEntry) []stormEntry {
 }
 
 // stormEntryAlertable is the fire-time scope gate for a queued summary
-// line (m8; the storm analog of alertRetryMayFire): a sensor paused or
+// line (the storm analog of alertRetryMayFire): a sensor paused or
 // mid-delete during the 30s window + retry delay, or taken out of the
 // alert routing scope/filter, must not be named in the summary. A MISSING
 // sensor row is kept (flushStorm's contract: the operator should still see
@@ -177,7 +177,7 @@ func (pw *ProbeWorker) armStormFlushLocked(dir stormDir, now time.Time) {
 		return
 	}
 	*armed = true
-	// m11: capture the window this flush is armed FOR. If a new window opens
+	// capture the window this flush is armed FOR. If a new window opens
 	// before the flush runs, the flush must not reset the NEW window's budget
 	// (that doubled the burst: the old flush zeroed the new window's count,
 	// permitting a second full budget <1ms later).
@@ -230,7 +230,7 @@ func (pw *ProbeWorker) flushStorm(dir stormDir, armedAt time.Time) {
 		pw.stormQueue = nil
 		windowStart, count, armed = &pw.stormWindowStart, &pw.stormCount, &pw.stormFlushArmed
 	}
-	// m11: reset the window budget ONLY if we are flushing the window that
+	// reset the window budget ONLY if we are flushing the window that
 	// was armed (no new window opened since the arm). A new window that
 	// opened after the arm has its own budget that must survive this flush;
 	// zeroing it unconditionally permitted a second full budget immediately.
@@ -295,7 +295,7 @@ func (pw *ProbeWorker) flushStorm(dir stormDir, armedAt time.Time) {
 }
 
 // flushStormsForShutdown delivers every non-empty storm queue immediately
-// (m9): the window deadline may sit beyond the shutdown pre-drain, and a
+// the window deadline may sit beyond the shutdown pre-drain, and a
 // flush that drops on stopCtx loses the summary — permanently for the
 // recovery direction (alert_state already says "up"; no re-alert tick comes
 // for a sensor that is up). flushStorm takes its queue under stormMu, so a
@@ -322,7 +322,7 @@ func (pw *ProbeWorker) flushStormsForShutdown() {
 // deliverStormSummary sends the coalesced summary of ONE direction to every
 // active provider in parallel (same fan-out contract as sendWebhookDeliver).
 // It is a global meta-alert — NOT queued on any sensor's alertGate — so it
-// cannot disturb a sensor's per-sensor ordering guarantee (F4).
+// cannot disturb a sensor's per-sensor ordering guarantee.
 func (pw *ProbeWorker) deliverStormSummary(entries []stormEntry, dir stormDir, retried bool) {
 	// Maintenance can begin between flushStorm's check and this delivery
 	// (launchAlert queues the job, it does not run it inline): re-check so
@@ -342,7 +342,7 @@ func (pw *ProbeWorker) deliverStormSummary(entries []stormEntry, dir stormDir, r
 		if s, err := pw.currentStatus(pw.stopCtx, e.id); err == nil && s != e.state {
 			continue
 		}
-		// m8: also drop sensors paused / mid-delete / out of routing scope
+		// also drop sensors paused / mid-delete / out of routing scope
 		// since the entry was queued (the retry path re-enters here after
 		// a 60-90s delay).
 		if !pw.stormEntryAlertable(e.id) {
@@ -420,7 +420,7 @@ func (pw *ProbeWorker) deliverStormSummary(entries []stormEntry, dir stormDir, r
 	case out == deliveryOK:
 		return
 	case !pw.shouldRetryDelivery(out):
-		// M3: Permanent (every provider refused for good — a retry would
+		// Permanent (every provider refused for good — a retry would
 		// re-hit the credential) or shutting down (a retry goroutine would
 		// only hold alertWG): log and drop. State rows are correct; only
 		// the notification is lost.

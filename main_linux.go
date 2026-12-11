@@ -65,7 +65,7 @@ func ensureDataDir() error {
 // too). A missing -wal/-shm is normal (WAL not active); a chmod failure
 // (e.g. the file is owned by another user) is logged, never fatal — the
 // server must still start. The DIRECTORY itself is only ever chmod'd by
-// ensureDataDir when this process created it (F15).
+// ensureDataDir when this process created it.
 func hardenDataDirFiles(dbPath string) {
 	for _, p := range []string{dbPath, dbPath + "-wal", dbPath + "-shm"} {
 		if err := os.Chmod(p, 0o600); err != nil {

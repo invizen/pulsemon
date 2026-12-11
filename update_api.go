@@ -146,7 +146,7 @@ func (s *Server) handleUpdate(w http.ResponseWriter, r *http.Request) {
 	// same location the CLI's `pulsemon update` locks, so the two processes
 	// serialize on the same file
 	//
-	// M11: the spawning server holds THIS FLOCK until its own death — the
+	// the spawning server holds THIS FLOCK until its own death — the
 	// invariant update_watchdog.go's guard-order comment documents (the
 	// watchdog waits for this process to exit, then acquires the flock).
 	// A --no-block restart returns in milliseconds while this process is
@@ -287,7 +287,7 @@ func (s *Server) handleUpdate(w http.ResponseWriter, r *http.Request) {
 	// Safety copy of the data DB BEFORE the swap (VACUUM INTO, consistent
 	// while serving): the update watchdog compares the post-restart
 	// sensor count against this backup and restores it if the update lost
-	// M10: the .preupdate safety copy is written ONLY in the watchdog
+	// the .preupdate safety copy is written ONLY in the watchdog
 	// branch below (the sole consumer). The install-and-hint branch
 	// (Windows / no live service) has no watchdog, so writing it here
 	// would strand a full DB copy on disk and a stale baseline for a
@@ -350,17 +350,17 @@ func (s *Server) handleUpdate(w http.ResponseWriter, r *http.Request) {
 	// the spawn fails, proceed with the restart and log it (per spec).
 	// Write the pre-update safety copy now (the watchdog is the sole
 	// consumer). On failure, drop any stale copy so the watchdog skips
-	// verification rather than restoring a months-old baseline (M10).
+	// verification rather than restoring a months-old baseline.
 	backupPreUpdateForWatchdog(s.db)
 	if werr := spawnUpdateWatchdog(exe, d); werr != nil {
 		fmt.Fprintf(os.Stderr, "pulsemon: watchdog spawn failed (proceeding without it): %v\n", werr)
-		// No watchdog means no consumer for the safety copy (m16): drop
+		// No watchdog means no consumer for the safety copy: drop
 		// it rather than strand a full DB copy (secrets included) and
 		// leave a stale baseline for a later update's watchdog. A
 		// SUCCESSFUL spawn keeps the backup — the watchdog owns its
 		// lifecycle: the healthy path removes or restores it, the
 		// unhealthy path restores-or-drops it, and its early exits drop
-		// it (M11). The one case the watchdog CANNOT own is a failed
+		// it. The one case the watchdog CANNOT own is a failed
 		// performRestart below — this process never dies, the watchdog's
 		// old-PID wait times out, and no consumer ever runs.
 		removeStalePreUpdateBackup()
@@ -373,15 +373,15 @@ func (s *Server) handleUpdate(w http.ResponseWriter, r *http.Request) {
 	if err := performRestart(d, true); err != nil {
 		// The response is already sent; the only audience left is the log.
 		fmt.Fprintf(os.Stderr, "pulsemon: update restart failed after install: %v (check: %s)\n", err, journalHint(d))
-		// M11: this server KEEPS serving, so it must give the locks back
+		// this server KEEPS serving, so it must give the locks back
 		// (keepLocks stays false — the deferred unlocks run) and drop the
 		// safety copy: a spawned watchdog waits for THIS process to exit,
 		// and it never will, so no consumer will ever run. A surviving
-		// .preupdate would strand a full plaintext DB copy and a stale
+		// preupdate would strand a full plaintext DB copy and a stale
 		// baseline for the next update.
 		removeStalePreUpdateBackup()
 	} else {
-		// M11: the restart is queued and this process is on its way out —
+		// the restart is queued and this process is on its way out —
 		// keep both locks until the OS releases the flock at process exit
 		// (the watchdog's guard order depends on it).
 		keepLocks = true
