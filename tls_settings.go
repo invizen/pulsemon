@@ -354,6 +354,16 @@ var tlsSettingsMu sync.Mutex
 // a mismatched key/cert pair). tlsRestartFn is a test seam for
 // requestRestart (platform-specific, not stubbable otherwise).
 var tlsRestartPending int32
+
+// tlsRestartFires counts scheduleTLSRestart goroutines that are scheduled
+// but not yet finished (bump at schedule time, release on goroutine exit).
+// Tests use it to drain in-flight fires DETERMINISTICALLY: the 200ms fire
+// delay can outlive a cleanup's fixed sleep under load, and a fire landing
+// after the flag clear would set tlsRestarting and 503 the NEXT test's TLS
+// mutation for up to tlsRestartExpiry — the CI flake that hit the M16
+// first-install pin on 2026-12-11 (runner load + Go 1.27.5 timing).
+var tlsRestartFires int32
+
 var tlsRestartFn = requestRestart
 
 // tlsRestarting marks a restart as IN FLIGHT: the restart goroutine sets
@@ -394,7 +404,9 @@ const tlsRestartExpiry = 60 * time.Second
 // renaming a new pair under the restart (the mismatched-pair boot race
 // the mutex exists to prevent). History: docs/DECISIONS.md → M8.
 func scheduleTLSRestart() {
+	atomic.AddInt32(&tlsRestartFires, 1)
 	go func() {
+		defer atomic.AddInt32(&tlsRestartFires, -1)
 		if !atomic.CompareAndSwapInt32(&tlsRestartPending, 0, 1) {
 			return
 		}

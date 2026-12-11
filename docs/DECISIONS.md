@@ -7633,3 +7633,23 @@ trim/index defects → zero conversions. Converting green pins is unverifiable
 and a future pin edit could make a lucky one brittle (standing call).
 **Pinned by:** n/a — verdict record; the pins themselves stay as-is and were
 re-run green in this batch's gate (35 pin+targeted tests).
+
+## tls-restart-fire-drain (tls_settings.go, tls_linux_test.go, 2026-12-11)
+
+**Decision:** added a `tlsRestartFires` counter (bump in scheduleTLSRestart,
+released on goroutine exit) and newTLSTestServer's cleanup now drains
+in-flight restart goroutines via that counter (10ms x 200 cap) before
+clearing `tlsRestarting` — replacing the conditional fixed 250ms+20ms sleep.
+**Why:** CI 2026-12-11 (run 48831462466) failed
+TestM16TLSPortSaveFailureRollsBackPair/first-install-removes-pair with 503
+"TLS restart in flight" instead of 500. TestM14aFullchainPEMRunsUpfront
+(declared immediately before it) PUTs a valid cert, which schedules a
+restart goroutine; the inert re-exec stub reports restarted=true, and its
+200ms-delayed fire can slip past the cleanup's fixed sleep under -race
+runner load (Go 1.27.5 timing), setting `tlsRestarting` AFTER the clear —
+503ing every later TLS mutation for up to tlsRestartExpiry (60s). A fixed
+sleep cannot bound an arbitrarily late goroutine; a counter can. No product
+behavior changes: the counter is test-read only; requestRestart/gate/flag
+semantics untouched (M8, R1-followup2 concern 4 intact).
+**Pinned by:** the M16 pin itself (this flake's victim) + post-fix full
+-race re-run; gofmt/vet linux+windows clean.

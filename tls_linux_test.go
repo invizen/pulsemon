@@ -264,12 +264,11 @@ func newTLSTestServer(t *testing.T) (*Server, string) {
 	// M8: the inert re-exec stub below makes requestRestart report
 	// restarted=true, and the restart goroutine then sets tlsRestarting
 	// (package state) — which would leak into later tests' PUT/DELETE
-	// (503). Clear any earlier leak up front; in cleanup, if a restart
-	// is outstanding (tlsRestartPending != 0 — at most ONE goroutine can
-	// be, the atomic guard dedupes), wait past the 200ms delay so it
-	// has fired, then clear the flag + dedupe flag. pending == 0 means
-	// no goroutine is in flight (it resets on a restarted=false fire and
-	// stays 1 on a restarted=true fire), so the wait is skipped.
+	// (503). Clear any earlier leak up front; in cleanup, drain any
+	// in-flight restart goroutine via tlsRestartFires (the 200ms fire
+	// delay can outlive a fixed sleep under load — a fire landing after
+	// the clear would poison the NEXT test's TLS mutation for up to
+	// tlsRestartExpiry), then clear flag + dedupe flag.
 	atomic.StoreInt32(&tlsRestartPending, 0)
 	tlsSettingsMu.Lock()
 	tlsRestarting = false
@@ -280,10 +279,9 @@ func newTLSTestServer(t *testing.T) (*Server, string) {
 	tlsTestBind = func(network, addr string) error { return nil }
 	t.Cleanup(func() {
 		tlsTestBind = origTestBind
-		if atomic.LoadInt32(&tlsRestartPending) != 0 {
-			time.Sleep(250 * time.Millisecond) // > the 200ms restart delay
+		for i := 0; i < 200 && atomic.LoadInt32(&tlsRestartFires) > 0; i++ {
+			time.Sleep(10 * time.Millisecond) // bounded drain: 2s max
 		}
-		time.Sleep(20 * time.Millisecond) // the fire→flag-set gap
 		// TryLock: a sabotaged/hung handler can park while HOLDING the
 		// mutex (the response-write-under-lock shape) — a plain Lock
 		// here would deadlock the test process. A skipped clear is
