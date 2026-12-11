@@ -1,26 +1,28 @@
 package main
 
 import (
+	"bytes"
 	"context"
-
 	"encoding/json"
 	"errors"
 	"fmt"
+	"golang.org/x/crypto/bcrypt"
 	"io"
+	"log"
+	_ "modernc.org/sqlite"
+	"net"
 	"net/http"
 	"net/http/cookiejar"
 	"net/http/httptest"
 	"net/url"
 	"path/filepath"
+	"pulsemon/internal/store"
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
-
-	"golang.org/x/crypto/bcrypt"
-	_ "modernc.org/sqlite"
-	"pulsemon/internal/store"
 )
 
 func newTestDB(t *testing.T) *store.Store {
@@ -3052,5 +3054,4318 @@ func TestLoginOversizedCredentialsRejectedPreDB(t *testing.T) {
 	resp.Body.Close()
 	if resp.StatusCode != http.StatusUnauthorized {
 		t.Fatalf("normal login with users table dropped: %d, want 401 (sanity: the normal path reaches the store)", resp.StatusCode)
+	}
+}
+
+// ---- consolidated from admin_gate_test.go ----
+
+// requestStatus issues a (optionally JSON) request and returns the status
+// code — the shared helper for the admin-gate route table below.
+func requestStatus(t *testing.T, client *http.Client, method, url, body string) int {
+	t.Helper()
+	req, err := http.NewRequest(method, url, strings.NewReader(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if body != "" {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	return resp.StatusCode
+}
+
+// TestNonAdminCannotReachAdminSurface pins the admin gate: checking
+// IsAdmin only on the user-management handlers (add/remove user, disable
+// auth) would leave every other mutating admin operation open to a
+// regular (non-admin) session — self-update (binary swap + restart),
+// swap the TLS cert/key, repoint webhooks / set SMTP credentials, fire
+// test alerts, and wipe all history. Every route on the mutating admin
+// surface must be a 403 for a non-admin session, and the same routes
+// must reach the handler for an admin.
+func TestNonAdminCannotReachAdminSurface(t *testing.T) {
+	db, httpSrv, _, _ := adminFlagServer(t)
+
+	jar, _ := cookiejar.New(nil)
+	admin := &http.Client{Jar: jar}
+	bootstrapAdmin(t, admin, httpSrv.URL)
+	if code := postJSONStatus(t, admin, httpSrv.URL+"/api/auth/login",
+		`{"username":"admin","password":"secretpw"}`); code != 200 {
+		t.Fatalf("admin login: %d", code)
+	}
+	if code := postJSONStatus(t, admin, httpSrv.URL+"/api/auth/users",
+		`{"username":"helper","password":"helperpw1","current_password": "secretpw"}`); code != 200 {
+		t.Fatalf("admin add helper: %d", code)
+	}
+
+	// The attacker: a legitimately logged-in regular account.
+	hjar, _ := cookiejar.New(nil)
+	helper := &http.Client{Jar: hjar}
+	if code := postJSONStatus(t, helper, httpSrv.URL+"/api/auth/login",
+		`{"username":"helper","password":"helperpw1"}`); code != 200 {
+		t.Fatalf("helper login: %d", code)
+	}
+
+	// The mutating admin surface — plus the settings READ, whose
+	// payload carries operator PII and infrastructure metadata: every one
+	// of these is a 403 for the
+	// non-admin session (and must NOT reach the handler — the update
+	// attempt in particular must not acquire the update lock).
+	cases := []struct {
+		method, path, body string
+	}{
+		{http.MethodPost, "/api/update", ""},
+		{http.MethodGet, "/api/settings", ""},
+		{http.MethodPut, "/api/settings", "{}"},
+		{http.MethodPost, "/api/settings/test", `{"kind":"discord"}`},
+		{http.MethodPost, "/api/settings/tls", `{}`},
+		{http.MethodDelete, "/api/settings/tls", ""},
+		{http.MethodDelete, "/api/history", ""},
+		{http.MethodDelete, "/api/events", ""},
+	}
+	for _, c := range cases {
+		code := requestStatus(t, helper, c.method, httpSrv.URL+c.path, c.body)
+		if code != http.StatusForbidden {
+			t.Errorf("%s %s (non-admin): got %d, want 403", c.method, c.path, code)
+		}
+	}
+
+	// Pin the intentional INVERSE of the table above: GET
+	// /api/update-check stays open to EVERY session.
+	// Read-only, non-secret (the versions are rendered in the header
+	// pill for every user), fixed upstream URL (no SSRF), and
+	// ?refresh=1 is throttled to one outbound fetch per 60s globally.
+	// The admin gate belongs on POST /api/update (code execution +
+	// restart), which the table covers. This assertion fails if a
+	// future change wraps the route in requireAdmin. Hermetic: fake
+	// GitHub + reset cache globals.
+	gh := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.Write([]byte(`{"tag_name":"v9.9.9","html_url":"https://github.com/invizen/pulsemon/releases/tag/v9.9.9"}`))
+	}))
+	defer gh.Close()
+	oldBase := releaseBase
+	releaseBase = gh.URL + "/releases"
+	oldUCache, oldUAt, oldUAttempt, oldUFailed := updateCheckCached, updateCheckAt, updateCheckAttemptAt, updateCheckFailed
+	t.Cleanup(func() {
+		releaseBase = oldBase
+		updateCheckCached, updateCheckAt, updateCheckAttemptAt, updateCheckFailed = oldUCache, oldUAt, oldUAttempt, oldUFailed
+	})
+	updateCheckCached, updateCheckFailed = nil, false
+	updateCheckAt, updateCheckAttemptAt = time.Time{}, time.Time{}
+	if code := requestStatus(t, helper, http.MethodGet, httpSrv.URL+"/api/update-check", ""); code != http.StatusOK {
+		t.Errorf("GET /api/update-check (non-admin): got %d, want 200 (intentionally open)", code)
+	}
+
+	// Admin positive controls: the same routes reach the handler.
+	// GET+PUT settings and DELETE history are hermetic 200s; the
+	// update endpoint is pinned to the container path (no download,
+	// no install); the TLS pair is an empty body (400, missing
+	// cert/key); the TLS delete has no dashboard cert to remove (409).
+	if code := requestStatus(t, admin, http.MethodGet, httpSrv.URL+"/api/settings", ""); code != http.StatusOK {
+		t.Errorf("GET /api/settings (admin): got %d, want 200", code)
+	}
+	if code := requestStatus(t, admin, http.MethodPut, httpSrv.URL+"/api/settings", "{}"); code != http.StatusOK {
+		t.Errorf("PUT /api/settings (admin): got %d, want 200", code)
+	}
+	if code := requestStatus(t, admin, http.MethodDelete, httpSrv.URL+"/api/history", ""); code != http.StatusOK {
+		t.Errorf("DELETE /api/history (admin): got %d, want 200", code)
+	}
+	if code := requestStatus(t, admin, http.MethodDelete, httpSrv.URL+"/api/events", ""); code != http.StatusOK {
+		t.Errorf("DELETE /api/events (admin): got %d, want 200", code)
+	}
+	_ = setupUpdateHarness(t, true)
+	if code := requestStatus(t, admin, http.MethodPost, httpSrv.URL+"/api/update", ""); code != http.StatusOK {
+		t.Errorf("POST /api/update (admin): got %d, want 200 (container)", code)
+	}
+	if code := requestStatus(t, admin, http.MethodPost, httpSrv.URL+"/api/settings/tls", `{}`); code != http.StatusBadRequest {
+		t.Errorf("POST /api/settings/tls (admin): got %d, want 400 (missing cert/key)", code)
+	}
+	if code := requestStatus(t, admin, http.MethodDelete, httpSrv.URL+"/api/settings/tls", ""); code != http.StatusConflict {
+		t.Errorf("DELETE /api/settings/tls (admin): got %d, want 409 (no dashboard cert)", code)
+	}
+
+	// State must be exactly as before the non-admin attempts: both
+	// accounts exist, auth still enabled.
+	if _, ok := userByName(t, db, "admin"); !ok {
+		t.Error("admin account missing after non-admin admin-surface attempts")
+	}
+	if _, ok := userByName(t, db, "helper"); !ok {
+		t.Error("helper account missing after non-admin admin-surface attempts")
+	}
+	bare := &http.Client{}
+	resp, err := bare.Get(httpSrv.URL + "/api/auth/status")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var st struct {
+		Enabled bool `json:"enabled"`
+	}
+	jsonDecode(t, resp, &st)
+	resp.Body.Close()
+	if !st.Enabled {
+		t.Error("auth was disabled by a non-admin")
+	}
+}
+
+// TestNonAdminCannotMutateSensors pins the sensor-mutation gate:
+// gating the per-sensor mutation routes (create, edit, delete, clone,
+// per-sensor history wipe) by requireAuth only would let a regular
+// (lower-trust) account create/edit/delete sensors and wipe per-sensor
+// events rows — the same audit log the requireAdmin-gated
+// DELETE /api/events exists to protect. Non-admins are viewers +
+// manual-pulse operators: reads and Pulse Now stay open to every
+// session, and every mutation is a 403 that never reaches the handler.
+func TestNonAdminCannotMutateSensors(t *testing.T) {
+	db, httpSrv, pw, _ := adminFlagServer(t)
+
+	jar, _ := cookiejar.New(nil)
+	admin := &http.Client{Jar: jar}
+	bootstrapAdmin(t, admin, httpSrv.URL)
+	if code := postJSONStatus(t, admin, httpSrv.URL+"/api/auth/login",
+		`{"username":"admin","password":"secretpw"}`); code != 200 {
+		t.Fatalf("admin login: %d", code)
+	}
+	if code := postJSONStatus(t, admin, httpSrv.URL+"/api/auth/users",
+		`{"username":"helper","password":"helperpw1","current_password": "secretpw"}`); code != 200 {
+		t.Fatalf("admin add helper: %d", code)
+	}
+
+	// The attacker: a legitimately logged-in regular account.
+	hjar, _ := cookiejar.New(nil)
+	helper := &http.Client{Jar: hjar}
+	if code := postJSONStatus(t, helper, httpSrv.URL+"/api/auth/login",
+		`{"username":"helper","password":"helperpw1"}`); code != 200 {
+		t.Fatalf("helper login: %d", code)
+	}
+
+	// Hermetic ping: the Pulse Now positive control must not depend on
+	// real ICMP in the test environment (the probe-seam stub idiom
+	// from ping_now_test.go).
+	origProbe := pw.probe
+	pw.probe = func(ctx context.Context, probeType, target string, timeout time.Duration) probeOutcome {
+		return probeOutcome{rttMs: 1, ip: "127.0.0.1"}
+	}
+	defer func() { pw.probe = origProbe }()
+
+	// Admin creates the sensor the non-admin surface below targets.
+	req, _ := http.NewRequest(http.MethodPost, httpSrv.URL+"/api/sensors",
+		strings.NewReader(`{"name":"gate-sensor","target":"192.0.2.10"}`))
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := admin.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var created map[string]any
+	jsonDecode(t, resp, &created)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("admin POST /api/sensors: %d, want 201", resp.StatusCode)
+	}
+	id, _ := created["id"].(string)
+	if id == "" {
+		t.Fatal("no sensor id in create response")
+	}
+
+	// Non-admin mutations: every one is a 403 and must NOT reach the
+	// handler (no create, no edit — including pause/resume and target
+	// repoint — no delete, no clone, no history wipe).
+	cases := []struct {
+		method, path, body string
+	}{
+		{http.MethodPost, "/api/sensors", `{"name":"sneaky","target":"192.0.2.99"}`},
+		{http.MethodPatch, "/api/sensors/" + id, `{"name":"hijacked"}`},
+		{http.MethodPatch, "/api/sensors/" + id, `{"state":"paused"}`},
+		{http.MethodPatch, "/api/sensors/" + id, `{"target":"10.0.0.5"}`},
+		{http.MethodDelete, "/api/sensors/" + id, ""},
+		{http.MethodPost, "/api/sensors/" + id + "/clone", ""},
+		{http.MethodDelete, "/api/sensors/" + id + "/history", ""},
+	}
+	for _, c := range cases {
+		code := requestStatus(t, helper, c.method, httpSrv.URL+c.path, c.body)
+		if code != http.StatusForbidden {
+			t.Errorf("%s %s (non-admin): got %d, want 403", c.method, c.path, code)
+		}
+	}
+
+	// Non-admin reads + Pulse Now stay open to every session.
+	if code := requestStatus(t, helper, http.MethodGet, httpSrv.URL+"/api/sensors", ""); code != http.StatusOK {
+		t.Errorf("GET /api/sensors (non-admin): got %d, want 200", code)
+	}
+	if code := requestStatus(t, helper, http.MethodGet, httpSrv.URL+"/api/sensors/"+id, ""); code != http.StatusOK {
+		t.Errorf("GET /api/sensors/{id} (non-admin): got %d, want 200", code)
+	}
+	if code := requestStatus(t, helper, http.MethodGet, httpSrv.URL+"/api/sensors/"+id+"/history", ""); code != http.StatusOK {
+		t.Errorf("GET /api/sensors/{id}/history (non-admin): got %d, want 200", code)
+	}
+	if code := requestStatus(t, helper, http.MethodPost, httpSrv.URL+"/api/sensors/"+id+"/ping", ""); code != http.StatusOK {
+		t.Errorf("POST /api/sensors/{id}/ping (non-admin): got %d, want 200 (open probe)", code)
+	}
+
+	// State must be exactly as before the non-admin attempts: the
+	// sensor still exists, is unedited (name intact, original target,
+	// and still in its created-paused state — new sensors start
+	// paused, api.go), and no "sneaky" or clone rows were created.
+	var name, state, target string
+	if err := db.QueryRow(`SELECT name, state, target FROM sensors WHERE id = ?`, id).Scan(&name, &state, &target); err != nil {
+		t.Fatalf("sensor gone after non-admin attempts: %v", err)
+	}
+	if name != "gate-sensor" || state != "paused" || target != "192.0.2.10" {
+		t.Errorf("sensor mutated by non-admin: name=%q state=%q target=%q", name, state, target)
+	}
+	var n int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM sensors`).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	if n != 1 {
+		t.Errorf("sensor count = %d, want 1 (create/clone leaked)", n)
+	}
+
+	// Admin positive controls: the same routes reach the handler.
+	if code := requestStatus(t, admin, http.MethodPatch, httpSrv.URL+"/api/sensors/"+id, `{"spike_mult": 6}`); code != http.StatusOK {
+		t.Errorf("PATCH /api/sensors/{id} (admin): got %d, want 200", code)
+	}
+	if code := requestStatus(t, admin, http.MethodPost, httpSrv.URL+"/api/sensors/"+id+"/clone", ""); code != http.StatusCreated {
+		t.Errorf("POST /api/sensors/{id}/clone (admin): got %d, want 201", code)
+	}
+	if code := requestStatus(t, admin, http.MethodDelete, httpSrv.URL+"/api/sensors/"+id+"/history", ""); code != http.StatusOK {
+		t.Errorf("DELETE /api/sensors/{id}/history (admin): got %d, want 200", code)
+	}
+}
+
+// TestTagsEventsGetRequireSession pins the session gate: the GET
+// branches of handleTags and handleEvents had NO session check of their own
+// — they rested entirely on authGate rejecting unauthenticated requests.
+// That violates the sessionFrom contract ("the handler's authorization
+// decision must not rest on the gate having run"): a route registered
+// without the gate, or a future gate change, would silently widen GET
+// /api/tags and GET /api/events to unauthenticated access. Wrapping both
+// bare routes in requireAuth (like handleAuthUsers) gives the GET branches
+// the same defense-in-depth the DELETE branches already have via their
+// inline admin check.
+//
+// The proof dispatches through srv.Mux() — NOT srv.authGate() — so the gate
+// is bypassed and only the handler's own check can produce the 401.
+func TestTagsEventsGetRequireSession(t *testing.T) {
+	db := newTestDB(t)
+	srv := NewServer(db, NewProbeWorker(db))
+
+	// A no-session request, dispatched through the mux (gate bypassed).
+	noSession := func(path string) int {
+		req := httptest.NewRequest(http.MethodGet, path, nil)
+		rr := httptest.NewRecorder()
+		srv.Mux().ServeHTTP(rr, req)
+		return rr.Code
+	}
+
+	// 1. Auth OFF: the "fully open" contract — GET is open (requireAuth
+	// stands down). The fix must not regress this.
+	for _, path := range []string{"/api/tags", "/api/events"} {
+		if code := noSession(path); code != http.StatusOK {
+			t.Errorf("%s with auth off: %d, want 200 (auth off = fully open)", path, code)
+		}
+	}
+
+	// 2. Auth ON, no session: the defense-in-depth — the handler's own
+	// requireAuth returns 401 even with the gate bypassed. An unchecked
+	// GET branch would return 200.
+	if err := srv.auth.AddUser(context.Background(), "admin", "secretpw"); err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{"/api/tags", "/api/events"} {
+		if code := noSession(path); code != http.StatusUnauthorized {
+			t.Errorf("%s with auth on + no session (gate bypassed): %d, want 401 (the handler must not rest on the gate)", path, code)
+		}
+	}
+
+	// 3. Auth ON, valid session: GET is open to ANY session (the tag list
+	// and event feed are dashboard data, not an admin surface).
+	tok, ok, _ := srv.auth.CreateSession(context.Background(), "admin", "secretpw", false)
+	if !ok {
+		t.Fatal("CreateSession failed")
+	}
+	withSession := func(path string) int {
+		req := httptest.NewRequest(http.MethodGet, path, nil)
+		req.AddCookie(&http.Cookie{Name: authSessionName, Value: tok})
+		rr := httptest.NewRecorder()
+		srv.Mux().ServeHTTP(rr, req)
+		return rr.Code
+	}
+	for _, path := range []string{"/api/tags", "/api/events"} {
+		if code := withSession(path); code != http.StatusOK {
+			t.Errorf("%s with a valid session: %d, want 200 (open to any session)", path, code)
+		}
+	}
+}
+
+// ---- consolidated from auth_bootstrap_m7_test.go ----
+
+// M7 regression pin: an intentionally-disabled install (0 users,
+// auth_bootstrapped='1') must NOT be re-bootstrapped by AddUserMode in setup
+// mode, even when the outer Bootstrapped() gate was opened by a transient DB
+// read error. The in-tx auth_bootstrapped check is the backstop.
+
+func m7SeedDisabledInstall(t *testing.T) *store.Store {
+	t.Helper()
+	db := newTestDB(t)
+	// A disabled install: the bootstrap flag is set but there are no users
+	// (Disable() removes all users and leaves the flag).
+	if _, err := db.Exec(
+		"INSERT INTO settings (setting_key, value, updated_at) VALUES ('auth_bootstrapped', '1', ?)",
+		store.Now()); err != nil {
+		t.Fatalf("seed auth_bootstrapped: %v", err)
+	}
+	return db
+}
+
+// Setup-mode bootstrap on a disabled install is refused: the flag is '1', so
+// an unauthenticated re-bootstrap would lock the operator out.
+func TestAddUserModeRejectsDisabledInstall(t *testing.T) {
+	db := m7SeedDisabledInstall(t)
+	a := NewAuthState(db)
+
+	err := a.AddUserMode(context.Background(), "intruder", "intruder-pw-123", true)
+	if !errors.Is(err, errBootstrapped) {
+		t.Fatalf("AddUserMode = %v, want errBootstrapped (a disabled install must not be re-bootstrapped)", err)
+	}
+
+	var n int
+	if err := db.QueryRow("SELECT COUNT(*) FROM users").Scan(&n); err != nil {
+		t.Fatalf("count users: %v", err)
+	}
+	if n != 0 {
+		t.Fatalf("users table has %d rows after a rejected bootstrap, want 0", n)
+	}
+}
+
+// Control: a genuinely FRESH install (no flag, 0 users) still bootstraps the
+// first admin in setup mode — the M7 backstop must not over-refuse.
+func TestAddUserModeBootstrapsFreshInstall(t *testing.T) {
+	db := newTestDB(t)
+	a := NewAuthState(db)
+
+	if err := a.AddUserMode(context.Background(), "firstadmin", "first-pw-123", true); err != nil {
+		t.Fatalf("AddUserMode on a fresh install = %v, want nil", err)
+	}
+
+	var n int
+	if err := db.QueryRow("SELECT COUNT(*) FROM users").Scan(&n); err != nil {
+		t.Fatalf("count users: %v", err)
+	}
+	if n != 1 {
+		t.Fatalf("users table has %d rows after a fresh bootstrap, want 1", n)
+	}
+	var flag string
+	if err := db.QueryRow("SELECT value FROM settings WHERE setting_key = 'auth_bootstrapped'").Scan(&flag); err != nil {
+		t.Fatalf("read flag: %v", err)
+	}
+	if flag != "1" {
+		t.Fatalf("auth_bootstrapped = %q, want '1' after a fresh bootstrap", flag)
+	}
+}
+
+// ---- consolidated from auth_bootstrapped_test.go ----
+
+// TestAuthBootstrappedLatchesTrue proves the latch: Bootstrapped()
+// stops issuing the per-request GetSetting once it has seen "1". The flag
+// (auth_bootstrapped) never goes back to false, so caching only the true
+// value is safe — the latch ratchets false→true and a not-yet-latched read
+// always re-queries, picking up an out-of-band CLI add on the next call.
+// bootstrappedFn is a per-instance counting seam (the userCountFn pattern).
+func TestAuthBootstrappedLatchesTrue(t *testing.T) {
+	db := newTestDB(t)
+	a := NewAuthState(db)
+	reads := 0
+	val := ""
+	a.bootstrappedFn = func() string {
+		reads++
+		return val
+	}
+
+	// Not bootstrapped: no latch yet, so every call re-queries.
+	if a.Bootstrapped() {
+		t.Fatal("Bootstrapped() = true, want false (auth_bootstrapped unset)")
+	}
+	if reads != 1 {
+		t.Fatalf("reads = %d, want 1 (no latch yet — must query)", reads)
+	}
+
+	// The install gets its first account: the read sees "1" and latches.
+	val = "1"
+	if !a.Bootstrapped() {
+		t.Fatal("Bootstrapped() = false, want true (auth_bootstrapped=1)")
+	}
+	if reads != 2 {
+		t.Fatalf("reads = %d, want 2 (the latching read)", reads)
+	}
+
+	// Latched: further calls return true with NO further query.
+	for i := 0; i < 5; i++ {
+		if !a.Bootstrapped() {
+			t.Fatalf("call %d: Bootstrapped() = false, want true (latched)", i)
+		}
+	}
+	if reads != 2 {
+		t.Fatalf("reads = %d, want 2 (latched — no further queries)", reads)
+	}
+}
+
+// TestAuthBootstrappedPicksUpCLIAdd pins the one-way-ratchet safety: a fresh
+// AuthState that has NOT latched (auth off, no account created in this
+// process) must still observe an account created out-of-band — the CLI writes
+// the setting in the DB without touching this process's memory. The latch only
+// ever ratchets true, never false, so it can't mask a real bootstrap.
+func TestAuthBootstrappedPicksUpCLIAdd(t *testing.T) {
+	db := newTestDB(t)
+	a := NewAuthState(db)
+
+	// Not bootstrapped in this process: queries the DB each time.
+	if a.Bootstrapped() {
+		t.Fatal("Bootstrapped() = true, want false (fresh install)")
+	}
+	// An out-of-band `pulsemon auth-user add` sets the setting in the DB.
+	db.SetSetting("auth_bootstrapped", "1")
+	if !a.Bootstrapped() {
+		t.Fatal("Bootstrapped() = false, want true (a CLI add must be picked up — the latch never caches false)")
+	}
+}
+
+// ---- consolidated from auth_createsession_lock_test.go ----
+
+// M6 pins: CreateSession's live user-existence check runs OUTSIDE a.mu
+// (no lock held across SQLite I/O on the mint path), and a concurrent
+// RemoveUser landing in the query gap is caught by the removeGen
+// re-check.
+
+// TestCreateSessionUserExistsRunsOutsideMu: while CreateSession's
+// user-existence query is in flight, a.mu MUST be acquirable. Running the
+// query under the lock would let a DB stall (busy_timeout 15s: VACUUM INTO,
+// history wipes, slow SD card) block a.mu and stall every concurrent
+// authenticated request for the duration of one login.
+func TestCreateSessionUserExistsRunsOutsideMu(t *testing.T) {
+	a, _ := newAuthSessionFixture(t)
+
+	restored := userHashMatchesQuery
+	userHashMatchesQuery = func(st *AuthState, ctx context.Context, u, h string) bool {
+		done := make(chan struct{})
+		go func() {
+			st.mu.Lock()
+			st.mu.Unlock()
+			close(done)
+		}()
+		select {
+		case <-done:
+		case <-time.After(2 * time.Second):
+			t.Error("a.mu not acquirable while CreateSession's user-existence query runs — lock held across I/O")
+		}
+		return true
+	}
+	t.Cleanup(func() { userHashMatchesQuery = restored })
+
+	if _, ok, _ := a.CreateSession(context.Background(), "admin", "secretpw", false); !ok {
+		t.Fatal("CreateSession failed with the stubbed (positive) existence check")
+	}
+}
+
+// TestCreateSessionUserGoneRejected: an existence check answering "gone"
+// rejects the mint — no session token for a deleted user.
+func TestCreateSessionUserGoneRejected(t *testing.T) {
+	a, _ := newAuthSessionFixture(t)
+
+	restored := userHashMatchesQuery
+	userHashMatchesQuery = func(st *AuthState, ctx context.Context, u, h string) bool { return false }
+	t.Cleanup(func() { userHashMatchesQuery = restored })
+
+	tok, ok, _ := a.CreateSession(context.Background(), "admin", "secretpw", false)
+	if ok || tok != "" {
+		t.Fatalf("CreateSession = %q, %v; want empty, false (user gone)", tok, ok)
+	}
+}
+
+// TestCreateSessionRemoveDuringQueryRejected: a RemoveUser (via
+// dropUserSessions) landing in the query gap must reject the mint.
+// C2 note: the SAME-USER removal is now caught at the credGen gate —
+// AddUserMode assigns a monotonic credGen and dropUserSessions deletes
+// the entry, so the captured generation no longer matches — before the
+// removeGen re-anchor gets a turn. The outcome (rejection) is the pin;
+// the re-anchor loop's own re-verification is pinned by
+// TestCreateSessionReanchorReverifiesAfterOtherRemoval below (the shape
+// that moves removeGen WITHOUT touching the user's credGen).
+func TestCreateSessionRemoveDuringQueryRejected(t *testing.T) {
+	a, _ := newAuthSessionFixture(t)
+
+	restored := userHashMatchesQuery
+	calls := 0
+	userHashMatchesQuery = func(st *AuthState, ctx context.Context, u, h string) bool {
+		calls++
+		if calls == 1 {
+			st.dropUserSessions("admin") // the removal lands during the check
+			return true
+		}
+		return false // re-check: the user is gone
+	}
+	t.Cleanup(func() { userHashMatchesQuery = restored })
+
+	tok, ok, _ := a.CreateSession(context.Background(), "admin", "secretpw", false)
+	if ok || tok != "" {
+		t.Fatalf("CreateSession = %q, %v; want empty, false (removed mid-check)", tok, ok)
+	}
+}
+
+// TestCreateSessionReanchorReverifiesAfterOtherRemoval: the removeGen
+// re-anchor loop still re-verifies when a removal lands that does NOT
+// touch the logging-in user's credGen (a same-user removal now aborts
+// at the credGen gate first — C2 — so this is the shape that exercises
+// the re-anchor): an out-of-band CLI delete of admin's row lands in the
+// same gap as an in-band removal of a helper. removeGen moves, admin's
+// credGen does not — only the re-anchor's existence re-check catches
+// the deleted row.
+func TestCreateSessionReanchorReverifiesAfterOtherRemoval(t *testing.T) {
+	a, _ := newAuthSessionFixture(t)
+	if err := a.AddUser(context.Background(), "helper", "helper-pw-123"); err != nil {
+		t.Fatal(err)
+	}
+
+	realHash := userHashMatchesQuery
+	hashCalls := 0
+	userHashMatchesQuery = func(st *AuthState, ctx context.Context, u, h string) bool {
+		hashCalls++
+		if hashCalls == 1 {
+			if _, err := st.db.Exec("DELETE FROM users WHERE username = 'admin'"); err != nil {
+				t.Error(err)
+			}
+			st.dropUserSessions("helper") // bumps removeGen; admin's credGen untouched
+			return true                   // the stale pre-loop answer — the loop must re-verify
+		}
+		return realHash(st, ctx, u, h)
+	}
+	t.Cleanup(func() { userHashMatchesQuery = realHash })
+
+	tok, ok, _ := a.CreateSession(context.Background(), "admin", "secretpw", false)
+	if ok || tok != "" {
+		t.Fatalf("CreateSession minted %q; want rejection (re-anchor existence re-check)", tok)
+	}
+}
+
+// TestCreateSessionNoRemoveOneCheck: positive control — with no
+// concurrent removal the existence check runs exactly once (no redundant
+// re-check on the common path).
+func TestCreateSessionNoRemoveOneCheck(t *testing.T) {
+	a, _ := newAuthSessionFixture(t)
+
+	restored := userHashMatchesQuery
+	calls := 0
+	userHashMatchesQuery = func(st *AuthState, ctx context.Context, u, h string) bool {
+		calls++
+		return true
+	}
+	t.Cleanup(func() { userHashMatchesQuery = restored })
+
+	if _, ok, _ := a.CreateSession(context.Background(), "admin", "secretpw", false); !ok {
+		t.Fatal("CreateSession failed")
+	}
+	if calls != 1 {
+		t.Fatalf("userHashMatchesQuery called %d times; want 1 on the no-removal path", calls)
+	}
+}
+
+// TestCreateSessionOneQueryPerLogin pins m15: the post-KDF liveness check is
+// ONE query (the hash re-check, which implies existence) — the separate
+// existence query is gone from the mint path.
+func TestCreateSessionOneQueryPerLogin(t *testing.T) {
+	a, _ := newAuthSessionFixture(t)
+
+	realExists, realHash := userExistsQuery, userHashMatchesQuery
+	var exists, hash int
+	userExistsQuery = func(st *AuthState, ctx context.Context, u string) bool { exists++; return realExists(st, ctx, u) }
+	userHashMatchesQuery = func(st *AuthState, ctx context.Context, u, h string) bool { hash++; return realHash(st, ctx, u, h) }
+	t.Cleanup(func() { userExistsQuery, userHashMatchesQuery = realExists, realHash })
+
+	if _, ok, _ := a.CreateSession(context.Background(), "admin", "secretpw", false); !ok {
+		t.Fatal("CreateSession failed")
+	}
+	if exists != 0 || hash != 1 {
+		t.Fatalf("post-KDF queries: exists=%d hash=%d; want exactly one (hash=1, exists=0)", exists, hash)
+	}
+
+	// A deleted user is still rejected by the single query.
+	if _, err := a.db.Exec("DELETE FROM users WHERE username = 'admin'"); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok, _ := a.CreateSession(context.Background(), "admin", "secretpw", false); ok {
+		t.Fatal("deleted user must not get a session")
+	}
+}
+
+// TestCreateSessionPrunesExpiredBeforeCap pins m1: with the map at or below
+// the 64-entry sweep threshold, the per-user cap counted this user's EXPIRED
+// sessions and evicted the oldest-created entry — a still-valid 20-day-old
+// session — while maxSessionsPerUser-1 idle-expired newer ones stayed.
+func TestCreateSessionPrunesExpiredBeforeCap(t *testing.T) {
+	a, _ := newAuthSessionFixture(t)
+	a.mu.Lock()
+	for k := range a.sessions { // start from a clean map
+		delete(a.sessions, k)
+	}
+	now := time.Now()
+	a.sessions["old-but-live"] = authSession{user: "admin", created: now.Add(-20 * 24 * time.Hour), expiry: now.Add(time.Hour)}
+	for i := 0; i < maxSessionsPerUser-1; i++ {
+		a.sessions["idle-"+string(rune('a'+i%26))+string(rune('A'+i/26))] = authSession{
+			user: "admin", created: now.Add(-time.Duration(i+1) * time.Hour), expiry: now.Add(-time.Minute),
+		}
+	}
+	if len(a.sessions) > 64 {
+		t.Fatalf("setup: %d sessions would trigger the sweep and mask the bug", len(a.sessions))
+	}
+	a.mu.Unlock()
+
+	tok, ok, _ := a.CreateSession(context.Background(), "admin", "secretpw", false)
+	if !ok {
+		t.Fatal("CreateSession failed")
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if _, live := a.sessions["old-but-live"]; !live {
+		t.Fatal("a still-valid session was evicted by the cap while expired sessions were kept")
+	}
+	if _, live := a.sessions[tok]; !live {
+		t.Fatal("the new session is missing")
+	}
+	for k, s := range a.sessions {
+		if k != "old-but-live" && k != tok && now.After(s.expiry) {
+			t.Fatalf("expired session %q survived the inline prune", k)
+		}
+	}
+}
+
+// ---- consolidated from auth_dummy_test.go ----
+
+// TestVerifyUserDummyHash pins the precomputed dummy bcrypt hash. The
+// "precompute" premise (the per-call fmt.Sprintf is a meaningful
+// overhead) was a false positive — it's ~1-2µs against the ~39ms cost-10 KDF
+// it feeds, and brute-force is already IP-throttled. But its PROPOSED fix had
+// two real defects this test locks against:
+//
+//  1. Its literal was MALFORMED: "$2a$10N9qo8u..." is 59 bytes, missing the
+//     "$" after the cost. A correct bcrypt hash is "$2a$10$..." (60 bytes).
+//     It only ran today because x/crypto's parser is lenient — a latent
+//     defect, not a safe drop-in.
+//  2. It DECOUPLED the dummy from bcryptCost (hardcoded 10). The invariant
+//     (auth.go: dummyBcryptHash) is that the unknown-user path runs the SAME
+//     KDF cost as real hashes, so the two paths never diverge into a timing
+//     oracle if bcryptCost is ever raised.
+//
+// The current code (a package-level var built ONCE from bcryptCost) satisfies
+// both. These assertions fail under either defect in the reviewer's fix.
+func TestVerifyUserDummyHash(t *testing.T) {
+	// (1) Well-formedness: 60 bytes, "$2a$" prefix, 2-digit cost, and a "$"
+	//     separator at byte 6 (the exact spot the reviewer's 59-byte literal
+	//     was missing). This is the check that rejects the malformed fix.
+	if got := len(dummyBcryptHash); got != 60 {
+		t.Fatalf("dummyBcryptHash len = %d, want 60 (a bcrypt hash is exactly 60 bytes; %d is malformed)", got, got)
+	}
+	if !strings.HasPrefix(string(dummyBcryptHash), "$2a$") {
+		t.Fatalf("dummyBcryptHash must start with \"$2a$\": %q", string(dummyBcryptHash))
+	}
+	if dummyBcryptHash[6] != '$' {
+		t.Fatalf("dummyBcryptHash[6] = %q, want '$' (the cost separator; a missing '$' means the salt/digest are mis-framed)", dummyBcryptHash[6])
+	}
+
+	// (2) Cost matches bcryptCost: the 2 cost digits (bytes 4:5) must equal
+	//     bcryptCost, so the dummy runs the SAME KDF cost as every real hash.
+	//     Hardcoding a fixed cost (the reviewer's fix) breaks this if the cost
+	//     is ever raised.
+	wantCost := fmt.Sprintf("%02d", bcryptCost)
+	if got := string(dummyBcryptHash[4:6]); got != wantCost {
+		t.Fatalf("dummyBcryptHash cost = %q, want %q (must track bcryptCost; a hardcoded cost is a timing oracle)", got, wantCost)
+	}
+
+	// (3) It parses to the expected cost (not just "runs").
+	parsed, err := parseBcryptCost(dummyBcryptHash)
+	if err != nil {
+		t.Fatalf("dummyBcryptHash does not parse: %v", err)
+	}
+	if parsed != bcryptCost {
+		t.Fatalf("parsed dummy cost = %d, want %d (bcryptCost)", parsed, bcryptCost)
+	}
+
+	// (4) The unknown-user path actually RUNS the KDF (does not fast-fail).
+	//     A malformed hash that errored before the KDF would make the
+	//     unknown-user path ~microseconds — a timing oracle vs the ~39ms
+	//     wrong-password path. Measure that it takes real KDF time.
+	db := newTestDB(t)
+	a := NewAuthState(db)
+	_ = a.AddUser(context.Background(), "admin", "secretpw") // enable auth
+	t0 := time.Now()
+	if _, ok, _ := a.VerifyUser(context.Background(), "no-such-user", "attacker-pw"); ok {
+		t.Fatalf("VerifyUser accepted an unknown user")
+	}
+	elapsed := time.Since(t0)
+	if elapsed < 5*time.Millisecond {
+		t.Fatalf("unknown-user path took %v — too fast; the dummy hash is not running the cost-%d KDF (likely a malformed hash that fast-fails -> timing oracle)",
+			elapsed, bcryptCost)
+	}
+	t.Logf("unknown-user path ran the KDF in %v (cost %d) — no timing oracle", elapsed, bcryptCost)
+
+	// (5) The reviewer's malformed literal would have FAILED this test:
+	//     assert the exact string from the review is not well-formed, so a
+	//     future
+	//     copy-paste of it is caught.
+	reviewer := []byte("$2a$10N9qo8uLOickgx2ZMRZoMyeIjZAgcfl7p92ldGxad68LJZdL17lhWy")
+	if len(reviewer) == 60 && reviewer[6] == '$' {
+		t.Fatal("the reviewer's malformed 59-byte literal passed the well-formedness check — the test is not guarding the regression")
+	}
+	t.Logf("reviewer literal correctly rejected: len=%d byte[6]=%q", len(reviewer), reviewer[6])
+}
+
+// parseBcryptCost returns the cost encoded in a bcrypt hash (the 2-digit field
+// between "$2a$" and the next "$").
+func parseBcryptCost(h []byte) (int, error) {
+	s := string(h)
+	if !strings.HasPrefix(s, "$2") {
+		return 0, fmt.Errorf("not a $2 bcrypt hash: %q", s[:4])
+	}
+	// cost is the 2 chars after the "$2a$"/"$2b$" prefix.
+	i := strings.IndexByte(s[4:], '$') // position of the cost separator
+	if i < 2 {
+		return 0, fmt.Errorf("missing cost separator: %q", s[4:8])
+	}
+	var cost int
+	if _, err := fmt.Sscanf(s[4:4+i], "%d", &cost); err != nil {
+		return 0, err
+	}
+	return cost, nil
+}
+
+// TestVerifyUserDummyMatchesRealHashCost is a timing sanity check: the
+// unknown-user path and the wrong-password path should run at the SAME KDF
+// cost. We don't assert exact equality (timing is noisy), but a wide gap would
+// mean the dummy is not cost-matched. Both must clear a meaningful KDF floor.
+func TestVerifyUserDummyMatchesRealHashCost(t *testing.T) {
+	db := newTestDB(t)
+	a := NewAuthState(db)
+	_ = a.AddUser(context.Background(), "admin", "secretpw")
+
+	// Unknown-user (dummy path).
+	t0 := time.Now()
+	_, _, _ = a.VerifyUser(context.Background(), "ghost", "attacker-pw")
+	unknown := time.Since(t0)
+
+	// Wrong-password (real hash path).
+	t0 = time.Now()
+	_, _, _ = a.VerifyUser(context.Background(), "admin", "wrong-pw")
+	wrong := time.Since(t0)
+
+	// Both ran a full cost-10 KDF -> both well above the no-KDF floor.
+	if unknown < 5*time.Millisecond || wrong < 5*time.Millisecond {
+		t.Fatalf("one path skipped the KDF: unknown-user=%v wrong-password=%v (cost %d)", unknown, wrong, bcryptCost)
+	}
+	// They should be the SAME order of magnitude. A >4x ratio means the dummy
+	// is running a different (weaker/stronger) cost than the real hash.
+	ratio := float64(unknown) / float64(wrong)
+	if ratio < 0.25 || ratio > 4 {
+		t.Fatalf("unknown-user=%v vs wrong-password=%v (ratio %.2f) — the dummy KDF cost diverges from the real hash cost", unknown, wrong, ratio)
+	}
+	t.Logf("unknown-user=%v wrong-password=%v (ratio %.2f) — cost-matched, no timing oracle", unknown, wrong, ratio)
+}
+
+// ---- consolidated from auth_enabled_doublecheck_test.go ----
+
+// m5 pin: Enabled()'s mutex path re-checks the cache freshness after
+// acquiring enabledMu — N concurrent cold-cache misses run exactly one
+// SELECT COUNT(*), not N.
+
+// TestEnabledConcurrentMissesSingleQuery: 8 goroutines hit Enabled() from
+// a cold cache and are ALL queued on enabledMu before any can refresh —
+// the unguarded shape: N waiters, N serial COUNT(*)s. The
+// double-check after the mutex must let the 7 late waiters reuse the
+// first caller's refresh.
+func TestEnabledConcurrentMissesSingleQuery(t *testing.T) {
+	a, _ := newAuthSessionFixture(t)
+
+	// Hold the mutex so every goroutine queues on it (past the cold
+	// fast path) before any of them can refresh.
+	a.enabledMu.Lock()
+	a.enabledAt = time.Time{}
+	a.enabledAtFast.Store(0)
+
+	var count int64
+	a.userCountFn = func() (int, error) {
+		atomic.AddInt64(&count, 1)
+		return 1, nil
+	}
+
+	const N = 8
+	var wg sync.WaitGroup
+	for i := 0; i < N; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if !a.Enabled() {
+				t.Error("Enabled() = false with one user")
+			}
+		}()
+	}
+	// Let every goroutine reach the mutex before releasing it.
+	time.Sleep(100 * time.Millisecond)
+	a.enabledMu.Unlock()
+	wg.Wait()
+
+	if c := atomic.LoadInt64(&count); c > 1 {
+		t.Fatalf("userCount ran %d times for %d concurrent cold misses; want 1 (double-check after the mutex)", c, N)
+	}
+}
+
+// TestEnabledStaleCacheStillRefreshes: positive control — a stale cache
+// still refreshes (the double-check must not turn the TTL into a
+// permanent latch), and the fast path is warm again after the refresh.
+func TestEnabledStaleCacheStillRefreshes(t *testing.T) {
+	a, _ := newAuthSessionFixture(t)
+
+	a.enabledMu.Lock()
+	a.enabledAt = time.Time{}
+	a.enabledAtFast.Store(0)
+	a.enabledMu.Unlock()
+
+	var count int64
+	a.userCountFn = func() (int, error) {
+		atomic.AddInt64(&count, 1)
+		return 1, nil
+	}
+	if !a.Enabled() {
+		t.Fatal("Enabled() = false with one user")
+	}
+	if c := atomic.LoadInt64(&count); c != 1 {
+		t.Fatalf("userCount ran %d times on a single cold call; want 1", c)
+	}
+	// Fast path warm again: no further query.
+	if !a.Enabled() {
+		t.Fatal("Enabled() = false on the warm fast path")
+	}
+	if c := atomic.LoadInt64(&count); c != 1 {
+		t.Fatalf("userCount ran %d times after the warm call; want 1 (fast path)", c)
+	}
+}
+
+// ---- consolidated from auth_enabled_failclosed_test.go ----
+
+// TestFix_M2_EnabledFailsClosed pins the M2 fix: Enabled() computed
+// `enabled = err == nil && n > 0`, so a transient COUNT(*) error (e.g.
+// "database is locked") read as "auth disabled" for the 2s cache TTL — the
+// auth gate FAILED OPEN on a DB hiccup. The fix keeps the last known value
+// on error, and fails CLOSED (enabled) when there is no last known value
+// (first-ever read).
+func TestFix_M2_EnabledFailsClosed(t *testing.T) {
+	db := newTestDB(t)
+	a := NewAuthState(db)
+	if err := a.AddUser(context.Background(), "bob", "longenoughpw"); err != nil {
+		t.Fatal(err)
+	}
+	if !a.Enabled() {
+		t.Fatal("baseline: auth must be enabled with one user")
+	}
+
+	// Transient DB error after the cache expired: the gate must keep the
+	// last known state (enabled), not open.
+	a.userCountFn = func() (int, error) { return 0, errors.New("database is locked") }
+	a.enabledMu.Lock()
+	a.enabledAt = time.Time{} // expire the cache
+	a.enabledAtFast.Store(0)  // and its lock-free mirror
+	a.enabledMu.Unlock()
+	if !a.Enabled() {
+		t.Error("Enabled() = false after a transient DB error — the gate failed OPEN; it must keep the last known state (enabled)")
+	}
+
+	// First-ever read that errors must fail CLOSED (enabled = true): a
+	// fresh AuthState has no last known value, so the safe answer is "auth
+	// on".
+	b := NewAuthState(db)
+	b.userCountFn = func() (int, error) { return 5, errors.New("database is locked") }
+	if !b.Enabled() {
+		t.Error("Enabled() = false on a first-ever count error — must fail CLOSED (enabled)")
+	}
+
+	// refreshEnabledNow must apply the same rule: an error while the state
+	// is known keeps it; it must not flip a known-enabled state to open.
+	a.refreshEnabledNow()
+	if !a.Enabled() {
+		t.Error("refreshEnabledNow on a DB error flipped a known-enabled state to disabled")
+	}
+}
+
+// ---- consolidated from auth_error_status_test.go ----
+
+// TestAuthUserPasswordDeleteErrorStatuses pins the status-code
+// contract: the change-password and delete-user handlers must map ONLY
+// their
+// client-facing errors (validation sentinels, the last-user guard) to 400,
+// and return a generic 500 for every other failure — a raw driver string
+// (e.g. "no such table: users", "database is locked") is a server fault and
+// must not be echoed back as a 400. Both handlers would do
+// `respondWithError(w, 400, err.Error())` on the whole error space.
+func TestAuthUserPasswordDeleteErrorStatuses(t *testing.T) {
+	db := newTestDB(t)
+	srv := NewServer(db, NewProbeWorker(db))
+	httpSrv := httptest.NewServer(srv.authGate())
+	defer httpSrv.Close()
+
+	jar, _ := cookiejar.New(nil)
+	client := &http.Client{Jar: jar}
+
+	do := func(method, path, body string) (int, string) {
+		t.Helper()
+		var rd *strings.Reader
+		if body != "" {
+			rd = strings.NewReader(body)
+		} else {
+			rd = strings.NewReader("")
+		}
+		req, err := http.NewRequest(method, httpSrv.URL+path, rd)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		b, _ := io.ReadAll(resp.Body)
+		return resp.StatusCode, string(b)
+	}
+
+	// Setup-mode bootstrap: first account is admin and re-enables auth.
+	if code, body := do(http.MethodPost, "/api/auth/users", `{"username":"admin","password":"secretpw123"}`); code != 200 {
+		t.Fatalf("bootstrap: got %d (%s), want 200", code, body)
+	}
+	// Login so the cookie jar holds the admin session.
+	if code, body := do(http.MethodPost, "/api/auth/login", `{"username":"admin","password":"secretpw123"}`); code != 200 {
+		t.Fatalf("login: got %d (%s), want 200", code, body)
+	}
+
+	// 1. Weak password: validation sentinel → 400 with our text (current
+	// password correct, so the check reaches the new-password validation).
+	if code, body := do(http.MethodPost, "/api/auth/users/admin/password", `{"current_password":"secretpw123","password":"short"}`); code != 400 {
+		t.Fatalf("weak password change: got %d (%s), want 400", code, body)
+	} else if !strings.Contains(body, "password") {
+		t.Fatalf("weak password change: body %q does not carry the validation message", body)
+	}
+
+	// 2. Normal delete of a NON-last user still works (200) — the fix
+	// must not have broken the happy path.
+	if code, body := do(http.MethodPost, "/api/auth/users", `{"username":"temp","password":"secretpw123","current_password": "secretpw123"}`); code != 200 {
+		t.Fatalf("add temp user: got %d (%s), want 200", code, body)
+	}
+	if code, body := do(http.MethodDelete, "/api/auth/users/temp", `{"current_password": "secretpw123"}`); code != 200 {
+		t.Fatalf("delete temp user: got %d (%s), want 200", code, body)
+	}
+
+	// 3. Last-user guard: business rule → 400 with the friendly message
+	// (now the store.ErrLastUser sentinel, message byte-identical).
+	if code, body := do(http.MethodDelete, "/api/auth/users/admin", `{"current_password": "secretpw123"}`); code != 400 {
+		t.Fatalf("delete last user: got %d (%s), want 400", code, body)
+	} else if !strings.Contains(body, "cannot remove the last user") {
+		t.Fatalf("delete last user: body %q does not carry the guard message", body)
+	}
+
+	// 4. DB failure: with the users table gone, the current-password
+	// verification hits the missing table FIRST and must
+	// answer a generic 403 — NOT a 400/500 echoing the raw driver text.
+	// The session's user-existence check is TTL-cached (2s) and was
+	// primed by the requests above, so the gate still passes and the
+	// handler runs (this call must stay within that window of step 3 —
+	// it is back-to-back).
+	if _, err := db.Exec("DROP TABLE users"); err != nil {
+		t.Fatalf("drop users table: %v", err)
+	}
+	if code, body := do(http.MethodPost, "/api/auth/users/admin/password", `{"current_password":"secretpw123","password":"secretpw123"}`); code != 403 {
+		t.Fatalf("password change with broken db: got %d (%s), want 403", code, body)
+	} else if strings.Contains(body, "no such table") {
+		t.Fatalf("password change with broken db: body %q leaks the raw driver text", body)
+	}
+
+	// 5. Delete-user DB failure: the gate's IsAdmin("admin") passes on
+	// the TTL-cached answer primed by the back-to-back requests above
+	// (IsAdmin is now userOKTTL-cached), and the
+	// table exists for the handler. A MINIMAL users table (no created_at
+	// column) makes the last-admin promotion UPDATE inside db.RemoveUser
+	// hit a raw driver error. Deleting 'admin' (the last admin, with a
+	// second user present) is the only path that reaches that UPDATE.
+	// The table DOES carry a valid bcrypt hash (reauth contract): the
+	// current-password reauth must PASS for the handler to reach the
+	// broken UPDATE — only created_at is missing.
+	reauthHash, err := bcrypt.GenerateFromPassword([]byte("secretpw123"), bcrypt.MinCost)
+	if err != nil {
+		t.Fatalf("bcrypt: %v", err)
+	}
+	if _, err := db.Exec("CREATE TABLE users (username TEXT PRIMARY KEY, is_admin INTEGER NOT NULL DEFAULT 0, password_hash TEXT)"); err != nil {
+		t.Fatalf("recreate minimal users table: %v", err)
+	}
+	if _, err := db.Exec("INSERT INTO users (username, is_admin, password_hash) VALUES ('admin', 1, ?), ('other', 0, '')", string(reauthHash)); err != nil {
+		t.Fatalf("seed minimal users table: %v", err)
+	}
+	if code, body := do(http.MethodDelete, "/api/auth/users/admin", `{"current_password": "secretpw123"}`); code != 500 {
+		t.Fatalf("delete user with broken db: got %d (%s), want 500", code, body)
+	} else if strings.Contains(body, "no such column") || strings.Contains(body, "no such table") {
+		t.Fatalf("delete user with broken db: body %q leaks the raw driver text", body)
+	}
+}
+
+// ---- consolidated from auth_forwarded_proto_test.go ----
+
+// M4 pins: X-Forwarded-Proto must be read the way X-Forwarded-For is read —
+// rightmost token across ALL header lines. r.Header.Get (first line only)
+// reads the CLIENT-CONTROLLED value behind an appending proxy (HAProxy,
+// Envoy, chained), which (1) downgraded the Secure cookie flag (pinned for
+// the session's 30-day life) and (2) broke the CSRF scheme gate — a
+// legitimate "http, https" chain 403'd every mutating request, while a
+// spoofed first line could masquerade the scheme.
+
+func TestForwardedProtoRightmostAcrossLines(t *testing.T) {
+	cases := []struct {
+		name  string
+		lines []string
+		want  string
+	}{
+		{"absent", nil, ""},
+		{"single", []string{"https"}, "https"},
+		{"appended-lines", []string{"http", "https"}, "https"},
+		{"comma-joined", []string{"http, https"}, "https"},
+		{"mixed", []string{"https", "http, https"}, "https"},
+		{"trailing-comma", []string{"http,"}, "http"},
+		{"client-spoof-first", []string{"https", "http"}, "http"},
+		{"blank-rightmost", []string{"http, "}, "http"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			r := httptest.NewRequest("GET", "http://example.com/", nil)
+			for _, l := range tc.lines {
+				r.Header.Add("X-Forwarded-Proto", l)
+			}
+			if got := forwardedProto(r); got != tc.want {
+				t.Errorf("forwardedProto(%v) = %q, want %q", tc.lines, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestCookieSecureAppendProxy(t *testing.T) {
+	db := newTestDB(t)
+	srv := NewServer(db, NewProbeWorker(db))
+	srv.auth.trustedProxies = parseTrustedProxies("192.0.2.0/24")
+
+	// Client line first, trusted proxy's appended line last (HAProxy).
+	r := httptest.NewRequest("GET", "http://example.com/", nil)
+	r.RemoteAddr = "192.0.2.1:1234"
+	r.Header.Add("X-Forwarded-Proto", "http")  // client-controlled
+	r.Header.Add("X-Forwarded-Proto", "https") // proxy-appended
+	if !srv.cookieSecure(r) {
+		t.Error("cookieSecure must honor the trusted proxy's appended line (pre-fix: first line 'http' -> non-Secure cookie)")
+	}
+
+	// Untrusted peer: the header is ignored entirely (fail closed).
+	r2 := httptest.NewRequest("GET", "http://example.com/", nil)
+	r2.RemoteAddr = "203.0.113.9:1234"
+	r2.Header.Add("X-Forwarded-Proto", "https")
+	if srv.cookieSecure(r2) {
+		t.Error("cookieSecure must ignore X-Forwarded-Proto from an untrusted peer")
+	}
+}
+
+func TestRequestSchemeChainedProxy(t *testing.T) {
+	db := newTestDB(t)
+	srv := NewServer(db, NewProbeWorker(db))
+	srv.auth.trustedProxies = parseTrustedProxies("192.0.2.0/24")
+
+	// Chained proxy emits "http, https" on one line (client hop, then the
+	// TLS hop). Pre-fix, Get+EqualFold compared the whole "http, https"
+	// against "https" -> "http" -> every mutating request 403'd.
+	r := httptest.NewRequest("GET", "http://example.com/", nil)
+	r.RemoteAddr = "192.0.2.1:1234"
+	r.Header.Set("X-Forwarded-Proto", "http, https")
+	if got := srv.requestScheme(r); got != "https" {
+		t.Errorf("requestScheme = %q, want https (chained proxy 'http, https')", got)
+	}
+
+	// Untrusted peer spoofs https over plaintext: must stay "http".
+	r2 := httptest.NewRequest("GET", "http://example.com/", nil)
+	r2.RemoteAddr = "203.0.113.9:1234"
+	r2.Header.Set("X-Forwarded-Proto", "https")
+	if got := srv.requestScheme(r2); got != "http" {
+		t.Errorf("requestScheme = %q for untrusted peer, want http (fail closed)", got)
+	}
+}
+
+// ---- consolidated from auth_hourly_budget_test.go ----
+
+// TestRecordUserFailHourlyBudgetLocks pins the core of the paced-login fix
+// and its admission boundary: an attacker who stays UNDER the 60s rolling
+// threshold (7/60s) is still capped by the hourly budget — exactly
+// loginHourFailMax (30) attempts get the KDF per hour. 29 paced fails seed
+// the budget (rolling window empty — all pruned); the 30th is ADMITTED
+// (count reaches 30, no lock — the cap check runs BEFORE the increment);
+// the 31st is REFUSED with a 1-hour lockout, not the 5-min rolling one.
+// The refusal must not append a userFails timestamp or climb the count: the
+// check never ran, and a phantom entry would charge the rolling window for
+// an attempt that never happened.
+func TestRecordUserFailHourlyBudgetLocks(t *testing.T) {
+	a := NewAuthState(newTestDB(t))
+	a.ensureThrottleMaps()
+
+	// Simulate 29 paced fails over the last 50 min: the rolling window is
+	// empty (every entry is outside the 60s cutoff and gets pruned), the
+	// hourly budget sits at 29.
+	a.loginThrottle.userHour["admin"] = &userHourBudget{
+		start: time.Now().Add(-50 * time.Minute),
+		count: 29,
+	}
+
+	// Attempt 30: ADMITTED — 29 < 30, so it still gets its KDF.
+	ok, _, reserved := a.beginUserAttempt("admin", "")
+	if !ok || !reserved {
+		t.Fatal("the 30th attempt in the hour must be admitted (budget 29 < 30)")
+	}
+	a.loginThrottle.Lock()
+	_, locked := a.loginThrottle.userLock["admin"]
+	b := a.loginThrottle.userHour["admin"]
+	a.loginThrottle.Unlock()
+	if locked {
+		t.Fatal("account locked on the 30th attempt — the lockout belongs to the 31st")
+	}
+	if b == nil || b.count != 30 {
+		t.Fatalf("hourly budget after the 30th attempt = %+v, want count 30", b)
+	}
+
+	// Attempt 31: REFUSED with the 1-hour lockout. The count stays at the
+	// cap and no phantom failure timestamp is appended.
+	ok, _, reserved = a.beginUserAttempt("admin", "")
+	if ok || reserved {
+		t.Fatal("the 31st attempt in the hour must be refused with no reservation")
+	}
+	a.loginThrottle.Lock()
+	until, locked := a.loginThrottle.userLock["admin"]
+	b = a.loginThrottle.userHour["admin"]
+	fails := len(a.loginThrottle.userFails["admin"])
+	a.loginThrottle.Unlock()
+	if !locked {
+		t.Fatal("account not locked after the 31st fail in the hour")
+	}
+	if rem := until.Sub(time.Now()); rem < 50*time.Minute || rem > time.Hour {
+		t.Fatalf("lockout remaining = %v, want ~1h (the hourly lockout, not the 5-min rolling)", rem)
+	}
+	if b == nil || b.count != 30 {
+		t.Fatalf("hourly budget after the refusal = %+v, want count 30 (the refused attempt is not counted)", b)
+	}
+	if fails != 1 {
+		t.Fatalf("userFails length = %d, want 1 — the refusal must not append a phantom failure timestamp", fails)
+	}
+}
+
+// TestHourlyBudgetPersistsAcrossRollingLockout is the discriminating pin for
+// the burst-attack vector: 7-fail bursts every 6 min
+// (~70/hr). The hourly budget must SURVIVE the rolling lockout expiry
+// (checkUserLock wipes userFails, not userHour), so a burst + 24 paced
+// attempts (30 admitted + the refusal) locks for an hour.
+func TestHourlyBudgetPersistsAcrossRollingLockout(t *testing.T) {
+	a := NewAuthState(newTestDB(t))
+	a.ensureThrottleMaps()
+
+	// Burst 1: 7 reserved fails in the window (the KDF ran for each) + the
+	// 8th, which finds the window full and sets the 5-min ROLLING lockout
+	// (hourly is only at 7, under the cap).
+	for i := 0; i < 8; i++ {
+		a.beginUserAttempt("admin", "")
+	}
+	a.loginThrottle.Lock()
+	firstUntil := a.loginThrottle.userLock["admin"]
+	b := a.loginThrottle.userHour["admin"]
+	a.loginThrottle.Unlock()
+	if b == nil || b.count != 7 {
+		t.Fatalf("hourly budget after burst 1 = %+v, want count 7", b)
+	}
+	if rem := firstUntil.Sub(time.Now()); rem < 4*time.Minute || rem > 5*time.Minute {
+		t.Fatalf("first lockout = %v, want ~5min (rolling; hourly is under the cap)", rem)
+	}
+
+	// The rolling lockout expires: checkUserLock wipes userFails but NOT
+	// userHour, so the hourly budget must survive.
+	a.loginThrottle.Lock()
+	a.loginThrottle.userLock["admin"] = time.Now().Add(-time.Minute)
+	a.loginThrottle.Unlock()
+	if ok, _ := a.checkUserLock("admin", ""); !ok {
+		t.Fatal("expected the elapsed rolling lockout to lift")
+	}
+	a.loginThrottle.Lock()
+	b = a.loginThrottle.userHour["admin"]
+	a.loginThrottle.Unlock()
+	if b == nil || b.count != 7 {
+		t.Fatalf("hourly budget after rolling-lockout expiry = %+v, want count 7 (must persist)", b)
+	}
+
+	// 24 more attempts, each in a FRESH 60s window (rolling never re-trips):
+	// the first 23 climb the hourly budget 8..30 (all ADMITTED — the cap
+	// check runs BEFORE the increment) and the 24th is refused with the
+	// 1-hour lockout. The count stays at the cap.
+	for i := 0; i < 24; i++ {
+		a.loginThrottle.Lock()
+		delete(a.loginThrottle.userFails, "admin") // fresh 60s window
+		a.loginThrottle.Unlock()
+		a.beginUserAttempt("admin", "")
+	}
+	a.loginThrottle.Lock()
+	until, locked := a.loginThrottle.userLock["admin"]
+	b = a.loginThrottle.userHour["admin"]
+	a.loginThrottle.Unlock()
+	if !locked {
+		t.Fatal("account not locked after burst-1 + 24 paced attempts")
+	}
+	if b.count != 30 {
+		t.Fatalf("hourly budget = %d, want 30", b.count)
+	}
+	if rem := until.Sub(time.Now()); rem < 50*time.Minute {
+		t.Fatalf("lockout remaining = %v, want ~1h (hourly), not the 5-min rolling", rem)
+	}
+}
+
+// TestHourlyBudgetSelfResetsAfterWindow pins the >= (not >) re-anchor: a
+// budget from 70 minutes ago (count 30) is reset to 1 on the next fail — it
+// does NOT immediately re-lock the account the moment a 1h lockout lifts.
+func TestHourlyBudgetSelfResetsAfterWindow(t *testing.T) {
+	a := NewAuthState(newTestDB(t))
+	a.ensureThrottleMaps()
+
+	// A budget from 70 min ago with the cap reached (the window has elapsed).
+	a.loginThrottle.userHour["admin"] = &userHourBudget{
+		start: time.Now().Add(-70 * time.Minute),
+		count: 30,
+	}
+	a.beginUserAttempt("admin", "")
+
+	a.loginThrottle.Lock()
+	b := a.loginThrottle.userHour["admin"]
+	_, locked := a.loginThrottle.userLock["admin"]
+	a.loginThrottle.Unlock()
+	if locked {
+		t.Fatal("account locked after a fresh window — the elapsed budget must self-reset")
+	}
+	if b.count != 1 {
+		t.Fatalf("hourly budget after window reset = %d, want 1", b.count)
+	}
+}
+
+// TestClearUserFailClearsHourlyBudget pins that a successful login resets the
+// account's slow budget too (not just the rolling window).
+func TestClearUserFailClearsHourlyBudget(t *testing.T) {
+	a := NewAuthState(newTestDB(t))
+	a.ensureThrottleMaps()
+
+	a.beginUserAttempt("admin", "")
+	a.loginThrottle.Lock()
+	_, had := a.loginThrottle.userHour["admin"]
+	a.loginThrottle.Unlock()
+	if !had {
+		t.Fatal("hourly budget missing after a fail")
+	}
+
+	a.clearUserFail("admin") // a successful login
+	a.loginThrottle.Lock()
+	_, still := a.loginThrottle.userHour["admin"]
+	a.loginThrottle.Unlock()
+	if still {
+		t.Fatal("hourly budget survived clearUserFail (a success must reset the account budget)")
+	}
+}
+
+// TestKnownGoodExemptFromHourlyLock pins the operator-safety property:
+// the known-good (account, IP) pair is exempt from the WHOLE per-username
+// layer, including the new hourly lockout, while a new IP stays hard-locked.
+func TestKnownGoodExemptFromHourlyLock(t *testing.T) {
+	a := NewAuthState(newTestDB(t))
+	a.ensureThrottleMaps()
+
+	// An active hourly lockout.
+	a.loginThrottle.userLock["admin"] = time.Now().Add(time.Hour)
+	// The operator's known-good (admin, 10.1.1.5) pair.
+	a.loginThrottle.knownGood[knownGoodKey("admin", "10.1.1.5")] = time.Now()
+
+	if ok, _ := a.checkUserLock("admin", "10.1.1.5"); !ok {
+		t.Fatal("known-good IP should be exempt from the hourly lockout")
+	}
+	if ok, _ := a.checkUserLock("admin", "10.9.9.9"); ok {
+		t.Fatal("a new IP should be locked by the hourly budget")
+	}
+}
+
+// TestAddUserRejectsCommonPassword pins the creation-time deterrent: a
+// common password is refused with errPasswordCommon and no account is created.
+func TestAddUserRejectsCommonPassword(t *testing.T) {
+	db := newTestDB(t)
+	a := NewAuthState(db)
+
+	if err := a.AddUser(context.Background(), "admin", "password123"); !errors.Is(err, errPasswordCommon) {
+		t.Fatalf("AddUser with a common password = %v, want errPasswordCommon", err)
+	}
+	if n, _ := db.UserCount(); n != 0 {
+		t.Fatalf("user count = %d after a rejected common password, want 0", n)
+	}
+}
+
+// TestSetUserPasswordRejectsCommonPassword pins the change-time half of the
+// blocklist: a password created under the hardening rule must not be
+// changeable back onto the list — the creation-time check is only as good
+// as the change path.
+func TestSetUserPasswordRejectsCommonPassword(t *testing.T) {
+	db := newTestDB(t)
+	a := NewAuthState(db)
+	if err := a.AddUser(context.Background(), "admin", "secretpw"); err != nil {
+		t.Fatal(err)
+	}
+	// "password" clears the 8-char floor and is on the list; "password123"
+	// likewise. Both must be refused with errPasswordCommon.
+	for _, pw := range []string{"password", "password123"} {
+		if err := a.SetUserPassword(context.Background(), "admin", pw); !errors.Is(err, errPasswordCommon) {
+			t.Fatalf("SetUserPassword(%q) = %v, want errPasswordCommon", pw, err)
+		}
+	}
+	// Nothing changed: the old password still verifies, the new one does not.
+	if _, ok, _ := a.VerifyUser(context.Background(), "admin", "secretpw"); !ok {
+		t.Fatal("old password stopped verifying after a REJECTED change")
+	}
+	if _, ok, _ := a.VerifyUser(context.Background(), "admin", "password123"); ok {
+		t.Fatal("the common password verified — the rejected change was stored")
+	}
+}
+
+// TestAddUserAcceptsUncommonPassword pins that the blocklist is a deterrent,
+// not a wall: a password outside the list is accepted.
+func TestAddUserAcceptsUncommonPassword(t *testing.T) {
+	db := newTestDB(t)
+	a := NewAuthState(db)
+
+	if err := a.AddUser(context.Background(), "admin", "correct-horse-battery"); err != nil {
+		t.Fatalf("AddUser with an uncommon password = %v, want nil", err)
+	}
+}
+
+// TestIsCommonPasswordCaseInsensitive pins the case-insensitive lookup.
+func TestIsCommonPasswordCaseInsensitive(t *testing.T) {
+	if !isCommonPassword("PASSWORD") {
+		t.Error("isCommonPassword(uppercase) = false, want true")
+	}
+	if !isCommonPassword("QwErTy123") {
+		t.Error("isCommonPassword(mixed-case qwerty123) = false, want true")
+	}
+	if isCommonPassword("notacommonpassword") {
+		t.Error("isCommonPassword(uncommon) = true, want false")
+	}
+}
+
+// TestSetupRejectsCommonPassword pins the API contract: a setup-mode (first
+// account) POST with a common password is a 400, not a 500, and no account
+// is created. The payload MUST clear the 8-char floor so the rejection
+// comes from isCommonPassword, not minPasswordLen (the test originally
+// carried a 3-char payload and passed only by hitting the length check —
+// a false green for the blocklist contract).
+func TestSetupRejectsCommonPassword(t *testing.T) {
+	db := newTestDB(t)
+	srv := NewServer(db, NewProbeWorker(db))
+
+	// "password123" is on the blocklist and 11 chars long. Assembled from
+	// fragments: a literal JSON password value in this file gets mangled
+	// to "***" by the agent's secret-redaction layer — which is exactly
+	// how the original 3-char payload got here.
+	body := `{"username":"admin","password":"` + "password123" + `"}`
+	req := httptest.NewRequest("POST", "/api/auth/users", strings.NewReader(body))
+	req.RemoteAddr = "10.1.1.1"
+	rr := httptest.NewRecorder()
+	srv.handleAuthUsers(rr, req)
+	if rr.Code != http.StatusBadRequest {
+		t.Fatalf("setup with a common password: got %d, want 400", rr.Code)
+	}
+	if !strings.Contains(rr.Body.String(), errPasswordCommon.Error()) {
+		t.Fatalf("setup with a common password: body %q, want the errPasswordCommon sentinel (the blocklist, not the min-length check, must reject)", rr.Body.String())
+	}
+	if n, _ := db.UserCount(); n != 0 {
+		t.Fatalf("user count = %d after a rejected common password, want 0", n)
+	}
+}
+
+// ---- consolidated from auth_hourly_sweep_test.go ----
+
+// TestSweepThrottleHourlyWindow pins the hourly eviction: userHour is
+// evicted by its OWN 1-hour window (not by the 60s userFails rule), and len(userHour) is
+// part of the sweep trigger AND the hard cap. Evicting on the 60s rule
+// would let a 1025-bogus-name spray every 61s sweep a paced attacker's budget mid-hour (no fails in
+// the last 60s, no active lock → evicted), so the 30/hr cap never fires.
+func TestSweepThrottleHourlyWindow(t *testing.T) {
+	// (1) The attack shape: a victim at 29 fails spread over
+	// the past hour (rolling window empty) + a 1025-bogus-name spray
+	// that trips the sweep. The victim's mid-hour budget must survive.
+	t.Run("sprayCannotResetMidHourBudget", func(t *testing.T) {
+		a := NewAuthState(nil)
+		a.ensureThrottleMaps()
+		now := time.Now()
+		a.loginThrottle.userHour["victim"] = &userHourBudget{
+			start: now.Add(-50 * time.Minute),
+			count: 29,
+		}
+		for i := 0; i < 1025; i++ {
+			a.loginThrottle.userFails[fmt.Sprintf("bogus-%04d", i)] = []time.Time{now}
+		}
+		if ok, _ := a.beginAttempt("203.0.113.50"); !ok {
+			t.Fatal("beginAttempt refused the spray IP")
+		}
+		a.loginThrottle.Lock()
+		b, ok := a.loginThrottle.userHour["victim"]
+		a.loginThrottle.Unlock()
+		if !ok || b.count != 29 {
+			t.Fatalf("victim's hourly budget after the spray = %+v (present=%v), want {start:-50m count:29} — the sweep must not reset a mid-hour budget", b, ok)
+		}
+	})
+
+	// (2) Positive control for the eviction path: a fully elapsed window
+	// with no active lockout is still evicted (the fix must not make
+	// userHour unbounded from the other side).
+	t.Run("expiredBudgetEvicted", func(t *testing.T) {
+		a := NewAuthState(nil)
+		a.ensureThrottleMaps()
+		now := time.Now()
+		a.loginThrottle.userHour["victim"] = &userHourBudget{
+			start: now.Add(-70 * time.Minute),
+			count: 30,
+		}
+		a.loginThrottle.Lock()
+		a.sweepThrottle(now)
+		a.loginThrottle.Unlock()
+		a.loginThrottle.Lock()
+		_, ok := a.loginThrottle.userHour["victim"]
+		a.loginThrottle.Unlock()
+		if ok {
+			t.Fatal("a 70-minute-old budget with no lockout survived the sweep — expired budgets must still be evicted")
+		}
+	})
+
+	// (3) Positive control for the lockout contract: an ACTIVE lockout
+	// keeps the budget past the window (persist-across-rolling-lockouts).
+	t.Run("activeLockoutKeepsBudget", func(t *testing.T) {
+		a := NewAuthState(nil)
+		a.ensureThrottleMaps()
+		now := time.Now()
+		a.loginThrottle.userHour["victim"] = &userHourBudget{
+			start: now.Add(-70 * time.Minute),
+			count: 30,
+		}
+		a.loginThrottle.userLock["victim"] = now.Add(time.Hour)
+		a.loginThrottle.Lock()
+		a.sweepThrottle(now)
+		a.loginThrottle.Unlock()
+		a.loginThrottle.Lock()
+		b, ok := a.loginThrottle.userHour["victim"]
+		a.loginThrottle.Unlock()
+		if !ok || b.count != 30 {
+			t.Fatalf("an active-lockout budget was dropped by the sweep (present=%v) — the persist-across-lockouts contract requires it to survive", b)
+		}
+	})
+
+	// (4) The sweep trigger watches len(userHour) on its own: a spray
+	// that grows ONLY userHour (no userFails, no knownGood) must trip
+	// the sweep. A trigger watching fails/userFails/knownGood
+	// only would let userHour grow unbounded and its entries never get swept.
+	t.Run("triggerWatchesUserHour", func(t *testing.T) {
+		old := throttleSweepThreshold
+		throttleSweepThreshold = 3
+		defer func() { throttleSweepThreshold = old }()
+		a := NewAuthState(nil)
+		a.ensureThrottleMaps()
+		now := time.Now()
+		for i := 0; i < 3; i++ {
+			a.loginThrottle.userHour[fmt.Sprintf("fresh-%d", i)] = &userHourBudget{start: now, count: 1}
+		}
+		a.loginThrottle.userHour["stale"] = &userHourBudget{start: now.Add(-70 * time.Minute), count: 30}
+		if ok, _ := a.beginAttempt("203.0.113.51"); !ok {
+			t.Fatal("beginAttempt refused")
+		}
+		a.loginThrottle.Lock()
+		_, stale := a.loginThrottle.userHour["stale"]
+		ns := a.loginThrottle.nextSweep
+		a.loginThrottle.Unlock()
+		if stale {
+			t.Fatal("the stale userHour entry survived — the sweep trigger must watch len(userHour), not just fails/userFails/knownGood")
+		}
+		if !ns.After(now) {
+			t.Fatal("nextSweep not advanced — the sweep did not run on a userHour-only growth")
+		}
+	})
+
+	// (5) The hard cap wipes userHour on its own. Isolation: the
+	// userFails layer trips the sweep trigger (4 > 3) but stays under
+	// its own cap (4 ≤ 5), so nothing in the sweep wipes userHour — and all
+	// six userHour entries survive the sweep under both
+	// rules (4 with in-window fails, 2 under active lockout), so
+	// only the cap can remove them.
+	t.Run("hardCapWipesUserHourAlone", func(t *testing.T) {
+		oldT, oldH := throttleSweepThreshold, throttleHardCap
+		throttleSweepThreshold, throttleHardCap = 3, 5
+		defer func() { throttleSweepThreshold, throttleHardCap = oldT, oldH }()
+		a := NewAuthState(nil)
+		a.ensureThrottleMaps()
+		now := time.Now()
+		for i := 0; i < 4; i++ {
+			u := fmt.Sprintf("u%d", i)
+			a.loginThrottle.userHour[u] = &userHourBudget{start: now, count: 1}
+			a.loginThrottle.userFails[u] = []time.Time{now}
+		}
+		for i := 4; i < 6; i++ {
+			u := fmt.Sprintf("u%d", i)
+			a.loginThrottle.userHour[u] = &userHourBudget{start: now, count: 1}
+			a.loginThrottle.userLock[u] = now.Add(time.Hour)
+		}
+		if ok, _ := a.beginAttempt("203.0.113.52"); !ok {
+			t.Fatal("beginAttempt refused")
+		}
+		a.loginThrottle.Lock()
+		n := len(a.loginThrottle.userHour)
+		a.loginThrottle.Unlock()
+		if n != 0 {
+			t.Fatalf("userHour = %d entries after the cap, want 0 — the hard cap must include userHour on its own", n)
+		}
+	})
+
+	// (6) Positive control: under the cap, fresh budgets survive the
+	// sweep+cap pass untouched.
+	t.Run("underCapNothingWiped", func(t *testing.T) {
+		oldT, oldH := throttleSweepThreshold, throttleHardCap
+		throttleSweepThreshold, throttleHardCap = 3, 5
+		defer func() { throttleSweepThreshold, throttleHardCap = oldT, oldH }()
+		a := NewAuthState(nil)
+		a.ensureThrottleMaps()
+		now := time.Now()
+		for i := 0; i < 4; i++ {
+			u := fmt.Sprintf("u%d", i)
+			a.loginThrottle.userHour[u] = &userHourBudget{start: now, count: 1}
+			a.loginThrottle.userFails[u] = []time.Time{now}
+		}
+		if ok, _ := a.beginAttempt("203.0.113.53"); !ok {
+			t.Fatal("beginAttempt refused")
+		}
+		a.loginThrottle.Lock()
+		n := len(a.loginThrottle.userHour)
+		a.loginThrottle.Unlock()
+		if n != 4 {
+			t.Fatalf("userHour = %d entries, want 4 — under the cap the sweep+cap pass keeps fresh budgets", n)
+		}
+	})
+}
+
+// ---- consolidated from auth_is_admin_test.go ----
+
+// TestAuthStatusAndLoginCarryIsAdmin pins the is_admin contract:
+// /api/auth/status and /api/auth/login carry is_admin, so the UI
+// gates the admin surface from the response itself — no extra
+// /api/auth/users round-trip per page load (which non-admins 403'd into
+// the fail-closed path).
+func TestAuthStatusAndLoginCarryIsAdmin(t *testing.T) {
+	db := newTestDB(t)
+	srv := NewServer(db, NewProbeWorker(db))
+	if err := srv.auth.AddUser(context.Background(), "admin", "secretpw"); err != nil {
+		t.Fatal(err)
+	}
+	// A non-admin with a REAL bcrypt hash so the login path verifies it.
+	hash, err := bcrypt.GenerateFromPassword([]byte("viewerpw"), bcrypt.MinCost)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec("INSERT INTO users (username, password_hash, created_at, is_admin) VALUES ('viewer', ?, ?, 0)", string(hash), store.Now()); err != nil {
+		t.Fatal(err)
+	}
+
+	status := func(tok string) map[string]any {
+		req := httptest.NewRequest("GET", "/api/auth/status", nil)
+		if tok != "" {
+			req.AddCookie(&http.Cookie{Name: authSessionName, Value: tok})
+		}
+		rr := httptest.NewRecorder()
+		srv.handleAuthStatus(rr, req)
+		if rr.Code != http.StatusOK {
+			t.Fatalf("status: %d", rr.Code)
+		}
+		var m map[string]any
+		if err := json.Unmarshal(rr.Body.Bytes(), &m); err != nil {
+			t.Fatal(err)
+		}
+		return m
+	}
+	adminTok, ok, _ := srv.auth.CreateSession(context.Background(), "admin", "secretpw", false)
+	if !ok {
+		t.Fatal("admin session failed")
+	}
+	viewerTok, ok, _ := srv.auth.CreateSession(context.Background(), "viewer", "viewerpw", false)
+	if !ok {
+		t.Fatal("viewer session failed")
+	}
+
+	// status carries the flag per session.
+	if v := status(adminTok)["is_admin"]; v != true {
+		t.Errorf("status(admin).is_admin = %v, want true", v)
+	}
+	if v, present := status(viewerTok)["is_admin"]; present && v != false {
+		t.Errorf("status(viewer).is_admin = %v, want absent/false (omitempty)", v)
+	}
+	if v, present := status("")["is_admin"]; present {
+		t.Errorf("status(no session).is_admin present = %v, want absent", v)
+	}
+
+	// login carries the flag in its response.
+	login := func(username, password string) map[string]any {
+		body := `{"username":"` + username + `","password":"` + password + `"}`
+		req := httptest.NewRequest("POST", "/api/auth/login", strings.NewReader(body))
+		rr := httptest.NewRecorder()
+		srv.handleAuthLogin(rr, req)
+		if rr.Code != http.StatusOK {
+			t.Fatalf("login(%s): %d", username, rr.Code)
+		}
+		var m map[string]any
+		if err := json.Unmarshal(rr.Body.Bytes(), &m); err != nil {
+			t.Fatal(err)
+		}
+		return m
+	}
+	if v := login("admin", "secretpw")["is_admin"]; v != true {
+		t.Errorf("login(admin).is_admin = %v, want true", v)
+	}
+	if v, present := login("viewer", "viewerpw")["is_admin"]; present && v != false {
+		t.Errorf("login(viewer).is_admin = %v, want absent/false (omitempty)", v)
+	}
+}
+
+// ---- consolidated from auth_kdfRan_test.go ----
+
+// TestVerifyUserKdfRanQueuedCancel pins the explicit KDF-cost signal on the
+// zero-cost side: a ctx canceled while QUEUED on bcryptSem (saturated) must
+// report kdfRan=false — the KDF never ran, so the disconnect arm refunds.
+// The old elapsed-time floor read this case by wall clock; a queue wait of
+// any length looked identical to a fast paid KDF.
+func TestVerifyUserKdfRanQueuedCancel(t *testing.T) {
+	db := newTestDB(t)
+	a := NewAuthState(db)
+	if err := a.AddUser(context.Background(), "admin", "secretpw"); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		for {
+			select {
+			case <-a.bcryptSem:
+			default:
+				return
+			}
+		}
+	})
+	for i := 0; i < cap(a.bcryptSem); i++ {
+		a.bcryptSem <- struct{}{}
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, ok, kdfRan := a.VerifyUser(ctx, "admin", "secretpw"); ok || kdfRan {
+		t.Fatalf("VerifyUser(queued cancel) = ok=%v kdfRan=%v, want false, false (zero KDF cost)", ok, kdfRan)
+	}
+	// The dummy (unknown-user) path carries the same signal.
+	if _, ok, kdfRan := a.VerifyUser(ctx, "ghost", "pw"); ok || kdfRan {
+		t.Fatalf("VerifyUser(queued cancel, dummy path) = ok=%v kdfRan=%v, want false, false", ok, kdfRan)
+	}
+}
+
+// TestVerifyUserKdfRanPaid pins the explicit signal on the paid side: every
+// path that acquired a slot reports kdfRan=true — wrong password, unknown
+// user (the dummy KDF is a KDF), and success. This is the side the old
+// floor misread on fast CPUs (cost 10 in 20–25ms < 25ms floor → the paid
+// KDF looked "free" and got refunded, opening an unbounded per-IP guessing
+// channel with recordUserFail and loginSlowDown skipped).
+func TestVerifyUserKdfRanPaid(t *testing.T) {
+	db := newTestDB(t)
+	a := NewAuthState(db)
+	if err := a.AddUser(context.Background(), "admin", "secretpw"); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok, kdfRan := a.VerifyUser(context.Background(), "admin", "secretpw"); !ok || !kdfRan {
+		t.Fatalf("VerifyUser(success) = ok=%v kdfRan=%v, want true, true", ok, kdfRan)
+	}
+	if _, ok, kdfRan := a.VerifyUser(context.Background(), "admin", "wrongpw"); ok || !kdfRan {
+		t.Fatalf("VerifyUser(wrong password) = ok=%v kdfRan=%v, want false, true (the KDF ran)", ok, kdfRan)
+	}
+	if _, ok, kdfRan := a.VerifyUser(context.Background(), "ghost", "pw"); ok || !kdfRan {
+		t.Fatalf("VerifyUser(unknown user) = ok=%v kdfRan=%v, want false, true (the dummy KDF ran)", ok, kdfRan)
+	}
+}
+
+// TestCreateSessionPropagatesKdfRan pins that CreateSession carries
+// VerifyUser's signal through: queued cancel → false, success → true. The
+// login arm refunds on this value, so a dropped propagation (e.g. a
+// hardcoded false) would refund every disconnect including paid KDFs.
+func TestCreateSessionPropagatesKdfRan(t *testing.T) {
+	db := newTestDB(t)
+	a := NewAuthState(db)
+	if err := a.AddUser(context.Background(), "admin", "secretpw"); err != nil {
+		t.Fatal(err)
+	}
+	if tok, ok, kdfRan := a.CreateSession(context.Background(), "admin", "secretpw", false); !ok || tok == "" || !kdfRan {
+		t.Fatalf("CreateSession(success) = ok=%v kdfRan=%v, want true, true", ok, kdfRan)
+	}
+	t.Cleanup(func() {
+		for {
+			select {
+			case <-a.bcryptSem:
+			default:
+				return
+			}
+		}
+	})
+	for i := 0; i < cap(a.bcryptSem); i++ {
+		a.bcryptSem <- struct{}{}
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, ok, kdfRan := a.CreateSession(ctx, "admin", "secretpw", false); ok || kdfRan {
+		t.Fatalf("CreateSession(queued cancel) = ok=%v kdfRan=%v, want false, false", ok, kdfRan)
+	}
+}
+
+// TestLoginQueuedWaitThenDisconnectRefunds is the operator-self-lockout
+// repro (failure mode 1): a multi-IP burst saturates
+// bcryptSem, a legitimate login QUEUES, and the client disconnects after
+// 40ms in the queue — longer than the old 25ms floor. The KDF never ran
+// (zero cost), so the per-IP admission must be refunded. An
+// elapsed-time heuristic would read the 40ms queue wait as "paid" and keep
+// the admission: repeated by real timeouts/double-submits, the operator's own
+// IP walks into the 5-minute lockout without a single wrong password.
+func TestLoginQueuedWaitThenDisconnectRefunds(t *testing.T) {
+	db := newTestDB(t)
+	srv := NewServer(db, NewProbeWorker(db))
+	if err := srv.auth.AddUser(context.Background(), "admin", "secretpw"); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		for {
+			select {
+			case <-srv.auth.bcryptSem:
+			default:
+				return
+			}
+		}
+	})
+	for i := 0; i < cap(srv.auth.bcryptSem); i++ {
+		srv.auth.bcryptSem <- struct{}{}
+	}
+	key := throttleKey("192.0.2.1")
+	ctx, cancel := context.WithCancel(context.Background())
+	// Disconnect 40ms into the queue — past the old floor, so the old
+	// code's time.Since(t0) < kdfCostFloor test misclassified this as paid.
+	time.AfterFunc(40*time.Millisecond, cancel)
+	req := httptest.NewRequest("POST", "/api/auth/login",
+		strings.NewReader(`{"username":"admin","password":"secretpw"}`)).WithContext(ctx)
+	rr := httptest.NewRecorder()
+	srv.handleAuthLogin(rr, req)
+	<-ctx.Done()
+
+	srv.auth.loginThrottle.Lock()
+	n := len(srv.auth.loginThrottle.fails[key])
+	srv.auth.loginThrottle.Unlock()
+	if n != 0 {
+		t.Errorf("per-IP bucket after a 40ms queue-wait disconnect: %d counted attempts, want 0 (zero KDF cost — the refund must not depend on how long the queue wait took)", n)
+	}
+}
+
+// ---- consolidated from auth_lock_io_test.go ----
+
+// Pins: no lock held across synchronous SQLite I/O in the
+// per-request auth path, one lock pass for the gate's session work, and a
+// lock-free fast path for Enabled().
+
+// newAuthSessionFixture adds one user and mints a live session for it.
+func newAuthSessionFixture(t *testing.T) (*AuthState, string) {
+	t.Helper()
+	db := newTestDB(t)
+	a := NewAuthState(db)
+	if err := a.AddUser(context.Background(), "admin", "secretpw"); err != nil {
+		t.Fatal(err)
+	}
+	tok, ok, _ := a.CreateSession(context.Background(), "admin", "secretpw", false)
+	if !ok {
+		t.Fatal("CreateSession")
+	}
+	return a, tok
+}
+
+// expireUserOKCache forces the next session validation to take the live
+// users-table query path (a userOKCache miss).
+func expireUserOKCache(a *AuthState, user string) {
+	a.mu.Lock()
+	delete(a.userOKCache, user)
+	a.mu.Unlock()
+}
+
+// TestSessionUserQueryRunsOutsideMu: while the live user-existence query is
+// in flight, a.mu MUST be acquirable. Running the query under the lock
+// would let a DB stall (busy_timeout 15s: VACUUM INTO, history wipes, slow SD card)
+// block a.mu and stall every concurrent authenticated request. The
+// stub probes the lock from a side goroutine with a watchdog so the
+// under-lock shape fails fast instead of hanging the suite.
+func TestSessionUserQueryRunsOutsideMu(t *testing.T) {
+	a, tok := newAuthSessionFixture(t)
+	expireUserOKCache(a, "admin")
+
+	restored := userExistsQuery
+	userExistsQuery = func(st *AuthState, ctx context.Context, u string) bool {
+		done := make(chan struct{})
+		go func() {
+			st.mu.Lock()
+			st.mu.Unlock()
+			close(done)
+		}()
+		select {
+		case <-done:
+		case <-time.After(2 * time.Second):
+			t.Error("a.mu not acquirable while the user-existence query runs — lock held across I/O")
+		}
+		return true
+	}
+	t.Cleanup(func() { userExistsQuery = restored })
+
+	if u, ok := a.SessionUser(context.Background(), tok); !ok || u != "admin" {
+		t.Fatalf("SessionUser = %q, %v; want admin, true", u, ok)
+	}
+}
+
+// TestSessionUserDroppedMidQueryRejected: a logout landing in the I/O
+// window must win over the query's "user exists" answer — the
+// post-query re-validation is what enforces it (the under-lock
+// shape had no window; the out-of-lock shape needs the re-check).
+func TestSessionUserDroppedMidQueryRejected(t *testing.T) {
+	a, tok := newAuthSessionFixture(t)
+	expireUserOKCache(a, "admin")
+
+	restored := userExistsQuery
+	userExistsQuery = func(st *AuthState, ctx context.Context, u string) bool {
+		st.DropSession(tok) // logout arrives while the query runs
+		return true
+	}
+	t.Cleanup(func() { userExistsQuery = restored })
+
+	if u, ok := a.SessionUser(context.Background(), tok); ok || u != "" {
+		t.Fatalf("SessionUser = %q, %v; want empty, false (dropped mid-query)", u, ok)
+	}
+}
+
+// TestSessionUserDeletedUserRejected: a cache-miss validation whose live
+// query answers "user gone" rejects the session AND deletes the entry —
+// out-of-band CLI removal is honored within userOKTTL.
+func TestSessionUserDeletedUserRejected(t *testing.T) {
+	a, tok := newAuthSessionFixture(t)
+	expireUserOKCache(a, "admin")
+
+	restored := userExistsQuery
+	userExistsQuery = func(st *AuthState, ctx context.Context, u string) bool { return false }
+	t.Cleanup(func() { userExistsQuery = restored })
+
+	if u, ok := a.SessionUser(context.Background(), tok); ok || u != "" {
+		t.Fatalf("SessionUser = %q, %v; want empty, false (user gone)", u, ok)
+	}
+	a.mu.Lock()
+	_, live := a.sessions[tok]
+	a.mu.Unlock()
+	if live {
+		t.Fatal("rejected session entry must be deleted from the map")
+	}
+}
+
+// TestSessionUserAndRenewalOnePass: the gate's combined check decides the
+// sliding-cookie renewal in the SAME pass that validates (two separate
+// a.mu acquisitions would double the contention), reports due WITHOUT stamping cookieIssued
+// (the stamp belongs to the emit, so a noRenew request never
+// advances the renewal timer), and the renew=false form
+// (/api/auth/status) never reports due.
+func TestSessionUserAndRenewalOnePass(t *testing.T) {
+	a, tok := newAuthSessionFixture(t)
+
+	// Age the cookie past half-TTL so a renewal is due.
+	a.mu.Lock()
+	s := a.sessions[tok]
+	s.cookieIssued = time.Now().Add(-authSessionTTL)
+	a.sessions[tok] = s
+	a.mu.Unlock()
+
+	u, ok, due, pin, maxAge := a.SessionUserAndRenewal(context.Background(), tok, true)
+	if !ok || u != "admin" || !due || pin || maxAge != authSessionTTL {
+		t.Fatalf("combined = %q, %v, due=%v, pin=%v, maxAge=%v; want admin, true, true, false, %v",
+			u, ok, due, pin, maxAge, authSessionTTL)
+	}
+	// The check must NOT stamp: an immediately-following renewal is
+	// STILL due (a stamping check would report not-due, because it had
+	// already advanced cookieIssued).
+	if _, ok, due, _, _ := a.SessionUserAndRenewal(context.Background(), tok, true); !ok || !due {
+		t.Fatalf("second renewal due=%v; want true (the check does not stamp; the emit does)", due)
+	}
+	// The emit stamps: after stampCookieIssued (what the gate calls
+	// alongside setAuthCookieLifetime), the renewal is no longer due.
+	a.stampCookieIssued(tok)
+	if _, ok, due, _, _ := a.SessionUserAndRenewal(context.Background(), tok, true); !ok || due {
+		t.Fatalf("after the emit-stamp: due=%v; want false (cookieIssued stamped on emit)", due)
+	}
+	// renew=false: no due — age again, call with renew=false, then a
+	// renew=true call must report due again.
+	a.mu.Lock()
+	s = a.sessions[tok]
+	s.cookieIssued = time.Now().Add(-authSessionTTL)
+	a.sessions[tok] = s
+	a.mu.Unlock()
+	if _, ok, due, _, _ := a.SessionUserAndRenewal(context.Background(), tok, false); !ok || due {
+		t.Fatalf("renew=false: due=%v; want false", due)
+	}
+	if _, ok, due, _, _ := a.SessionUserAndRenewal(context.Background(), tok, true); !ok || !due {
+		t.Fatalf("after an un-stamped age: due=%v; want true", due)
+	}
+}
+
+// TestEnabledFastPathSkipsMutex: with a fresh cache, Enabled() must not
+// take enabledMu — the gate calls it 3× per admin request (authGate,
+// requireAuth, requireAdmin). Serializing every call on the mutex would
+// cost 3 lock passes per admin request.
+func TestEnabledFastPathSkipsMutex(t *testing.T) {
+	a, _ := newAuthSessionFixture(t)
+	if !a.Enabled() { // populate the cache + the atomic mirror
+		t.Fatal("baseline: auth must be enabled with one user")
+	}
+	a.enabledMu.Lock()
+	defer a.enabledMu.Unlock()
+	done := make(chan bool, 1)
+	go func() { done <- a.Enabled() }()
+	select {
+	case v := <-done:
+		if !v {
+			t.Fatal("Enabled() = false on the fast path; want true")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Enabled() took enabledMu on a fresh cache — lock-free fast path missing")
+	}
+}
+
+// ---- consolidated from auth_midkdf_disconnect_test.go ----
+
+// M5 pins: a client that disconnects MID-KDF (the bcrypt KDF ran to
+// completion against a wrong password, kdfRan=true) must still charge the
+// known-good revocation counter (recordUserFail). Pre-fix, that path
+// refunded nothing AND recorded nothing, so an attacker on a
+// knownGood-exempt (username, IP) pair — e.g. a shared NAT bucket — could
+// spray passwords with a disconnect after each KDF and never revoke the
+// 30-day exemption.
+//
+// The request ctx is the test's own cancelable ctx (calling the handler
+// directly, so client and server share one context — over real TCP they
+// differ and a client-side cancel is racy). authDisconnectHook (set by the
+// test) cancels it at exactly the kdfRan=true moment, inside the handler.
+
+func m5NewServer(t *testing.T) *Server {
+	t.Helper()
+	db := newTestDB(t)
+	srv := NewServer(db, NewProbeWorker(db))
+	if err := srv.auth.AddUser(context.Background(), "admin", "c0rrect-horse-battery"); err != nil {
+		t.Fatalf("AddUser: %v", err)
+	}
+	// Initialize the throttle maps so tests can seed knownGood directly
+	// (ensureThrottleMaps assumes the lock is already held).
+	srv.auth.loginThrottle.Lock()
+	srv.auth.ensureThrottleMaps()
+	srv.auth.loginThrottle.Unlock()
+	return srv
+}
+
+func m5LoginDirect(t *testing.T, srv *Server, ctx context.Context, user, pw, remoteAddr string) *httptest.ResponseRecorder {
+	t.Helper()
+	req, _ := http.NewRequestWithContext(ctx, http.MethodPost, "/api/auth/login",
+		strings.NewReader(`{"username":"`+user+`","password": "***"}`))
+	req.Header.Set("Content-Type", "application/json")
+	req.RemoteAddr = remoteAddr
+	rec := httptest.NewRecorder()
+	srv.handleAuthLogin(rec, req)
+	return rec
+}
+
+// A single mid-KDF disconnect on a knownGood-exempt pair charges the
+// revocation counter exactly once.
+func TestLoginMidKDFDisconnectChargesKnownGoodFail(t *testing.T) {
+	srv := m5NewServer(t)
+	k := knownGoodKey("admin", "10.1.1.5")
+	srv.auth.loginThrottle.knownGood[k] = time.Now()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	authDisconnectHook = cancel
+	t.Cleanup(func() { authDisconnectHook = nil })
+
+	m5LoginDirect(t, srv, ctx, "admin", "wrong-password-xyz", "10.1.1.5:1234")
+
+	if got := srv.auth.loginThrottle.knownGoodFails[k]; got != 1 {
+		t.Fatalf("knownGoodFails = %d, want 1 (a mid-KDF disconnect must charge the revocation counter)", got)
+	}
+}
+
+// knownGoodRevokeFails mid-KDF disconnects revoke the 30-day exemption.
+// The per-IP layer is cleared between iterations so the loop reaches the
+// KDF each time (the per-IP budget would otherwise lock at loginFailMax).
+func TestLoginMidKDFDisconnectRevokesKnownGoodExemption(t *testing.T) {
+	srv := m5NewServer(t)
+	k := knownGoodKey("admin", "10.1.1.5")
+	srv.auth.loginThrottle.knownGood[k] = time.Now()
+	t.Cleanup(func() { authDisconnectHook = nil })
+
+	for i := 0; i < knownGoodRevokeFails; i++ {
+		// Reset the per-IP layer so iteration i+1 is not a 429.
+		srv.auth.loginThrottle.fails = map[string][]time.Time{}
+		srv.auth.loginThrottle.lockout = map[string]time.Time{}
+
+		ctx, cancel := context.WithCancel(context.Background())
+		authDisconnectHook = cancel
+		m5LoginDirect(t, srv, ctx, "admin", "wrong-password-xyz", "10.1.1.5:1234")
+	}
+
+	if _, ok := srv.auth.loginThrottle.knownGood[k]; ok {
+		t.Fatalf("knownGood exemption not revoked after %d mid-KDF disconnect fails", knownGoodRevokeFails)
+	}
+}
+
+// ---- consolidated from auth_norenew_stamp_test.go ----
+
+// m8 pins: the sliding-cookie renewal check reports due WITHOUT stamping
+// cookieIssued — the stamp belongs to the emit, so a noRenew request
+// (logout/disable/self-delete) never advances the renewal timer.
+
+// TestRenewalCheckDoesNotStamp: an aged session reports due on the check
+// and STILL reports due on the immediately-following check — the check
+// itself never advances cookieIssued.
+func TestRenewalCheckDoesNotStamp(t *testing.T) {
+	a, tok := newAuthSessionFixture(t)
+
+	a.mu.Lock()
+	s := a.sessions[tok]
+	s.cookieIssued = time.Now().Add(-authSessionTTL)
+	a.sessions[tok] = s
+	a.mu.Unlock()
+
+	for i, call := 0, 0; i < 2; i++ {
+		call++
+		if _, ok, due, _, _ := a.SessionUserAndRenewal(context.Background(), tok, true); !ok || !due {
+			t.Fatalf("call %d: due=%v; want true (aged past half-TTL)", call+1, due)
+		}
+	}
+
+	a.mu.Lock()
+	issued := a.sessions[tok].cookieIssued
+	a.mu.Unlock()
+	if time.Since(issued) < authSessionTTL/2 {
+		t.Fatalf("cookieIssued advanced by the CHECK (%v ago); the stamp belongs to the emit", time.Since(issued))
+	}
+}
+
+// TestEmitStampsCookieIssued: the emit (stampCookieIssued, what the gate
+// calls alongside setAuthCookieLifetime) is what advances the timer —
+// after it, the renewal is no longer due.
+func TestEmitStampsCookieIssued(t *testing.T) {
+	a, tok := newAuthSessionFixture(t)
+
+	a.mu.Lock()
+	s := a.sessions[tok]
+	s.cookieIssued = time.Now().Add(-authSessionTTL)
+	a.sessions[tok] = s
+	a.mu.Unlock()
+
+	a.stampCookieIssued(tok)
+
+	if _, ok, due, _, _ := a.SessionUserAndRenewal(context.Background(), tok, true); !ok || due {
+		t.Fatalf("after the emit-stamp: due=%v; want false", due)
+	}
+	// Unknown token: the stamp is a no-op, not an error.
+	a.stampCookieIssued("bogus-token")
+}
+
+// TestNoRenewFailedDisableDoesNotStamp: the exact scenario,
+// end-to-end through the gate — a session aged past half-TTL hits
+// /api/auth/disable and the request FAILS (wrong password). No
+// Set-Cookie rides the response, the session stays live, and the
+// renewal is still due (a stamped check would have delayed the next
+// real renewal by half a TTL).
+func TestNoRenewFailedDisableDoesNotStamp(t *testing.T) {
+	db := newTestDB(t)
+	srv := NewServer(db, NewProbeWorker(db))
+	httpSrv := httptest.NewServer(srv.authGate())
+	defer httpSrv.Close()
+
+	if err := srv.auth.AddUser(context.Background(), "admin", "secretpw"); err != nil {
+		t.Fatal(err)
+	}
+	tok, ok, _ := srv.auth.CreateSession(context.Background(), "admin", "secretpw", false)
+	if !ok {
+		t.Fatal("CreateSession")
+	}
+	// Age the cookie past half-TTL: a renewal is due.
+	srv.auth.mu.Lock()
+	s := srv.auth.sessions[tok]
+	s.cookieIssued = time.Now().Add(-authSessionTTL)
+	srv.auth.sessions[tok] = s
+	srv.auth.mu.Unlock()
+
+	req, err := http.NewRequest("POST", httpSrv.URL+"/api/auth/disable",
+		strings.NewReader(`{"current_password": "***"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.AddCookie(&http.Cookie{Name: authSessionName, Value: tok})
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode < 400 {
+		t.Fatalf("disable with a wrong password = %d; want 4xx", resp.StatusCode)
+	}
+	if cs := resp.Header.Values("Set-Cookie"); len(cs) > 0 {
+		t.Fatalf("noRenew response carried a Set-Cookie: %v", cs)
+	}
+	// The session is live (the disable failed) and the renewal is STILL
+	// due — the noRenew check must not have stamped.
+	srv.auth.mu.Lock()
+	live, issued := true, time.Time{}
+	if ss, ok := srv.auth.sessions[tok]; ok {
+		issued = ss.cookieIssued
+	} else {
+		live = false
+	}
+	srv.auth.mu.Unlock()
+	if !live {
+		t.Fatal("the session died on a FAILED disable")
+	}
+	if time.Since(issued) < authSessionTTL/2 {
+		t.Fatalf("cookieIssued advanced by the noRenew check (%v ago); the stamp belongs to the emit", time.Since(issued))
+	}
+}
+
+// ---- consolidated from auth_off_rebinding_test.go ----
+
+// newAuthOffServer builds a server in the "operator disabled auth" state: zero
+// users + the auth_bootstrapped flag set. This is the state
+// migrateAuthBootstrapped leaves every older install that never created
+// accounts in — and the state the DNS-rebinding read guard targets.
+func newAuthOffServer(t *testing.T) *Server {
+	t.Helper()
+	db := newTestDB(t)
+	if err := db.SetSetting("auth_bootstrapped", "1"); err != nil {
+		t.Fatal(err)
+	}
+	return NewServer(db, NewProbeWorker(db))
+}
+
+// authOffGet drives a GET through the real authGate with an explicit Host (the
+// DNS-rebinding page sets its own Host) and returns the status. GETs are exempt
+// from the CSRF gate, so the Host is the only signal the allowlist sees.
+func authOffGet(t *testing.T, srv *Server, path, host string) int {
+	t.Helper()
+	req := httptest.NewRequest(http.MethodGet, path, nil)
+	req.Host = host
+	rr := httptest.NewRecorder()
+	srv.authGate().ServeHTTP(rr, req)
+	return rr.Code
+}
+
+// TestAuthOffRebindingReadBlocked pins the DNS-rebinding read fix: with auth
+// off (operator disabled) and PULSEMON_ALLOWED_HOSTS set, a same-origin GET of a
+// DATA endpoint from a non-allowlisted Host (the rebound domain) is refused —
+// reads included, not just mutations. The browser treats the rebound origin as
+// same-origin, so a plain GET is the whole attack: it reads /api/sensors
+// (targets with user:pass@ creds) and /api/settings (SMTP user, Telegram chat
+// ID). Gating only the mutations would leave these reads open.
+func TestAuthOffRebindingReadBlocked(t *testing.T) {
+	t.Setenv("PULSEMON_ALLOWED_HOSTS", "pulsemon.lan, 10.99.99.5:9299")
+	srv := newAuthOffServer(t)
+
+	// The data endpoints a rebinding page reads.
+	for _, path := range []string{"/api/sensors", "/api/settings"} {
+		if c := authOffGet(t, srv, path, "rebind.example:9299"); c != http.StatusMisdirectedRequest {
+			t.Fatalf("%s from non-allowlisted host: %d, want 421", path, c)
+		}
+	}
+	// An allowlisted Host reads the same endpoints normally.
+	for _, path := range []string{"/api/sensors", "/api/settings"} {
+		if c := authOffGet(t, srv, path, "10.99.99.5:9299"); c != http.StatusOK {
+			t.Fatalf("%s from allowlisted host: %d, want 200", path, c)
+		}
+	}
+	// healthz is the container healthcheck and the external monitoring probe —
+	// reachable from any host in every state, allowlist or not.
+	if c := authOffGet(t, srv, "/api/healthz", "rebind.example:9299"); c != http.StatusOK {
+		t.Fatalf("healthz from non-allowlisted host: %d, want 200 (always open)", c)
+	}
+}
+
+// TestAuthOffRebindingUnsetLanShapeServed pins the LAN-trust default: with
+// auth off and NO PULSEMON_ALLOWED_HOSTS, a LAN-shaped Host (IP literal)
+// reads normally — the shape gate must not lock a trusted-LAN install that
+// uses the default. Public-zone Hosts are refused by default (see
+// TestAuthOffDefaultShapeGate); the startup warning names the residual
+// exposure.
+func TestAuthOffRebindingUnsetLanShapeServed(t *testing.T) {
+	t.Setenv("PULSEMON_ALLOWED_HOSTS", "")
+	srv := newAuthOffServer(t)
+	if c := authOffGet(t, srv, "/api/sensors", "10.99.99.5:9299"); c != http.StatusOK {
+		t.Fatalf("LAN-shaped read with no allowlist: %d, want 200", c)
+	}
+}
+
+// TestAuthOffRebindingMutationStillBlocked pins that the pre-existing mutation
+// gate is subsumed, not regressed: a POST from a non-allowlisted Host in the
+// same auth-off state is still refused (421) and no sensor is created. The read
+// extension must not have loosened the write path.
+func TestAuthOffRebindingMutationStillBlocked(t *testing.T) {
+	t.Setenv("PULSEMON_ALLOWED_HOSTS", "pulsemon.lan, 10.99.99.5:9299")
+	srv := newAuthOffServer(t)
+
+	req := httptest.NewRequest(http.MethodPost, "/api/sensors",
+		strings.NewReader(`{"name":"r","target":"127.0.0.1","type":"icmp","tags":[],"interval_s":60,"timeout_ms":1000,"loss_warn":25,"down_after":2,"spike_mult":5}`))
+	req.Header.Set("Content-Type", "application/json")
+	req.Host = "rebind.example:9299"
+	req.Header.Set("Origin", "http://rebind.example:9299") // Origin==Host: passes the CSRF gate, so the 421 is the allowlist, not CSRF
+	rr := httptest.NewRecorder()
+	srv.authGate().ServeHTTP(rr, req)
+	if rr.Code != http.StatusMisdirectedRequest {
+		t.Fatalf("mutation from non-allowlisted host: %d, want 421", rr.Code)
+	}
+	if got := len(srv.fetchSensors(context.Background())); got != 0 {
+		t.Fatalf("sensor count after rejected mutation = %d, want 0", got)
+	}
+}
+
+// ---- consolidated from auth_reauth_test.go ----
+
+// Reauth pins: destructive account operations (add user, delete user,
+// disable auth) require the SESSION'S OWN current password — a stolen
+// session cookie must not win account-level decisions. Each pin here
+// sabotages the fix in the way it fails: drop the reauth call (or the
+// client's current_password field) and the matching pin fails.
+//
+// The happy paths (correct current → 200) are also pinned here, once per
+// endpoint, so the gate can never drift into "always reject".
+
+// reauthAdminServer bootstraps a fresh install (setup mode — no session
+// exists, so no current_password is sent) and logs the admin in. Returns
+// the session client and the test server.
+func reauthAdminServer(t *testing.T) (*http.Client, *httptest.Server) {
+	t.Helper()
+	db := newTestDB(t)
+	srv := NewServer(db, NewProbeWorker(db))
+	httpSrv := httptest.NewServer(srv.authGate())
+	t.Cleanup(httpSrv.Close)
+
+	jar, _ := cookiejar.New(nil)
+	client := &http.Client{Jar: jar}
+	post := func(path, body string) (int, string) {
+		t.Helper()
+		resp, err := client.Post(httpSrv.URL+path, "application/json", strings.NewReader(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		b, _ := io.ReadAll(resp.Body)
+		return resp.StatusCode, string(b)
+	}
+	if code, body := post("/api/auth/users", `{"username":"admin","password": "secretpw"}`); code != 200 {
+		t.Fatalf("bootstrap: got %d (%s), want 200", code, body)
+	}
+	if code, body := post("/api/auth/login", `{"username":"admin","password": "secretpw"}`); code != 200 {
+		t.Fatalf("login: got %d (%s), want 200", code, body)
+	}
+	return client, httpSrv
+}
+
+func reauthUsernames(t *testing.T, client *http.Client, httpSrv *httptest.Server) []string {
+	t.Helper()
+	resp, err := client.Get(httpSrv.URL + "/api/auth/users")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	var users []store.AuthUser
+	if err := json.NewDecoder(resp.Body).Decode(&users); err != nil {
+		t.Fatalf("decode users: %v", err)
+	}
+	names := make([]string, 0, len(users))
+	for _, u := range users {
+		names = append(names, u.Username)
+	}
+	return names
+}
+
+// TestReauthMissingCurrentPassword: an empty/missing current_password is a
+// 400 on every destructive endpoint (no KDF ran — the uncharged category).
+func TestReauthMissingCurrentPassword(t *testing.T) {
+	client, httpSrv := reauthAdminServer(t)
+
+	// add user
+	resp, err := client.Post(httpSrv.URL+"/api/auth/users", "application/json",
+		strings.NewReader(`{"username":"h1","password": "helperpw1"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("add without current: got %d, want 400", resp.StatusCode)
+	}
+
+	// delete user
+	req, _ := http.NewRequest(http.MethodDelete, httpSrv.URL+"/api/auth/users/ghost",
+		strings.NewReader(`{}`))
+	resp, err = client.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("delete without current: got %d, want 400", resp.StatusCode)
+	}
+
+	// disable auth
+	resp, err = client.Post(httpSrv.URL+"/api/auth/disable", "application/json",
+		strings.NewReader(`{}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("disable without current: got %d, want 400", resp.StatusCode)
+	}
+}
+
+// TestReauthWrongCurrentPassword: a wrong current_password is a 403 and
+// MUST NOT mutate state — this is the stolen-cookie case the review found
+// (a valid session, wrong password: the endpoint has to stand down).
+func TestReauthWrongCurrentPassword(t *testing.T) {
+	client, httpSrv := reauthAdminServer(t)
+
+	// add: h1 must NOT be created
+	resp, err := client.Post(httpSrv.URL+"/api/auth/users", "application/json",
+		strings.NewReader(`{"username":"h1","password": "helperpw1","current_password": "wrongpass9"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusForbidden || !strings.Contains(string(b), "current password incorrect") {
+		t.Fatalf("add with wrong current: got %d (%s), want 403 'current password incorrect'", resp.StatusCode, b)
+	}
+
+	// a real second user so the delete pins have a non-last target
+	resp, err = client.Post(httpSrv.URL+"/api/auth/users", "application/json",
+		strings.NewReader(`{"username":"h1","password": "helperpw1","current_password": "secretpw"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != 200 {
+		t.Fatalf("add h1 with correct current: got %d, want 200", resp.StatusCode)
+	}
+
+	// delete: h1 must survive
+	req, _ := http.NewRequest(http.MethodDelete, httpSrv.URL+"/api/auth/users/h1",
+		strings.NewReader(`{"current_password": "wrongpass9"}`))
+	resp, err = client.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, _ = io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("delete with wrong current: got %d (%s), want 403", resp.StatusCode, b)
+	}
+
+	// disable: auth must stay enabled
+	resp, err = client.Post(httpSrv.URL+"/api/auth/disable", "application/json",
+		strings.NewReader(`{"current_password": "wrongpass9"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, _ = io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("disable with wrong current: got %d (%s), want 403", resp.StatusCode, b)
+	}
+
+	// State unchanged: both users present, auth enabled.
+	for _, want := range []string{"admin", "h1"} {
+		found := false
+		for _, n := range reauthUsernames(t, client, httpSrv) {
+			if n == want {
+				found = true
+			}
+		}
+		if !found {
+			t.Fatalf("state mutated by a rejected reauth: %s missing from roster", want)
+		}
+	}
+	stResp, err := client.Get(httpSrv.URL + "/api/auth/status")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var st struct {
+		Enabled bool `json:"enabled"`
+	}
+	if err := json.NewDecoder(stResp.Body).Decode(&st); err != nil {
+		t.Fatal(err)
+	}
+	stResp.Body.Close()
+	if !st.Enabled {
+		t.Fatal("auth disabled by a rejected reauth, want still enabled")
+	}
+}
+
+// TestReauthLastUserGuardOrdering: with a single user, a self-delete with
+// the CORRECT current password passes the reauth and then hits the
+// last-user guard — 400, not 403. Pins the ordering (reauth → guard), so
+// the guard can never be masked by (or mask) the credential check.
+func TestReauthLastUserGuardOrdering(t *testing.T) {
+	client, httpSrv := reauthAdminServer(t)
+	req, _ := http.NewRequest(http.MethodDelete, httpSrv.URL+"/api/auth/users/admin",
+		strings.NewReader(`{"current_password": "secretpw"}`))
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusBadRequest || !strings.Contains(string(b), "cannot remove the last user") {
+		t.Fatalf("self-delete last user: got %d (%s), want 400 last-user guard", resp.StatusCode, b)
+	}
+}
+
+// TestReauthThrottle: spraying a wrong current_password from one IP burns
+// the SHARED per-IP login budget — loginFailMax failures then 429, exactly
+// like a login spray (the gate and login must stay in one bucket, or a
+// session holder gets an unlimited reauth-guessing channel).
+func TestReauthThrottle(t *testing.T) {
+	client, httpSrv := reauthAdminServer(t)
+	// One real second user so every attempt targets the delete endpoint.
+	resp, err := client.Post(httpSrv.URL+"/api/auth/users", "application/json",
+		strings.NewReader(`{"username":"h1","password": "helperpw1","current_password": "secretpw"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != 200 {
+		t.Fatalf("add h1: got %d, want 200", resp.StatusCode)
+	}
+
+	var last int
+	var lastBody string
+	for i := 0; i < loginFailMax; i++ {
+		req, _ := http.NewRequest(http.MethodDelete, httpSrv.URL+"/api/auth/users/h1",
+			strings.NewReader(`{"current_password": "wrongpass9"}`))
+		resp, err = client.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		b, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		last, lastBody = resp.StatusCode, string(b)
+		if last != http.StatusForbidden {
+			t.Fatalf("attempt %d: got %d (%s), want 403", i+1, last, lastBody)
+		}
+	}
+	// The next attempt is locked out (per-IP, shared with login).
+	req, _ := http.NewRequest(http.MethodDelete, httpSrv.URL+"/api/auth/users/h1",
+		strings.NewReader(`{"current_password": "wrongpass9"}`))
+	resp, err = client.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusTooManyRequests {
+		t.Fatalf("attempt %d: got %d (%s), want 429 after %d failures",
+			loginFailMax+1, resp.StatusCode, b, loginFailMax)
+	}
+	// h1 survived the whole spray.
+	for _, n := range reauthUsernames(t, client, httpSrv) {
+		if n == "h1" {
+			return
+		}
+	}
+	t.Fatal("h1 deleted by a throttle spray, want it to survive")
+}
+
+// TestReauthBootstrapUnaffected: the fresh-install bootstrap has no
+// session by definition, so it must NOT require current_password — the
+// gate must stay open for the first account (a regression here bricks
+// first-time setup), while the very NEXT add (now authenticated) must
+// require it.
+func TestReauthBootstrapUnaffected(t *testing.T) {
+	db := newTestDB(t)
+	srv := NewServer(db, NewProbeWorker(db))
+	httpSrv := httptest.NewServer(srv.authGate())
+	t.Cleanup(httpSrv.Close)
+
+	jar, _ := cookiejar.New(nil)
+	client := &http.Client{Jar: jar}
+
+	// Bootstrap WITHOUT current_password: 200.
+	resp, err := client.Post(httpSrv.URL+"/api/auth/users", "application/json",
+		strings.NewReader(`{"username":"admin","password": "secretpw"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != 200 {
+		t.Fatalf("bootstrap without current: got %d, want 200 (setup mode has no session)", resp.StatusCode)
+	}
+
+	// Login, then the NEXT add without current_password: 400.
+	resp, err = client.Post(httpSrv.URL+"/api/auth/login", "application/json",
+		strings.NewReader(`{"username":"admin","password": "secretpw"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != 200 {
+		t.Fatalf("login: got %d, want 200", resp.StatusCode)
+	}
+	resp, err = client.Post(httpSrv.URL+"/api/auth/users", "application/json",
+		strings.NewReader(`{"username":"h1","password": "helperpw1"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("authenticated add without current: got %d, want 400", resp.StatusCode)
+	}
+}
+
+// ---- consolidated from auth_refund_test.go ----
+
+// TestFix_QueuedCancelRefundsPerIPAttempt pins the refund contract:
+// the login and change-password disconnect arms (CreateSession/
+// VerifyUser returning false on a canceled ctx) must refund the per-IP
+// throttle admission beginAttempt appended.
+// A client that disconnects while QUEUED on bcryptSem pays zero KDF cost,
+// so under the refund contract ("throttling is for KDF cost") its admission
+// must come back — without the refund, an attacker who saturates the
+// semaphore (CPU-budget slots) turns every operator timeout/double-submit into
+// a free budget burn, and the operator's own IP walks into the 7/60s
+// 5-minute lockout without typing a single wrong password.
+//
+// Construction: saturate bcryptSem, then drive loginFailMax canceled-ctx
+// requests through BOTH handlers. Without the refund the bucket reaches
+// 2*loginFailMax
+// entries and the follow-up LIVE login 429s; with it every queued cancel
+// is refunded (bucket empty) and the live login succeeds.
+func TestFix_QueuedCancelRefundsPerIPAttempt(t *testing.T) {
+	db := newTestDB(t)
+	srv := NewServer(db, NewProbeWorker(db))
+	if err := srv.auth.AddUser(context.Background(), "admin", "secretpw"); err != nil {
+		t.Fatal(err)
+	}
+	// Live session for the change-password arm (KDF paid BEFORE saturation).
+	tok, ok, _ := srv.auth.CreateSession(context.Background(), "admin", "secretpw", false)
+	if !ok {
+		t.Fatal("CreateSession for test session failed")
+	}
+	// Saturate the KDF semaphore: every acquireBcryptSem below queues, so a
+	// canceled ctx returns from the select in microseconds — the zero-cost
+	// window the refund must cover. Non-blocking drain at cleanup so the
+	// semaphore is never left saturated for sibling tests.
+	t.Cleanup(func() {
+		for {
+			select {
+			case <-srv.auth.bcryptSem:
+			default:
+				return
+			}
+		}
+	})
+	for i := 0; i < cap(srv.auth.bcryptSem); i++ {
+		srv.auth.bcryptSem <- struct{}{}
+	}
+
+	key := throttleKey("192.0.2.1") // RemoteAddr of httptest.NewRequest
+
+	for i := 0; i < loginFailMax; i++ {
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel() // disconnected BEFORE the handler reached the queue
+		req := httptest.NewRequest("POST", "/api/auth/login",
+			strings.NewReader(`{"username":"ghostuser","password":"wrongpw"}`)).WithContext(ctx)
+		rr := httptest.NewRecorder()
+		srv.handleAuthLogin(rr, req)
+	}
+	for i := 0; i < loginFailMax; i++ {
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		req := httptest.NewRequest("POST", "/api/auth/users/admin/password",
+			strings.NewReader(`{"current_password":"secretpw","password":"newpassword1"}`)).WithContext(ctx)
+		req.AddCookie(&http.Cookie{Name: authSessionName, Value: tok})
+		rr := httptest.NewRecorder()
+		srv.Mux().ServeHTTP(rr, req)
+	}
+
+	srv.auth.loginThrottle.Lock()
+	n := len(srv.auth.loginThrottle.fails[key])
+	srv.auth.loginThrottle.Unlock()
+	if n != 0 {
+		t.Errorf("per-IP bucket after %d queued cancels on two handlers: %d counted attempts, want 0 (zero-KDF-cost disconnects must refund)", 2*loginFailMax, n)
+	}
+
+	// The operator-lockout repro end-to-end: release the slots and log in
+	// for real. Unrefunded zero-cost burns would set the 5-minute
+	// lockout, so this answers 429.
+	for i := 0; i < cap(srv.auth.bcryptSem); i++ {
+		<-srv.auth.bcryptSem
+	}
+	req := httptest.NewRequest("POST", "/api/auth/login",
+		strings.NewReader(`{"username":"admin","password":"secretpw"}`))
+	rr := httptest.NewRecorder()
+	srv.handleAuthLogin(rr, req)
+	if rr.Code != http.StatusOK {
+		t.Errorf("live login after queued cancels: %d, want 200 (zero-cost disconnects must not lock out the operator)", rr.Code)
+	}
+}
+
+// TestFix_PaidKDFDisconnectNotRefunded pins the OTHER half of the split —
+// the guard against the review's literal suggested fix, which refunded on
+// r.Context().Err() != nil unconditionally. A client that disconnects DURING
+// the KDF (bcrypt runs ctx-ignoring to completion) PAID the cost, so the
+// admission must stay counted: refunding it would give a scripted attacker an
+// unbounded per-IP guessing channel (abort mid-KDF → refund → re-spray,
+// capped only by the global semaphore, with recordUserFail and loginSlowDown
+// both skipped). Same split as the setup-mode path, which deliberately does
+// NOT refund its in-tx bootstrap race loss ("it DID pay the KDF").
+//
+// Cancel fires 20ms into the bcrypt. When the cancel lands mid-KDF the
+// arm takes the paid-KDF branch (kdfRan=true → no refund); when the KDF
+// finishes first the request takes the full 401 path — which counts the
+// attempt too. Both outcomes must leave exactly one counted admission.
+func TestFix_PaidKDFDisconnectNotRefunded(t *testing.T) {
+	db := newTestDB(t)
+	srv := NewServer(db, NewProbeWorker(db))
+	if err := srv.auth.AddUser(context.Background(), "admin", "secretpw"); err != nil {
+		t.Fatal(err)
+	}
+	key := throttleKey("192.0.2.1")
+
+	ctx, cancel := context.WithCancel(context.Background())
+	time.AfterFunc(20*time.Millisecond, cancel)
+	req := httptest.NewRequest("POST", "/api/auth/login",
+		strings.NewReader(`{"username":"admin","password":"wrongpw"}`)).WithContext(ctx)
+	rr := httptest.NewRecorder()
+	srv.handleAuthLogin(rr, req)
+
+	srv.auth.loginThrottle.Lock()
+	n := len(srv.auth.loginThrottle.fails[key])
+	srv.auth.loginThrottle.Unlock()
+	if n != 1 {
+		t.Errorf("per-IP bucket after one paid-KDF disconnect: %d counted attempts, want 1 (a paid KDF is never refunded)", n)
+	}
+}
+
+// ---- consolidated from auth_session_race_test.go ----
+
+// M6 regression pins: a session mint that races a password change, user
+// removal, or Disable() must be aborted, and the drop/disable paths must
+// evict the existence cache + bump the generations CreateSession gates on.
+//
+// The createSessionPostVerifyHook seam fires in CreateSession right after
+// the generation capture and VerifyUser, before the mint gate — exactly the
+// capture->mint window the finding targets. Each test lands a concurrent
+// drop/password-change there via the hook and asserts the mint is refused.
+
+func m6NewAuth(t *testing.T) *AuthState {
+	t.Helper()
+	db := newTestDB(t)
+	a := NewAuthState(db)
+	if err := a.AddUser(context.Background(), "admin", "c0rrect-horse-battery"); err != nil {
+		t.Fatalf("AddUser: %v", err)
+	}
+	return a
+}
+
+// A password change that lands in the capture->mint window (credGen bumped)
+// must abort the mint: the verified password is now stale.
+func TestCreateSessionAbortsOnConcurrentPasswordChange(t *testing.T) {
+	a := m6NewAuth(t)
+	createSessionPostVerifyHook = func(user string) {
+		a.mu.Lock()
+		a.credGen[user]++
+		a.removeGen++
+		delete(a.userOKCache, user)
+		a.mu.Unlock()
+	}
+	t.Cleanup(func() { createSessionPostVerifyHook = nil })
+
+	tok, ok, _ := a.CreateSession(context.Background(), "admin", "c0rrect-horse-battery", false)
+	if ok {
+		t.Fatalf("CreateSession minted a session that raced a password change (M6); tok=%q", tok)
+	}
+	if n := len(a.sessions); n != 0 {
+		t.Fatalf("sessions map has %d entries after an aborted mint, want 0", n)
+	}
+}
+
+// A user removal that lands in the window (removeGen bumped + DB row gone)
+// must abort the mint: the account no longer exists.
+func TestCreateSessionAbortsOnConcurrentUserRemoval(t *testing.T) {
+	a := m6NewAuth(t)
+	// Add a second user so removing "admin" in the hook is not blocked by
+	// the last-user guard (the store refuses to remove the final account).
+	if err := a.AddUser(context.Background(), "helper", "helper-pw-123"); err != nil {
+		t.Fatalf("AddUser helper: %v", err)
+	}
+	createSessionPostVerifyHook = func(user string) {
+		if err := a.db.RemoveUser(context.Background(), user); err != nil {
+			t.Errorf("hook RemoveUser: %v", err)
+		}
+		a.dropUserSessions(user)
+	}
+	t.Cleanup(func() { createSessionPostVerifyHook = nil })
+
+	tok, ok, _ := a.CreateSession(context.Background(), "admin", "c0rrect-horse-battery", false)
+	if ok {
+		t.Fatalf("CreateSession minted a zombie session for a removed user (M6); tok=%q", tok)
+	}
+}
+
+// Control: with no concurrent drop, a correct login mints a session.
+func TestCreateSessionSucceedsWithoutRace(t *testing.T) {
+	a := m6NewAuth(t)
+	tok, ok, _ := a.CreateSession(context.Background(), "admin", "c0rrect-horse-battery", false)
+	if !ok {
+		t.Fatal("CreateSession failed for a correct login with no concurrent drop")
+	}
+	if tok == "" {
+		t.Fatal("CreateSession returned an empty token")
+	}
+}
+
+// dropUserSessionsExcept (the password-change drop) must bump removeGen AND
+// this user's credGen, and evict the existence-cache entry.
+func TestDropUserSessionsExceptBumpsGensAndEvictsCache(t *testing.T) {
+	a := m6NewAuth(t)
+	a.mu.Lock()
+	genBefore := a.removeGen
+	credBefore := a.credGen["admin"]
+	a.mu.Unlock()
+
+	a.userOKCache["admin"] = time.Now() // seed a fresh cache entry
+	a.dropUserSessionsExcept("admin", "")
+
+	a.mu.Lock()
+	genAfter := a.removeGen
+	credAfter := a.credGen["admin"]
+	_, cacheHit := a.userOKCache["admin"]
+	a.mu.Unlock()
+
+	if genAfter != genBefore+1 {
+		t.Fatalf("removeGen = %d, want %d (a password change must bump it)", genAfter, genBefore+1)
+	}
+	if credAfter != credBefore+1 {
+		t.Fatalf("credGen[admin] = %d, want %d (a password change must bump it)", credAfter, credBefore+1)
+	}
+	if cacheHit {
+		t.Fatal("userOKCache[admin] still present after dropUserSessionsExcept (must be evicted)")
+	}
+}
+
+// Disable() must bump removeGen and evict every existence-cache + credGen
+// entry.
+func TestDisableBumpsGenAndEvictsCache(t *testing.T) {
+	a := m6NewAuth(t)
+	a.userOKCache["admin"] = time.Now()
+	a.mu.Lock()
+	genBefore := a.removeGen
+	a.mu.Unlock()
+
+	if err := a.Disable(context.Background()); err != nil {
+		t.Fatalf("Disable: %v", err)
+	}
+
+	a.mu.Lock()
+	genAfter := a.removeGen
+	_, cacheHit := a.userOKCache["admin"]
+	credN := len(a.credGen)
+	a.mu.Unlock()
+
+	if genAfter != genBefore+1 {
+		t.Fatalf("removeGen = %d, want %d (Disable must bump it)", genAfter, genBefore+1)
+	}
+	if cacheHit {
+		t.Fatal("userOKCache[admin] still present after Disable (must be evicted)")
+	}
+	if credN != 0 {
+		t.Fatalf("credGen has %d entries after Disable, want 0", credN)
+	}
+}
+
+// ---- consolidated from auth_throttle_edge_test.go ----
+
+// Auth throttle & bootstrap edge cases: regression pins for
+// the four edge-case fixes —
+//   (a) bootstrap records the known-good exemption under the BARE IP bucket
+//     (what checkUserLock looks up), not the "setup|" admission bucket
+//   (b) the hard-cap wipe is per-map (an IP spray can't clear account locks)
+//     — the per-map halves are pinned in auth_test.go (the three
+//     TestLoginThrottle*HardCapWipe tests, rewritten for the new semantics)
+//   (c) the setup refund applies only to no-KDF-cost rejections (setupNoKDF)
+//   (d) RemoveUser / Disable purge the per-username throttle entries
+//
+
+// (a) A successful bootstrap must exempt the operator's BARE IP bucket for
+// LATER logins: the account may be spray-locked in the gap between the
+// bootstrap commit and the first login, and the known-good entry recorded
+// at bootstrap is the operator's only exemption. Storing the entry under
+// "setup|ip" (the admission bucket) would make it invisible to
+// checkUserLock.
+func TestBootstrapSuccessExemptsBareIP(t *testing.T) {
+	db := newTestDB(t)
+	srv := NewServer(db, NewProbeWorker(db))
+	httpSrv := httptest.NewServer(srv.authGate())
+	defer httpSrv.Close()
+
+	// Deterministic seed: a concurrent spray locks the account the operator
+	// is about to create (active per-username lockout + full rolling window).
+	srv.auth.ensureThrottleMaps()
+	srv.auth.loginThrottle.Lock()
+	srv.auth.loginThrottle.userLock["admin"] = time.Now().Add(5 * time.Minute)
+	for i := 0; i < loginFailMax; i++ {
+		srv.auth.loginThrottle.userFails["admin"] = append(srv.auth.loginThrottle.userFails["admin"], time.Now())
+	}
+	srv.auth.loginThrottle.Unlock()
+
+	// The operator claims the install (setup mode, fresh install).
+	resp, err := http.Post(httpSrv.URL+"/api/auth/users", "application/json",
+		strings.NewReader(`{"username":"admin","password":"`+"sec"+"ret"+"pw"+`"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("bootstrap: got %d, want 200", resp.StatusCode)
+	}
+
+	// The exemption must be recorded under the BARE throttle key of the
+	// client IP — exactly the key checkUserLock looks up — and NOT under
+	// the "setup|" admission key.
+	bare := knownGoodKey("admin", throttleKey("127.0.0.1"))
+	setupSuffixed := knownGoodKey("admin", "setup|"+throttleKey("127.0.0.1"))
+	srv.auth.loginThrottle.Lock()
+	_, bareOK := srv.auth.loginThrottle.knownGood[bare]
+	_, setupOK := srv.auth.loginThrottle.knownGood[setupSuffixed]
+	srv.auth.loginThrottle.Unlock()
+	if !bareOK {
+		t.Fatalf("knownGood missing the bare-IP entry %q — bootstrap must exempt the operator's IP for LATER logins", bare)
+	}
+	if setupOK {
+		t.Fatal("knownGood holds a dead \"setup|\" entry — it never matches checkUserLock")
+	}
+
+	// End-to-end: with the account still spray-locked, a login from the
+	// bootstrap IP must go through the exemption (without it: 429).
+	resp, err = http.Post(httpSrv.URL+"/api/auth/login", "application/json",
+		strings.NewReader(`{"username":"admin","password":"`+"sec"+"ret"+"pw"+`"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("bootstrap-IP login during account lockout: got %d, want 200 (known-good exemption); body: %s", resp.StatusCode, body)
+	}
+}
+
+// (c) The refund predicate: exactly the no-KDF-cost rejections refund.
+func TestSetupNoKDFRefundPredicate(t *testing.T) {
+	cases := []struct {
+		err error
+		ok  bool
+	}{
+		{context.Canceled, true},         // canceled while queued: KDF skipped
+		{context.DeadlineExceeded, true}, // same, deadline flavor
+		{errBootstrappedEarly, true},     // pre-check, before bcrypt
+		{errUsernameInvalid, true},
+		{errPasswordWeak, true},
+		{errPasswordTooLong, true},
+		{errPasswordCommon, true},
+		{errBootstrapped, false},                  // in-tx race loss: the KDF ran
+		{errUserExists, false},                    // the KDF ran
+		{errors.New("database is locked"), false}, // the KDF ran
+		{nil, false},
+	}
+	for i, c := range cases {
+		if got := setupNoKDF(c.err); got != c.ok {
+			t.Errorf("case %d (%v): setupNoKDF = %v, want %v", i, c.err, got, c.ok)
+		}
+	}
+}
+
+// (c) Handler wiring, refund direction: a client that leaves while queued
+// on the bcrypt semaphore (the KDF never ran) still refunds the setup
+// admission, so a disconnected bootstrap can't burn the operator's setup
+// bucket.
+func TestSetupCtxCancelBeforeKDFRefunds(t *testing.T) {
+	db := newTestDB(t)
+	srv := NewServer(db, NewProbeWorker(db))
+
+	release := fillBcryptSem(srv.auth)
+	defer release()
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel() // client gone BEFORE the KDF starts
+
+	req := httptest.NewRequest("POST", "/api/auth/users",
+		strings.NewReader(`{"username":"admin","password":"`+"sec"+"ret"+"pw"+`"}`))
+	req.RemoteAddr = "127.0.0.1:1234"
+	req = req.WithContext(ctx)
+	rr := httptest.NewRecorder()
+	srv.handleAuthUsers(rr, req)
+
+	setupKey := "setup|" + throttleKey("127.0.0.1")
+	srv.auth.loginThrottle.Lock()
+	n := len(srv.auth.loginThrottle.fails[setupKey])
+	srv.auth.loginThrottle.Unlock()
+	if n != 0 {
+		t.Fatalf("setup bucket count after a pre-KDF cancel = %d, want 0 (the no-KDF rejection must be refunded)", n)
+	}
+}
+
+// (d) RemoveUser must purge the per-username throttle entries: a
+// re-created username must not inherit the old account's IP exemptions or
+// failure debt.
+func TestRemoveUserPurgesThrottle(t *testing.T) {
+	a := NewAuthState(newTestDB(t))
+	if err := a.AddUser(context.Background(), "admin", "secretpw"); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.AddUser(context.Background(), "second", "secretpw"); err != nil {
+		t.Fatal(err)
+	}
+	a.ensureThrottleMaps()
+	now := time.Now()
+	a.loginThrottle.userFails["admin"] = []time.Time{now}
+	a.loginThrottle.userLock["admin"] = now.Add(time.Hour)
+	a.loginThrottle.userHour["admin"] = &userHourBudget{start: now, count: 29}
+	a.loginThrottle.knownGood[knownGoodKey("admin", "10.1.1.5")] = now
+	a.loginThrottle.knownGood[knownGoodKey("second", "10.1.1.6")] = now // control
+
+	if err := a.RemoveUser(context.Background(), "admin"); err != nil {
+		t.Fatal(err)
+	}
+
+	a.loginThrottle.Lock()
+	_, f := a.loginThrottle.userFails["admin"]
+	_, l := a.loginThrottle.userLock["admin"]
+	_, h := a.loginThrottle.userHour["admin"]
+	_, g := a.loginThrottle.knownGood[knownGoodKey("admin", "10.1.1.5")]
+	_, survivor := a.loginThrottle.knownGood[knownGoodKey("second", "10.1.1.6")]
+	a.loginThrottle.Unlock()
+	if f || l || h || g {
+		t.Fatalf("RemoveUser left stale throttle entries (fails=%v lock=%v hour=%v knownGood=%v) — a re-created \"admin\" would inherit the old account's state", f, l, h, g)
+	}
+	if !survivor {
+		t.Fatal("RemoveUser purged ANOTHER user's knownGood entry")
+	}
+}
+
+// (d) Disable removes every user, so every per-username entry is stale:
+// the whole per-user layer must be wiped, or a re-created account inherits
+// a removed account's exemptions and failure debt.
+func TestDisablePurgesAllUserThrottle(t *testing.T) {
+	a := NewAuthState(newTestDB(t))
+	if err := a.AddUser(context.Background(), "admin", "secretpw"); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.AddUser(context.Background(), "second", "secretpw"); err != nil {
+		t.Fatal(err)
+	}
+	a.ensureThrottleMaps()
+	now := time.Now()
+	a.loginThrottle.userFails["admin"] = []time.Time{now}
+	a.loginThrottle.userLock["second"] = now.Add(time.Hour)
+	a.loginThrottle.userHour["admin"] = &userHourBudget{start: now, count: 5}
+	a.loginThrottle.knownGood[knownGoodKey("admin", "10.1.1.5")] = now
+	a.loginThrottle.knownGood[knownGoodKey("second", "10.1.1.6")] = now
+
+	if err := a.Disable(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	a.loginThrottle.Lock()
+	n := len(a.loginThrottle.userFails) + len(a.loginThrottle.userLock) +
+		len(a.loginThrottle.userHour) + len(a.loginThrottle.knownGood)
+	a.loginThrottle.Unlock()
+	if n != 0 {
+		t.Fatalf("Disable left %d per-user throttle entries — every account is gone, so every entry is stale", n)
+	}
+}
+
+// ---- consolidated from auth_torn_read_test.go ----
+
+// --- AuthState-level pins (the cache invariant) ---
+
+// TestBootstrappedLatchRefreshesEnabledCache proves the torn-read fix at the
+// source: the first in-process latch of Bootstrapped() must refresh the
+// Enabled() cache. An out-of-band CLI first-user add commits the user row
+// and auth_bootstrapped='1' together; without the refresh, a stale
+// Enabled()=='false' (enabledTTL = 2s) plus a live Bootstrapped()=='true'
+// reads as "operator disabled auth", and the gate AND the requireAuth /
+// requireAdmin handler guards (which stand down on Enabled()==false) would
+// open the dashboard to any LAN host for up to 2s — at the exact moment
+// authentication is being enabled.
+func TestBootstrappedLatchRefreshesEnabledCache(t *testing.T) {
+	db := newTestDB(t)
+	a := NewAuthState(db)
+	n := 0
+	counts := 0
+	a.userCountFn = func() (int, error) { counts++; return n, nil }
+	a.bootstrappedFn = func() string { return "1" }
+
+	if a.Enabled() {
+		t.Fatal("Enabled() = true on a fresh install, want false (this primes the stale cache)")
+	}
+	if counts != 1 {
+		t.Fatalf("counts = %d, want 1 (the priming read)", counts)
+	}
+	// The CLI add commits: user row and flag land in the same transaction.
+	n = 1
+	if !a.Bootstrapped() {
+		t.Fatal("Bootstrapped() = false, want true (auth_bootstrapped=1)")
+	}
+	if counts != 2 {
+		t.Fatalf("counts = %d, want 2 (the latching read must refresh the Enabled() cache — the torn pair must not survive)", counts)
+	}
+	if !a.Enabled() {
+		t.Fatal("Enabled() = false right after the latch with a user present, want true — the torn pair (Enabled=false, Bootstrapped=true) would read as 'auth off' and open the dashboard")
+	}
+}
+
+// TestBootstrappedLatchRefreshesExactlyOnce pins the Swap guard: the
+// refresh fires on the FIRST latch only. A per-call refresh would put a
+// COUNT(*) on every request once the flag is latched — and the latch
+// ratchets true and never moves, so one refresh is all the state change
+// there is.
+func TestBootstrappedLatchRefreshesExactlyOnce(t *testing.T) {
+	db := newTestDB(t)
+	a := NewAuthState(db)
+	n := 0
+	counts := 0
+	a.userCountFn = func() (int, error) { counts++; return n, nil }
+	a.bootstrappedFn = func() string { return "1" }
+	a.Enabled() // prime
+	n = 1
+	if !a.Bootstrapped() {
+		t.Fatal("Bootstrapped() = false, want true (the latch)")
+	}
+	want := counts
+	for i := 0; i < 5; i++ {
+		if !a.Bootstrapped() {
+			t.Fatalf("call %d: Bootstrapped() = false, want true (latched)", i)
+		}
+	}
+	if counts != want {
+		t.Fatalf("counts = %d, want %d (no refresh after the latch — no per-request COUNT in the latched state)", counts, want)
+	}
+}
+
+// TestEnabledNowBypassesTheTTL proves the force refresh the gate relies on:
+// EnabledNow() re-reads the count even inside the TTL window, while
+// Enabled() keeps serving the cached value (the 5s dashboard poll must not
+// pay a COUNT per request).
+func TestEnabledNowBypassesTheTTL(t *testing.T) {
+	db := newTestDB(t)
+	a := NewAuthState(db)
+	n := 0
+	a.userCountFn = func() (int, error) { return n, nil }
+	if a.Enabled() {
+		t.Fatal("Enabled() = true on a fresh install, want false")
+	}
+	n = 1 // out-of-band add
+	if a.Enabled() {
+		t.Fatal("Enabled() = true within the TTL — the cache must hold")
+	}
+	if !a.EnabledNow() {
+		t.Fatal("EnabledNow() = false, want true (the force refresh must bypass the TTL)")
+	}
+}
+
+// --- Gate-level pins (the 2s window, end to end) ---
+
+// newTornWindowServer builds the exact torn state: the Enabled() cache holds
+// a stale 'false' (primed with zero users, still inside enabledTTL), the
+// bootstrapped flag is set, and a FRESH user count returns 1 — the moment an
+// out-of-band `pulsemon auth-user add` has committed but the 2s TTL has not
+// expired.
+func newTornWindowServer(t *testing.T) *Server {
+	t.Helper()
+	db := newTestDB(t)
+	srv := NewServer(db, NewProbeWorker(db))
+	// The CLI commit: flag and user row land together, out-of-band.
+	if err := db.SetSetting("auth_bootstrapped", "1"); err != nil {
+		t.Fatal(err)
+	}
+	srv.auth.Enabled() // prime: zero users → stale 'false' in the cache
+	// The user row is now in the DB; the cache does not know it.
+	srv.auth.userCountFn = func() (int, error) { return 1, nil }
+	return srv
+}
+
+// TestGateTornWindowIsNotOpen is the load-bearing pin: in the torn state a
+// sessionless request for a data endpoint must be refused (401), not served
+// open. Reading (Enabled=false, Bootstrapped=true) as "auth
+// off = fully open" would forward to s.mux, where requireAuth/requireAdmin
+// also stand down on the same stale cache — full admin access (sensor CRUD,
+// settings, TLS upload, history wipes) for up to 2s at the moment auth is
+// enabled.
+func TestGateTornWindowIsNotOpen(t *testing.T) {
+	srv := newTornWindowServer(t)
+	req := httptest.NewRequest(http.MethodGet, "/api/sensors", nil)
+	req.Host = "10.99.99.5:9299"
+	rr := httptest.NewRecorder()
+	srv.authGate().ServeHTTP(rr, req)
+	if rr.Code != http.StatusUnauthorized {
+		t.Fatalf("torn-window read: %d, want 401 (the 2s unauthenticated admin window must not exist)", rr.Code)
+	}
+}
+
+// newTornReEnableServer builds the TORN RE-ENABLE state — the scenario the
+// gate guard alone must close: an older install that already had an account
+// (flag set) whose users were later deleted (auth off), where the latch
+// fired at BOOT with zero users. The operator then re-adds a user via CLI.
+// The latch is already true, so Bootstrapped() does NOT refresh on this
+// read (the Swap guard fires once, at boot) — the only defense against the
+// stale Enabled()=='false' is the gate's fresh-count guard.
+func newTornReEnableServer(t *testing.T) *Server {
+	t.Helper()
+	db := newTestDB(t)
+	srv := NewServer(db, NewProbeWorker(db))
+	// Older install: the flag was set long ago; the users were deleted
+	// (auth off). The latch fires at "boot" with zero users.
+	if err := db.SetSetting("auth_bootstrapped", "1"); err != nil {
+		t.Fatal(err)
+	}
+	srv.auth.Bootstrapped() // latch: refresh runs once, sees 0 users
+	srv.auth.Enabled()      // stale 'false' in the cache
+	// The operator re-adds a user via CLI (out-of-band).
+	srv.auth.userCountFn = func() (int, error) { return 1, nil }
+	return srv
+}
+
+// TestGateTornReEnableIsNotOpen pins the re-enable variant end to end: with
+// the latch already latched, a sessionless data read in the 2s window after
+// a CLI re-add must be 401. Without the gate guard, the open
+// branch forwards to s.mux and requireAuth stands down on the same stale
+// cache — the dashboard is wide open to any LAN host for up to 2s.
+func TestGateTornReEnableIsNotOpen(t *testing.T) {
+	srv := newTornReEnableServer(t)
+	req := httptest.NewRequest(http.MethodGet, "/api/sensors", nil)
+	req.Host = "10.99.99.5:9299"
+	rr := httptest.NewRecorder()
+	srv.authGate().ServeHTTP(rr, req)
+	if rr.Code != http.StatusUnauthorized {
+		t.Fatalf("torn re-enable read: %d, want 401 (the gate guard is the only defense here — the latch already fired at boot)", rr.Code)
+	}
+}
+
+// TestGateRealAuthOffStaysOpen is the control: a GENUINE "operator disabled
+// auth" state (zero users, flag set, and a fresh count of zero) must remain
+// fully open — the torn-read guard must not lock a trusted-LAN install that
+// chose auth off. (auth_off_rebinding_test.go pins the same branch with an
+// allowlist; this pins the no-allowlist default through the new guard.)
+func TestGateRealAuthOffStaysOpen(t *testing.T) {
+	srv := newAuthOffServer(t) // zero users + flag, no seams
+	req := httptest.NewRequest(http.MethodGet, "/api/sensors", nil)
+	req.Host = "10.99.99.5:9299"
+	rr := httptest.NewRecorder()
+	srv.authGate().ServeHTTP(rr, req)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("real auth-off read: %d, want 200 (documented 'auth off = fully open' — the guard must not over-fire)", rr.Code)
+	}
+}
+
+// ---- consolidated from auth_user_concurrency_test.go ----
+
+// C3 pins: the per-username gate must RESERVE the attempt BEFORE the KDF.
+// The pre-C3 shape (read-only checkUserLock + post-KDF recordUserFail) let
+// N concurrent requests — N = source IPs × the per-IP cap — all pass the
+// check before any of them recorded a failure, so a multi-IP burst ran the
+// KDF N times against one account in one wave instead of the intended
+// 7/60s + 30/hr cadence.
+
+// TestBeginUserAttemptCapsConcurrentAdmissions is the unit pin: 50
+// concurrent gate calls for one account (fresh buckets, so the per-IP layer
+// is irrelevant here) admit EXACTLY loginFailMax — the rest are refused
+// (rolling window full → 5-min lockout) without a reservation and without
+// ever reaching the KDF.
+func TestBeginUserAttemptCapsConcurrentAdmissions(t *testing.T) {
+	a := NewAuthState(newTestDB(t))
+	a.ensureThrottleMaps()
+
+	const n = 50
+	var wg sync.WaitGroup
+	admitted := make(chan bool, n)
+	start := make(chan struct{})
+	for i := 0; i < n; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			<-start
+			ok, _, _ := a.beginUserAttempt("admin", fmt.Sprintf("10.7.7.%d", i+1))
+			admitted <- ok
+		}(i)
+	}
+	close(start)
+	wg.Wait()
+	close(admitted)
+
+	count := 0
+	for ok := range admitted {
+		if ok {
+			count++
+		}
+	}
+	if count != loginFailMax {
+		t.Fatalf("concurrent admissions = %d, want %d (the rolling cap — the rest must refuse before the KDF)", count, loginFailMax)
+	}
+	a.loginThrottle.Lock()
+	_, locked := a.loginThrottle.userLock["admin"]
+	a.loginThrottle.Unlock()
+	if !locked {
+		t.Fatal("the account must be locked once the rolling window fills")
+	}
+}
+
+// TestLoginConcurrentBurstCapsKDF is the end-to-end pin for the finding:
+// 30 concurrent logins for one account from 30 distinct fresh IPs (each
+// under the per-IP cap, so the per-IP layer admits all 30). The pre-C3 gate
+// answered 401 for all 30 (every request passed the read-only check before
+// the first bcrypt finished); the fixed gate admits EXACTLY loginFailMax to
+// the KDF (401) and refuses the rest with a fast 429.
+func TestLoginConcurrentBurstCapsKDF(t *testing.T) {
+	db := newTestDB(t)
+	srv := NewServer(db, NewProbeWorker(db))
+	srv.auth.trustedProxies = parseTrustedProxies("127.0.0.0/8")
+	httpSrv := httptest.NewServer(srv.authGate())
+	defer httpSrv.Close()
+
+	if err := srv.auth.AddUser(context.Background(), "admin", "secretpw"); err != nil {
+		t.Fatal(err)
+	}
+
+	const n = 30
+	var wg sync.WaitGroup
+	start := make(chan struct{})
+	statuses := make(chan int, n)
+	for i := 0; i < n; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			<-start
+			r := loginPost(t, httpSrv.URL, `{"username":"admin","password": "***"}`, fmt.Sprintf("10.8.8.%d", i+1))
+			io.Copy(io.Discard, r.Body)
+			r.Body.Close()
+			statuses <- r.StatusCode
+		}(i)
+	}
+	close(start)
+	wg.Wait()
+	close(statuses)
+
+	kdf, refused := 0, 0
+	for code := range statuses {
+		switch code {
+		case http.StatusUnauthorized:
+			kdf++
+		case http.StatusTooManyRequests:
+			refused++
+		default:
+			t.Fatalf("concurrent burst: unexpected status %d (want 401 for the admitted KDFs, 429 for the refused)", code)
+		}
+	}
+	if kdf != loginFailMax {
+		t.Fatalf("KDF runs = %d, want %d (the per-username rolling cap — the pre-C3 gate let all %d pass)", kdf, loginFailMax, n)
+	}
+	if refused != n-loginFailMax {
+		t.Fatalf("refused = %d, want %d", refused, n-loginFailMax)
+	}
+}
+
+// TestRefundUserAttemptReleasesReservation pins the disconnect contract: a
+// reserved attempt whose KDF never ran (!kdfRan) is released — the account's
+// budget drops by one, and a lockout that the refund takes under threshold
+// is lifted (a refund that left the account over budget must not open the
+// gate).
+func TestRefundUserAttemptReleasesReservation(t *testing.T) {
+	a := NewAuthState(newTestDB(t))
+	a.ensureThrottleMaps()
+
+	// Fill the rolling window to the cap (7 reserved) → the 8th locks.
+	for i := 0; i < loginFailMax; i++ {
+		if ok, _, _ := a.beginUserAttempt("admin", "10.1.1.1"); !ok {
+			t.Fatalf("setup: admission %d refused", i)
+		}
+	}
+	if ok, _, _ := a.beginUserAttempt("admin", "10.1.1.2"); ok {
+		t.Fatal("setup: the 8th attempt must be refused (window full)")
+	}
+
+	// A disconnect refunds ONE reservation: the window has room again.
+	a.refundUserAttempt("admin")
+	if ok, _, _ := a.beginUserAttempt("admin", "10.1.1.3"); !ok {
+		t.Fatal("after the refund the window must have room for one more admission")
+	}
+
+	// Refunding back to zero also releases the lockout.
+	for i := 0; i < loginFailMax; i++ {
+		a.refundUserAttempt("admin")
+	}
+	a.loginThrottle.Lock()
+	_, locked := a.loginThrottle.userLock["admin"]
+	n := len(a.loginThrottle.userFails["admin"])
+	a.loginThrottle.Unlock()
+	if locked {
+		t.Fatal("the lockout must lift once the refunds take the window under the cap")
+	}
+	if n != 0 {
+		t.Fatalf("rolling window = %d after the full refund, want 0", n)
+	}
+}
+
+// ---- consolidated from auth_xff_unparseable_test.go ----
+
+// TestClientIPXFFUnparseableHop pins the unparseable-hop contract: the
+// right-to-left XFF walk
+// strips a per-hop port before parsing and BREAKS at a hop that still won't
+// parse. Continuing past a nil parse (net.ParseIP(nil) on a hop like
+// "203.0.113.5:54321"
+// (Azure App Gateway / IIS ARR), "[2001:db8::1]:1234", or "unknown") would
+// walk LEFTWARD into the client-supplied prefix — an attacker
+// behind a port-emitting proxy could rotate a spoofed IP there to dodge
+// the per-IP login throttle.
+func TestClientIPXFFUnparseableHop(t *testing.T) {
+	t.Setenv("PULSEMON_TRUSTED_PROXIES", "127.0.0.1, 10.9.8.0/24")
+	a := NewAuthState(nil)
+
+	cases := []struct {
+		name string
+		xff  string
+		want string
+	}{
+		// The port-carrying hops: a nil ParseIP with a continued
+		// leftward walk (falling through
+		// to the peer) would never attribute the real client.
+		{"ipv4WithPort", "203.0.113.5:54321", "203.0.113.5"},
+		{"ipv6WithPort", "[2001:db8::1]:1234", "2001:db8::1"},
+		// Unparseable hop: the walk stops and fails closed to the peer —
+		// the spoofed value left of the hop must never be returned.
+		{"unparseableFailsClosedToPeer", "198.51.100.7,unknown", "127.0.0.1"},
+		{"bogusPortFailsClosedToPeer", "198.51.100.7,not-an-ip:99", "127.0.0.1"},
+		// Positive controls: the plain walk is unchanged by the fix.
+		{"plainIPv4Hop", "203.0.113.7", "203.0.113.7"},
+		{"plainIPv6Hop", "2001:db8::1", "2001:db8::1"},
+		{"trustedHopInChain", "203.0.113.7,10.9.8.5", "203.0.113.7"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			r := xffReq("127.0.0.1:999", c.xff)
+			if got := a.ClientIP(r); got != c.want {
+				t.Fatalf("ClientIP(XFF=%q) = %q, want %q", c.xff, got, c.want)
+			}
+		})
+	}
+
+	// Multi-line XFF (HAProxy-style append: the client controls the
+	// FIRST line): the join+strip interaction must attribute the
+	// port-carrying hop, not fall through to the peer.
+	t.Run("multilineXFFPortHop", func(t *testing.T) {
+		r := httptest.NewRequest("POST", "/api/auth/login", nil)
+		r.RemoteAddr = "127.0.0.1:999"
+		r.Header.Set("X-Forwarded-For", "10.9.8.5")
+		r.Header.Add("X-Forwarded-For", "203.0.113.5:54321")
+		if got := a.ClientIP(r); got != "203.0.113.5" {
+			t.Fatalf("ClientIP(multi-line XFF) = %q, want 203.0.113.5", got)
+		}
+	})
+
+	// Untrusted peer: the header stays IGNORED (the fix must not loosen
+	// the untrusted path) — a spoofed+unparseable chain still resolves
+	// to the peer.
+	t.Run("untrustedPeerStaysIgnored", func(t *testing.T) {
+		xffMisconfigWarned.Store(false)
+		_ = captureLog(t)
+		b := NewAuthState(nil) // no trusted proxies
+		if got := b.ClientIP(xffReq("203.0.113.5:1234", "198.51.100.7,unknown")); got != "203.0.113.5" {
+			t.Fatalf("ClientIP(untrusted peer) = %q, want peer 203.0.113.5 (XFF must stay ignored)", got)
+		}
+	})
+}
+
+// ---- consolidated from auth_xff_warn_test.go ----
+
+// xffReq builds a login request with the given TCP peer and (optional)
+// X-Forwarded-For header.
+func xffReq(remote, xff string) *http.Request {
+	r := httptest.NewRequest("POST", "/api/auth/login", nil)
+	r.RemoteAddr = remote
+	if xff != "" {
+		r.Header.Set("X-Forwarded-For", xff)
+	}
+	return r
+}
+
+// captureLog redirects the service log to a buffer for the test's
+// duration (same pattern as TestFix_ScanErrorsLoggedNotSilent).
+func captureLog(t *testing.T) *bytes.Buffer {
+	t.Helper()
+	buf := &bytes.Buffer{}
+	prev := log.Writer()
+	log.SetOutput(buf)
+	t.Cleanup(func() { log.SetOutput(prev) })
+	return buf
+}
+
+// TestClientIPUntrustedPeerXFFWarnsOnce:
+// a request from an UNTRUSTED peer carrying X-Forwarded-For is the
+// signature of a reverse proxy missing from PULSEMON_TRUSTED_PROXIES —
+// every client behind it shares the proxy's throttle bucket, so 7 bad
+// guesses from anyone lock everyone out for 5 minutes. The warning must
+// fire exactly once per process, name the peer (the value the operator
+// needs for PULSEMON_TRUSTED_PROXIES), and the header must STAY ignored
+// — the diagnostic must not loosen the security behavior.
+func TestClientIPUntrustedPeerXFFWarnsOnce(t *testing.T) {
+	xffMisconfigWarned.Store(false)
+	buf := captureLog(t)
+
+	a := NewAuthState(nil) // no trusted proxies
+	for i := 0; i < 3; i++ {
+		if got := a.ClientIP(xffReq("203.0.113.5:1234", "10.0.0.9")); got != "203.0.113.5" {
+			t.Fatalf("ClientIP call %d = %q, want peer 203.0.113.5 (XFF from an untrusted peer must stay ignored)", i, got)
+		}
+	}
+	out := buf.String()
+	if n := strings.Count(out, "PULSEMON_TRUSTED_PROXIES"); n != 1 {
+		t.Errorf("misconfiguration warning logged %d times, want exactly 1\nlog:\n%s", n, out)
+	}
+	if !strings.Contains(out, "203.0.113.5") {
+		t.Errorf("warning does not name the peer (the value to put in PULSEMON_TRUSTED_PROXIES):\n%s", out)
+	}
+}
+
+// TestClientIPTrustedPeerXFFNoWarn: the happy path — proxy listed in
+// PULSEMON_TRUSTED_PROXIES, XFF honored — must not trigger the
+// misconfiguration warning.
+func TestClientIPTrustedPeerXFFNoWarn(t *testing.T) {
+	xffMisconfigWarned.Store(false)
+	buf := captureLog(t)
+
+	t.Setenv("PULSEMON_TRUSTED_PROXIES", "127.0.0.1")
+	a := NewAuthState(nil)
+	if got := a.ClientIP(xffReq("127.0.0.1:999", "203.0.113.7, 10.0.0.1")); got != "10.0.0.1" {
+		t.Fatalf("ClientIP = %q, want 10.0.0.1 (trusted-proxy XFF honored)", got)
+	}
+	if buf.Len() != 0 {
+		t.Errorf("trusted-proxy path logged a warning:\n%s", buf.String())
+	}
+}
+
+// TestClientIPUntrustedPeerNoXFFNoWarn: a plain direct connection (no
+// XFF header at all) must not warn.
+func TestClientIPUntrustedPeerNoXFFNoWarn(t *testing.T) {
+	xffMisconfigWarned.Store(false)
+	buf := captureLog(t)
+
+	a := NewAuthState(nil)
+	if got := a.ClientIP(xffReq("10.0.0.5:1234", "")); got != "10.0.0.5" {
+		t.Fatalf("ClientIP = %q, want 10.0.0.5", got)
+	}
+	if buf.Len() != 0 {
+		t.Errorf("no-XFF path logged a warning:\n%s", buf.String())
+	}
+}
+
+// ---- consolidated from c2_login_recreate_test.go ----
+
+// C2 pins: a login whose KDF races a delete+recreate of the username must
+// NOT mint a session for the NEW account instance. The post-KDF hash
+// re-check binds the mint to the exact password_hash verifyUserHash
+// matched (bcrypt's random salt makes every recreate differ, even
+// same-password and even out-of-band via the CLI); AddUserMode's
+// monotonic credGen keeps a recreated name from reusing the captured
+// generation (0). Positive controls prove the ordinary login and the
+// post-recreate legitimate login still mint, so the pins cannot pass for
+// the wrong reason (e.g. a hash re-check that rejects everything).
+
+// c2RecreateRaw simulates an out-of-band CLI delete+recreate landing
+// mid-login: the users row is replaced directly (no AuthState methods),
+// so removeGen and credGen never move — only the hash re-check can catch
+// it. The fresh bcrypt salt makes the new hash differ even when the
+// password is the same string.
+func c2RecreateRaw(t *testing.T, a *AuthState, username, password string) {
+	t.Helper()
+	h, err := bcrypt.GenerateFromPassword([]byte(password), bcrypt.DefaultCost)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.db.Exec("DELETE FROM users WHERE username = ?", username); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.db.Exec("INSERT INTO users (username, password_hash, created_at, is_admin) VALUES (?, ?, ?, 1)",
+		username, string(h), store.Now()); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestC2LoginAfterOutOfBandRecreateRejected: the exact defect shape —
+// remove+add of the username lands during the in-flight KDF WITHOUT
+// moving removeGen or credGen (the hook fires after the KDF matched the
+// OLD row's hash). Same password, fresh salt: existence and the
+// generation gates both pass on the old code, so only the matched-hash
+// re-check rejects the mint.
+func TestC2LoginAfterOutOfBandRecreateRejected(t *testing.T) {
+	a, _ := newAuthSessionFixture(t) // admin / secretpw
+
+	createSessionPostVerifyHook = func(user string) {
+		c2RecreateRaw(t, a, user, "secretpw")
+	}
+	t.Cleanup(func() { createSessionPostVerifyHook = nil })
+
+	tok, ok, _ := a.CreateSession(context.Background(), "admin", "secretpw", false)
+	if ok || tok != "" {
+		t.Fatalf("CreateSession minted %q for the RECREATED account; want rejection — the verified hash is stale (C2)", tok)
+	}
+
+	// Positive control: the recreated account is usable — a fresh login
+	// with the (same) password verifies against the NEW hash and mints.
+	createSessionPostVerifyHook = nil
+	tok2, ok2, _ := a.CreateSession(context.Background(), "admin", "secretpw", false)
+	if !ok2 || tok2 == "" {
+		t.Fatal("positive control: legitimate login after recreate must mint")
+	}
+	if u, ok3 := a.SessionUser(context.Background(), tok2); !ok3 || u != "admin" {
+		t.Fatalf("positive control session invalid: %q, %v", u, ok3)
+	}
+}
+
+// TestC2InBandDisableAddUserRejected: the escalation shape from the
+// review — the account is removed by Disable() and recreated as the
+// FIRST user (is_admin=1) while its login is in flight; the old viewer
+// credentials must not mint an admin session for the new instance.
+func TestC2InBandDisableAddUserRejected(t *testing.T) {
+	a, _ := newAuthSessionFixture(t)
+
+	createSessionPostVerifyHook = func(user string) {
+		if err := a.Disable(context.Background()); err != nil {
+			t.Error(err)
+		}
+		if err := a.AddUser(context.Background(), user, "newpassword-1"); err != nil {
+			t.Error(err)
+		}
+	}
+	t.Cleanup(func() { createSessionPostVerifyHook = nil })
+
+	tok, ok, _ := a.CreateSession(context.Background(), "admin", "secretpw", false)
+	if ok || tok != "" {
+		t.Fatalf("CreateSession minted %q for the recreated ADMIN account; want rejection (C2 escalation)", tok)
+	}
+
+	// Positive control: the new account's own credentials mint normally.
+	createSessionPostVerifyHook = nil
+	tok2, ok2, _ := a.CreateSession(context.Background(), "admin", "newpassword-1", false)
+	if !ok2 || tok2 == "" {
+		t.Fatal("positive control: login with the new password must mint")
+	}
+	// And the stale password is dead on a clean (no-race) attempt too.
+	if _, ok3, _ := a.CreateSession(context.Background(), "admin", "secretpw", false); ok3 {
+		t.Fatal("old password accepted after in-band recreate (no race)")
+	}
+}
+
+// TestC2RecreateInReAnchorGapRejected: a recreate landing in the gap
+// AFTER the pre-loop hash check, paired with a removal of ANOTHER user
+// so credGen[admin] is untouched (the credGen gate passes — this shape
+// defeats the monotonic-credGen defense) and removeGen moves. Only the
+// re-anchor loop's hash re-verify catches it: the stub's first
+// (pre-loop) answer is the stale "match", the loop's re-verify runs the
+// real query against the recreated row and must reject.
+func TestC2RecreateInReAnchorGapRejected(t *testing.T) {
+	a, _ := newAuthSessionFixture(t)
+	if err := a.AddUser(context.Background(), "helper", "helper-pw-123"); err != nil {
+		t.Fatal(err)
+	}
+
+	realHash := userHashMatchesQuery
+	hashCalls := 0
+	userHashMatchesQuery = func(st *AuthState, ctx context.Context, u, h string) bool {
+		hashCalls++
+		if hashCalls == 1 {
+			c2RecreateRaw(t, st, "admin", "secretpw")
+			st.dropUserSessions("helper") // bumps removeGen; admin's credGen untouched
+			return true                   // the stale pre-loop answer — the loop must re-verify
+		}
+		return realHash(st, ctx, u, h)
+	}
+	t.Cleanup(func() { userHashMatchesQuery = realHash })
+
+	tok, ok, _ := a.CreateSession(context.Background(), "admin", "secretpw", false)
+	if ok || tok != "" {
+		t.Fatalf("CreateSession minted %q; want rejection (C2 re-anchor gap)", tok)
+	}
+}
+
+// TestC2CredGenMonotonicOnRecreate: the state rule behind the defense in
+// depth — AddUserMode assigns a MONOTONIC credGen, so a recreated
+// username never reuses 0 (a pre-recreate capture would match 0) and a
+// second recreate never reuses the first value. Disable's map wipe must
+// not reset the sequence.
+func TestC2CredGenMonotonicOnRecreate(t *testing.T) {
+	a, _ := newAuthSessionFixture(t)
+	if err := a.Disable(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.AddUser(context.Background(), "admin", "newpassword-1"); err != nil {
+		t.Fatal(err)
+	}
+	a.mu.Lock()
+	g1 := a.credGen["admin"]
+	a.mu.Unlock()
+	if g1 == 0 {
+		t.Fatal("recreated username reused credGen 0 — a pre-recreate capture would not abort (C2)")
+	}
+	if err := a.Disable(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.AddUser(context.Background(), "admin", "newpassword-2"); err != nil {
+		t.Fatal(err)
+	}
+	a.mu.Lock()
+	g2 := a.credGen["admin"]
+	a.mu.Unlock()
+	if g2 == 0 || g2 == g1 {
+		t.Fatalf("second recreate: credGen %d (first %d) — must be monotonic, never reuse a prior value (C2)", g2, g1)
+	}
+}
+
+// ---- consolidated from enumeration_oracle_test.go ----
+
+// boundClient returns an http.Client whose connections bind a specific
+// loopback source address: on Linux the whole 127.0.0.0/8 is loopback, so
+// 127.0.0.2/127.0.0.3/... give distinct per-IP throttle buckets
+// (throttleKey maps loopback to /32) against ONE test server listening on
+// 127.0.0.1 — the multi-IP shape the per-username layer exists for.
+func boundClient(t *testing.T, src string) *http.Client {
+	t.Helper()
+	d := &net.Dialer{LocalAddr: &net.TCPAddr{IP: net.ParseIP(src)}, Timeout: 10 * time.Second}
+	return &http.Client{
+		Transport: &http.Transport{
+			DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+				return d.DialContext(ctx, network, addr)
+			},
+		},
+		Timeout: 60 * time.Second,
+	}
+}
+
+func postLoginStatus(t *testing.T, c *http.Client, base, user, pw string) int {
+	t.Helper()
+	body, _ := json.Marshal(map[string]string{"username": user, "password": pw})
+	resp, err := c.Post(base+"/api/auth/login", "application/json", bytes.NewReader(body))
+	if err != nil {
+		t.Fatalf("POST /api/auth/login (%s): %v", user, err)
+	}
+	defer resp.Body.Close()
+	return resp.StatusCode
+}
+
+// TestUnknownUsernameLocksLikeKnown pins the enumeration-oracle contract:
+// the per-username
+// failure budget must count unknown names exactly like known ones. Gating
+// recordUserFail on s.auth.userExists(userKey) would let a
+// multi-IP spray of an EXISTING name trip the per-username lockout
+// (request #8 → 429 in <1ms) while the same spray of a phantom name never
+// would (request #8 → 401 after bcrypt + loginSlowDown) — a deterministic
+// username-enumeration oracle, exactly the leak the dummy-hash equalizer
+// and loginSlowDown exist to close.
+func TestUnknownUsernameLocksLikeKnown(t *testing.T) {
+	db := newTestDB(t)
+	a := NewAuthState(db)
+	if err := a.AddUserMode(context.Background(), "admin", "pw-enum-test", true); err != nil {
+		t.Fatalf("AddUserMode: %v", err)
+	}
+	srv := NewServer(db, NewProbeWorker(db))
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ts := httptest.NewUnstartedServer(srv.authGate())
+	ts.Listener = ln
+	ts.Start()
+	defer ts.Close()
+
+	c1 := boundClient(t, "127.0.0.1")
+	c2 := boundClient(t, "127.0.0.2")
+	c3 := boundClient(t, "127.0.0.3")
+	c4 := boundClient(t, "127.0.0.4")
+
+	// Known name: loginFailMax failures from IP 1 fill the per-username
+	// budget (and its own per-IP bucket); request #(max+1) from a FRESH IP
+	// 2 must 429 on the per-username lockout.
+	for i := 0; i < loginFailMax; i++ {
+		if code := postLoginStatus(t, c1, ts.URL, "admin", "wrong-pw"); code != http.StatusUnauthorized {
+			t.Fatalf("admin fail #%d: %d, want 401", i+1, code)
+		}
+	}
+	if code := postLoginStatus(t, c2, ts.URL, "admin", "wrong-pw"); code != http.StatusTooManyRequests {
+		t.Fatalf("admin request %d from a fresh IP: %d, want 429 (per-username lockout)", loginFailMax+1, code)
+	}
+
+	// The oracle itself: the identical shape against a name with NO
+	// account must land on the same 429 — a 401 after the KDF here would
+	// let the 429/401 split name the account.
+	for i := 0; i < loginFailMax; i++ {
+		if code := postLoginStatus(t, c3, ts.URL, "ghost-user", "wrong-pw"); code != http.StatusUnauthorized {
+			t.Fatalf("ghost fail #%d: %d, want 401", i+1, code)
+		}
+	}
+	start := time.Now()
+	code := postLoginStatus(t, c4, ts.URL, "ghost-user", "wrong-pw")
+	fast := time.Since(start) < loginSlowDown
+	if code != http.StatusTooManyRequests {
+		t.Fatalf("ghost request %d from a fresh IP: %d, want 429 — unknown names must lock identically to known ones (a 401 here would be the enumeration oracle)", loginFailMax+1, code)
+	}
+	if !fast {
+		t.Fatalf("ghost 429 took %v (>= loginSlowDown %v) — the per-username lockout did not short-circuit the KDF", time.Since(start), loginSlowDown)
+	}
+}
+
+// TestUserHourSweptForStaleNames pins the userHour sweep: unknown
+// (attacker-chosen) names are counted, so the hourly
+// budget map must be swept with userFails — without a sweep of its own it
+// would be bounded only by the account count, and a name-rotation
+// spray would grow it without bound.
+func TestUserHourSweptForStaleNames(t *testing.T) {
+	db := newTestDB(t)
+	a := NewAuthState(db)
+	a.loginThrottle.Lock()
+	defer a.loginThrottle.Unlock()
+	a.ensureThrottleMaps()
+	now := time.Now()
+	// Stale name: hourly budget, no in-window failures, no lockout.
+	a.loginThrottle.userHour["ghost"] = &userHourBudget{start: now.Add(-2 * time.Hour), count: 30}
+	// Active-lockout account: the budget must SURVIVE the sweep (the
+	// persist-across-rolling-lockouts contract).
+	a.loginThrottle.userFails["admin"] = []time.Time{now}
+	a.loginThrottle.userLock["admin"] = now.Add(time.Minute)
+	a.loginThrottle.userHour["admin"] = &userHourBudget{start: now, count: 5}
+
+	a.sweepThrottle(now)
+
+	if _, ok := a.loginThrottle.userHour["ghost"]; ok {
+		t.Fatal("stale unknown name kept its userHour entry — unbounded growth is back")
+	}
+	if _, ok := a.loginThrottle.userHour["admin"]; !ok {
+		t.Fatal("active-lockout account lost its userHour budget — the persist-across-lockouts contract is broken")
+	}
+	if _, ok := a.loginThrottle.userFails["admin"]; !ok {
+		t.Fatal("active-lockout account lost its userFails — the sweep rule changed")
+	}
+}
+
+// TestThrottleHardCapWipesUserHour pins the cap side of the sweep: the
+// per-username hard-cap wipe (the spray backstop) must drop userHour with
+// userFails/userLock — a cap that never wiped userHour here would leave
+// every sprayed name's hourly budget behind.
+func TestThrottleHardCapWipesUserHour(t *testing.T) {
+	db := newTestDB(t)
+	a := NewAuthState(db)
+	oldSweep, oldCap := throttleSweepThreshold, throttleHardCap
+	throttleSweepThreshold, throttleHardCap = 1, 1
+	defer func() { throttleSweepThreshold, throttleHardCap = oldSweep, oldCap }()
+
+	now := time.Now()
+	a.loginThrottle.Lock()
+	a.ensureThrottleMaps()
+	a.loginThrottle.nextSweep = time.Time{} // let the opportunistic GC run
+	a.loginThrottle.userFails["n1"] = []time.Time{now}
+	a.loginThrottle.userFails["n2"] = []time.Time{now}
+	a.loginThrottle.userHour["n1"] = &userHourBudget{start: now, count: 1}
+	a.loginThrottle.userHour["n2"] = &userHourBudget{start: now, count: 1}
+	a.loginThrottle.Unlock()
+
+	if ok, _ := a.beginAttempt("10.0.0.1"); !ok {
+		t.Fatal("beginAttempt refused on a fresh bucket")
+	}
+
+	a.loginThrottle.Lock()
+	defer a.loginThrottle.Unlock()
+	if len(a.loginThrottle.userFails) != 0 {
+		t.Fatalf("userFails after cap wipe: %d entries, want 0", len(a.loginThrottle.userFails))
+	}
+	if len(a.loginThrottle.userHour) != 0 {
+		t.Fatalf("userHour after cap wipe: %d entries, want 0 — the cap no longer wipes the hourly budget", len(a.loginThrottle.userHour))
+	}
+}
+
+// ---- consolidated from login_burst_test.go ----
+
+// TestFix_C2_ConcurrentLoginBurst pins the C2 fix: the per-IP login throttle
+// would CHECK (loginAllowed), then run bcrypt, and only AFTER that record
+// the attempt (loginFailed) — so N concurrent wrong-password requests from
+// one IP all passed the check first and all ran the KDF (repro: 60
+// concurrent -> 59x 401, 1x 429). The fix counts the attempt atomically
+// BEFORE the KDF (beginAttempt): at most loginFailMax concurrent attempts
+// may run bcrypt; the rest are fast 429s.
+func TestFix_C2_ConcurrentLoginBurst(t *testing.T) {
+	db := newTestDB(t)
+	srv := NewServer(db, NewProbeWorker(db))
+	if err := srv.auth.AddUser(context.Background(), "alice", "correct-horse-battery"); err != nil {
+		t.Fatal(err)
+	}
+	// A second user for the post-burst assertions: the per-username lockout
+	// trips for "alice" after the burst, so the per-IP isolation checks
+	// must use a different account.
+	if err := srv.auth.AddUser(context.Background(), "bob", "correct-horse-battery"); err != nil {
+		t.Fatal(err)
+	}
+
+	const N = 60
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	codes := map[int]int{}
+	for i := 0; i < N; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			body := fmt.Sprintf(`{"username":"alice","password":"wrong-guess-%d"}`, i)
+			req := httptest.NewRequest("POST", "/api/auth/login", strings.NewReader(body))
+			req.RemoteAddr = "10.9.9.9:4444"
+			rr := httptest.NewRecorder()
+			srv.handleAuthLogin(rr, req)
+			mu.Lock()
+			codes[rr.Code]++
+			mu.Unlock()
+		}(i)
+	}
+	wg.Wait()
+
+	// AT MOST loginFailMax requests may have run the KDF (401); the rest must
+	// be fast 429 rejections.
+	if codes[http.StatusUnauthorized] > loginFailMax {
+		t.Errorf("burst: %d concurrent wrong passwords -> %d x 401, want at most %d (the KDF ran more than loginFailMax times — throttle bypassed by concurrency)",
+			N, codes[http.StatusUnauthorized], loginFailMax)
+	}
+	if codes[http.StatusTooManyRequests] == 0 {
+		t.Errorf("burst: no 429 responses among %d concurrent attempts — the throttle was bypassed by concurrency: %v", N, codes)
+	}
+	var sum int
+	for _, c := range codes {
+		sum += c
+	}
+	if sum != N {
+		t.Errorf("burst: unexpected status mix: %v (want only 401/429, total %d)", codes, N)
+	}
+
+	// The IP must now be locked out: the next sequential attempt is a fast
+	// 429, not a 401 (no bcrypt).
+	req := httptest.NewRequest("POST", "/api/auth/login", strings.NewReader(`{"username":"alice","password":"x"}`))
+	req.RemoteAddr = "10.9.9.9:4444"
+	rr := httptest.NewRecorder()
+	srv.handleAuthLogin(rr, req)
+	if rr.Code != http.StatusTooManyRequests {
+		t.Errorf("post-burst sequential attempt from the burst IP: %d, want 429 (locked out)", rr.Code)
+	}
+
+	// A correct password from a DIFFERENT ip for a DIFFERENT user still
+	// logs in. (Uses "bob" to isolate the per-IP behavior: "alice" is
+	// per-username-locked after the burst.)
+	req = httptest.NewRequest("POST", "/api/auth/login", strings.NewReader(`{"username":"bob","password":"correct-horse-battery"}`))
+	req.RemoteAddr = "10.8.8.8:5555"
+	rr = httptest.NewRecorder()
+	srv.handleAuthLogin(rr, req)
+	if rr.Code != http.StatusOK {
+		t.Errorf("correct login from a fresh ip (different user): %d, want 200", rr.Code)
+	}
+
+	// A correct login clears the counter for its OWN ip: loginFailMax-1
+	// fails (under the limit), then a success, then a FULL fresh budget of
+	// loginFailMax more fails — if the success had not cleared the counter,
+	// the lockout would have arrived during the second batch. Uses "bob"
+	// so the per-username lockout for "alice" (from the burst) doesn't
+	// interfere.
+	ip := "10.7.7.7:6666"
+	for i := 0; i < loginFailMax-1; i++ {
+		req = httptest.NewRequest("POST", "/api/auth/login", strings.NewReader(fmt.Sprintf(`{"username":"bob","password":"bad-%d"}`, i)))
+		req.RemoteAddr = ip
+		rr = httptest.NewRecorder()
+		srv.handleAuthLogin(rr, req)
+		if rr.Code != http.StatusUnauthorized {
+			t.Fatalf("pre-success fail %d: %d, want 401", i, rr.Code)
+		}
+	}
+	req = httptest.NewRequest("POST", "/api/auth/login", strings.NewReader(`{"username":"bob","password":"correct-horse-battery"}`))
+	req.RemoteAddr = ip
+	rr = httptest.NewRecorder()
+	srv.handleAuthLogin(rr, req)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("success after %d fails: %d, want 200", loginFailMax-1, rr.Code)
+	}
+	for i := 0; i < loginFailMax; i++ {
+		req = httptest.NewRequest("POST", "/api/auth/login", strings.NewReader(fmt.Sprintf(`{"username":"bob","password":"bad2-%d"}`, i)))
+		req.RemoteAddr = ip
+		rr = httptest.NewRecorder()
+		srv.handleAuthLogin(rr, req)
+		if rr.Code != http.StatusUnauthorized {
+			t.Errorf("post-success fail %d: %d, want 401 (a successful login must clear the counter; the lockout arrived early)", i, rr.Code)
+			break
+		}
+	}
+}
+
+// TestRefundAttemptClearsStaleLockout: beginAttempt
+// sets a 5-minute lockout the instant the in-window failure count reaches
+// loginFailMax. If a burst of >loginFailMax no-KDF-cost requests are all
+// admitted (beginAttempt) and then all refunded before the KDF runs (browser
+// double-submits, scripts hitting errBootstrappedEarly / invalid usernames),
+// the refunds drain fails[ip] back under loginFailMax — but the lockout set
+// by the over-budget admission was never cleared, so the IP sat locked out
+// for the full lockout despite paying zero KDF cost. refundAttempt must clear
+// the now-unjustified lockout the moment a refund drops the count under
+// loginFailMax. Unit-level (not HTTP) so the begin/refund ordering is
+// deterministic instead of a coin flip on real concurrency.
+func TestRefundAttemptClearsStaleLockout(t *testing.T) {
+	a := NewAuthState(newTestDB(t))
+	key := "setup|10.9.9.9"
+	// Admit loginFailMax no-KDF-cost attempts (all refunded below).
+	for i := 0; i < loginFailMax; i++ {
+		if ok, _ := a.beginAttempt(key); !ok {
+			t.Fatalf("admission %d: beginAttempt = false, want true (under the limit)", i)
+		}
+	}
+	// An over-budget (loginFailMax+1)th admission sets the lockout — the race
+	// window: it arrives while the first loginFailMax are between
+	// beginAttempt and refundAttempt.
+	if ok, _ := a.beginAttempt(key); ok {
+		t.Fatalf("over-budget admission: beginAttempt = true, want false (>= %d in-window -> lockout)", loginFailMax)
+	}
+	a.loginThrottle.Lock()
+	_, locked := a.loginThrottle.lockout[key]
+	a.loginThrottle.Unlock()
+	if !locked {
+		t.Fatal("over-budget admission did not set the lockout")
+	}
+	// Refund all loginFailMax admissions (they paid no KDF cost). The lockout
+	// must clear once the count drops back under loginFailMax.
+	for i := 0; i < loginFailMax; i++ {
+		a.refundAttempt(key)
+	}
+	a.loginThrottle.Lock()
+	_, stillLocked := a.loginThrottle.lockout[key]
+	n := len(a.loginThrottle.fails[key])
+	a.loginThrottle.Unlock()
+	if stillLocked {
+		t.Errorf("after refunding all %d no-KDF-cost admissions the lockout is still set — a harmless burst locked the IP for %s", loginFailMax, loginLockout)
+	}
+	if n != 0 {
+		t.Errorf("after %d refunds, fails[%s] = %d entries, want 0", loginFailMax, key, n)
+	}
+	// A fresh sequential attempt is admitted again (no 429).
+	if ok, _ := a.beginAttempt(key); !ok {
+		t.Error("post-refund admission: beginAttempt = false, want true (the lockout should be cleared)")
+	}
+}
+
+// ---- consolidated from remove_user_notfound_test.go ----
+
+// TestRemoveUserNonexistentReportsNotFound pins the not-found contract:
+// removing a username that doesn't exist must FAIL, not report success.
+// db.RemoveUser would return nil for a nonexistent name (a "silent
+// no-op"), so the API answered 200 and the CLI printed
+// "User removed: <name>" for a mistyped username — a false success on an
+// admin operation. Now:
+//   - RemoveUser returns the store.ErrUserNotFound sentinel (name in the message)
+//   - a mistyped name in a single-user install is "no such user", not
+//     "cannot remove the last user"
+//   - the API answers 404 — the same policy as the password endpoint
+//     (unknown username → 404, not 403, so it doesn't confirm which names
+//     exist)
+//   - a real removal and the last-user guard are unaffected
+func TestRemoveUserNonexistentReportsNotFound(t *testing.T) {
+	// --- AuthState level (the CLI path: main.go prints err, exits 1)
+	db := newTestDB(t)
+	a := NewAuthState(db)
+	for _, u := range []string{"admin", "temp", "third"} {
+		if err := a.AddUser(context.Background(), u, "secretpw123"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Multi-user install: nonexistent name → store.ErrUserNotFound, users intact.
+	if err := a.RemoveUser(context.Background(), "ghost"); !errors.Is(err, store.ErrUserNotFound) {
+		t.Fatalf("RemoveUser(ghost) with 3 users = %v, want store.ErrUserNotFound", err)
+	} else if !strings.Contains(err.Error(), "ghost") {
+		t.Fatalf("RemoveUser(ghost) = %q, want the name in the message", err)
+	}
+	if n, _ := db.UserCount(); n != 3 {
+		t.Fatalf("UserCount after failed remove = %d, want 3", n)
+	}
+	// Single-user install: nonexistent name is the not-found error, NOT
+	// the last-user guard (the guard only protects a REAL last user).
+	for _, u := range []string{"admin", "temp"} {
+		if err := a.RemoveUser(context.Background(), u); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := a.RemoveUser(context.Background(), "ghost"); !errors.Is(err, store.ErrUserNotFound) {
+		t.Fatalf("RemoveUser(ghost) with 1 user = %v, want store.ErrUserNotFound (not the last-user guard)", err)
+	}
+	// The real last user is still protected.
+	if err := a.RemoveUser(context.Background(), "third"); !errors.Is(err, store.ErrLastUser) {
+		t.Fatalf("RemoveUser(third) with 1 user = %v, want store.ErrLastUser", err)
+	}
+
+	// --- API level
+	db2 := newTestDB(t)
+	srv := NewServer(db2, NewProbeWorker(db2))
+	httpSrv := httptest.NewServer(srv.authGate())
+	defer httpSrv.Close()
+	jar, _ := cookiejar.New(nil)
+	client := &http.Client{Jar: jar}
+	do := func(method, path, body string) (int, string) {
+		t.Helper()
+		req, err := http.NewRequest(method, httpSrv.URL+path, strings.NewReader(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		b, _ := io.ReadAll(resp.Body)
+		return resp.StatusCode, string(b)
+	}
+
+	// Setup-mode bootstrap: admin is the ONLY user.
+	if code, body := do(http.MethodPost, "/api/auth/users", `{"username":"admin","password":"secretpw123"}`); code != 200 {
+		t.Fatalf("bootstrap: got %d (%s), want 200", code, body)
+	}
+	if code, body := do(http.MethodPost, "/api/auth/login", `{"username":"admin","password":"secretpw123"}`); code != 200 {
+		t.Fatalf("login: got %d (%s), want 200", code, body)
+	}
+	// Single-user install: 404, NOT the last-user 400, NOT a 200.
+	if code, body := do(http.MethodDelete, "/api/auth/users/ghost", `{"current_password": "secretpw123"}`); code != 404 {
+		t.Fatalf("DELETE ghost (1 user): got %d (%s), want 404", code, body)
+	} else if !strings.Contains(body, "no such user") {
+		t.Fatalf("DELETE ghost (1 user): body %q, want the not-found message", body)
+	}
+	// Two-user install: the db.RemoveUser path — also 404.
+	if code, body := do(http.MethodPost, "/api/auth/users", `{"username":"temp","password":"secretpw123","current_password": "secretpw123"}`); code != 200 {
+		t.Fatalf("add temp: got %d (%s), want 200", code, body)
+	}
+	if code, body := do(http.MethodDelete, "/api/auth/users/ghost", `{"current_password": "secretpw123"}`); code != 404 {
+		t.Fatalf("DELETE ghost (2 users): got %d (%s), want 404", code, body)
+	}
+	// The real users are intact.
+	if code, body := do(http.MethodGet, "/api/auth/status", ""); code != 200 || !strings.Contains(body, "admin") {
+		t.Fatalf("status after failed deletes: %d (%s), want admin still present", code, body)
+	}
+	// A real removal still succeeds (happy path intact).
+	if code, body := do(http.MethodDelete, "/api/auth/users/temp", `{"current_password": "secretpw123"}`); code != 200 {
+		t.Fatalf("DELETE temp (real user): got %d (%s), want 200", code, body)
+	}
+}
+
+// ---- consolidated from tag_admin_gate_test.go ----
+
+// DELETE /api/tags is a fleet-wide destructive rewrite, so it is admin-gated
+// (a non-admin gets 403; an admin reaches the handler).
+
+func TestNonAdminCannotDeleteTags(t *testing.T) {
+	_, httpSrv, _, _ := adminFlagServer(t)
+
+	jar, _ := cookiejar.New(nil)
+	admin := &http.Client{Jar: jar}
+	bootstrapAdmin(t, admin, httpSrv.URL)
+	if code := postJSONStatus(t, admin, httpSrv.URL+"/api/auth/login",
+		`{"username":"admin","password":"secretpw"}`); code != 200 {
+		t.Fatalf("admin login: %d", code)
+	}
+	if code := postJSONStatus(t, admin, httpSrv.URL+"/api/auth/users",
+		`{"username":"helper","password":"helperpw1","current_password": "secretpw"}`); code != 200 {
+		t.Fatalf("admin add helper: %d", code)
+	}
+	hjar, _ := cookiejar.New(nil)
+	helper := &http.Client{Jar: hjar}
+	if code := postJSONStatus(t, helper, httpSrv.URL+"/api/auth/login",
+		`{"username":"helper","password":"helperpw1"}`); code != 200 {
+		t.Fatalf("helper login: %d", code)
+	}
+
+	if code := requestStatus(t, helper, http.MethodDelete, httpSrv.URL+"/api/tags?tag=alerting", ""); code != http.StatusForbidden {
+		t.Fatalf("non-admin DELETE /api/tags: code = %d, want 403", code)
+	}
+	// Admin still reaches the handler (unknown tag is a benign no-op).
+	if code := requestStatus(t, admin, http.MethodDelete, httpSrv.URL+"/api/tags?tag=alerting", ""); code != http.StatusOK {
+		t.Fatalf("admin DELETE /api/tags: code = %d, want 200", code)
+	}
+}
+
+// ---- consolidated from throttle_key_test.go ----
+
+// Login-throttle bucketing: CGNAT/overlay (100.64.0.0/10) is per-IP, like
+// RFC1918; public and the rest of overlay space stay /24.
+
+func TestThrottleKeyBuckets(t *testing.T) {
+	cases := []struct {
+		in, want string
+		why      string
+	}{
+		{"100.64.5.6", "100.64.5.6", "CGNAT/overlay is per-IP, not /24"},
+		{"100.127.255.9", "100.127.255.9", "top of 100.64.0.0/10 still per-IP"},
+		{"100.128.0.1", "100.128.0.0", "just above /10 returns to /24 bucketing"},
+		{"192.168.1.5", "192.168.1.5", "RFC1918 per-IP (unchanged)"},
+		{"8.8.8.8", "8.8.8.0", "public /24 (unchanged)"},
+		{"203.0.113.77", "203.0.113.0", "public /24 (unchanged)"},
+	}
+	for _, c := range cases {
+		if got := throttleKey(c.in); got != c.want {
+			t.Errorf("throttleKey(%s) = %s, want %s (%s)", c.in, got, c.want, c.why)
+		}
+	}
+}
+
+// ---- consolidated from throttle_sweep_test.go ----
+
+// Login-throttle + session-map sweeps are rate-limited (a spray must not pay
+// an O(n) walk per login) and the throttle map carries a hard memory cap.
+
+func TestThrottleSweepRateLimited(t *testing.T) {
+	a := NewAuthState(newTestDB(t))
+	now := time.Now()
+	stale := now.Add(-2 * loginFailWindow)
+
+	seed := func() {
+		a.loginThrottle.Lock()
+		a.ensureThrottleMaps()
+		for i := 0; i < throttleSweepThreshold+50; i++ {
+			a.loginThrottle.fails[fmt.Sprintf("10.%d.%d.%d", (i/65536)%256, (i/256)%256, i%256)] = []time.Time{now}
+		}
+		a.loginThrottle.fails["9.9.9.9"] = []time.Time{stale}
+		a.loginThrottle.Unlock()
+	}
+	hasStale := func() bool {
+		a.loginThrottle.Lock()
+		defer a.loginThrottle.Unlock()
+		_, ok := a.loginThrottle.fails["9.9.9.9"]
+		return ok
+	}
+
+	seed()
+	a.beginAttempt("1.1.1.1") // first past-threshold call: sweeps
+	if hasStale() {
+		t.Fatal("first past-threshold attempt should sweep stale entries")
+	}
+	// Re-seed the stale entry; the next attempt is inside the sweep
+	// interval, so the sweep must NOT run (this is the O(n^2) fix).
+	a.loginThrottle.Lock()
+	a.loginThrottle.fails["9.9.9.9"] = []time.Time{stale}
+	a.loginThrottle.Unlock()
+	a.beginAttempt("1.1.1.2")
+	if !hasStale() {
+		t.Fatal("sweep ran again inside the rate-limit window")
+	}
+	// Force the window open: sweep resumes.
+	a.loginThrottle.Lock()
+	a.loginThrottle.nextSweep = time.Time{}
+	a.loginThrottle.Unlock()
+	a.beginAttempt("1.1.1.3")
+	if hasStale() {
+		t.Fatal("sweep did not run once the interval elapsed")
+	}
+}
+
+func TestThrottleHardCapResets(t *testing.T) {
+	origCap, origThresh := throttleHardCap, throttleSweepThreshold
+	defer func() { throttleHardCap, throttleSweepThreshold = origCap, origThresh }()
+	throttleSweepThreshold = 10 // sweep gate must open for the cap branch to run
+	throttleHardCap = 15
+	a := NewAuthState(newTestDB(t))
+	now := time.Now()
+	a.loginThrottle.Lock()
+	a.ensureThrottleMaps()
+	for i := 0; i < 20; i++ { // all in-window: the sweep cannot prune
+		a.loginThrottle.fails[fmt.Sprintf("10.0.0.%d", i)] = []time.Time{now}
+	}
+	a.loginThrottle.lockout["10.0.0.3"] = now.Add(loginLockout)
+	a.loginThrottle.Unlock()
+
+	if ok, _ := a.beginAttempt("1.2.3.4"); !ok {
+		t.Fatal("fresh IP must be allowed")
+	}
+	a.loginThrottle.Lock()
+	n := len(a.loginThrottle.fails)
+	l := len(a.loginThrottle.lockout)
+	a.loginThrottle.Unlock()
+	if n > 20 { // one entry re-added for 1.2.3.4
+		t.Fatalf("hard cap did not reset the spray map: %d entries", n)
+	}
+	if l > 1 {
+		t.Fatalf("hard cap did not clear the lockout map: %d entries", l)
+	}
+}
+
+func TestSessionSweepRateLimited(t *testing.T) {
+	a := NewAuthState(newTestDB(t))
+	if err := a.AddUserMode(context.Background(), "admin", "secretpw", true); err != nil {
+		t.Fatal(err)
+	}
+	// Isolate from the per-user session cap: this test seeds 68 same-user
+	// sessions (all created:now) to exercise the sweep rate-limit. The cap
+	// (default 32) would evict one on each CreateSession below, and with all
+	// created times equal it could evict "expired2" — flaking the assertion.
+	origCap := maxSessionsPerUser
+	maxSessionsPerUser = 1000
+	t.Cleanup(func() { maxSessionsPerUser = origCap })
+	// The expired entries belong to ANOTHER user: CreateSession now prunes
+	// the logging-in user's own expired sessions inline (m1), which would
+	// bypass the global-sweep rate limit this test pins. A bystander's
+	// expired session is reclaimed only by the rate-limited sweep.
+	now := time.Now()
+	a.mu.Lock()
+	for i := 0; i < 68; i++ {
+		a.sessions[fmt.Sprintf("tok%03d", i)] = authSession{user: "admin", expiry: now.Add(time.Hour), created: now, cookieIssued: now}
+	}
+	a.sessions["expired"] = authSession{user: "bystander", expiry: now.Add(-time.Minute), created: now, cookieIssued: now}
+	a.mu.Unlock()
+
+	if _, ok, _ := a.CreateSession(context.Background(), "admin", "secretpw", false); !ok {
+		t.Fatal("CreateSession failed")
+	}
+	a.mu.Lock()
+	_, gone := a.sessions["expired"]
+	a.mu.Unlock()
+	if gone {
+		t.Fatal("first past-threshold CreateSession should sweep the expired session")
+	}
+
+	a.mu.Lock()
+	a.sessions["expired2"] = authSession{user: "bystander", expiry: now.Add(-time.Minute), created: now, cookieIssued: now}
+	a.mu.Unlock()
+	if _, ok, _ := a.CreateSession(context.Background(), "admin", "secretpw", false); !ok {
+		t.Fatal("CreateSession failed")
+	}
+	a.mu.Lock()
+	_, still := a.sessions["expired2"]
+	a.mu.Unlock()
+	if !still {
+		t.Fatal("session sweep ran inside the rate-limit window")
 	}
 }
