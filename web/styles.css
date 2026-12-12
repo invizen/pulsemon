@@ -85,3 +85,12 @@
     #grid .h-9 { height: 26px; padding: 2px 4px; }
     #grid [class*="mb-1"] { margin-bottom: 2px; }
     #grid [class*="pt-1.5"] { padding-top: 5px; }
+
+/* 2026-12-12: optical alignment — the mark's pulse line and the version pill
+   sit at the flex-row box center, while the wordmark's baseline runs lower
+   (line box carries descender space). Nudge both down 2px so their baselines
+   read level with "pulsemon". Centered-by-box was measurably right (0.2px)
+   but optically high; the eye aligns baselines, not boxes.
+   Mark takes 4px (user: pill good at 2, logo still a bit high), pills 2px. */
+.brand-mark { position: relative; top: 4px; }
+#app-ver, #update-pill { position: relative; top: 2px; }
