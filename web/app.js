@@ -59,7 +59,8 @@ const ACT = {
   setGraphRange, confirmClearHistory, setTag, openInspector, echoPing,
   togglePause, cloneSensor, confirmInlineDelete, removeFormTag, startUpdate,
   undismissUpdate, dismissUpdate, copyCmd, removeAuthUser, toggleScopeItem,
-  toggleProvider, testWebhook, clearFilters, setType
+  toggleProvider, testWebhook, clearFilters, setType,
+  schedFormToggle, schedToggle, schedDelete
 };
 document.addEventListener('click', e => {
   const el = e.target.closest ? e.target.closest('[data-act]') : null;
@@ -95,7 +96,7 @@ let authState = null;
 let meIsAdmin = true;
 function applyAdminVisibility() {
   const hide = !meIsAdmin;
-  for (const id of ['alerts-btn', 'settings-btn', 'update-pill', 'tls-panel', 'maint-row', 'new-sensor-btn', 'empty-add-btn', 'clear-hist-btn', 'clear-activity-btn', 'unauth-update-row']) {
+  for (const id of ['alerts-btn', 'settings-btn', 'update-pill', 'tls-panel', 'maint-section', 'new-sensor-btn', 'empty-add-btn', 'clear-hist-btn', 'clear-activity-btn', 'unauth-update-row']) {
     const el = $(id);
     if (el) el.classList.toggle('hidden', hide);
   }
@@ -1307,6 +1308,7 @@ async function openSettings() {
     const s = await api('/api/settings');
     SETTINGS = s;
     setMaintUI(SETTINGS.maintenance_mode === true);
+    loadSchedWindows();
     renderTLSStatus(s.tls);
     renderAuthPanel();
     $('f-tls-cert-file').value = '';$('f-tls-key-file').value = '';
@@ -1816,6 +1818,138 @@ async function toggleMaint() {
     setMsg('failed: ' + e.message, 'bad');
   } finally { maintBusy = false; }
 }
+
+// ---------- Scheduled maintenance windows ----------
+// The reconciler (maint_sched.go) enters/leaves maintenance mode at window
+// boundaries; these controls CRUD the windows (all mutations answer with
+// the full list — one render path). Manual Pause/Resume always wins; a
+// failed toggle re-fetches so the checkbox can never lie.
+const SCHED_DAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+let schedWindows = [];
+
+function fmtSchedMin(m) {
+  return String(Math.floor(m / 60)).padStart(2, '0') + ':' + String(m % 60).padStart(2, '0');
+}
+function schedSummary(w) {
+  const when = w.repeat === 'weekly'
+    ? (w.days || []).map(d => SCHED_DAYS[d]).join(', ')
+    : 'Daily';
+  // Display as Start – End (the API still stores start+duration); a window
+  // that ends at or before its start crossed midnight.
+  const end = (w.start_min + w.dur_min) % 1440;
+  const wrap = end <= w.start_min ? ' (+1d)' : '';
+  return when + ' ' + fmtSchedMin(w.start_min) + ' – ' + fmtSchedMin(end) + wrap;
+}
+function renderSchedList() {
+  const list = $('sched-list'), empty = $('sched-empty');
+  if (!list) return;
+  if (!schedWindows.length) {
+    list.innerHTML = '';
+    empty.classList.remove('hidden');
+    return;
+  }
+  empty.classList.add('hidden');
+  // innerHTML is safe here exactly as everywhere else in this app: every
+  // interpolated string goes through esc(), and w.id is a server-generated
+  // UUID (dataArgs additionally escapes & and ").
+  list.innerHTML = schedWindows.map(w => {
+    const label = w.label ? ' <span class="text-slate-500">(' + esc(w.label) + ')</span>' : '';
+    const dim = w.enabled ? '' : ' line-through text-slate-600';
+    return '<div class="flex items-center justify-between gap-2 border border-surface-800 rounded-lg px-2 py-1.5 bg-surface-900/60">' +
+      '<label class="flex items-center gap-2 min-w-0 cursor-pointer">' +
+      '<input type="checkbox"' + (w.enabled ? ' checked' : '') + ' data-act="schedToggle" ' + dataArgs(w.id) + ' class="accent-emerald-500 shrink-0">' +
+      '<span class="text-[11px] font-mono truncate' + dim + '">' + esc(schedSummary(w)) + label + '</span>' +
+      '</label>' +
+      '<button type="button" data-act="schedDelete" ' + dataArgs(w.id) + ' title="Delete window" class="p-1 rounded text-slate-500 hover:text-bad transition shrink-0"><i class="ph ph-trash text-[13px]"></i></button>' +
+      '</div>';
+  }).join('');
+}
+async function loadSchedWindows() {
+  try {
+    const r = await api('/api/maintenance-windows');
+    schedWindows = r.windows || [];
+  } catch (e) {
+    schedWindows = [];
+    setMsg('Failed to load scheduled windows: ' + (e.message || 'request failed'), 'bad');
+  }
+  renderSchedList();
+}
+function schedFormToggle() {
+  const f = $('sched-form');
+  f.classList.toggle('hidden');
+  if (f.classList.contains('hidden')) return;
+  $('sched-err').classList.add('hidden');
+  $('sched-label').value = '';
+  $('sched-repeat').value = 'daily';
+  $('sched-start').value = '05:00';
+  $('sched-end').value = '05:45';
+  document.querySelectorAll('#sched-days input').forEach(c => { c.checked = false; });
+  schedSyncDays();
+}
+function schedSyncDays() {
+  const weekly = $('sched-repeat').value === 'weekly';
+  const d = $('sched-days');
+  d.classList.toggle('hidden', !weekly);
+  d.classList.toggle('flex', weekly);
+}
+async function schedToggle(id) {
+  const w = schedWindows.find(x => x.id === id);
+  const next = !(w && w.enabled);
+  try {
+    const r = await api('/api/maintenance-windows/' + encodeURIComponent(id), { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ enabled: next }) });
+    schedWindows = r.windows || [];
+    renderSchedList();
+  } catch (e) {
+    setMsg('failed: ' + e.message, 'bad');
+    loadSchedWindows();
+  }
+}
+async function schedDelete(id) {
+  try {
+    const r = await api('/api/maintenance-windows/' + encodeURIComponent(id), { method: 'DELETE' });
+    schedWindows = r.windows || [];
+    renderSchedList();
+    setMsg('window deleted', 'ok');
+  } catch (e) {
+    setMsg('failed: ' + e.message, 'bad');
+  }
+}
+async function schedCreate(ev) {
+  ev.preventDefault();
+  const repeat = $('sched-repeat').value;
+  const days = repeat === 'weekly'
+    ? Array.from(document.querySelectorAll('#sched-days input:checked')).map(c => parseInt(c.value, 10))
+    : [];
+  const startV = $('sched-start').value;
+  const endV = $('sched-end').value;
+  if (!/^\d{2}:\d{2}$/.test(startV)) { schedShowErr('start time required'); return; }
+  if (!/^\d{2}:\d{2}$/.test(endV)) { schedShowErr('end time required'); return; }
+  const start = parseInt(startV.slice(0, 2), 10) * 60 + parseInt(startV.slice(3), 10);
+  const end = parseInt(endV.slice(0, 2), 10) * 60 + parseInt(endV.slice(3), 10);
+  if (end === start) { schedShowErr('end must differ from start'); return; }
+  const body = {
+    label: $('sched-label').value.trim(),
+    repeat: repeat,
+    days: days,
+    start_min: start,
+    // End-before-start wraps past midnight; the API keeps start+duration.
+    dur_min: (end - start + 1440) % 1440
+  };
+  try {
+    const r = await api('/api/maintenance-windows', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+    schedWindows = r.windows || [];
+    renderSchedList();
+    $('sched-form').classList.add('hidden');
+    setMsg('maintenance window added', 'ok');
+  } catch (e) {
+    schedShowErr(e.message || 'request failed');
+  }
+}
+function schedShowErr(m) { const el = $('sched-err'); el.textContent = m; el.classList.remove('hidden'); }
+// Direct wiring (the script tag is end-of-body, so the DOM is ready):
+// form submit + the repeat select's day-row visibility.
+$('sched-form').addEventListener('submit', schedCreate);
+$('sched-repeat').addEventListener('change', schedSyncDays);
 
 // allow_unauth_update: opt-in to the in-dashboard self-update button on
 // auth-off (trusted-LAN) installs. The toggle is a SETUP control in the

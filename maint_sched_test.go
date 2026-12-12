@@ -1,0 +1,337 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+
+	"pulsemon/internal/store"
+)
+
+// ---------- window math (pure) ----------
+
+func TestWindowActiveAt(t *testing.T) {
+	// 2026-12-13 is a Sunday; times are LOCAL (windowActiveAt reads
+	// t.Hour()/t.Weekday()).
+	sun := time.Date(2026, 12, 13, 0, 0, 0, 0, time.Local)
+	mon := sun.Add(24 * time.Hour)
+	wed := sun.Add(72 * time.Hour) // Dec 13 is a SUNDAY: +72h = Wednesday (+48h is Tuesday)
+	at := func(day time.Time, h, m int) time.Time {
+		return day.Add(time.Duration(h)*time.Hour + time.Duration(m)*time.Minute)
+	}
+
+	daily45 := store.MaintWindow{Repeat: "daily", StartMin: 5 * 60, DurMin: 45}
+	weeklySun := store.MaintWindow{Repeat: "weekly", Days: []int{0}, StartMin: 2 * 60, DurMin: 120}
+	weeklySunWed := store.MaintWindow{Repeat: "weekly", Days: []int{0, 3}, StartMin: 2 * 60, DurMin: 60}
+	wrapSun := store.MaintWindow{Repeat: "weekly", Days: []int{0}, StartMin: 23 * 60, DurMin: 240} // 23:00 -> 03:00
+	fullday := store.MaintWindow{Repeat: "daily", StartMin: 6 * 60, DurMin: 1440}
+
+	cases := []struct {
+		name string
+		w    store.MaintWindow
+		t    time.Time
+		want bool
+	}{
+		{"daily start inclusive", daily45, at(mon, 5, 0), true},
+		{"daily inside", daily45, at(mon, 5, 44), true},
+		{"daily end exclusive", daily45, at(mon, 5, 45), false},
+		{"daily before", daily45, at(mon, 4, 59), false},
+		{"weekly matching day inside", weeklySun, at(sun, 3, 59), true},
+		{"weekly end exclusive", weeklySun, at(sun, 4, 0), false},
+		{"weekly wrong day", weeklySun, at(mon, 2, 30), false},
+		{"weekly multi-day hit", weeklySunWed, at(wed, 2, 30), true},
+		{"weekly multi-day miss", weeklySunWed, at(mon, 2, 30), false},
+		{"wrap pre-midnight", wrapSun, at(sun, 23, 30), true},
+		{"wrap just before midnight", wrapSun, at(sun, 23, 59), true},
+		{"wrap post-midnight next day", wrapSun, at(mon, 0, 30), true},
+		{"wrap post-midnight inside", wrapSun, at(mon, 2, 59), true},
+		{"wrap post-midnight end exclusive", wrapSun, at(mon, 3, 0), false},
+		{"wrap day before start", wrapSun, at(sun, 22, 59), false},
+		{"wrap monday evening not re-entered", wrapSun, at(mon, 23, 30), false},
+		{"fullday any time", fullday, at(mon, 3, 17), true},
+		{"fullday midnight", fullday, at(sun, 0, 0), true},
+	}
+	for _, c := range cases {
+		if got := windowActiveAt(c.w, c.t); got != c.want {
+			t.Errorf("%s: windowActiveAt = %v, want %v", c.name, got, c.want)
+		}
+	}
+}
+
+// ---------- reconciler ----------
+
+const maintSeedActive2 = `INSERT INTO sensors (id, name, target, interval_s, timeout_ms, loss_warn, down_after, spike_mult, state, status, created_at) VALUES ('a2', 'beta', '192.0.2.2', 60, 1000, 25, 2, 3, 'active', 'up', '2026-01-01T00:00:00Z')`
+
+func insertTestWindow(t *testing.T, db *store.Store, w store.MaintWindow) store.MaintWindow {
+	t.Helper()
+	created, err := db.InsertMaintWindow(context.Background(), w)
+	if err != nil {
+		t.Fatalf("insert window: %v", err)
+	}
+	return created
+}
+
+func assertStates(t *testing.T, db *store.Store, want map[string]string) {
+	t.Helper()
+	for id, w := range want {
+		if got := sensorState(t, db, id); got != w {
+			t.Fatalf("sensor %s = %s, want %s", id, got, w)
+		}
+	}
+}
+
+// TestSchedEnterLeavesCycle pins the full scheduled cycle: window start
+// enters (snapshot = the ACTIVE set only), window end leaves (snapshot set
+// resumes; the user-paused sensor stays paused; source cleared).
+func TestSchedEnterLeavesCycle(t *testing.T) {
+	db := newMaintTestDB(t, []string{maintSeedActive, maintSeedActive2, maintSeedPaused})
+	srv := NewServer(db, NewProbeWorker(db))
+	now := time.Date(2026, 12, 14, 5, 0, 0, 0, time.Local) // a Monday
+	w := insertTestWindow(t, db, store.MaintWindow{Label: "nightly", Repeat: "daily", StartMin: 5 * 60, DurMin: 45, Enabled: true})
+	ctx := context.Background()
+
+	// Window start: enter.
+	srv.schedReconcile(ctx, now)
+	if db.GetSetting("maintenance_mode") != "1" {
+		t.Fatal("mode not ON at window start")
+	}
+	if got, want := db.GetSetting(maintSourceSetting), "sched:"+w.ID; got != want {
+		t.Fatalf("source = %q, want %q", got, want)
+	}
+	assertStates(t, db, map[string]string{"a1": "paused", "a2": "paused", "u1": "paused"})
+
+	// Mid-window: idempotent, nothing changes.
+	srv.schedReconcile(ctx, now.Add(20*time.Minute))
+	if db.GetSetting("maintenance_mode") != "1" {
+		t.Fatal("mode flipped mid-window")
+	}
+
+	// Window end (05:46 > 05:45): leave.
+	srv.schedReconcile(ctx, now.Add(46*time.Minute))
+	if db.GetSetting("maintenance_mode") != "0" {
+		t.Fatal("mode not OFF at window end")
+	}
+	if db.GetSetting(maintSourceSetting) != "" {
+		t.Fatalf("source not cleared: %q", db.GetSetting(maintSourceSetting))
+	}
+	// The user-paused sensor was never in the snapshot — it stays paused.
+	assertStates(t, db, map[string]string{"a1": "active", "a2": "active", "u1": "paused"})
+}
+
+// TestSchedManualResumeMidWindowIsNoOp pins the operator's exact scenario:
+// window starts (scheduler enters), the operator manually resumes mid-window,
+// the window end must be a no-op — the scheduler never fights a manual toggle.
+func TestSchedManualResumeMidWindowIsNoOp(t *testing.T) {
+	db := newMaintTestDB(t, []string{maintSeedActive, maintSeedPaused})
+	srv := NewServer(db, NewProbeWorker(db))
+	now := time.Date(2026, 12, 14, 5, 0, 0, 0, time.Local)
+	insertTestWindow(t, db, store.MaintWindow{Repeat: "daily", StartMin: 5 * 60, DurMin: 45, Enabled: true})
+	ctx := context.Background()
+
+	srv.schedReconcile(ctx, now)                     // 05:00 enter
+	putMaint(t, srv, false)                          // 05:30 the operator resumes manually
+	srv.schedReconcile(ctx, now.Add(46*time.Minute)) // 05:46 window end
+
+	if db.GetSetting("maintenance_mode") != "0" {
+		t.Fatal("mode not OFF — scheduler re-asserted over the manual leave")
+	}
+	if db.GetSetting(maintSourceSetting) != "" {
+		t.Fatalf("source not cleared by the manual leave: %q", db.GetSetting(maintSourceSetting))
+	}
+	assertStates(t, db, map[string]string{"a1": "active", "u1": "paused"})
+}
+
+// TestSchedManualEnterWins pins the mirror: a MANUAL mode ON before the
+// window is never touched — no re-stamp at window start, no auto-leave at
+// window end.
+func TestSchedManualEnterWins(t *testing.T) {
+	db := newMaintTestDB(t, []string{maintSeedActive, maintSeedPaused})
+	srv := NewServer(db, NewProbeWorker(db))
+	now := time.Date(2026, 12, 14, 5, 0, 0, 0, time.Local)
+	insertTestWindow(t, db, store.MaintWindow{Repeat: "daily", StartMin: 5 * 60, DurMin: 45, Enabled: true})
+	ctx := context.Background()
+
+	putMaint(t, srv, true)                           // manual enter before the window
+	srv.schedReconcile(ctx, now)                     // window start — hands off
+	srv.schedReconcile(ctx, now.Add(46*time.Minute)) // window end — hands off
+
+	if db.GetSetting("maintenance_mode") != "1" {
+		t.Fatal("scheduler left a manual mode ON")
+	}
+	if got := db.GetSetting(maintSourceSetting); got != "manual" {
+		t.Fatalf("source = %q, want manual (scheduler must not restamp)", got)
+	}
+	assertStates(t, db, map[string]string{"a1": "paused", "u1": "paused"})
+}
+
+// TestSchedOverlapExitsAfterLast pins overlap semantics: two windows active
+// at once enter ONCE and leave only when the LAST one ends.
+func TestSchedOverlapExitsAfterLast(t *testing.T) {
+	db := newMaintTestDB(t, []string{maintSeedActive})
+	srv := NewServer(db, NewProbeWorker(db))
+	now := time.Date(2026, 12, 14, 5, 0, 0, 0, time.Local)
+	insertTestWindow(t, db, store.MaintWindow{Label: "short", Repeat: "daily", StartMin: 5 * 60, DurMin: 60, Enabled: true}) // 05:00-06:00
+	insertTestWindow(t, db, store.MaintWindow{Label: "long", Repeat: "daily", StartMin: 5 * 60, DurMin: 120, Enabled: true}) // 05:00-07:00
+	ctx := context.Background()
+
+	srv.schedReconcile(ctx, now)
+	if db.GetSetting("maintenance_mode") != "1" || !strings.HasPrefix(db.GetSetting(maintSourceSetting), "sched:") {
+		t.Fatal("first window did not enter with a sched source")
+	}
+	// First window ended, second still active: must NOT leave.
+	srv.schedReconcile(ctx, now.Add(61*time.Minute))
+	if db.GetSetting("maintenance_mode") != "1" {
+		t.Fatal("left while the overlapping window was still active")
+	}
+	// Last window ended: leave.
+	srv.schedReconcile(ctx, now.Add(121*time.Minute))
+	if db.GetSetting("maintenance_mode") != "0" {
+		t.Fatal("did not leave after the last window ended")
+	}
+}
+
+// TestSchedSourceStampsManualPath pins the ownership invariant the
+// manual-wins rule rests on: the manual settings path stamps "manual" on
+// enter and clears it on leave (same tx as the transition).
+func TestSchedSourceStampsManualPath(t *testing.T) {
+	db := newMaintTestDB(t, []string{maintSeedActive})
+	srv := NewServer(db, NewProbeWorker(db))
+
+	putMaint(t, srv, true)
+	if got := db.GetSetting(maintSourceSetting); got != "manual" {
+		t.Fatalf("source after manual enter = %q, want manual", got)
+	}
+	putMaint(t, srv, false)
+	if got := db.GetSetting(maintSourceSetting); got != "" {
+		t.Fatalf("source after manual leave = %q, want empty", got)
+	}
+}
+
+// TestSchedDisabledWindowIgnored pins that a disabled window never fires.
+func TestSchedDisabledWindowIgnored(t *testing.T) {
+	db := newMaintTestDB(t, []string{maintSeedActive})
+	srv := NewServer(db, NewProbeWorker(db))
+	now := time.Date(2026, 12, 14, 5, 0, 0, 0, time.Local)
+	insertTestWindow(t, db, store.MaintWindow{Repeat: "daily", StartMin: 5 * 60, DurMin: 45, Enabled: false})
+
+	srv.schedReconcile(context.Background(), now)
+	// A fresh DB has maintenance_mode UNSET ("") — assert the window did
+	// not fire (mode must not be "1"), not that it equals "0".
+	if db.GetSetting("maintenance_mode") == "1" {
+		t.Fatal("disabled window fired")
+	}
+}
+
+// ---------- API ----------
+
+func maintWinReq(t *testing.T, srv *Server, method, path, body string) *httptest.ResponseRecorder {
+	t.Helper()
+	var req *http.Request
+	if body == "" {
+		req, _ = http.NewRequest(method, path, nil)
+	} else {
+		req, _ = http.NewRequest(method, path, bytes.NewBufferString(body))
+	}
+	rr := httptest.NewRecorder()
+	srv.Mux().ServeHTTP(rr, req)
+	return rr
+}
+
+func TestMaintWindowAPICRUD(t *testing.T) {
+	db := newMaintTestDB(t, nil)
+	srv := NewServer(db, NewProbeWorker(db))
+
+	// Create.
+	rr := maintWinReq(t, srv, http.MethodPost, "/api/maintenance-windows",
+		`{"label":"nightly","repeat":"daily","start_min":300,"dur_min":45}`)
+	if rr.Code != http.StatusCreated {
+		t.Fatalf("POST = %d, want 201: %s", rr.Code, rr.Body.String())
+	}
+	var list struct {
+		Windows []store.MaintWindow `json:"windows"`
+	}
+	if err := json.Unmarshal(rr.Body.Bytes(), &list); err != nil {
+		t.Fatalf("decode list: %v", err)
+	}
+	if len(list.Windows) != 1 {
+		t.Fatalf("list after create = %d windows", len(list.Windows))
+	}
+	w := list.Windows[0]
+	if w.Label != "nightly" || w.Repeat != "daily" || w.StartMin != 300 || w.DurMin != 45 || !w.Enabled {
+		t.Fatalf("created window round-trip wrong: %+v", w)
+	}
+
+	// Toggle off.
+	rr = maintWinReq(t, srv, http.MethodPatch, "/api/maintenance-windows/"+w.ID, `{"enabled":false}`)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("PATCH = %d: %s", rr.Code, rr.Body.String())
+	}
+	json.Unmarshal(rr.Body.Bytes(), &list)
+	if len(list.Windows) != 1 || list.Windows[0].Enabled {
+		t.Fatalf("window not disabled after PATCH: %+v", list.Windows)
+	}
+
+	// Delete.
+	rr = maintWinReq(t, srv, http.MethodDelete, "/api/maintenance-windows/"+w.ID, "")
+	if rr.Code != http.StatusOK {
+		t.Fatalf("DELETE = %d: %s", rr.Code, rr.Body.String())
+	}
+	json.Unmarshal(rr.Body.Bytes(), &list)
+	if len(list.Windows) != 0 {
+		t.Fatalf("list after delete = %d windows", len(list.Windows))
+	}
+
+	// Unknown id -> 404 on both mutations.
+	if rr := maintWinReq(t, srv, http.MethodPatch, "/api/maintenance-windows/nope", `{"enabled":true}`); rr.Code != http.StatusNotFound {
+		t.Fatalf("PATCH unknown = %d, want 404", rr.Code)
+	}
+	if rr := maintWinReq(t, srv, http.MethodDelete, "/api/maintenance-windows/nope", ""); rr.Code != http.StatusNotFound {
+		t.Fatalf("DELETE unknown = %d, want 404", rr.Code)
+	}
+}
+
+func TestMaintWindowValidation(t *testing.T) {
+	db := newMaintTestDB(t, nil)
+	srv := NewServer(db, NewProbeWorker(db))
+
+	bad := []string{
+		`{"repeat":"monthly","start_min":0,"dur_min":5}`,
+		`{"repeat":"weekly","start_min":0,"dur_min":5}`,                                          // weekly needs days
+		`{"repeat":"weekly","days":[7],"start_min":0,"dur_min":5}`,                               // day out of range
+		`{"repeat":"daily","start_min":1440,"dur_min":5}`,                                        // start out of range
+		`{"repeat":"daily","start_min":-1,"dur_min":5}`,                                          // start negative
+		`{"repeat":"daily","start_min":0,"dur_min":0}`,                                           // dur zero
+		`{"repeat":"daily","start_min":0,"dur_min":1441}`,                                        // dur over
+		`{"repeat":"daily","dur_min":5}`,                                                         // missing start
+		`{"repeat":"daily","start_min":0}`,                                                       // missing dur
+		`{"label":"` + strings.Repeat("x", 65) + `","repeat":"daily","start_min":0,"dur_min":5}`, // label too long
+		`{"repeat":"daily","start_min":0,"dur_min":5,"bogus":1}`,                                 // unknown field
+	}
+	for _, body := range bad {
+		rr := maintWinReq(t, srv, http.MethodPost, "/api/maintenance-windows", body)
+		if rr.Code != http.StatusBadRequest {
+			t.Errorf("POST %s = %d, want 400: %s", body, rr.Code, rr.Body.String())
+		}
+	}
+	// Nothing partial committed.
+	rr := maintWinReq(t, srv, http.MethodGet, "/api/maintenance-windows", "")
+	var list struct {
+		Windows []store.MaintWindow `json:"windows"`
+	}
+	json.Unmarshal(rr.Body.Bytes(), &list)
+	if len(list.Windows) != 0 {
+		t.Fatalf("rejected creates leaked rows: %d", len(list.Windows))
+	}
+
+	// Midnight start + full-day duration are VALID (0 and 1440 are in range).
+	rr = maintWinReq(t, srv, http.MethodPost, "/api/maintenance-windows",
+		`{"repeat":"daily","start_min":0,"dur_min":1440}`)
+	if rr.Code != http.StatusCreated {
+		t.Fatalf("midnight fullday = %d, want 201: %s", rr.Code, rr.Body.String())
+	}
+}

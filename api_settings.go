@@ -475,6 +475,15 @@ func (s *Server) applySettingsTx(w http.ResponseWriter, r *http.Request, req *se
 			// stands and its post-commit effects cover the transition.
 			log.Printf("API: maintenance mode already ON (snapshot preserved)")
 		} else {
+			// Stamp the owner: the scheduled-maintenance reconciler
+			// leaves a mode ONLY when it owns it (maintenance_source =
+			// "sched:<id>"), so a manual enter must be marked here —
+			// the leave path clears the stamp. Same tx: the mode flag
+			// and its owner commit or roll back together.
+			if err := store.SetSettingInTx(r.Context(), tx, maintSourceSetting, "manual"); err != nil {
+				respondInternal(w, "save setting maintenance_source", err)
+				return maintenanceOutcome{}, false
+			}
 			maintRes = maintenanceOutcome{ran: true, entering: true, ids: ids}
 		}
 	} else if req.MaintMode != nil && !*req.MaintMode && maintAlreadyOn {
@@ -491,6 +500,13 @@ func (s *Server) applySettingsTx(w http.ResponseWriter, r *http.Request, req *se
 			// effects.
 			log.Printf("API: maintenance mode already OFF (concurrent leave won — no transition)")
 		} else {
+			// Clear the owner stamp (the manual path owns the mode
+			// only while it is ON; see the enter branch). Same tx as
+			// the transition.
+			if err := store.SetSettingInTx(r.Context(), tx, maintSourceSetting, ""); err != nil {
+				respondInternal(w, "clear setting maintenance_source", err)
+				return maintenanceOutcome{}, false
+			}
 			maintRes = maintenanceOutcome{ran: true, ids: ids}
 		}
 	}

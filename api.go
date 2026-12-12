@@ -52,6 +52,11 @@ type Server struct {
 	sensorCountMu    sync.Mutex
 	sensorCountCache int
 	sensorCountAt    time.Time
+	// schedNoSensorsLogged dedupes the maintenance reconciler's "window
+	// active but no sensors to pause" log: the condition persists across
+	// ticks, so log it once per streak (reset on a successful enter)
+	// instead of every 30s. Single-goroutine writer (StartMaintScheduler).
+	schedNoSensorsLogged bool
 }
 
 func NewServer(db *store.Store, pw *ProbeWorker) *Server {
@@ -145,6 +150,13 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("POST /api/settings/test", s.requireAdmin(s.handleSettingsTest))
 	s.mux.HandleFunc("POST /api/settings/tls", s.requireAdmin(s.handleTLSSettingsPut))
 	s.mux.HandleFunc("DELETE /api/settings/tls", s.requireAdmin(s.handleTLSSettingsDelete))
+	// Scheduled-maintenance windows (maint_sched.go / maint_api.go):
+	// operator config, same requireAdmin class as the settings routes.
+	// Mutations answer with the full window list (one UI render path).
+	s.mux.HandleFunc("GET /api/maintenance-windows", s.requireAdmin(s.handleMaintWindows))
+	s.mux.HandleFunc("POST /api/maintenance-windows", s.requireAdmin(s.handleMaintWindows))
+	s.mux.HandleFunc("PATCH /api/maintenance-windows/{id}", s.requireAdmin(s.handleMaintWindowByID))
+	s.mux.HandleFunc("DELETE /api/maintenance-windows/{id}", s.requireAdmin(s.handleMaintWindowByID))
 	s.mux.HandleFunc("GET /api/auth/status", s.handleAuthStatus)
 	s.mux.HandleFunc("POST /api/auth/login", s.handleAuthLogin)
 	s.mux.HandleFunc("POST /api/auth/logout", s.handleAuthLogout)

@@ -893,6 +893,30 @@ var schemaMigrations = []schemaMigration{
 			return nil
 		},
 	},
+	{
+		// 16: recurring scheduled-maintenance windows (maint_sched.go).
+		// The table is the schedule source of truth; the reconciler reads
+		// it each tick and drives the existing maintenance transitions.
+		// CREATE TABLE IF NOT EXISTS is the replay guard (a half-applied
+		// step can never wedge the boot).
+		name: "maintenance_windows table",
+		run: func(db *Store, tx *sql.Tx) error {
+			if _, err := tx.Exec(`CREATE TABLE IF NOT EXISTS maintenance_windows (
+				id TEXT PRIMARY KEY,
+				label TEXT NOT NULL DEFAULT '',
+				repeat_kind TEXT NOT NULL DEFAULT 'weekly',
+				days TEXT NOT NULL DEFAULT '',
+				start_min INTEGER NOT NULL,
+				dur_min INTEGER NOT NULL,
+				enabled INTEGER NOT NULL DEFAULT 1,
+				created_at TEXT NOT NULL
+			)`); err != nil {
+				return err
+			}
+			log.Println("schema: created maintenance_windows table")
+			return nil
+		},
+	},
 }
 
 // schemaVersionHead is the applied-migration count a fully-migrated DB
@@ -1227,6 +1251,18 @@ func (db *Store) SetSensorTags(id string, tags []string) error {
 // (the \x00 prefix matches no real setting) serializes colliding writers
 // into wait-then-succeed.
 const settingsTxLockKey = "\x00pulsemon-txlock"
+
+// PinSettingsWriteLock pins SQLite's write lock on the CALLER's deferred
+// tx with the settingsTxLockKey sentinel (see settingsTxLockKey). A
+// caller that folds a maintenance transition into its OWN transaction —
+// the scheduled-maintenance reconciler — pins before the transition, the
+// same way the standalone wrappers and the settings PUT handler do;
+// without the pin, a deferred reader tx that upgrades after a concurrent
+// commit fails fast with SQLITE_BUSY_SNAPSHOT.
+func PinSettingsWriteLock(ctx context.Context, tx *sql.Tx) error {
+	_, err := tx.ExecContext(ctx, "UPDATE settings SET value = value WHERE setting_key = ?", settingsTxLockKey)
+	return err
+}
 
 // ErrNoActiveSensors is returned by EnterMaintenanceWithFreshSnapshot when
 // the authoritative in-tx snapshot is 0 sensors (the pre-tx handler read was

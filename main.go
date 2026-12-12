@@ -899,6 +899,16 @@ func runServer(stop <-chan struct{}, onReady func()) {
 	}()
 
 	server := NewServer(db, pw)
+	// Scheduled-maintenance reconciler (maint_sched.go): shares the
+	// worker's ctx — cancel() at shutdown stops it — and schedDone keeps
+	// its in-flight reconcile out of the deferred db.Close(). Started
+	// here, NOT in NewServer: handler tests build servers directly and
+	// must never spawn the loop.
+	schedDone := make(chan struct{})
+	go func() {
+		defer close(schedDone)
+		server.StartMaintScheduler(ctx)
+	}()
 	// Auth off (set up, then all accounts deleted) with no
 	// PULSEMON_ALLOWED_HOSTS means the dashboard is fully open to any
 	// reachable host — including a DNS-rebinding page reading
@@ -985,6 +995,16 @@ func runServer(stop <-chan struct{}, onReady func()) {
 		// fires, a goroutine is stuck beyond its ctx — the DB close below
 		// would abort an in-flight write, so log it loudly.
 		log.Println("WARNING: probe worker did not stop in 10s; in-flight probes may be aborted")
+	}
+
+	// The maintenance reconciler shares the worker's ctx (cancel() above);
+	// give an in-flight reconcile its moment to finish before the deferred
+	// db.Close(). Its work is two settings reads plus at most one small
+	// transition tx — well inside the budget.
+	select {
+	case <-schedDone:
+	case <-time.After(5 * time.Second):
+		log.Println("WARNING: maintenance scheduler did not stop in 5s")
 	}
 
 	// 3+4. Alert drain + abort: the final-tick deliveries get a bounded

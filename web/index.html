@@ -300,17 +300,63 @@
         <i class="ph-bold ph-pause"></i> Maintenance Mode is active — all probes are paused.
       </div>
 
-      <!-- Maintenance toggle (admin-only: PUT /api/settings) -->
-      <div id="maint-row" class="flex items-center justify-between border border-surface-800 rounded-lg px-3 py-2.5 bg-surface-950/40">
-        <div>
-          <span class="font-semibold text-slate-200 flex items-center gap-1.5">
-            <i class="ph-bold ph-wrench text-warn"></i> Maintenance Mode
-          </span>
-          <span class="block text-[11px] text-slate-500" id="maint-desc">Pause probe executions globally without deleting schedules</span>
+      <!-- Maintenance (admin-only: PUT /api/settings + /api/maintenance-windows) -->
+      <div id="maint-section" class="border border-surface-800 rounded-lg bg-surface-950/40 overflow-hidden">
+        <div id="maint-row" class="flex items-center justify-between px-3 py-2.5">
+          <div>
+            <span class="font-semibold text-slate-200 flex items-center gap-1.5">
+              <i class="ph-bold ph-wrench text-warn"></i> Maintenance Mode
+            </span>
+            <span class="block text-[11px] text-slate-500" id="maint-desc">Pause probe executions globally without deleting schedules</span>
+          </div>
+          <button type="button" id="maint-btn" data-act="toggleMaint" class="px-3 py-1.5 rounded-lg bg-surface-800 border border-surface-700 text-slate-300 hover:text-warn text-[12px] font-mono flex items-center gap-1.5 transition">
+            <i id="maint-icon" class="ph-bold ph-pause"></i> <span id="maint-btn-txt">Pause All</span>
+          </button>
         </div>
-        <button type="button" id="maint-btn" data-act="toggleMaint" class="px-3 py-1.5 rounded-lg bg-surface-800 border border-surface-700 text-slate-300 hover:text-warn text-[12px] font-mono flex items-center gap-1.5 transition">
-          <i id="maint-icon" class="ph-bold ph-pause"></i> <span id="maint-btn-txt">Pause All</span>
-        </button>
+
+        <!-- Scheduled windows: the reconciler (maint_sched.go) enters and
+             leaves maintenance mode at window boundaries. Manual Pause/
+             Resume always wins; windows never touch per-sensor state. -->
+        <div class="border-t border-surface-800 px-3 py-2.5 space-y-2">
+          <div class="flex items-center justify-between">
+            <span class="font-semibold text-slate-200 flex items-center gap-1.5 text-[12px]">
+              <i class="ph-bold ph-calendar-blank text-slate-400"></i> Scheduled windows
+            </span>
+            <button type="button" data-act="schedFormToggle" class="px-2.5 py-1 rounded-lg bg-surface-800 border border-surface-700 text-slate-300 hover:text-white text-[11px] font-mono transition">+ Add</button>
+          </div>
+          <p class="text-[11px] text-slate-500">Recurring windows pause all probes and mute alerts automatically. Manual Pause/Resume always wins; sensors paused before a window stay paused after.</p>
+          <div id="sched-list" class="space-y-1"></div>
+          <div id="sched-empty" class="hidden text-[11px] text-slate-600 font-mono">No windows scheduled.</div>
+          <form id="sched-form" class="hidden space-y-2 border-t border-surface-800 pt-2">
+            <div class="flex items-center gap-2">
+              <input id="sched-label" type="text" maxlength="64" placeholder="Label (optional)" class="flex-1 min-w-0 bg-surface-900 border border-surface-700 rounded-lg px-2.5 py-1.5 text-[12px] font-mono text-slate-200 focus:outline-none">
+              <select id="sched-repeat" class="bg-surface-900 border border-surface-700 rounded-lg px-2 py-1.5 text-[12px] font-mono text-slate-200">
+                <option value="daily">Daily</option>
+                <option value="weekly">Weekly</option>
+              </select>
+            </div>
+            <div id="sched-days" class="hidden flex-wrap gap-1">
+              <label class="flex items-center gap-1 px-1.5 py-0.5 rounded border border-surface-700 bg-surface-900 text-[11px] font-mono text-slate-300"><input type="checkbox" value="0" class="accent-emerald-500">Sun</label>
+              <label class="flex items-center gap-1 px-1.5 py-0.5 rounded border border-surface-700 bg-surface-900 text-[11px] font-mono text-slate-300"><input type="checkbox" value="1" class="accent-emerald-500">Mon</label>
+              <label class="flex items-center gap-1 px-1.5 py-0.5 rounded border border-surface-700 bg-surface-900 text-[11px] font-mono text-slate-300"><input type="checkbox" value="2" class="accent-emerald-500">Tue</label>
+              <label class="flex items-center gap-1 px-1.5 py-0.5 rounded border border-surface-700 bg-surface-900 text-[11px] font-mono text-slate-300"><input type="checkbox" value="3" class="accent-emerald-500">Wed</label>
+              <label class="flex items-center gap-1 px-1.5 py-0.5 rounded border border-surface-700 bg-surface-900 text-[11px] font-mono text-slate-300"><input type="checkbox" value="4" class="accent-emerald-500">Thu</label>
+              <label class="flex items-center gap-1 px-1.5 py-0.5 rounded border border-surface-700 bg-surface-900 text-[11px] font-mono text-slate-300"><input type="checkbox" value="5" class="accent-emerald-500">Fri</label>
+              <label class="flex items-center gap-1 px-1.5 py-0.5 rounded border border-surface-700 bg-surface-900 text-[11px] font-mono text-slate-300"><input type="checkbox" value="6" class="accent-emerald-500">Sat</label>
+            </div>
+            <div class="flex flex-wrap items-center gap-2">
+              <label for="sched-start" class="text-[11px] text-slate-500 font-mono">Start</label>
+              <input id="sched-start" type="time" value="05:00" class="bg-surface-900 border border-surface-700 rounded-lg px-2 py-1 text-[12px] font-mono text-slate-200">
+              <label for="sched-end" class="text-[11px] text-slate-500 font-mono">End</label>
+              <input id="sched-end" type="time" value="05:45" class="bg-surface-900 border border-surface-700 rounded-lg px-2 py-1 text-[12px] font-mono text-slate-200">
+              <span class="ml-auto flex items-center gap-2">
+                <button type="button" data-act="schedFormToggle" class="px-2.5 py-1 rounded-lg bg-surface-800 border border-surface-700 text-slate-400 hover:text-white text-[11px] font-mono transition">Cancel</button>
+                <button type="submit" class="px-2.5 py-1 rounded-lg bg-ok/15 border border-ok/40 text-ok hover:bg-ok/25 text-[11px] font-mono transition">Add window</button>
+              </span>
+            </div>
+            <div id="sched-err" class="hidden text-[11px] text-bad font-mono"></div>
+          </form>
+        </div>
       </div>
 
       <!-- Version / Update check -->

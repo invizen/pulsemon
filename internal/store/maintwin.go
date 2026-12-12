@@ -1,0 +1,139 @@
+package store
+
+import (
+	"context"
+	"database/sql"
+	"sort"
+	"strconv"
+	"strings"
+)
+
+// MaintWindow is one recurring scheduled-maintenance window. Repeat is
+// "daily" or "weekly"; Days is the weekly day-of-week set (0=Sunday ..
+// 6=Saturday; unused for daily). StartMin/DurMin are minutes from
+// server-local midnight; a window may span midnight (StartMin+DurMin
+// above 1440), and DurMin 1440 is a full-day window that is active at
+// every instant.
+type MaintWindow struct {
+	ID        string `json:"id"`
+	Label     string `json:"label"`
+	Repeat    string `json:"repeat"`
+	Days      []int  `json:"days"`
+	StartMin  int    `json:"start_min"`
+	DurMin    int    `json:"dur_min"`
+	Enabled   bool   `json:"enabled"`
+	CreatedAt string `json:"created_at"`
+}
+
+// ListMaintWindows returns every window, oldest first (created_at, id as
+// the tie-break). The reconciler filters Enabled itself; the dashboard
+// renders disabled rows greyed so an operator can re-enable without
+// re-creating.
+func (db *Store) ListMaintWindows(ctx context.Context) ([]MaintWindow, error) {
+	rows, err := db.QueryContext(ctx, `SELECT id, label, repeat_kind, days, start_min, dur_min, enabled, created_at
+		FROM maintenance_windows ORDER BY created_at, id`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []MaintWindow
+	for rows.Next() {
+		var (
+			w       MaintWindow
+			days    string
+			enabled int
+		)
+		if err := rows.Scan(&w.ID, &w.Label, &w.Repeat, &days, &w.StartMin, &w.DurMin, &enabled, &w.CreatedAt); err != nil {
+			return nil, err
+		}
+		w.Days = parseMaintDays(days)
+		w.Enabled = enabled == 1
+		out = append(out, w)
+	}
+	return out, rows.Err()
+}
+
+// InsertMaintWindow adds one validated window; id and timestamp are
+// generated here so a caller can never collide or backdate one.
+func (db *Store) InsertMaintWindow(ctx context.Context, w MaintWindow) (MaintWindow, error) {
+	if w.ID == "" {
+		w.ID = NewID()
+	}
+	w.CreatedAt = Now()
+	enabled := 0
+	if w.Enabled {
+		enabled = 1
+	}
+	_, err := db.ExecContext(ctx, `INSERT INTO maintenance_windows (id, label, repeat_kind, days, start_min, dur_min, enabled, created_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+		w.ID, w.Label, w.Repeat, formatMaintDays(w.Days), w.StartMin, w.DurMin, enabled, w.CreatedAt)
+	if err != nil {
+		return MaintWindow{}, err
+	}
+	return w, nil
+}
+
+// SetMaintWindowEnabled flips one window. false + nil error means no such
+// row — the handler maps that to 404 (the existence check is the UPDATE's
+// RowsAffected; a separate SELECT would race the write).
+func (db *Store) SetMaintWindowEnabled(ctx context.Context, id string, enabled bool) (bool, error) {
+	v := 0
+	if enabled {
+		v = 1
+	}
+	res, err := db.ExecContext(ctx, `UPDATE maintenance_windows SET enabled = ? WHERE id = ?`, v, id)
+	if err != nil {
+		return false, err
+	}
+	return maintWindowAffected(res)
+}
+
+// DeleteMaintWindow removes one window. false + nil error = no such row.
+func (db *Store) DeleteMaintWindow(ctx context.Context, id string) (bool, error) {
+	res, err := db.ExecContext(ctx, `DELETE FROM maintenance_windows WHERE id = ?`, id)
+	if err != nil {
+		return false, err
+	}
+	return maintWindowAffected(res)
+}
+
+func maintWindowAffected(res sql.Result) (bool, error) {
+	n, err := res.RowsAffected()
+	if err != nil {
+		return false, err
+	}
+	return n > 0, nil
+}
+
+// formatMaintDays serializes the day set as sorted comma-separated ints.
+func formatMaintDays(days []int) string {
+	sorted := append([]int(nil), days...)
+	sort.Ints(sorted)
+	parts := make([]string, 0, len(sorted))
+	for _, d := range sorted {
+		parts = append(parts, strconv.Itoa(d))
+	}
+	return strings.Join(parts, ",")
+}
+
+// parseMaintDays decodes the column. Malformed or out-of-range entries are
+// DROPPED, not fatal: one corrupt row must not wedge the whole list (the
+// affected window simply never matches its day).
+func parseMaintDays(s string) []int {
+	if strings.TrimSpace(s) == "" {
+		return nil
+	}
+	parts := strings.Split(s, ",")
+	out := make([]int, 0, len(parts))
+	for _, p := range parts {
+		p = strings.TrimSpace(p)
+		if p == "" {
+			continue
+		}
+		if n, err := strconv.Atoi(p); err == nil && n >= 0 && n <= 6 {
+			out = append(out, n)
+		}
+	}
+	sort.Ints(out)
+	return out
+}

@@ -1,0 +1,218 @@
+// Scheduled maintenance: recurring windows that drive the EXISTING
+// maintenance-mode transitions. The reconciler is idempotent and
+// manual-wins: it enters at a window's start only when the mode is OFF,
+// and leaves at the last window's end only when the SCHEDULER owns the
+// mode (maintenance_source = "sched:<window id>"). A manual toggle always
+// wins — mode ON with a "manual" source is never touched, and a manual
+// leave mid-window makes the window end a no-op. Overlaps need no
+// bookkeeping: every pass keys off the ACTIVE SET (enter once, leave when
+// no window is active). Sensors paused before a window are outside the
+// snapshot, so they stay paused after it — the store transitions own that
+// contract; the scheduler changes none of it.
+package main
+
+import (
+	"context"
+	"errors"
+	"log"
+	"strings"
+	"time"
+
+	"pulsemon/internal/store"
+)
+
+const (
+	// maintSchedTick is the reconcile cadence. A window is entered within
+	// one tick of its start and left within one tick of its end; the
+	// cadence bounds both delays and the cost of a tick (two settings
+	// reads + at most one transition transaction).
+	maintSchedTick = 30 * time.Second
+
+	// maintSourceSetting records WHO owns the current maintenance mode:
+	// "manual" (the operator's Pause/Resume) or "sched:<window id>" (the
+	// reconciler). The reconciler leaves a mode only when it owns it; the
+	// manual settings path stamps "manual" on enter and clears it on
+	// leave (applySettingsTx in api_settings.go). An empty value means
+	// "nobody owns it" (mode off).
+	maintSourceSetting = "maintenance_source"
+)
+
+// windowActiveAt reports whether window w covers local time t. A window
+// spans [StartMin, StartMin+DurMin) minutes from midnight; a window whose
+// end passes midnight wraps into the FOLLOWING day (weekly: the day after
+// each configured day). DurMin 1440 is active at every instant.
+func windowActiveAt(w store.MaintWindow, t time.Time) bool {
+	mod := t.Hour()*60 + t.Minute()
+	end := w.StartMin + w.DurMin
+	dayOK := func(day int) bool {
+		if w.Repeat != "weekly" {
+			return true
+		}
+		for _, d := range w.Days {
+			if d == day {
+				return true
+			}
+		}
+		return false
+	}
+	today := int(t.Weekday())
+	if end <= 1440 {
+		return dayOK(today) && mod >= w.StartMin && mod < end
+	}
+	// Midnight-spanning: [StartMin, 24:00) on the start day, then
+	// [00:00, end-1440) on the following day.
+	wrapEnd := end - 1440
+	if dayOK(today) && mod >= w.StartMin {
+		return true
+	}
+	return dayOK((today+6)%7) && mod < wrapEnd
+}
+
+// StartMaintScheduler runs the reconcile loop on ctx: one immediate pass
+// (boot reconciliation — a window already running with the mode off
+// enters, a scheduler-owned mode past its windows leaves), then one pass
+// per maintSchedTick. Started from runServer ONLY (never NewServer), so
+// handler tests never spawn it; tests drive schedReconcile directly with
+// a chosen "now".
+func (s *Server) StartMaintScheduler(ctx context.Context) {
+	s.schedReconcile(ctx, time.Now())
+	t := time.NewTicker(maintSchedTick)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case now := <-t.C:
+			s.schedReconcile(ctx, now)
+		}
+	}
+}
+
+// schedReconcile is one pass: compute the active-window set, then move the
+// mode toward it — enter when a window is active and the mode is OFF,
+// leave when no window is active and the scheduler owns the mode. Every
+// read failure skips the tick (the next one retries). A transition is one
+// transaction that stamps/clears maintenance_source atomically with the
+// mode flag, so a crash can never strand the mode with an unknown owner.
+func (s *Server) schedReconcile(ctx context.Context, now time.Time) {
+	wins, err := s.db.ListMaintWindows(ctx)
+	if err != nil {
+		log.Printf("maint-sched: list windows: %v", err)
+		return
+	}
+	var active []store.MaintWindow
+	for _, w := range wins {
+		if w.Enabled && windowActiveAt(w, now) {
+			active = append(active, w)
+		}
+	}
+	mode, err := s.db.GetSettingErr("maintenance_mode")
+	if err != nil {
+		log.Printf("maint-sched: read mode: %v", err)
+		return
+	}
+	source, err := s.db.GetSettingErr(maintSourceSetting)
+	if err != nil {
+		log.Printf("maint-sched: read source: %v", err)
+		return
+	}
+	if len(active) > 0 {
+		if mode == "1" {
+			return // manual or scheduler already owns the mode — hands off
+		}
+		s.schedEnter(ctx, active[0])
+		return
+	}
+	if mode != "1" {
+		return
+	}
+	if !strings.HasPrefix(source, "sched:") {
+		return // manual wins — the operator's mode is never auto-left
+	}
+	s.schedLeave(ctx)
+}
+
+// schedEnter runs the store's enter transition on its own transaction and
+// stamps the source in the SAME tx: a mode flag without an owner stamp
+// would make the window end unreconcilable after a crash (the reconciler
+// could not tell whether it was allowed to leave).
+func (s *Server) schedEnter(ctx context.Context, w store.MaintWindow) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		log.Printf("maint-sched: begin: %v", err)
+		return
+	}
+	defer func() { _ = tx.Rollback() }() // no-op after Commit succeeds
+	if err := store.PinSettingsWriteLock(ctx, tx); err != nil {
+		log.Printf("maint-sched: pin lock: %v", err)
+		return
+	}
+	ids, err := store.EnterMaintenanceInTx(ctx, tx)
+	if err != nil {
+		if errors.Is(err, store.ErrNoActiveSensors) {
+			// A window fired with nothing to pause. Log once per streak
+			// (the condition persists across ticks) and stand by.
+			if !s.schedNoSensorsLogged {
+				s.schedNoSensorsLogged = true
+				log.Printf("maint-sched: window %q active but no sensors to pause — standing by", w.Label)
+			}
+			return
+		}
+		log.Printf("maint-sched: enter: %v", err)
+		return
+	}
+	if ids == nil {
+		// In-tx re-check: a concurrent enter (manual PUT, another
+		// reconciler pass) committed first — its stamp stands.
+		return
+	}
+	if err := store.SetSettingInTx(ctx, tx, maintSourceSetting, "sched:"+w.ID); err != nil {
+		log.Printf("maint-sched: stamp source: %v", err)
+		return
+	}
+	if err := tx.Commit(); err != nil {
+		log.Printf("maint-sched: commit enter: %v", err)
+		return
+	}
+	s.schedNoSensorsLogged = false
+	// The SAME post-commit effects the manual path runs, in the same
+	// order (alert snapshot swap → pause flags → alert-state reset).
+	s.applyMaintenanceEffects(maintenanceOutcome{ran: true, entering: true, ids: ids})
+	log.Printf("maint-sched: window %q started — maintenance mode ON (%d sensors paused)", w.Label, len(ids))
+}
+
+// schedLeave runs the store's leave transition — resume exactly the
+// snapshot set (sensors paused before the window are NOT in it and stay
+// paused) — and clears the source stamp in the SAME tx.
+func (s *Server) schedLeave(ctx context.Context) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		log.Printf("maint-sched: begin: %v", err)
+		return
+	}
+	defer func() { _ = tx.Rollback() }()
+	if err := store.PinSettingsWriteLock(ctx, tx); err != nil {
+		log.Printf("maint-sched: pin lock: %v", err)
+		return
+	}
+	ids, changed, err := store.LeaveMaintenanceInTx(ctx, tx)
+	if err != nil {
+		log.Printf("maint-sched: leave: %v", err)
+		return
+	}
+	if !changed {
+		// In-tx re-check: a concurrent leave (manual PUT) committed
+		// first — its resume and source-clear stand.
+		return
+	}
+	if err := store.SetSettingInTx(ctx, tx, maintSourceSetting, ""); err != nil {
+		log.Printf("maint-sched: clear source: %v", err)
+		return
+	}
+	if err := tx.Commit(); err != nil {
+		log.Printf("maint-sched: commit leave: %v", err)
+		return
+	}
+	s.applyMaintenanceEffects(maintenanceOutcome{ran: true, ids: ids})
+	log.Printf("maint-sched: window ended — maintenance mode OFF (%d sensors resumed)", len(ids))
+}
