@@ -1,18 +1,25 @@
-# pulsemon v1.3.8
+# pulsemon v1.4.0
 
 ## What's new
 
-A brand refresh: a new signal mark replaces the EKG tile across
-app and site, with a leaner header and a favicon set built for
-small sizes.
+Scheduled maintenance windows: recurring windows that pause all
+probes and mute alerts automatically, set once in Settings and
+then left alone.
 
-### Brand mark
-- New signal mark — a pulse line flowing into radiating arcs —
-  replaces the EKG tile in the dashboard header and login screen.
-- Leaner header: the tagline is gone, the wordmark is larger, and
-  the mark, wordmark, and version pill are optically aligned.
-- New favicon set: a bold single-color pulse-green mark that stays
-  legible at 16px, with an updated apple-touch icon.
-- The Windows installer icon is rebuilt from the new mark.
+### Scheduled maintenance windows
+- Settings → Maintenance gains a window list and add form: pick
+  daily or weekly days, a Start and an End time (server-local; an
+  End before the Start spans midnight), and an optional label.
+- At a window's start all probes pause and alerts mute; at the
+  last window's end the sensors that were active before it resume.
+  Sensors you paused beforehand stay paused.
+- Manual Pause/Resume always wins — a manual toggle made during a
+  window is never re-asserted by the scheduler, and a window that
+  ends after a manual resume is a no-op.
+- Overlapping windows union: maintenance enters once and leaves
+  after the last window ends. Windows persist across restarts and
+  reconcile themselves on boot.
+- New API surface: GET/POST /api/maintenance-windows,
+  PATCH/DELETE /api/maintenance-windows/{id} (admin-only).
 
-A cleaner, more legible identity across app, site, and installer.
+Set the rule once; the nightly pause takes care of itself.
