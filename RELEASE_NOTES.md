@@ -1,25 +1,29 @@
-# pulsemon v1.4.0
+# pulsemon v1.4.1
 
 ## What's new
 
-Scheduled maintenance windows: recurring windows that pause all
-probes and mute alerts automatically, set once in Settings and
-then left alone.
+Hardening and small fixes from the final external-review batch — no
+user-visible feature changes.
 
-### Scheduled maintenance windows
-- Settings → Maintenance gains a window list and add form: pick
-  daily or weekly days, a Start and an End time (server-local; an
-  End before the Start spans midnight), and an optional label.
-- At a window's start all probes pause and alerts mute; at the
-  last window's end the sensors that were active before it resume.
-  Sensors you paused beforehand stay paused.
-- Manual Pause/Resume always wins — a manual toggle made during a
-  window is never re-asserted by the scheduler, and a window that
-  ends after a manual resume is a no-op.
-- Overlapping windows union: maintenance enters once and leaves
-  after the last window ends. Windows persist across restarts and
-  reconcile themselves on boot.
-- New API surface: GET/POST /api/maintenance-windows,
-  PATCH/DELETE /api/maintenance-windows/{id} (admin-only).
-
-Set the rule once; the nightly pause takes care of itself.
+### Fixes and hardening
+- Case-insensitive DNS: mixed-case hostnames no longer duplicate
+  probe resolution, cache entries, or TLS certificate state.
+- Request-scoped database reads: a cancelled HTTP request now also
+  cancels the database work behind it (sensor tags, user list, TLS
+  settings responses).
+- Login throttling: bracketed IPv6 trusted-proxy entries parse;
+  failed-login tallies no longer accumulate against expired
+  exemptions; the CSRF origin check computes the request scheme once.
+- Settings: sending both the legacy `webhook_url` and a
+  `google_chat` provider entry in one save is now rejected with a
+  clear error instead of silently picking one.
+- TLS panel: port-only updates work again (the form previously
+  required both certificate files); certificate and key are still
+  enforced as a pair.
+- SMTP: out-of-range ports fall back to 587 instead of being stored.
+- Alerts: storm summaries format provider bodies lazily; the
+  re-alert cache no longer parses timestamps twice.
+- Updater: cleaner restart-helper error reporting, safer `.prev`
+  rollback handling, single release-binary hash in signing output.
+- Backup: staging directories are always cleaned up, even after a
+  failed backup.
