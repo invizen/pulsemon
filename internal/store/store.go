@@ -1182,16 +1182,12 @@ func (db *Store) SensorTagsFor(ctx context.Context, ids []string) (map[string][]
 	return out, nil
 }
 
-// SensorStatesFor fetches the lifecycle state (sensors.state — active,
-// paused, mid-delete) for a batch of sensors. It runs in InQueryChunk-sized
-// batches so an unbounded id list can't exceed the SQLite host-parameter
-// limit, mirroring SensorTagsFor. The batch fire-time re-check (the storm
-// summary path) owns the failure policy: an id ABSENT from the result (row
-// deleted mid-storm) must be KEPT — the operator should still see the
-// sensor the storm took down — and a chunk error must fail open. Corrupt
-// rows are skipped with a log (the id then reads as absent → kept). Empty
-// ids → empty map.
-func (db *Store) SensorStatesFor(ctx context.Context, ids []string) (map[string]string, error) {
+// sensorColumnFor batch-reads ONE VARCHAR column of sensors for the
+// given ids, chunked by the SQLite IN limit; corrupt rows are skipped.
+// col is always a compile-time constant from the wrappers below — never
+// request data.
+// History: docs/DECISIONS.md -> m-batch-20261214-m18-storm-batch-status.
+func (db *Store) sensorColumnFor(ctx context.Context, ids []string, col string) (map[string]string, error) {
 	out := make(map[string]string, len(ids))
 	if len(ids) == 0 {
 		return out, nil
@@ -1203,19 +1199,19 @@ func (db *Store) SensorStatesFor(ctx context.Context, ids []string) (map[string]
 			q[j] = "?"
 			args[j] = id
 		}
-		rows, err := db.QueryContext(ctx, "SELECT id, state FROM sensors WHERE id IN ("+
+		rows, err := db.QueryContext(ctx, "SELECT id, "+col+" FROM sensors WHERE id IN ("+
 			strings.Join(q, ",")+")", args...)
 		if err != nil {
 			return err
 		}
 		defer rows.Close()
 		for rows.Next() {
-			var id, state string
-			if err := rows.Scan(&id, &state); err != nil {
-				log.Printf("db: sensor state batch skipping corrupt row: %v", err)
+			var id, val string
+			if err := rows.Scan(&id, &val); err != nil {
+				log.Printf("db: sensor %s batch skipping corrupt row: %v", col, err)
 				continue
 			}
-			out[id] = state
+			out[id] = val
 		}
 		return rows.Err()
 	}
@@ -1229,6 +1225,24 @@ func (db *Store) SensorStatesFor(ctx context.Context, ids []string) (map[string]
 		}
 	}
 	return out, nil
+}
+
+// SensorStatesFor fetches the lifecycle state (sensors.state — active,
+// paused, mid-delete) for a batch of sensors. The batch fire-time re-check
+// (the storm summary path) owns the failure policy: an id ABSENT from the
+// result (row deleted mid-storm) must be KEPT — the operator should still
+// see the sensor the storm took down — and a chunk error must fail open.
+// Corrupt rows are skipped with a log (the id then reads as absent →
+// kept). Empty ids → empty map.
+func (db *Store) SensorStatesFor(ctx context.Context, ids []string) (map[string]string, error) {
+	return db.sensorColumnFor(ctx, ids, "state")
+}
+
+// SensorStatusesFor is the same batch read for the derived status
+// column — the storm paths need it to re-check queued entries without a
+// per-entry currentStatus point query.
+func (db *Store) SensorStatusesFor(ctx context.Context, ids []string) (map[string]string, error) {
+	return db.sensorColumnFor(ctx, ids, "status")
 }
 
 // SetSensorTags atomically replaces a sensor's tags: DELETE then INSERTs in

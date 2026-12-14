@@ -8655,3 +8655,18 @@ use `errors.Is(derr, context.DeadlineExceeded)`. Multi-A failover is
 deliberately NOT added: `resolveICMP` returns one A for every
 transport, and a TCP-only retry-across-IPs path is a new behavior, not
 parity — deferred.
+
+## m-batch-20261214-m18-storm-batch-status
+
+**Question:** `flushStorm` and `deliverStormSummary` re-checked each
+queued entry's status via `currentStatus`, whose SQLite fallback fired
+per entry for sensors paused >5s or deleted (up to 2xN point queries);
+`currentStatus` also dereferenced `pw.db` without a nil guard even
+though `deliverStormSummary` explicitly supports `pw.db == nil`.
+
+**Decision:** batch the status leg — `SensorStatusesFor` (a
+`sensorColumnFor` sibling of `SensorStatesFor`, same chunking/corrupt-
+row policy) plus the in-memory `lastStatus` preference in `stormStatus`
+— and guard `currentStatus` on a nil db (error, not panic). Unknown
+status (no db / read error / row gone) keeps the entry, the old
+currentStatus error policy.

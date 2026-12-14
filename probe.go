@@ -1914,7 +1914,11 @@ func (pw *ProbeWorker) doProbe(ctx context.Context, c sensorConfig) {
 
 // currentStatus returns the sensor's last known derived status: the in-memory
 // value when the sensor has already been derived in this process, else the
-// durable one from the sensors table.
+// durable one from the sensors table. A nil db (test harnesses construct
+// ProbeWorker without one) short-circuits to an error after the in-memory
+// leg — deliverStormSummary explicitly supports pw.db == nil, and a nil
+// deref here would panic the alert goroutine.
+// History: docs/DECISIONS.md -> m-batch-20261214-m18-storm-batch-status.
 func (pw *ProbeWorker) currentStatus(ctx context.Context, id string) (string, error) {
 	pw.mu.Lock()
 	if ps, ok := pw.sensors[id]; ok && ps.lastStatus != "" {
@@ -1923,6 +1927,9 @@ func (pw *ProbeWorker) currentStatus(ctx context.Context, id string) (string, er
 		return s, nil
 	}
 	pw.mu.Unlock()
+	if pw.db == nil {
+		return "", errStormNoDB
+	}
 	var s string
 	if err := pw.db.QueryRowContext(ctx, "SELECT status FROM sensors WHERE id = ?", id).Scan(&s); err != nil {
 		return "", err

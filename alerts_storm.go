@@ -160,16 +160,43 @@ func appendStormEntry(q []stormEntry, idx map[string]int, e stormEntry) []stormE
 }
 
 // stormRecheck is the batched fire-time scope data for deliverStormSummary:
-// ONE SensorStatesFor + ONE SensorTagsFor pass over the whole queue
-// (chunked at InQueryChunk), so a 2,000-sensor storm costs a constant
-// number of queries instead of two per entry. A non-nil stateErr/tagsErr
-// disables the corresponding check — fail open, the policy the per-entry
-// queries had (a missed outage is worse than a spurious line).
+// ONE SensorStatesFor + ONE SensorTagsFor + ONE SensorStatusesFor pass over
+// the whole queue (chunked at InQueryChunk), so a 2,000-sensor storm costs
+// a constant number of queries instead of two per entry. A non-nil
+// stateErr/tagsErr/statusErr disables the corresponding check — fail open,
+// the policy the per-entry queries had (a missed outage is worse than a
+// spurious line).
+// History: docs/DECISIONS.md -> m-batch-20261214-m18-storm-batch-status.
 type stormRecheck struct {
-	states   map[string]string
-	stateErr error
-	tags     map[string][]string
-	tagsErr  error
+	states    map[string]string
+	stateErr  error
+	statuses  map[string]string
+	statusErr error
+	tags      map[string][]string
+	tagsErr   error
+}
+
+// stormStatus resolves one queued entry's current status: the in-memory
+// lastStatus first (the freshest source for an actively-probed sensor —
+// currentStatus's in-memory leg), then the batch SensorStatusesFor map.
+// ok=false means unknown (no db, read error, or row gone) — callers keep
+// the entry, the old per-entry currentStatus error policy. The per-entry
+// SQLite fallback it replaces was 2xN point queries for a paused/deleted
+// fleet.
+// History: docs/DECISIONS.md -> m-batch-20261214-m18-storm-batch-status.
+func (pw *ProbeWorker) stormStatus(id string, rc stormRecheck) (string, bool) {
+	pw.mu.Lock()
+	if ps, ok := pw.sensors[id]; ok && ps.lastStatus != "" {
+		s := ps.lastStatus
+		pw.mu.Unlock()
+		return s, true
+	}
+	pw.mu.Unlock()
+	if rc.statusErr != nil {
+		return "", false
+	}
+	s, ok := rc.statuses[id]
+	return s, ok
 }
 
 // errStormNoDB disables both re-check legs when the worker has no database
@@ -295,13 +322,23 @@ func (pw *ProbeWorker) flushStorm(dir stormDir, armedAt time.Time) {
 	// dropped for the same reason — the newer transition owns its own budget
 	// path and is the operator's last word, not this summary. A vanished
 	// sensor (deleted mid-storm, read error) is KEPT — the operator should
-	// still see it in the storm that took it down. Status is read via
-	// currentStatus (in-memory first): actively-probed sensors make
-	// lastStatus the freshest source, and it avoids one SQLite round-trip
-	// per queued entry.
+	// still see it in the storm that took it down. Status: in-memory
+	// lastStatus first, then ONE batch SensorStatusesFor pass (no
+	// per-entry SQLite round-trip — the old currentStatus fallback was
+	// one point query per queued entry).
+	var rc stormRecheck
+	if pw.db == nil {
+		rc.statusErr = errStormNoDB
+	} else {
+		ids := make([]string, len(q))
+		for i, e := range q {
+			ids[i] = e.id
+		}
+		rc.statuses, rc.statusErr = pw.db.SensorStatusesFor(pw.stopCtx, ids)
+	}
 	still := q[:0]
 	for _, e := range q {
-		if s, err := pw.currentStatus(pw.stopCtx, e.id); err == nil && s != e.state {
+		if s, ok := pw.stormStatus(e.id, rc); ok && s != e.state {
 			continue
 		}
 		still = append(still, e)
@@ -354,15 +391,17 @@ func (pw *ProbeWorker) deliverStormSummary(entries []stormEntry, dir stormDir, r
 	// — a sensor that moved on in the gap would be listed under a state it no
 	// longer holds, contradicting the individual alert the per-sensor gate
 	// ordered ahead of this summary (which bypasses that gate). The re-check
-	// narrows the race to the instant before the post. The status leg stays
-	// per-entry (currentStatus is in-memory for an actively-probed sensor —
-	// no SQLite); the paused / mid-delete / routing-scope leg is BATCHED:
-	// one SensorStatesFor + one SensorTagsFor pass over the whole queue
-	// (chunked at InQueryChunk), so the query count is constant in the
-	// queue size instead of two per entry.
+	// narrows the race to the instant before the post. BOTH re-check
+	// legs are BATCHED: the status leg (in-memory lastStatus first, then
+	// one SensorStatusesFor pass — no per-entry point queries) and the
+	// paused / mid-delete / routing-scope leg (one SensorStatesFor +
+	// one SensorTagsFor pass over the whole queue, chunked at
+	// InQueryChunk), so the query count is constant in the queue size
+	// instead of two per entry.
+	// History: docs/DECISIONS.md -> m-batch-20261214-m18-storm-batch-status.
 	rc := stormRecheck{}
 	if pw.db == nil {
-		rc.stateErr, rc.tagsErr = errStormNoDB, errStormNoDB
+		rc.stateErr, rc.tagsErr, rc.statusErr = errStormNoDB, errStormNoDB, errStormNoDB
 	} else {
 		ids := make([]string, len(entries))
 		for i, e := range entries {
@@ -370,10 +409,11 @@ func (pw *ProbeWorker) deliverStormSummary(entries []stormEntry, dir stormDir, r
 		}
 		rc.states, rc.stateErr = pw.db.SensorStatesFor(pw.stopCtx, ids)
 		rc.tags, rc.tagsErr = pw.db.SensorTagsFor(pw.stopCtx, ids)
+		rc.statuses, rc.statusErr = pw.db.SensorStatusesFor(pw.stopCtx, ids)
 	}
 	still := make([]stormEntry, 0, len(entries))
 	for _, e := range entries {
-		if s, err := pw.currentStatus(pw.stopCtx, e.id); err == nil && s != e.state {
+		if s, ok := pw.stormStatus(e.id, rc); ok && s != e.state {
 			continue
 		}
 		// also drop sensors paused / mid-delete / out of routing scope
