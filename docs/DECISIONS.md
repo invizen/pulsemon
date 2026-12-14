@@ -8101,3 +8101,29 @@ then leave via direct applySettingsTx calls; a stale pre-read can no
 longer skip the leave). Sabotage-verified (branch conditions re-gated
 -> leave skipped -> pin red). Gate on esthero-zentest: gofmt, go vet,
 full `go test -race -count=1 -timeout 25m ./...`.
+## m-batch-20261214-m11-sweep-before-listener (probe.go, main.go, 2026-12-14)
+
+**Decision:** the interrupted-delete sweep (`DELETE FROM sensors WHERE
+state = 'deleting'`) moved OUT of `ProbeWorker.Run` into a method
+`sweepInterruptedDeletes`, called by runServer BEFORE the worker
+goroutine starts (hence before `startListener` binds). REVIEW-FINDING
+M11 (external review, 2026-12-14).
+
+**Why:** `go pw.Run(ctx)` and `startListener` run concurrently — by
+the time Run's sweep executed (after getSharedConn, up to 22.5s on
+Windows boot), the HTTP server was live, and the unbatched FK-cascade
+DELETE raced a concurrent `DELETE /api/sensors/{id}` (write-lock
+contention with the handler's batched delete + compensating restore).
+The Run comment's "no concurrent writer" premise was false.
+
+**Tradeoffs:** the sweep now runs strictly before any probe loop AND
+before the listener — the name-freeing guarantee is unchanged (it still
+precedes syncSensors). A crash between the sweep and the listener is
+harmless (nothing was deleted that a restart would not redo).
+
+**Pin:** the boot-cleanup pin (sensors_test.go) now drives
+`sweepInterruptedDeletes` directly; TestSweepRunsBeforeListenerBinds
+(source-shape: runServer call index < startListener index; pw.Run body
+carries no sweep). Sabotage-verified (call moved after startListener /
+sweep restored into Run -> pin red). Gate on esthero-zentest: gofmt,
+go vet, full `go test -race -count=1 -timeout 25m ./...`.

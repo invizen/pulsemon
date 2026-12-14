@@ -1403,16 +1403,9 @@ func TestRunCompletesInterruptedDeletesAtBoot(t *testing.T) {
 	fcProbe(t, db, "live1", time.Now().Add(-time.Hour), 2.5)
 
 	pw := NewProbeWorker(db)
-	ctx, cancel := context.WithCancel(context.Background())
-	done := make(chan struct{})
-	go func() {
-		pw.Run(ctx)
-		close(done)
-	}()
-	// The cleanup runs synchronously before Run's select loop.
-	time.Sleep(300 * time.Millisecond)
-	cancel()
-	<-done
+	// The boot sweep runs synchronously in runServer BEFORE the worker
+	// goroutine and the listener start (M11) — drive it directly.
+	pw.sweepInterruptedDeletes(context.Background())
 
 	var n int
 	if err := db.QueryRow(`SELECT COUNT(*) FROM sensors WHERE id = 'dying1'`).Scan(&n); err != nil {

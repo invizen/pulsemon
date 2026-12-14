@@ -893,6 +893,14 @@ func runServer(stop <-chan struct{}, onReady func()) {
 	// every per-sensor probe loop has exited (see ProbeWorker.Run), which is
 	// the guarantee that no probe write is in flight when we close the DB.
 	workerDone := make(chan struct{})
+	// Finish interrupted sensor deletions BEFORE the worker starts and
+	// before startListener binds: pw.Run and the HTTP server run
+	// concurrently, and the sweep's unbatched FK-cascade DELETE would
+	// race a live DELETE /api/sensors/{id} (write-lock contention with
+	// the handler's batched delete + compensating restore).
+	// History: docs/DECISIONS.md ->
+	// m-batch-20261214-m11-sweep-before-listener.
+	pw.sweepInterruptedDeletes(ctx)
 	go func() {
 		defer close(workerDone)
 		pw.Run(ctx)
