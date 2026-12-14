@@ -186,6 +186,14 @@ var warmListedSeam func(pw *ProbeWorker)
 // it and MUST restore it.
 var recordProbeFetchedSeam func()
 
+// warmMergeUnlockedSeam is a test seam, called right after the
+// warm-merge publish releases the per-series lock (nil in production;
+// tests set it and MUST restore it — recordProbeFetchedSeam is the
+// precedent). It pins the lock-scope of the merged-length read: the
+// fixed shape reads len() UNDER the lock, so an append synchronized
+// through this seam cannot change the published count.
+var warmMergeUnlockedSeam func()
+
 // warmChunkRowsErrSeam is a test seam, called at fetchChunk24's Phase-1
 // read decision point in place of the rows.Err() result; returning
 // non-nil simulates a mid-scan failure (the chunk's partial rows must be
@@ -554,8 +562,19 @@ func (pw *ProbeWorker) warmStats(ctx context.Context) {
 				}
 			}
 			old.assignData(a.series)
+			// Read the merged length UNDER the lock: recordProbe may
+			// hold this very pointer (fetched before warm took
+			// statsMu) and park on old.mu — the instant it is released
+			// the append lands, and an unlocked len() read is a data
+			// race on raw/rawStart that also counts a live probe into
+			// the warm total.
+			// History: docs/DECISIONS.md → warm-merge-len-under-lock
+			n := old.len()
 			old.mu.Unlock()
-			built += old.len()
+			if warmMergeUnlockedSeam != nil {
+				warmMergeUnlockedSeam()
+			}
+			built += n
 		} else {
 			pw.statsCache[sid] = a.series
 			built += a.series.len()
