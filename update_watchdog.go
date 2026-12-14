@@ -539,11 +539,16 @@ func verifySensorsIntactWatchdog(db *store.Store, prevBin, dstBin, bus string) b
 }
 
 // wdOldProcTimeout bounds the watchdog's wait for the SPAWNING server
-// process to exit (systemd stop drains up to ~6s; 20s is generous headroom).
-// lockRetryBudget bounds the wait for the update flock to be released by
-// that dying server. Both are vars so tests can shrink them.
+// process to exit. runServer's structural worst-case clean shutdown sums
+// to ~25s (5s HTTP drain + 10s worker + 5s maint sched + 3s alert
+// pre-drain + 2s cleanup drain) PLUS the db.Close() WAL checkpoint, so
+// 20s could abort a slow-but-clean shutdown, drop .preupdate, and leave
+// the new binary unguarded. 45s matches the Windows value and
+// reexecBindDeadline. lockRetryBudget bounds the wait for the update
+// flock to be released by that dying server. Both are vars so tests can
+// shrink them. History: docs/DECISIONS.md -> m-batch-20261214-m24-wdtimeout.
 var (
-	wdOldProcTimeout = 20 * time.Second
+	wdOldProcTimeout = 45 * time.Second
 	lockRetryBudget  = 10 * time.Second
 )
 

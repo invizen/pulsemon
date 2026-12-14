@@ -8736,3 +8736,16 @@ runs on install success, port-save rollback, and delete. The DELETE
 response's `"tls": s.tlsPayload()` (server half of
 m35-delete-tls-payload) rides in the same hunk.
 
+
+## m-batch-20261214-m24-wdtimeout
+
+**Question:** Linux `wdOldProcTimeout` was 20s — shorter than
+`runServer`'s structural worst-case clean shutdown (~25s of drain
+timeouts plus the `db.Close()` WAL checkpoint). A slow-but-clean
+shutdown made the watchdog abort, drop `.preupdate`, and leave the new
+binary unguarded.
+
+**Decision:** raise the default to 45s, matching the Windows value and
+`reexecBindDeadline`. The comment now spells out the shutdown sum (the
+old one omitted the 5s `schedDone` wait).
+
