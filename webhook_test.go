@@ -1566,10 +1566,11 @@ func TestFix_M9_FailedErrorAlertSchedulesRetry(t *testing.T) {
 		defer bad.Close()
 		fcProviders(t, db, map[string]string{"discord": bad.URL})
 		pw := NewProbeWorker(db)
-		pw.setAlertState(context.Background(), "s", "error", time.Now().UTC())
+		retryTS := time.Now().UTC()
+		pw.setAlertState(context.Background(), "s", "error", retryTS)
 		pw.launchAlert(func() {
 			if pw.sendAlert("s", "s", "t", "up", "error", 0) != deliveryOK {
-				pw.scheduleAlertRetry("s", "error")
+				pw.scheduleAlertRetry("s", "error", retryTS)
 			}
 		})
 		pw.DrainAlerts(5 * time.Second)
@@ -1591,8 +1592,9 @@ func TestFix_M9_FailedErrorAlertSchedulesRetry(t *testing.T) {
 		// settings commit).
 		db.SetSetting("realert_min", "0")
 		pw.reloadAlertSettings()
-		pw.setAlertState(context.Background(), "s", "error", time.Now().UTC())
-		pw.scheduleAlertRetry("s", "error")
+		retryTS2 := time.Now().UTC()
+		pw.setAlertState(context.Background(), "s", "error", retryTS2)
+		pw.scheduleAlertRetry("s", "error", retryTS2)
 		db.QueryRow(`SELECT last_ts FROM alert_state WHERE sensor_id='s'`).Scan(&ts)
 		last, _ = parseTSForRealert(ts)
 		if time.Since(last) > time.Minute {
@@ -1626,11 +1628,12 @@ func TestScheduleAlertRetryBackdatesMemCopy(t *testing.T) {
 		pw := NewProbeWorker(db)
 
 		// Initial alert fails (provider 500) -> retry scheduled.
-		pw.setAlertState(context.Background(), "s", "error", time.Now().UTC())
+		retryTS3 := time.Now().UTC()
+		pw.setAlertState(context.Background(), "s", "error", retryTS3)
 		if pw.sendAlert("s", "s", "t", "up", "error", 0) == deliveryOK {
 			t.Fatal("delivery must fail")
 		}
-		pw.scheduleAlertRetry("s", "error")
+		pw.scheduleAlertRetry("s", "error", retryTS3)
 
 		// Direct pin: the mem copy is backdated, not just the DB row.
 		pw.alertMemMu.Lock()
@@ -1656,8 +1659,9 @@ func TestScheduleAlertRetryBackdatesMemCopy(t *testing.T) {
 		}
 
 		// Status guard: a recovered sensor's mem entry is not backdated.
-		pw.setAlertState(context.Background(), "s", "up", time.Now().UTC())
-		pw.scheduleAlertRetry("s", "error")
+		upTS := time.Now().UTC()
+		pw.setAlertState(context.Background(), "s", "up", upTS)
+		pw.scheduleAlertRetry("s", "error", upTS)
 		pw.alertMemMu.Lock()
 		memUp, _ := pw.alertMem["s"]
 		pw.alertMemMu.Unlock()

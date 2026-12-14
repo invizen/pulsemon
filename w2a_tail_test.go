@@ -35,7 +35,7 @@ func TestScheduleAlertRetryLogsWriteError(t *testing.T) {
 		t.Fatal(err)
 	}
 	buf := captureLogTo(t)
-	pw.scheduleAlertRetry("s1", "error")
+	pw.scheduleAlertRetry("s1", "error", time.Time{})
 	if !strings.Contains(buf.String(), "alert: failed to schedule retry for s1") {
 		t.Fatalf("write error not logged; log = %q", buf.String())
 	}
@@ -52,7 +52,7 @@ func TestScheduleAlertRetryShutdownAbortIsSilent(t *testing.T) {
 	pw.stopCtx = ctx
 	cancel()
 	buf := captureLogTo(t)
-	pw.scheduleAlertRetry("s1", "error")
+	pw.scheduleAlertRetry("s1", "error", time.Time{})
 	if buf.Len() != 0 {
 		t.Fatalf("shutdown abort must not log: %q", buf.String())
 	}

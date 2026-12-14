@@ -8127,3 +8127,29 @@ harmless (nothing was deleted that a restart would not redo).
 carries no sweep). Sabotage-verified (call moved after startListener /
 sweep restored into Run -> pin red). Gate on esthero-zentest: gofmt,
 go vet, full `go test -race -count=1 -timeout 25m ./...`.
+## m-batch-20261214-m15-stale-retry-guard (alerts_state.go, 2026-12-14)
+
+**Decision:** scheduleAlertRetry takes the stamp it was scheduled FOR
+(expectedTS): the backdate UPDATE carries `AND last_ts = <expectedTS>`,
+the alertMem write-through requires `cur.ts.Equal(expectedTS)`, and the
+whole path bails when `!pw.alertsEnabled()` (maintenance silences
+alerts). maybeRealert passes the stamp setAlertState just wrote.
+REVIEW-FINDING M15 (external review, 2026-12-14), on top of
+m4-realert-persist-before-send + m3-delivery-outcome-tristate.
+
+**Why:** sendRealert runs up to ~57s across retries. A maintenance
+toggle (ResetAlertStates re-stamps every row) or an error->up->error
+flap landing inside that window, then the stale retry finishing with
+deliveryRetryable, backdated the NEWER stamp — an immediate re-alert
+~1m after maintenance ended, or a brand-new outage backdated.
+
+**Tradeoffs:** a retry whose stamp moved on is dropped instead of
+applied — correct: the newer stamp already encodes the current state,
+and the re-alert cadence (realert_min) re-offers from it.
+
+**Pin:** TestStaleRealertRetryCannotBackdateNewerStamp (newer stamp +
+stale retry -> stamp and alertMem unchanged) +
+TestRealertRetryBailsWhileAlertsSilenced (maintenance snapshot -> no
+backdate). Sabotage-verified (guard clause + bail removed -> backdate
+lands -> pins red). Gate on esthero-zentest: gofmt, go vet, full
+`go test -race -count=1 -timeout 25m ./...`.

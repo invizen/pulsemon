@@ -138,7 +138,7 @@ func (pw *ProbeWorker) maybeRealert(ctx context.Context, c sensorConfig, status 
 		pw.launchAlert(func() {
 			switch out := pw.sendRealert(c.id, c.name, c.target, status, rttMs); {
 			case pw.shouldRetryDelivery(out):
-				pw.scheduleAlertRetry(c.id, status) // transient failure everywhere: try again soon, not in 30 min
+				pw.scheduleAlertRetry(c.id, status, now) // transient failure everywhere: try again soon, not in 30 min
 			case out == deliveryPermanent:
 				// every provider refused permanently (535 bad
 				// credentials, 401/403/404, ...). Backdating the stamp
@@ -213,10 +213,19 @@ var alertRetryAfter = time.Minute
 // its newer state). The in-memory copy is backdated with it (write-through,
 // same status guard): maybeRealert reads alertMem first, so a DB-only
 // backdate would be invisible and the ~1-minute retry would never fire.
-func (pw *ProbeWorker) scheduleAlertRetry(id, status string) {
+func (pw *ProbeWorker) scheduleAlertRetry(id, status string, expectedTS time.Time) {
 	// on shutdown, don't backdate alert_state right before db.Close() —
 	// the process is going away, and the write would race the close.
 	if pw.stopCtx.Err() != nil {
+		return
+	}
+	// Maintenance silences alerts AND re-stamps every row
+	// (ResetAlertStates rides the toggle): a stale in-flight sendRealert
+	// completing after that must not backdate the newer stamps — bail on
+	// the same gate the send path uses.
+	// History: docs/DECISIONS.md ->
+	// m-batch-20261214-m15-stale-retry-guard.
+	if !pw.alertsEnabled() {
 		return
 	}
 	m := pw.realertMin()
@@ -235,8 +244,14 @@ func (pw *ProbeWorker) scheduleAlertRetry(id, status string) {
 	// ExecContext on stopCtx: the entry check above cannot cover a cancel
 	// landing MID-statement — a write racing db.Close() is exactly what the
 	// stopCtx ExecContext guards against: it aborts the write mid-statement.
-	res, err := pw.db.ExecContext(pw.stopCtx, `UPDATE alert_state SET last_ts = ? WHERE sensor_id = ? AND status = ?`,
-		store.FormatTS(backdated), id, status)
+	// The last_ts guard makes the backdate conditional on the stamp this
+	// retry was scheduled FOR: a newer stamp (ResetAlertStates, a fresh
+	// error transition during the ~57s retry window) wins — without it a
+	// stale in-flight sendRealert backdates a brand-new outage or the
+	// maintenance reset. History: docs/DECISIONS.md ->
+	// m-batch-20261214-m15-stale-retry-guard.
+	res, err := pw.db.ExecContext(pw.stopCtx, `UPDATE alert_state SET last_ts = ? WHERE sensor_id = ? AND status = ? AND last_ts = ?`,
+		store.FormatTS(backdated), id, status, store.FormatTS(expectedTS))
 	if err != nil {
 		// a swallowed write error leaves the sensor on the full
 		// re-alert interval with nothing in the log to say why (setAlertState
@@ -249,7 +264,7 @@ func (pw *ProbeWorker) scheduleAlertRetry(id, status string) {
 	}
 	if n, _ := res.RowsAffected(); n > 0 {
 		pw.alertMemMu.Lock()
-		if cur, ok := pw.alertMem[id]; ok && cur.status == status {
+		if cur, ok := pw.alertMem[id]; ok && cur.status == status && cur.ts.Equal(expectedTS) {
 			cur.ts = backdated
 			pw.alertMem[id] = cur
 		}
