@@ -117,6 +117,19 @@ func (s *Server) tlsCertCached(path string) (*x509.Certificate, bool) {
 	return cert, true
 }
 
+// invalidateTLSCertCache drops the parsed-cert memo: the (path, mtime,
+// size) key cannot tell a same-size replacement inside one coarse
+// filetime tick (ext3/Windows ticks) from the cached cert, so every
+// PUT/DELETE that changes the pair must drop the memo or tlsPayload
+// serves the previous cert's Subject/Expiry.
+// History: docs/DECISIONS.md -> m-batch-20261214-m23-tlsrollback.
+func (s *Server) invalidateTLSCertCache() {
+	s.tlsCert.mu.Lock()
+	s.tlsCert.path = ""
+	s.tlsCert.cert = nil
+	s.tlsCert.mu.Unlock()
+}
+
 // tlsX509Cert parses one PEM cert file.
 func tlsX509Cert(path string) (*x509.Certificate, error) {
 	data, err := os.ReadFile(path)
@@ -768,10 +781,17 @@ func (s *Server) handleTLSSettingsPut(w http.ResponseWriter, r *http.Request) {
 				}
 				if err := os.Rename(certName, certPath); err != nil {
 					// The key rename already landed: the on-disk pair is now
-					// NEW key + OLD cert — mismatched. Say so loudly; the
-					// operator must re-install the certificate (see the
-					// crash-safety note above).
-					log.Printf("TLS: certificate install FAILED after the key was swapped — cert %s and key %s are now a MISMATCHED pair; re-install the certificate: %v", certPath, keyPath, err)
+					// NEW key + OLD cert — mismatched (guaranteed certFatal on
+					// the next boot). Roll the key back to its pre-install
+					// state (restore oldKey, or remove when this install put
+					// the FIRST key there) so the pair stays consistent, then
+					// say so loudly. Best effort: a failed rollback leaves the
+					// mismatch for the operator (re-install the certificate).
+					// History: docs/DECISIONS.md ->
+					// m-batch-20261214-m23-tlsrollback.
+					tlsRollbackPair(tlsDir(s.db), oldCert, hadCert, oldKey, hadKey)
+					s.invalidateTLSCertCache()
+					log.Printf("TLS: certificate install FAILED after the key was swapped — key rolled back to its pre-install state; re-install the certificate: %v", err)
 					return err
 				}
 				// Make the two renames durable (best effort — some
@@ -817,12 +837,18 @@ func (s *Server) handleTLSSettingsPut(w http.ResponseWriter, r *http.Request) {
 				// pair and a NEW port request that silently vanished).
 				if pairInstalled {
 					tlsRollbackPair(tlsDir(s.db), oldCert, hadCert, oldKey, hadKey)
+					s.invalidateTLSCertCache()
 				}
 				failOp, failErr = "save port", err
 				return
 			}
 		}
 
+		// Drop the parsed-cert memo before the response payload: the
+		// just-installed pair must not be served through a stale
+		// same-size/same-tick cache entry.
+		// History: docs/DECISIONS.md -> m-batch-20261214-m23-tlsrollback.
+		s.invalidateTLSCertCache()
 		respBody = map[string]any{
 			"status":     "applied",
 			"restarting": restartNow && autoRestarts(),
@@ -911,10 +937,21 @@ func (s *Server) handleTLSSettingsDelete(w http.ResponseWriter, r *http.Request)
 			failOp, failErr = "remove cert", err
 			return
 		}
+		// Drop the parsed-cert memo: the pair is gone — a stale entry
+		// would serve the removed cert's Subject/Expiry (and a
+		// same-size/same-tick re-install must not hit it either).
+		// History: docs/DECISIONS.md -> m-batch-20261214-m23-tlsrollback.
+		s.invalidateTLSCertCache()
 		log.Printf("TLS: certificate removed — reverting to plain HTTP on %s", listenAddr())
 		respBody = map[string]any{
 			"status":     "removed",
 			"restarting": autoRestarts(),
+			// Carry the post-delete payload (it has the STORED port):
+			// the frontend re-renders the TLS panel from it instead of
+			// a synthetic object that reset the port field to 443.
+			// History: docs/DECISIONS.md ->
+			// m-batch-20261214-m35-delete-tls-payload.
+			"tls": s.tlsPayload(),
 		}
 	}()
 	// the response write happens OUTSIDE tlsSettingsMu (see the PUT

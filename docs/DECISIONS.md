@@ -8718,3 +8718,21 @@ its first in-scope re-alert by up to `realert_min`.
 invariant (m4-realert-persist-before-send — a failed stamp must not
 send) is preserved for every sensor that actually alerts; the
 parse-repair stamp path (degenerate last_ts) is untouched.
+
+## m-batch-20261214-m23-tlsrollback
+
+**Question:** `handleTLSSettingsPut` read `oldKey`/`hadKey` for rollback
+but never used them — a `cert.pem` rename failure after the `key.pem`
+rename succeeded only logged, leaving a mismatched pair (guaranteed
+`certFatal` on the next boot). Separately, `tlsCertMemo` keys on
+`(path, mtime, size)` and is never invalidated on PUT/DELETE, so a
+same-size replacement inside one coarse filetime tick serves the stale
+cert's Subject/Expiry.
+
+**Decision:** the cert-rename failure branch now restores the key via
+`tlsRollbackPair` (best effort — a failed rollback leaves the mismatch
+for the operator) and invalidates the memo. `invalidateTLSCertCache()`
+runs on install success, port-save rollback, and delete. The DELETE
+response's `"tls": s.tlsPayload()` (server half of
+m35-delete-tls-payload) rides in the same hunk.
+
