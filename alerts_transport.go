@@ -115,6 +115,14 @@ type settingGet = func(key string) (string, error)
 // every provider key from ONE consistent settings-table read.
 var getAllSettings = func(db *store.Store) (map[string]string, error) { return db.GetAllSettings() }
 
+// getAllSettingsCtx is the ctx-carrying twin of getAllSettings (same seam
+// pattern, injectable for pins): TestWebhook reads ONE snapshot through it
+// so a transient lock surfaces as a database error on every field at once.
+// History: docs/DECISIONS.md -> m-batch-20261214-m19-testwebhook-snapshot.
+var getAllSettingsCtx = func(db *store.Store, ctx context.Context) (map[string]string, error) {
+	return db.GetAllSettingsCtx(ctx)
+}
+
 var providerList = []providerMeta{
 	{
 		Kind: "google_chat", Label: "Google Chat", URLField: "google_chat_url",
@@ -655,35 +663,31 @@ func (pw *ProbeWorker) TestWebhook(ctx context.Context, kind string) (bool, stri
 	if !ok {
 		return false, "unknown provider"
 	}
-	// Error-aware settings read (getSettingErr — the same seam
-	// resolveDestinations uses): the test button is where an operator
-	// verifies their config, so a transient DB lock must surface as a
-	// database error, not masquerade as "no <provider> webhook URL
-	// configured" (the swallow-to-"" GetSetting maps a lock to an empty
-	// URL). p.URLField, not p.Kind+"_url": SMTP's value lives in
+	// ONE context-carrying snapshot for every field this test reads
+	// (provider URL, telegram chat_id, SMTP gate + config): per-key
+	// reads could tear against a concurrent PUT /api/settings (url from
+	// before the write, chat_id after it) and drop ctx; a transient DB
+	// lock must still surface as a database error, not masquerade as
+	// "no <provider> webhook URL configured" (the swallow-to-""
+	// contract). p.URLField, not p.Kind+"_url": SMTP's value lives in
 	// smtp_host (url is unused for SMTP — the smtp branch below uses
 	// p.hasURLGet gate + sendSMTP).
-	url, err := getSettingErr(pw.db, p.URLField)
+	// History: docs/DECISIONS.md -> m-batch-20261214-m19-testwebhook-snapshot.
+	m, err := getAllSettingsCtx(pw.db, ctx)
 	if err != nil {
 		return false, "database error reading provider settings"
 	}
+	get := func(k string) (string, error) { return m[k], nil }
+	url := m[p.URLField]
 	if url == "" && p.EnvFallback != "" {
 		url = os.Getenv(p.EnvFallback)
 	}
 	var smtpCfg smtpConfig
 	if p.Kind == "smtp" {
-		// SMTP has no URL field: ONE bulk read resolves the gate
+		// SMTP has no URL field: the snapshot resolves the gate
 		// (smtpHasURL: host+sender+recipient) and the send config
-		// together, fail-loud through the getAllSettings seam — a
-		// transient lock must surface as a database error, never
-		// masquerade as "no SMTP host and recipient configured" (the
-		// swallow-to-"" contract) and never half-read across the gate
-		// and a second per-key read.
-		m, err := getAllSettings(pw.db)
-		if err != nil {
-			return false, "database error reading provider settings"
-		}
-		get := func(k string) (string, error) { return m[k], nil }
+		// together — one read, no half-read across the gate and a
+		// second per-key read.
 		gate, err := p.hasURLGet(get)
 		if err != nil {
 			return false, "database error reading provider settings"
@@ -710,13 +714,9 @@ func (pw *ProbeWorker) TestWebhook(ctx context.Context, kind string) (bool, stri
 			"allowed_mentions": map[string]any{"parse": []string{}},
 		}
 	} else if p.Kind == "telegram" {
-		// chat_id resolved error-aware (same reason as the URL above): a
-		// transient DB lock must not post an empty chat_id to Telegram
-		// (HTTP 400).
-		chatID, err := getSettingErr(pw.db, "telegram_chat_id")
-		if err != nil {
-			return false, "database error reading provider settings"
-		}
+		// chat_id from the same snapshot as the URL — no second read,
+		// no torn pair, no dropped ctx.
+		chatID := m["telegram_chat_id"]
 		// an empty chat_id would POST to Telegram and 400 — surface it
 		// as "not configured" instead of a cryptic provider error.
 		if strings.TrimSpace(chatID) == "" {

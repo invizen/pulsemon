@@ -2240,7 +2240,8 @@ func TestSMTPDeliveryZeroSettingsReads(t *testing.T) {
 }
 
 // TestTestWebhookSMTPSurfacesDBError: the settings Test button must map a
-// bulk-read failure to a database error, never to "not configured".
+// bulk-read failure to a database error, never to "not configured". The
+// snapshot read (m19) is the single settings seam for the whole test.
 func TestTestWebhookSMTPSurfacesDBError(t *testing.T) {
 	db := newTestDB(t)
 	db.SetSetting("smtp_enabled", "1")
@@ -2250,11 +2251,11 @@ func TestTestWebhookSMTPSurfacesDBError(t *testing.T) {
 	db.SetSetting("smtp_to", "b@test.local")
 	pw := NewProbeWorker(db)
 
-	orig := getAllSettings
-	getAllSettings = func(*store.Store) (map[string]string, error) {
+	orig := getAllSettingsCtx
+	getAllSettingsCtx = func(db *store.Store, ctx context.Context) (map[string]string, error) {
 		return nil, fmt.Errorf("SQLITE_BUSY: simulated transient lock")
 	}
-	t.Cleanup(func() { getAllSettings = orig })
+	t.Cleanup(func() { getAllSettingsCtx = orig })
 
 	req := httptest.NewRequest("POST", "/api/test-webhook", nil)
 	ok, msg := pw.TestWebhook(req.Context(), "smtp")

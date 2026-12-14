@@ -8670,3 +8670,15 @@ row policy) plus the in-memory `lastStatus` preference in `stormStatus`
 — and guard `currentStatus` on a nil db (error, not panic). Unknown
 status (no db / read error / row gone) keeps the entry, the old
 currentStatus error policy.
+
+## m-batch-20261214-m19-testwebhook-snapshot
+
+**Question:** `TestWebhook` read `telegram_url` and `telegram_chat_id`
+in two separate context-less queries (a torn pair against a concurrent
+`PUT /api/settings`) and queried `smtp_host` before discarding it for
+the SMTP branch's bulk read.
+
+**Decision:** ONE `GetAllSettingsCtx(ctx)` snapshot at the top feeds
+the URL, the telegram chat_id, the SMTP gate and the SMTP config; a
+transient lock still surfaces as "database error reading provider
+settings" (the fail-loud contract the per-key reads had).

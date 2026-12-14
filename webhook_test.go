@@ -721,26 +721,23 @@ func TestTestWebhookStatusHandling(t *testing.T) {
 }
 
 // TestTestWebhookSurfacesURLReadError: a transient
-// settings-read failure on the provider URL must surface as a database error
+// settings-read failure must surface as a database error
 // to the operator testing their config — not masquerade as "no <provider>
-// webhook URL configured". Reading the URL via the
-// swallow-to-"" GetSetting would make a locked DB report the not-configured path
-// for a perfectly-configured provider. resolveDestinations (the delivery
-// path) uses getSettingErr; the test button must match.
+// webhook URL configured". Since m19 the Test button reads ONE
+// ctx-carrying snapshot (getAllSettingsCtx seam), so a locked DB fails
+// the snapshot and the test reports the database error before any
+// swallow-to-"" "not configured" path can fire.
 func TestTestWebhookSurfacesURLReadError(t *testing.T) {
 	db := newTestDB(t)
 	_ = db.SetSetting("discord_enabled", "1")
 	_ = db.SetSetting("discord_url", "http://10.99.99.1/hook")
 	pw := NewProbeWorker(db)
 
-	orig := getSettingErr
-	getSettingErr = func(db *store.Store, key string) (string, error) {
-		if key == "discord_url" {
-			return "", errors.New("simulated transient DB lock")
-		}
-		return orig(db, key)
+	orig := getAllSettingsCtx
+	getAllSettingsCtx = func(db *store.Store, ctx context.Context) (map[string]string, error) {
+		return nil, errors.New("simulated transient DB lock")
 	}
-	defer func() { getSettingErr = orig }()
+	defer func() { getAllSettingsCtx = orig }()
 
 	ok, msg := pw.TestWebhook(t.Context(), "discord")
 	if ok {
@@ -752,10 +749,10 @@ func TestTestWebhookSurfacesURLReadError(t *testing.T) {
 }
 
 // TestTestWebhookSurfacesChatIDReadError: a transient
-// settings-read failure on telegram_chat_id must surface as a database error
-// — not post an empty chat_id to Telegram (HTTP 400). Reading the chat_id
-// via the swallow-to-"" GetSetting would post {"chat_id": ""} on a DB lock at test
-// time. The test must fail BEFORE any POST.
+// settings-read failure must surface as a database error
+// — not post an empty chat_id to Telegram (HTTP 400). Since m19 the
+// chat_id comes from the same ctx-carrying snapshot as the URL, so the
+// seam failure aborts before any POST. The test must fail BEFORE any POST.
 func TestTestWebhookSurfacesChatIDReadError(t *testing.T) {
 	withPlainTransport(t, func() {
 		db := newTestDB(t)
@@ -770,14 +767,11 @@ func TestTestWebhookSurfacesChatIDReadError(t *testing.T) {
 		_ = db.SetSetting("telegram_chat_id", "111222")
 		pw := NewProbeWorker(db)
 
-		orig := getSettingErr
-		getSettingErr = func(db *store.Store, key string) (string, error) {
-			if key == "telegram_chat_id" {
-				return "", errors.New("simulated transient DB lock")
-			}
-			return orig(db, key)
+		orig := getAllSettingsCtx
+		getAllSettingsCtx = func(db *store.Store, ctx context.Context) (map[string]string, error) {
+			return nil, errors.New("simulated transient DB lock")
 		}
-		defer func() { getSettingErr = orig }()
+		defer func() { getAllSettingsCtx = orig }()
 
 		ok, msg := pw.TestWebhook(t.Context(), "telegram")
 		if ok {
