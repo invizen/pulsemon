@@ -8629,3 +8629,15 @@ the tail) stays empty — every hourly pass took the write lock for a
 (`ORDER BY ts_ms DESC LIMIT 1 OFFSET seriesTailProbes`): `ErrNoRows`
 (tail covers everything) or `ts >= cutoff` -> skip. The covering
 index (sk, ts_ms) serves the OFFSET scan without row lookups.
+
+## m-batch-20261214-m16-zerowarn-never-up
+
+**Question:** `deriveStatus` documented that a hand-zeroed `loss_warn`
+row (DB surgery — the API enforces 1-100) never reads "up", but the
+single-probe / fast-recovery case (`lastStatus == "error" ||
+len(recent) == 1`) lacked the `c.lossWarn > 0` guard one arm already
+had.
+
+**Decision:** hoist the guard to the outer block —
+`if !isLost(recent[0]) && c.lossWarn > 0 { ... }` — so both arms of
+the up-rule honor the contract; a zeroed row degrades loudly.

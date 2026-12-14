@@ -127,7 +127,13 @@ func (pw *ProbeWorker) deriveStatus(ctx context.Context, c sensorConfig, lastSta
 	// c.lossWarn > 0 guard keeps a hand-zeroed row (DB surgery) degrading
 	// loudly — it never reads up.
 	upRule := false
-	if !isLost(recent[0]) {
+	// The lossWarn > 0 guard wraps the WHOLE up-rule: a hand-zeroed row
+	// (DB surgery — the API enforces 1-100) must degrade loudly, never
+	// read "up", on the single-probe and fast-recovery paths too (the
+	// doc contract above promises it; the inner case already guarded
+	// one arm, the outer one guards both).
+	// History: docs/DECISIONS.md -> m-batch-20261214-m16-zerowarn-never-up.
+	if !isLost(recent[0]) && c.lossWarn > 0 {
 		switch {
 		case lastStatus == "error" || len(recent) == 1:
 			upRule = true
