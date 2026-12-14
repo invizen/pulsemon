@@ -25,13 +25,13 @@ import (
 // and unescaped < > injects live markup into the card. &amp; / &lt; render
 // identically to & / < in Telegram HTML mode, so escaping is zero-cost.
 func telegramCard(oldState, state, name, target string, rttMs float64) string {
-	return fitCardTarget(alertTarget(target), telegramTextMax,
-		func(t string) string { return telegramCardBody(oldState, state, name, t, rttMs, false) })
+	return fitCardTarget(target, telegramTextMax,
+		func(t string) string { return telegramCardBody(oldState, state, name, alertTarget(t), rttMs, false) })
 }
 
 func telegramCardRe(state, name, target string, rttMs float64) string {
-	return fitCardTarget(alertTarget(target), telegramTextMax,
-		func(t string) string { return telegramCardBody(state, state, name, t, rttMs, true) })
+	return fitCardTarget(target, telegramTextMax,
+		func(t string) string { return telegramCardBody(state, state, name, alertTarget(t), rttMs, true) })
 }
 
 // telegramCardBody renders the Telegram HTML card. The target arrives

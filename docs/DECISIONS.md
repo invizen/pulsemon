@@ -8217,4 +8217,27 @@ armed timer + shrunk drains: summary delivered, NO drain-timeout
 warning, elapsed < 400ms). Sabotage-verified (stopCh case removed ->
 timer holds alertWG -> warning + stall -> pin red). Gate on
 esthero-zentest: gofmt, go vet, full `go test -race -count=1 -timeout
-25m ./...`.
+25m ./...`.## m-batch-20261214-m17-rendered-fit
+
+**Question:** An alert card's target must be truncated to the provider's
+rune cap WITHOUT losing the target: Telegram over-truncated because the
+overflow was measured in ESCAPED runes (5x expansion) but subtracted from
+the UNESCAPED length — `keep` clamped to 0 and wiped the whole target for
+any target with markup chars — and Discord/Google Chat could slice a
+percent-encoded target mid-`%XX`.
+
+**Decision:** `fitCardTarget` now binary-searches the longest rune prefix
+of the RAW target whose RENDERED form (ellipsis included) fits the cap;
+display/marker/HTML encoding moved INSIDE each provider's render closure,
+so the measurement is exactly what the provider receives. Telegram keeps
+the prefix it can afford (~800 raw runes of the amps case instead of 0);
+percent escapes are never split. Caps still hold for every provider
+(`TestCardsFitProviderCaps` unchanged).
+
+**Why not the old arithmetic:** subtracting escaped-rune overflow from
+unescaped length is only correct when escaping is the identity. It is not
+for Telegram (5x) — the finding's exact case (2048-byte amps URL) proved
+the wipe. Measuring the rendered output is the only shape that is correct
+for all three providers at once.
+
+Provenance: external review M17 (2026-12-14); cross-ref m10-target-markup-caps.

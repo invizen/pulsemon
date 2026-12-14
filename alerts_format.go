@@ -350,32 +350,38 @@ func alertDisplayTarget(target string) string {
 
 // fitCardTarget renders an alert card with the given target and re-renders
 // with the target truncated when the card would exceed the provider's rune
-// cap (maxRunes; 0 = uncapped, e.g. SMTP). The overflow minus one (for the
-// ellipsis) is subtracted from the target's rune count: for cards that
-// embed the target verbatim the result lands exactly at the cap, and for
-// Telegram — where the rendered target is html-escaped and each removed
-// rune shrinks the card by 1-5 runes — the guarantee is <= cap. The
-// truncation hits the TARGET only: the Sensor/State lines stay intact, so
-// the operator never loses the state because the URL was long. The target
-// is truncated on a rune boundary and re-escaped as a whole (Telegram), so
-// no partial entity or split rune can reach the provider. A 2048-byte
-// target (validURL's ceiling) overflows the Discord 2000 cap by itself;
-// the markup chars encode up to 3x and Telegram's escape up to 5x, so the
-// cap is load-bearing for every webhook provider.
+// cap (maxRunes; 0 = uncapped, e.g. SMTP). The truncation binary-searches
+// the LONGEST rune prefix of the RAW target whose RENDERED form (with the
+// ellipsis) fits: display/markup/HTML encoding happens INSIDE render, so
+// the measurement matches what the provider actually receives. The old
+// shape measured the overflow in ESCAPED runes but subtracted it from the
+// UNESCAPED length — Telegram's 5x escape expansion clamped keep to 0 and
+// wiped the whole target, and percent-encoded Discord/Chat targets could
+// be sliced mid-%XX. The truncation hits the TARGET only: the
+// Sensor/State lines stay intact, so the operator never loses the state
+// because the URL was long. A 2048-byte target (validURL's ceiling)
+// overflows the Discord 2000 cap by itself; the markup chars encode up to
+// 3x and Telegram's escape up to 5x, so the cap is load-bearing for every
+// webhook provider. History: docs/DECISIONS.md ->
+// m-batch-20261214-m17-rendered-fit.
 func fitCardTarget(target string, maxRunes int, render func(string) string) string {
 	if maxRunes <= 0 {
 		return render(target)
 	}
-	card := render(target)
-	over := utf8.RuneCountInString(card) - maxRunes
-	if over <= 0 {
-		return card
+	if utf8.RuneCountInString(render(target)) <= maxRunes {
+		return render(target)
 	}
-	keep := utf8.RuneCountInString(target) - over - 1
-	if keep < 0 {
-		keep = 0
+	rs := []rune(target)
+	lo, hi := 0, len(rs) // longest mid with render(rs[:mid]+"…") <= maxRunes
+	for lo < hi {
+		mid := (lo + hi + 1) / 2
+		if utf8.RuneCountInString(render(string(rs[:mid])+"…")) <= maxRunes {
+			lo = mid
+		} else {
+			hi = mid - 1
+		}
 	}
-	return render(string([]rune(target)[:keep]) + "…")
+	return render(string(rs[:lo]) + "…")
 }
 
 // mdEscape backslash-escapes the Markdown metacharacters that
@@ -412,13 +418,13 @@ var mdReplacer = strings.NewReplacer(
 )
 
 func cardFor(oldState, state, name, target string, rttMs float64) string {
-	return fitCardTarget(alertDisplayTarget(target), googleChatMax,
-		func(t string) string { return cardForBody(oldState, state, name, t, rttMs, false) })
+	return fitCardTarget(target, googleChatMax,
+		func(t string) string { return cardForBody(oldState, state, name, alertDisplayTarget(t), rttMs, false) })
 }
 
 func cardForRe(state, name, target string, rttMs float64) string {
-	return fitCardTarget(alertDisplayTarget(target), googleChatMax,
-		func(t string) string { return cardForBody(state, state, name, t, rttMs, true) })
+	return fitCardTarget(target, googleChatMax,
+		func(t string) string { return cardForBody(state, state, name, alertDisplayTarget(t), rttMs, true) })
 }
 
 // cardForBody renders the Google Chat card. The target arrives already
@@ -450,13 +456,17 @@ func cardForBody(oldState, state, name, target string, rttMs float64, reAlert bo
 // first: credentials stripped, mention tokens neutralized and
 // markup percent-encoded.
 func discordCard(oldState, state, name, target string, rttMs float64) string {
-	return fitCardTarget(discordMentionSafe(alertDisplayTarget(target)), discordContentMax,
-		func(t string) string { return discordCardBody(oldState, state, name, t, rttMs, false) })
+	return fitCardTarget(target, discordContentMax,
+		func(t string) string {
+			return discordCardBody(oldState, state, name, discordMentionSafe(alertDisplayTarget(t)), rttMs, false)
+		})
 }
 
 func discordCardRe(state, name, target string, rttMs float64) string {
-	return fitCardTarget(discordMentionSafe(alertDisplayTarget(target)), discordContentMax,
-		func(t string) string { return discordCardBody(state, state, name, t, rttMs, true) })
+	return fitCardTarget(target, discordContentMax,
+		func(t string) string {
+			return discordCardBody(state, state, name, discordMentionSafe(alertDisplayTarget(t)), rttMs, true)
+		})
 }
 
 // discordCardBody renders the Discord card. The target arrives already
