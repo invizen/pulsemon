@@ -8510,3 +8510,23 @@ holder shape.
 
 Provenance: external review MINOR m6 (2026-12-14); cross-ref
 n5-http-json-formatting-polish.
+## m-batch-20261214-minor-m7-validate-first
+
+**Question:** `handleAuthUsers` (admin-add) ran
+`reauthCurrentPassword` — a full bcrypt KDF + throttle charge on the
+caller's current password — BEFORE validating the NEW username/password.
+A structurally invalid add (>72-byte password, short, blocklisted, bad
+username) paid the KDF for nothing; repeated attempts burned the
+caller's reauth budget.
+
+**Decision:** extract the structural checks into `validateNewUser`
+(single source of truth — AddUserMode calls it), and run it in
+handleAuthUsers BEFORE reauthCurrentPassword, with the same 400
+sentinel mapping AddUserMode's rejection path uses.
+
+**Why extract instead of duplicating:** two copies of the check list
+drift (the 72-byte limit and the blocklist already appear in three
+places); one helper keeps the pre-check and the authoritative check
+identical forever.
+
+Provenance: external review MINOR m7 (2026-12-14).

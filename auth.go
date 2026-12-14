@@ -612,27 +612,13 @@ func validUsername(u string) bool {
 	return u != "" && len(u) <= maxUsernameLen && usernameRe.MatchString(u)
 }
 
-// AddUser validates and creates an account; the first AddUser enables
-// authentication. Check-and-create runs in ONE BEGIN IMMEDIATE transaction:
-// on a fresh install the bootstrap POST is unauthenticated and LAN-open, so
-// with a DEFERRED begin every concurrent first-user POST reads
-// user_count=0 first — N racers, N "first" accounts. BEGIN IMMEDIATE
-// serializes the writers: the winner commits the account and the
-// auth_bootstrapped flag in the SAME tx; losers get errBootstrapped (409).
-// In-app adds keep the normal path (duplicate → errUserExists 400).
-func (a *AuthState) AddUser(ctx context.Context, username, password string) error {
-	// In-app / CLI add: the user table may already be populated; a
-	// duplicate username is the expected client error (400).
-	return a.AddUserMode(ctx, username, password, false)
-}
-
-// AddUserMode is AddUser with the setup-mode flag explicit. setupMode=true
-// means the caller came through the fresh-install gate: ONLY the first
-// account may be created, and the check runs INSIDE the ImmediateTx on the
-// serialized connection — the gate's Enabled() is TTL-cached, so N
-// concurrent setup POSTs all pass the gate and only the in-tx user_count
-// distinguishes winner from losers.
-func (a *AuthState) AddUserMode(ctx context.Context, username, password string, setupMode bool) error {
+// validateNewUser holds the STRUCTURAL checks a new account must pass
+// before any KDF runs. AddUserMode calls it; handleAuthUsers calls it
+// BEFORE reauthCurrentPassword so a structurally invalid new account
+// (short, >72 bytes, blocklisted, bad username) never pays the reauth
+// bcrypt. Single source of truth — no drift between the two.
+// History: docs/DECISIONS.md -> m-batch-20261214-minor-m7-validate-first.
+func validateNewUser(username, password string) error {
 	username = strings.ToLower(username)
 	if !validUsername(username) {
 		return errUsernameInvalid
@@ -657,6 +643,34 @@ func (a *AuthState) AddUserMode(ctx context.Context, username, password string, 
 	// binding runtime cap for accounts that do exist.
 	if isCommonPassword(password) {
 		return errPasswordCommon
+	}
+	return nil
+}
+
+// AddUser validates and creates an account; the first AddUser enables
+// authentication. Check-and-create runs in ONE BEGIN IMMEDIATE transaction:
+// on a fresh install the bootstrap POST is unauthenticated and LAN-open, so
+// with a DEFERRED begin every concurrent first-user POST reads
+// user_count=0 first — N racers, N "first" accounts. BEGIN IMMEDIATE
+// serializes the writers: the winner commits the account and the
+// auth_bootstrapped flag in the SAME tx; losers get errBootstrapped (409).
+// In-app adds keep the normal path (duplicate → errUserExists 400).
+func (a *AuthState) AddUser(ctx context.Context, username, password string) error {
+	// In-app / CLI add: the user table may already be populated; a
+	// duplicate username is the expected client error (400).
+	return a.AddUserMode(ctx, username, password, false)
+}
+
+// AddUserMode is AddUser with the setup-mode flag explicit. setupMode=true
+// means the caller came through the fresh-install gate: ONLY the first
+// account may be created, and the check runs INSIDE the ImmediateTx on the
+// serialized connection — the gate's Enabled() is TTL-cached, so N
+// concurrent setup POSTs all pass the gate and only the in-tx user_count
+// distinguishes winner from losers.
+func (a *AuthState) AddUserMode(ctx context.Context, username, password string, setupMode bool) error {
+	username = strings.ToLower(username)
+	if err := validateNewUser(username, password); err != nil {
+		return err
 	}
 	if setupMode {
 		// Cheap pre-check BEFORE paying bcrypt: setup mode is

@@ -406,6 +406,16 @@ func (s *Server) handleAuthUsers(w http.ResponseWriter, r *http.Request) {
 			respondWithError(w, http.StatusForbidden, "admin only")
 			return
 		}
+		// Structural validation BEFORE the reauth KDF: an admin-add
+		// whose NEW username/password are structurally invalid (>72
+		// bytes, short, blocklisted, bad name) must not pay a full
+		// bcrypt on the caller's current password. Same sentinel
+		// mapping as AddUserMode's rejection path (400).
+		// History: docs/DECISIONS.md -> m-batch-20261214-minor-m7-validate-first.
+		if err := validateNewUser(req.Username, req.Password); err != nil {
+			respondWithError(w, http.StatusBadRequest, err.Error())
+			return
+		}
 		// External review L1: account creation is the
 		// sharpest stolen-cookie primitive — a backdoor account mints
 		// persistence that survives password rotation and every recovery
