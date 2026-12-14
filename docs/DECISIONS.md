@@ -8966,3 +8966,20 @@ with `context.Background()` for startup/CLI/test callers — and thread
 mechanism behaviourally (cancelled ctx => error) plus the source
 threading.
 
+
+## n-batch-20261214-n3-throttle-nits
+
+**Question:** three throttle/middleware nits: `parseTrustedProxies`
+used `net.ParseIP`, rejecting the bracketed IPv6 form
+(`[::1]`) that `netip.ParseAddr` — the repo's IPv6 parser — accepts
+everywhere else; `recordUserFail` tallied fails against knownGood
+entries whose TTL had expired (the sweep owns those; tallying "revived"
+a dead exemption); `checkSameOrigin` called `requestScheme` three times
+per mutating request.
+
+**Decision:** `parseTrustedProxies` now goes through `parseIPLoose`
+(brackets stripped, `netip` behind it); `recordUserFail` counts only
+while the entry is still inside `knownGoodTTL` (same TTL the allow
+check enforces); the scheme is bound once and the three compares share
+it. Behavioural pins for the first two, a count pin for the third.
+

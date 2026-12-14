@@ -29,7 +29,9 @@ func parseTrustedProxies(raw string) []*net.IPNet {
 		var cidr string
 		if strings.Contains(part, "/") {
 			cidr = part
-		} else if ip := net.ParseIP(part); ip != nil {
+		} else if ip := parseIPLoose(part); ip != nil {
+			// parseIPLoose, not net.ParseIP: bracketed IPv6 ([::1]) is a
+			// legal proxy entry (URL form) and must not be silently dropped.
 			ones := 32
 			if ip.To4() == nil {
 				ones = 128
@@ -575,7 +577,10 @@ func (a *AuthState) recordUserFail(username, ipBucket string) {
 	defer a.loginThrottle.Unlock()
 	a.ensureThrottleMaps()
 	k := knownGoodKey(username, ipBucket)
-	if _, ok := a.loginThrottle.knownGood[k]; ok {
+	// Count fails only while the exemption is still LIVE (the same TTL the
+	// allow check enforces): an expired entry is already destined for the
+	// sweep, and tallying fails against it would "revoke" a dead exemption.
+	if t, ok := a.loginThrottle.knownGood[k]; ok && time.Since(t) < knownGoodTTL {
 		a.loginThrottle.knownGoodFails[k]++
 		if a.loginThrottle.knownGoodFails[k] >= knownGoodRevokeFails {
 			delete(a.loginThrottle.knownGood, k)

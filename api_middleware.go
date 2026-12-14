@@ -398,10 +398,11 @@ func (s *Server) authGate() http.Handler {
 				// intact, and the scheme arm below is untouched — it is
 				// what blocks the cross-scheme attack.
 				// History: docs/DECISIONS.md → q7-csrf-default-port
+				scheme := s.requestScheme(r) // bind once: the three compares below must agree on one value
 				if err != nil || u.Host == "" || r.Host == "" ||
-					!strings.EqualFold(stripDefaultPort(u.Host, s.requestScheme(r)),
-						stripDefaultPort(r.Host, s.requestScheme(r))) ||
-					!strings.EqualFold(u.Scheme, s.requestScheme(r)) {
+					!strings.EqualFold(stripDefaultPort(u.Host, scheme),
+						stripDefaultPort(r.Host, scheme)) ||
+					!strings.EqualFold(u.Scheme, scheme) {
 					respondWithError(w, http.StatusForbidden, "cross-origin request blocked")
 					return
 				}
