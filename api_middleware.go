@@ -90,6 +90,14 @@ func decodeJSONBody(dec *json.Decoder, v any) error {
 		return err
 	}
 	if _, err := dec.Token(); err != io.EOF {
+		// A *http.MaxBytesError from the trailing read (valid JSON +
+		// >1 MiB of trailing data) must surface as 413 via
+		// requestBodyErr, not be wrapped into a generic 400.
+		// History: docs/DECISIONS.md -> m-batch-20261214-minor-m5-maxbytes.
+		var mbe *http.MaxBytesError
+		if errors.As(err, &mbe) {
+			return err
+		}
 		return fmt.Errorf("trailing data after JSON value")
 	}
 	return nil

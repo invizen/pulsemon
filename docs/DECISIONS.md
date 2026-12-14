@@ -8471,3 +8471,20 @@ errors hands an attacker who can induce BUSY a free retry channel; the
 log gives operators the visibility without moving the auth contract.
 
 Provenance: external review MINOR m4 (2026-12-14).
+## m-batch-20261214-minor-m5-maxbytes
+
+**Question:** `decodeJSONBody` replaced ANY non-EOF `dec.Token()` error
+with the generic "trailing data after JSON value" — including a
+`*http.MaxBytesError` raised when valid JSON is followed by >1 MiB of
+trailing data. The result: 400 instead of 413, and the size-limit
+signal was lost.
+
+**Decision:** `errors.As(err, &mbe)` before the wrap — a MaxBytesError
+passes through untouched and `requestBodyErr` maps it to 413; ordinary
+trailing garbage stays 400.
+
+**Why it matters:** the 1 MiB cap is a DoS bound; a client streaming
+gigabytes of trailing data must be told "too large", not "malformed",
+or it will retry the same oversized payload against a 400.
+
+Provenance: external review MINOR m5 (2026-12-14).
