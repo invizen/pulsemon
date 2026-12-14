@@ -48,34 +48,41 @@ const (
 )
 
 // windowActiveAt reports whether window w covers local time t. A window
-// spans [StartMin, StartMin+DurMin) minutes from midnight; a window whose
-// end passes midnight wraps into the FOLLOWING day (weekly: the day after
-// each configured day). DurMin 1440 is active at every instant.
+// spans [StartMin, StartMin+DurMin) minutes from midnight ON ITS DAY,
+// measured in ELAPSED time: candidate start instants are built with
+// time.Date in t.Location() for today and yesterday (a span ≤ 1440 min
+// cannot reach further back), and coverage is start <= t < start +
+// DurMin minutes elapsed. Wall-clock minute arithmetic skipped a window
+// whose minutes do not exist on a spring-forward night and double-fires
+// or splits one across a fall-back night; elapsed arithmetic fires each
+// window exactly once (a non-existent start normalizes forward —
+// time.Date's documented behavior — and a midnight-spanning end simply
+// lands in the next real hour). Weekly windows only consider their
+// configured days; a DurMin of 1440 is active at every instant of a
+// configured day — daily: every day; weekly: NOT "always".
+// History: docs/DECISIONS.md -> m-batch-20261214-m10-dst-elapsed.
 func windowActiveAt(w store.MaintWindow, t time.Time) bool {
-	mod := t.Hour()*60 + t.Minute()
-	end := w.StartMin + w.DurMin
-	dayOK := func(day int) bool {
-		if w.Repeat != "weekly" {
-			return true
-		}
-		for _, d := range w.Days {
-			if d == day {
-				return true
+	dur := time.Duration(w.DurMin) * time.Minute
+	for _, off := range [2]int{0, -1} {
+		day := t.AddDate(0, 0, off)
+		if w.Repeat == "weekly" {
+			match := false
+			for _, d := range w.Days {
+				if d == int(day.Weekday()) {
+					match = true
+					break
+				}
+			}
+			if !match {
+				continue
 			}
 		}
-		return false
+		start := time.Date(day.Year(), day.Month(), day.Day(), w.StartMin/60, w.StartMin%60, 0, 0, t.Location())
+		if !t.Before(start) && t.Before(start.Add(dur)) {
+			return true
+		}
 	}
-	today := int(t.Weekday())
-	if end <= 1440 {
-		return dayOK(today) && mod >= w.StartMin && mod < end
-	}
-	// Midnight-spanning: [StartMin, 24:00) on the start day, then
-	// [00:00, end-1440) on the following day.
-	wrapEnd := end - 1440
-	if dayOK(today) && mod >= w.StartMin {
-		return true
-	}
-	return dayOK((today+6)%7) && mod < wrapEnd
+	return false
 }
 
 // occurrenceStart returns the latest window-start instant ≤ t that began

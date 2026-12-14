@@ -8549,3 +8549,23 @@ initializes `out := []MaintWindow{}`.
 100; the cap is a DoS bound on the scheduler's full-table scan, not a
 strict invariant — an atomic upsert budget would be a bigger change for
 a pathological-input guard.
+
+## m-batch-20261214-m10-dst-elapsed
+
+**Question:** `windowActiveAt` compared wall-clock minutes
+(`Hour*60+Minute`): a window whose minutes are skipped on a
+spring-forward night never fired, and one straddling the fall-back
+night fired twice (or split).
+
+**Decision:** candidate start instants are built with `time.Date` in
+`t.Location()` for today AND yesterday (a span <= 1440 min cannot reach
+further back); coverage is `start <= t < start+DurMin` measured in
+ELAPSED time. Go normalizes a non-existent start (empirically to the
+pre-transition offset) — the window fires once, somewhere; the doc
+comment's "DurMin 1440 is always active" is corrected to "active at
+every instant of a configured day — daily: every day; weekly: NOT
+always".
+
+**Why {0,-1} candidates:** a midnight-spanning window started yesterday
+reaches into today; two days back can never reach (1439 + 1440 min
+still lands yesterday).
