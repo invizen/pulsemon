@@ -161,7 +161,17 @@ fi
 # the remote is one `git fetch --tags` away — recorded in
 # docs/DECISIONS.md -> r1-followup-release-sh-tag-recovery.)
 if git rev-parse -q --verify "refs/tags/$VERSION" >/dev/null 2>&1; then
-  echo "release.sh: tag $VERSION already exists locally — reusing it (rerun recovery after a failed publish step)"
+  # Reuse is safe ONLY when the tag points at HEAD: a fix commit added
+  # after a failed publish would otherwise ship Linux artifacts built
+  # from HEAD under a tag that windows-release.yml and the source
+  # tarballs resolve to the OLDER commit — one signed release, two
+  # source commits. Refuse loudly instead.
+  # History: docs/DECISIONS.md -> m-batch-20261214-m22-tag-head-check.
+  if [ "$(git rev-parse "refs/tags/$VERSION^{commit}")" != "$(git rev-parse HEAD)" ]; then
+    echo "release.sh: local tag $VERSION does not point to HEAD — delete the tag (git tag -d $VERSION) or bump VERSION, then rerun" >&2
+    exit 1
+  fi
+  echo "release.sh: tag $VERSION already exists locally and points at HEAD — reusing it (rerun recovery after a failed publish step)"
 else
   git tag -a "$VERSION" -m "pulsemon $VERSION"
 fi

@@ -8327,3 +8327,22 @@ and the restart path must proceed (or fail loudly) — holding the flock
 forever is strictly worse than a timeout error.
 
 Provenance: external review M20 (2026-12-14); cross-ref c1-watchdog-transient-service.
+## m-batch-20261214-m22-tag-head-check
+
+**Question:** `release.sh` rerun recovery reused an existing local tag
+without checking WHERE it pointed. If a publish failed after tagging and
+a fix commit landed on HEAD before the rerun, Linux binaries were built
+from HEAD while `git push origin "$VERSION"` pushed the OLD tag —
+windows-release.yml and the source tarballs shipped an older commit
+under the same version tag: one signed release, two source commits.
+
+**Decision:** the reuse branch now verifies
+`refs/tags/$VERSION^{commit}` == HEAD and refuses loudly (delete the tag
+or bump VERSION) otherwise. Legit reruns (HEAD unmoved) pass unchanged.
+
+**Why refuse instead of moving the tag:** moving a tag silently rewrites
+provenance for anything that already fetched it; refusing forces the
+explicit choice (re-tag or bump) the situation deserves.
+
+Provenance: external review M22 (2026-12-14); cross-ref
+r1-followup-release-sh-tag-recovery.
