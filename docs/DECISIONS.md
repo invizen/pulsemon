@@ -7899,4 +7899,40 @@ boot enters — no manual leave has occurred).
 **Pin:** TestSchedManualLeaveMidWindowNotReEntered — enter 05:00, manual
 leave 05:30, ticks at 05:31/05:44 (no re-entry, sensors stay resumed), next
 day 05:05 tick (enters). Sabotage-verified. Gate on esthero-zentest: gofmt,
-go vet, full `go test -race -count=1 -timeout 25m ./...`.
+go vet, full `go test -race -count=1 -timeout 25m ./...`.## m-batch-20261214-m6-clear-history-gen-priority (api_sensors.go, 2026-12-14)
+
+**Decision:** both clear-history handlers reset the in-memory stats state
+BEFORE the batched deletes (handleSensorClearHistory: ResetStatsFor;
+handleClearAllHistory: ResetStatsAll) and KEEP the post-commit reset.
+REVIEW-FINDING M6 (external review, 2026-12-14), on top of
+m5-doProbe-post-probe-guards + m10-remember-status-atomic.
+
+**Why:** an in-flight doProbe holds (origPS, gen) across the probe; the
+handler's DB wipe committed BEFORE the gen bump, so a probe that had
+already passed stateUnchanged could write status + events into the tables
+mid-wipe, and recordProbe (liveness-only, no gen check) could resurrect a
+statsCache entry with the wiped sample. The pre-delete bump makes
+in-flight probes fail stateUnchanged (they drop); the post-commit reset
+stays as the cache backstop for entries recreated between the pre-reset
+and the wipe. recordProbe's signature is unchanged — the post-commit
+reset closes the INSERT→recordProbe window, so no (origPS, gen)
+threading is needed.
+
+**Tradeoffs:** a failed batched delete after the pre-reset leaves the
+in-memory state wiped — self-healing (the next probe rebuilds the cache
+via DB fallback; the gen bump is monotonic). The old "cache is kept if
+the DB write fails" comment no longer holds on the failure path; accepted
+as the cost of closing the window. The finding's optional
+`state <> 'deleting'` guards on doProbe's INSERT/UPDATE are SKIPPED:
+stateUnchanged's liveness check + the FK cascade on the actual delete
+already mitigate, and a guard would need a RowsAffected shape change with
+no observable benefit.
+
+**Pin:** TestClearHistoryBumpsGenBeforeDelete +
+TestClearAllBumpsAllGensBeforeDelete (clear_history_gen_test.go) — stub
+deleteRowsBatched, capture gen at delete time: already bumped (the
+pre-reset); the stub recreates a cache entry there (an in-flight
+recordProbe that passed its check before the bump) and the post-commit
+reset must remove it; empty at the end. Sabotage-verified. Gate on
+esthero-zentest: gofmt, go vet, full
+`go test -race -count=1 -timeout 25m ./...`.

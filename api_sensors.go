@@ -1126,6 +1126,14 @@ func (s *Server) handleSensorClearHistory(w http.ResponseWriter, r *http.Request
 
 	var probes, events int64
 	var err error
+	// Reset BEFORE the deletes — the gen bump invalidates in-flight
+	// probes (their stateUnchanged check fails and they drop) so none can
+	// write a status/event into the tables mid-wipe. The post-commit
+	// reset stays as the cache backstop. A failed delete leaves the
+	// in-memory state wiped but self-healing: the next probe rebuilds it
+	// from the DB. History: docs/DECISIONS.md ->
+	// m-batch-20261214-m6-clear-history-gen-priority.
+	s.probeWorker.ResetStatsFor(id)
 	// The two LARGE deletes run batched (the purgeOld idiom): one DELETE of
 	// a long-lived sensor's rows would hold the WAL write lock for its whole
 	// duration, stalling probe INSERTs and any concurrent reader up to the
@@ -1242,6 +1250,12 @@ func (s *Server) handleClearAllHistory(w http.ResponseWriter, r *http.Request) {
 	// 100 sensors @ 5s the probes table holds ~1.7M rows — this wipe was
 	// the worst single-statement write lock holder in the app, exactly the
 	// class purgeOld was rewritten for.
+	// Reset BEFORE the deletes (the gen bump invalidates in-flight probes
+	// so none can write into the tables mid-wipe); the post-commit
+	// ResetStatsAll stays as the cache backstop. A failed delete leaves
+	// the in-memory state wiped but self-healing (next probe rebuilds).
+	// History: docs/DECISIONS.md -> m-batch-20261214-m6-clear-history-gen-priority.
+	s.probeWorker.ResetStatsAll()
 	var err error
 	if probes, err = deleteRowsBatched(r.Context(), s.db, "probes", "", nil); err != nil {
 		respondInternal(w, "clear all probes", err)
