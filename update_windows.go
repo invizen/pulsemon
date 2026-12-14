@@ -277,6 +277,23 @@ var stopWindowsServiceFn = func(_ string) error {
 		if st.CurrentState == windows.SERVICE_STOPPED {
 			return nil
 		}
+		// START_PENDING re-issue: ControlService(Stop) during
+		// SERVICE_START_PENDING answers ERROR_SERVICE_CANNOT_ACCEPT_CTRL
+		// (1061) WITHOUT queueing a stop — the loop would otherwise poll
+		// a service transitioning START_PENDING -> RUNNING that was
+		// never told to stop, and time out at 60s (pulsemon restart /
+		// update --restart / rollback all failed that way when invoked
+		// during startup or SCM recovery). Re-issue once RUNNING; the
+		// same benign errors are tolerated as on the first attempt.
+		// History: docs/DECISIONS.md ->
+		// m-batch-20261214-m19-start-pending-reissue.
+		if st.CurrentState == windows.SERVICE_RUNNING {
+			if err := windows.ControlService(s, uint32(svc.Stop), &st); err != nil &&
+				err != windows.ERROR_SERVICE_NOT_ACTIVE &&
+				err != windows.ERROR_SERVICE_CANNOT_ACCEPT_CTRL {
+				return fmt.Errorf("stop service %s: %w", serviceName, err)
+			}
+		}
 		if time.Now().After(deadline) {
 			return fmt.Errorf("service %s did not reach stopped within 60s", serviceName)
 		}

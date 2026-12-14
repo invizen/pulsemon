@@ -8260,3 +8260,27 @@ every Linux the installer supports; sysctl is only a convenience wrapper,
 and its absence is exactly the failure being fixed.
 
 Provenance: external review M18 (2026-12-14); cross-ref m17-auth-gzip-smtp-installer-hardening.
+## m-batch-20261214-m19-start-pending-reissue
+
+**Question:** the Windows stop loop treated `ERROR_SERVICE_CANNOT_ACCEPT_CTRL`
+(1061) from `ControlService(Stop)` as "already stopping" and entered the
+60s poll. But 1061 is ALSO the answer when the service is
+`SERVICE_START_PENDING` — no stop was queued, the service transitions
+START_PENDING -> RUNNING and never stops, so the loop polls a service
+nobody told to stop and times out at 60s. `pulsemon restart`,
+`update --restart` and rollback all failed that way when invoked during
+startup or SCM recovery.
+
+**Decision:** inside the poll loop, re-issue `ControlService(Stop)` once
+the state reaches `SERVICE_RUNNING` (tolerating 1062/1061 as on the first
+attempt). The re-issue fires at most until the state leaves RUNNING
+(STOP_PENDING answers 1061, which is tolerated), so a genuinely
+unstopable service still ends in the 60s timeout — no infinite retry.
+
+**Why re-issue instead of failing fast:** the operator's intent ("stop
+this service") is unchanged by the service being mid-start; the correct
+outcome is a successful stop, not an error.
+
+Provenance: external review M19 (2026-12-14); Windows-only — source-shape
+pin + GOOS=windows vet (no Linux behavioral surface), cross-ref
+m13-scm-startup-waithint-checkpoint.
