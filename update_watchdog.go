@@ -71,7 +71,7 @@ func runWatchdog(prev, dst, bus string, timeout time.Duration, oldPid int) int {
 	}
 	defer lockFile.Close()
 
-	db := openHealthzDB()
+	db, _ := openHealthzDB() // fail-open: the watchdog's health check falls back to the default port (the documented read-only-open contract)
 	ok, detail := waitHealthyWithTimeout(db, timeout)
 	if ok {
 		uInfo("watchdog: service is healthy after restart (" + detail + ")")

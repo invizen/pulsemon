@@ -418,12 +418,32 @@ func healthzDBPath() string {
 // it (the restart tests run where no data dir exists). nil on any failure —
 // the health check then falls back to the default HTTPS port. History:
 // docs/DECISIONS.md → m10-healthz-db-read-only.
-var openHealthzDB = func() *store.Store {
-	db, err := store.NewStoreReadOnly(healthzDBPath())
+var openHealthzDB = func() (*store.Store, error) {
+	path := healthzDBPath()
+	db, err := store.NewStoreReadOnly(path)
 	if err != nil {
-		return nil
+		// A MISSING db is (nil, nil) — the first-run shape, and the
+		// healthz fallback's empty floor. modernc reports it as
+		// SQLITE_CANTOPEN ("unable to open database file"), NOT
+		// os.ErrNotExist (probe-verified on the gate box), so the
+		// missing case is decided by the file's own existence: only
+		// os.ErrNotExist from Stat is missing; a stat that succeeds
+		// (the file is there) or fails differently (unreadable dir)
+		// is a REAL open error. The CLI downgrade guard fails CLOSED
+		// on those — the old nil-collapse made EACCES/BUSY/corruption
+		// indistinguishable from missing and bypassed the floor.
+		// History: docs/DECISIONS.md -> m-batch-20261214-m30-guardclosed.
+		_, statErr := os.Stat(path)
+		switch {
+		case statErr == nil:
+			return nil, err // the file is there: a real open error (EACCES/BUSY/corruption)
+		case errors.Is(statErr, os.ErrNotExist):
+			return nil, nil // genuinely missing: the first-run shape
+		default:
+			return nil, err // the dir is unreadable etc.: fail closed
+		}
 	}
-	return db
+	return db, nil
 }
 
 // waitHealthy polls the pulsemon healthz endpoint until it answers with the

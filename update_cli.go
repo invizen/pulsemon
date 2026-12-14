@@ -70,7 +70,7 @@ func handleRestart(exe string, restart bool) int {
 	// open it (same data volume; WAL allows a concurrent reader) so the
 	// check can find a TLS-on-custom-port install. nil on failure: the
 	// check then falls back to the default HTTPS port.
-	db := openHealthzDB()
+	db, _ := openHealthzDB() // fail-open: any open error falls back to the default port (the documented read-only-open contract)
 	if db != nil {
 		defer db.Close()
 	}
@@ -151,7 +151,7 @@ func handleRollbackRestart(exe string, restart bool) int {
 		uErr("check: " + journalHint(d))
 		return 1
 	}
-	db := openHealthzDB()
+	db, _ := openHealthzDB() // fail-open: any open error falls back to the default port (the documented read-only-open contract)
 	if db != nil {
 		defer db.Close()
 	}

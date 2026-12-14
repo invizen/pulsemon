@@ -3527,7 +3527,7 @@ func TestBumpMaxVersionSeen(t *testing.T) {
 func stubHealthzDB(t *testing.T, db *store.Store) {
 	t.Helper()
 	old := openHealthzDB
-	openHealthzDB = func() *store.Store { return db }
+	openHealthzDB = func() (*store.Store, error) { return db, nil }
 	t.Cleanup(func() { openHealthzDB = old })
 }
 

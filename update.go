@@ -476,7 +476,16 @@ func runUpdate(args []string) int {
 	// has already run something newer. The DB is opened best-effort (the
 	// same helper the healthz CLI uses): when it is unavailable (no data
 	// dir) the floor is empty and the update proceeds.
-	db := openHealthzDB()
+	// Fail CLOSED on a real open error: the old nil-collapse made
+	// EACCES/SQLITE_BUSY/corruption indistinguishable from a missing
+	// DB, silently bypassing the anti-downgrade floor. Only a genuinely
+	// missing DB reaches the empty-floor path.
+	// History: docs/DECISIONS.md -> m-batch-20261214-m30-guardclosed.
+	db, dbErr := openHealthzDB()
+	if dbErr != nil {
+		uErr("downgrade guard: " + dbErr.Error())
+		return 1
+	}
 	if db != nil {
 		defer db.Close()
 	}

@@ -343,7 +343,7 @@ func TestM8CliRestartWaitsForOldProcess(t *testing.T) {
 	// No DB: waitHealthy then derives its targets from PULSEMON_ADDR only,
 	// keeping the pin off the data layer entirely.
 	oH := openHealthzDB
-	openHealthzDB = func() *store.Store { return nil }
+	openHealthzDB = func() (*store.Store, error) { return nil, nil }
 	t.Cleanup(func() { openHealthzDB = oH })
 
 	healthz := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -403,7 +403,7 @@ func TestM8CliRollbackRestartAlsoBlocking(t *testing.T) {
 	detectRestart = func() string { return "user" }
 	t.Cleanup(func() { detectRestart = oD })
 	oH := openHealthzDB
-	openHealthzDB = func() *store.Store { return nil }
+	openHealthzDB = func() (*store.Store, error) { return nil, nil }
 	t.Cleanup(func() { openHealthzDB = oH })
 
 	// healthz never answers the pulsemon payload → the new binary looks

@@ -554,7 +554,7 @@ func TestM10OpenHealthzDBSourceIsReadOnlyConstructor(t *testing.T) {
 	lines := strings.Split(src, "\n")
 	start := -1
 	for i, ln := range lines {
-		if strings.HasPrefix(ln, "var openHealthzDB = func() *store.Store {") {
+		if strings.HasPrefix(ln, "var openHealthzDB = func() (*store.Store, error) {") {
 			start = i
 			break
 		}
@@ -575,7 +575,10 @@ func TestM10OpenHealthzDBSourceIsReadOnlyConstructor(t *testing.T) {
 		t.Fatal("openHealthzDB var body never closed — parse shape changed; update this pin")
 	}
 	joined := strings.Join(body, "\n")
-	if !strings.Contains(joined, "store.NewStoreReadOnly(healthzDBPath())") {
+	// m30 reworked the body (path := healthzDBPath(); NewStoreReadOnly(path)
+	// + the ErrNotExist-vs-real-error split) — assert the two pieces the
+	// M10 contract needs: the path helper AND the read-only constructor.
+	if !strings.Contains(joined, "healthzDBPath()") || !strings.Contains(joined, "store.NewStoreReadOnly(") {
 		t.Error("openHealthzDB no longer opens healthzDBPath() through store.NewStoreReadOnly — the M10 defect shape is back")
 	}
 	if strings.Contains(joined, "store.NewStore(") {
@@ -593,7 +596,7 @@ func TestM10OpenHealthzDBNeverCreatesMissingDB(t *testing.T) {
 	dbPath := filepath.Join(dir, "pulsemon.db")
 	t.Setenv("PULSEMON_DB", dbPath)
 
-	db := openHealthzDB() // the REAL constructor — never stubbed here
+	db, _ := openHealthzDB() // the REAL constructor — never stubbed here (missing DB: (nil, nil) per m30)
 	if db != nil {
 		db.Close()
 		t.Error("openHealthzDB returned a store for a missing DB — mode=ro must refuse to open (and create) it")
@@ -644,7 +647,7 @@ func TestM10OpenHealthzDBReadsSettingsAndRefusesWrites(t *testing.T) {
 	s.Close() // checkpoint + sidecar removal — the shape a running server leaves between writes
 
 	t.Setenv("PULSEMON_DB", dbPath)
-	db := openHealthzDB()
+	db, _ := openHealthzDB()
 	if db == nil {
 		t.Fatal("openHealthzDB returned nil against an existing production-path DB — the read-only open must still serve the healthz/downgrade settings readers")
 	}

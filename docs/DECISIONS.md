@@ -8821,3 +8821,22 @@ fatal terminated the process mid-WAL-write with no ctx cancel and no
 and the `certFatal` test stubs are unchanged (the duplication is
 deliberate).
 
+
+## m-batch-20261214-m30-guardclosed
+
+**Question:** `openHealthzDB` collapsed EVERY open failure to nil — the
+CLI downgrade guard could not tell a missing DB (first-run shape, empty
+floor) from EACCES/SQLITE_BUSY/corruption, so a real error silently
+bypassed the anti-downgrade floor.
+
+**Decision:** `(db, error)` contract: only a genuinely missing file is
+`(nil, nil)`; every other open error is `(nil, err)` and the guard
+fails closed. The healthz/watchdog callers keep their documented
+fail-open. Probe-verified on the gate box: modernc reports a missing DB
+as `SQLITE_CANTOPEN` ("unable to open database file"), NOT
+`os.ErrNotExist` — the finding's literal ErrNotExist check would never
+classify the missing case, so `os.Stat` decides (only `ErrNotExist` is
+missing; a stat that succeeds or fails differently is a real error).
+The m10 source pin's body assertion was updated to the new shape in
+the same commit.
+
