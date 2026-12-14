@@ -129,6 +129,10 @@ function showAuthGate() {
   // around the gate (2026-11-25 external review MINOR-25). Clear the
   // in-memory state, close every modal, re-render the empty grid.
   SENSORS = []; EVENTS = []; SETTINGS = {};
+  // Discarded drafts must not survive the gate: a stale scopeDraft /
+  // schedWindows / UPDATE_LATEST re-applies on the next Save.
+  // History: docs/DECISIONS.md -> m-batch-20261214-m23-frontend-contract.
+  scopeDraft = null; schedWindows = []; UPDATE_LATEST = null;
   activeTags = new Set(); searchQ = ''; inspectId = null; formTagsCache = [];
   meIsAdmin = true;
   for (const id of ['settings-backdrop', 'alerts-backdrop', 'acc-modal', 'modal-backdrop', 'insp-backdrop']) {
@@ -1121,7 +1125,13 @@ async function echoPing(id, btn) {
       btn.classList.add(r.lost ? 'text-bad' : 'text-ok');
       setTimeout(() => { btn.classList.remove('text-bad', 'text-ok'); btn.disabled = false; }, 1500);
     }
-    let msg = r.lost ? 'no reply from host'
+    // A lost HTTP probe still carries http_status (the host RESPONDED —
+    // 4xx/5xx/3xx): say WHICH, do not misdiagnose it as "no reply"
+    // (pulseResponse's contract: http_status is present for any HTTP
+    // sensor that got a response). History: docs/DECISIONS.md ->
+    // m-batch-20261214-m23-frontend-contract.
+    let msg = r.lost
+      ? (r.http_status != null ? 'pulse: HTTP ' + r.http_status : 'no reply from host')
       : (r.http_status != null ? 'pulse: HTTP ' + r.http_status + ' · ' + fmtRtt(r.rtt_ms) : 'pulse: ' + fmtRtt(r.rtt_ms));
     toast(msg, r.lost ? 'bad' : 'ok');
   } catch (e) {
@@ -1228,6 +1238,11 @@ function openSensorModal(id) {
 
 function onFormTypeChange() {
   const t = $('f-type').value;
+  // HTTP targets are URLs (validURL: up to 2048 bytes); non-HTTP targets
+  // are host:port (253). The maxlength must follow the type or valid
+  // HTTPS URLs get silently truncated at 253.
+  // History: docs/DECISIONS.md -> m-batch-20261214-m23-frontend-contract.
+  $('f-target').maxLength = (t === 'http') ? 2048 : 253;
   if (t === 'http') {
     $('f-target-hint').textContent = 'URL (http:// or https://)';
     $('f-target').placeholder = 'https://example.com/health';
@@ -1321,6 +1336,10 @@ async function openSettings() {
 function closeSettings() { $('settings-backdrop').classList.add('hidden'); }
 
 async function openAlerts() {
+  // A cancelled (or prior-session) scope draft must not overwrite fresh
+  // server settings on the next Save — re-seed the draft from the server.
+  // History: docs/DECISIONS.md -> m-batch-20261214-m23-frontend-contract.
+  scopeDraft = null;
   $('alert-msg').classList.add('hidden');
   $('set-summary').textContent = 'loading…';
   $('alerts-backdrop').classList.remove('hidden');
@@ -2114,7 +2133,18 @@ async function toggleProvider(kind) {
   try {
     const r = await api('/api/settings', { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ providers: [{ kind, enabled: !p.enabled }] }) });
     SETTINGS = r;
-    renderProviderList(r.providers || []);
+    // Update ONLY the clicked toggle + the summary: a full
+    // renderProviderList rebuild (innerHTML = '') wipes unsaved
+    // webhook/SMTP/Telegram field edits across every provider.
+    // History: docs/DECISIONS.md -> m-batch-20261214-m23-frontend-contract.
+    const np = (r.providers || []).find(x => x.kind === kind);
+    const btn = Array.from(document.querySelectorAll('[data-act="toggleProvider"]'))
+      .find(b => (b.getAttribute('data-args') || '') === JSON.stringify([kind]));
+    if (btn && np) {
+      btn.className = 'px-2 py-0.5 rounded text-[11px] font-mono border transition ' + (np.enabled ? 'bg-ok/15 border-ok/40 text-ok' : 'bg-surface-800 border-surface-700 text-slate-400');
+      btn.textContent = np.enabled ? 'Enabled' : 'Disabled';
+    }
+    updateSetSummary();
   } catch (e) { setMsg(e.message, 'bad', 'alerts'); }
 }
 

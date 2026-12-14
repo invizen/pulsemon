@@ -8346,3 +8346,29 @@ explicit choice (re-tag or bump) the situation deserves.
 
 Provenance: external review M22 (2026-12-14); cross-ref
 r1-followup-release-sh-tag-recovery.
+## m-batch-20261214-m23-frontend-contract
+
+**Question:** four frontend contract/state bugs: (a) `echoPing` checked
+`r.lost` before `r.http_status`, misdiagnosing every HTTP 4xx/5xx manual
+pulse as "no reply from host" (the backend sets http_status on lost HTTP
+probes on purpose); (b) the sensor form hardcoded `maxlength=253` (HTTP
+URLs are valid to 2048) and `max=30` for down-after (bound is 1..100),
+silently truncating valid values; (c) `toggleProvider` rebuilt the whole
+provider list, wiping unsaved webhook/SMTP/Telegram field edits;
+(d) `scopeDraft`/`schedWindows`/`UPDATE_LATEST` survived `openAlerts` and
+`showAuthGate`, letting discarded drafts overwrite fresh server settings.
+
+**Decision:** (a) the lost branch reports `HTTP <status>` when http_status
+is present; (b) `#f-target` defaults to 2048 and `onFormTypeChange`
+switches it per type (http 2048 / else 253), `#f-down` max=100;
+(c) `toggleProvider` updates only the clicked button's class/label +
+`updateSetSummary()` — no list teardown; (d) `openAlerts` re-seeds
+`scopeDraft = null` and `showAuthGate` clears all three draft vars.
+
+**Why targeted updates over full re-render:** the toggle is a one-field
+change; re-rendering the list to show it costs every other provider's
+unsaved input. The summary line is the only other state the toggle
+affects, and `updateSetSummary` reads SETTINGS directly.
+
+Provenance: external review M23 (2026-12-14); source-shape pins in
+web/test/m23_frontend_contract.test.mjs (added to the CI frontend list).
