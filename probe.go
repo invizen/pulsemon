@@ -1679,7 +1679,7 @@ func realProbeTarget(ctx context.Context, probeType, target string, timeout time
 		return o
 	}
 	if probeType == "tcp" {
-		r := probeTCP(ctx, target, timeout)
+		r := probeTCP(ctx, target, timeout, defaultDNS)
 		o := probeOutcome{lost: r.Lost, ip: r.IP}
 		if r.DNS && r.Err != nil {
 			o.dnsErr = r.Err.Error()

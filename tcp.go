@@ -2,9 +2,9 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
-	"strconv"
 	"time"
 )
 
@@ -70,8 +70,13 @@ func validTCPTarget(t string) bool {
 // tick), it reuses the short-TTL DNS cache with stale fallback, and its
 // errors are the ones the dns_error column has always carried. Dialing
 // the resolved IP literal means no second resolution happens inside
-// DialContext.
-func probeTCP(ctx context.Context, target string, timeout time.Duration) tcpProbeResult {
+// DialContext. The resolver is a PARAMETER (pingHost's shape) so tests
+// inject a stub; production passes defaultDNS. Multi-A failover is
+// deliberately NOT here: resolveICMP returns one A for every transport
+// (ICMP included), and a TCP-only retry-across-IPs path would be a new
+// behavior, not parity — deferred (see DECISIONS).
+// History: docs/DECISIONS.md -> m-batch-20261214-m17-probetcp-parity.
+func probeTCP(ctx context.Context, target string, timeout time.Duration, dns *dnsResolver) tcpProbeResult {
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
@@ -81,11 +86,13 @@ func probeTCP(ctx context.Context, target string, timeout time.Duration) tcpProb
 		// hand-edited DB row still probes as a clean loss, not a panic.
 		return tcpProbeResult{Lost: true, Err: fmt.Errorf("target must be host:port: %v", err)}
 	}
-	if port, perr := strconv.Atoi(portStr); perr != nil || port < 1 || port > 65535 {
+	// strictPort (the save-time validator's own parser) — Atoi would
+	// accept "007"/"+7" forms the validator rejects.
+	if !strictPort(portStr) {
 		return tcpProbeResult{Lost: true, Err: fmt.Errorf("target port out of range: %q", portStr)}
 	}
 
-	ip, rerr := defaultDNS.resolveICMP(ctx, host)
+	ip, rerr := dns.resolveICMP(ctx, host)
 	if rerr != nil {
 		return tcpProbeResult{Lost: true, Err: rerr, DNS: true}
 	}
@@ -104,7 +111,9 @@ func probeTCP(ctx context.Context, target string, timeout time.Duration) tcpProb
 	conn, derr := (&net.Dialer{KeepAlive: -1}).DialContext(ctx, "tcp4", addr)
 	elapsed := time.Since(start)
 	if derr != nil {
-		if ctx.Err() == context.DeadlineExceeded {
+		// errors.Is, not ==: the dial error can WRAP the deadline
+		// (a wrapped context error must still classify as a timeout).
+		if errors.Is(derr, context.DeadlineExceeded) {
 			return tcpProbeResult{Lost: true, IP: ip.String(), Err: fmt.Errorf("TCP connect to %s timed out after %s", addr, timeout)}
 		}
 		return tcpProbeResult{Lost: true, IP: ip.String(), Err: derr}

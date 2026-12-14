@@ -8641,3 +8641,17 @@ had.
 **Decision:** hoist the guard to the outer block —
 `if !isLost(recent[0]) && c.lossWarn > 0 { ... }` — so both arms of
 the up-rule honor the contract; a zeroed row degrades loudly.
+
+## m-batch-20261214-m17-probetcp-parity
+
+**Question:** `probeTCP` hardcoded the global `defaultDNS` (no
+injection seam), used `strconv.Atoi` (accepts "007"/"+7" forms the
+save-time validator rejects) instead of `strictPort`, and classified
+the dial deadline with `==` (a WRAPPED context error misclassified).
+
+**Decision:** thread `dns *dnsResolver` (pingHost's shape; production
+passes `defaultDNS`), enforce `strictPort` BEFORE any DNS work, and
+use `errors.Is(derr, context.DeadlineExceeded)`. Multi-A failover is
+deliberately NOT added: `resolveICMP` returns one A for every
+transport, and a TCP-only retry-across-IPs path is a new behavior, not
+parity — deferred.

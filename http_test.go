@@ -2952,7 +2952,7 @@ func TestProbeTCPOpenPort(t *testing.T) {
 	addr, cleanup := listenTCP(t)
 	defer cleanup()
 
-	r := probeTCP(context.Background(), addr, 2*time.Second)
+	r := probeTCP(context.Background(), addr, 2*time.Second, defaultDNS)
 	if r.Lost {
 		t.Fatalf("probe to open port lost: %v", r.Err)
 	}
@@ -2978,7 +2978,7 @@ func TestProbeTCPClosedPort(t *testing.T) {
 	addr := l.Addr().String()
 	l.Close()
 
-	r := probeTCP(context.Background(), addr, 2*time.Second)
+	r := probeTCP(context.Background(), addr, 2*time.Second, defaultDNS)
 	if !r.Lost {
 		t.Fatal("probe to closed port not lost")
 	}
@@ -2994,7 +2994,7 @@ func TestProbeTCPTimeout(t *testing.T) {
 	// TEST-NET-1 (RFC 5737): documentation space, not routed on a LAN —
 	// the connect runs out its budget. (An environment that answers with
 	// an immediate no-route error is fine too: the assertion is Lost.)
-	r := probeTCP(context.Background(), "192.0.2.1:80", 400*time.Millisecond)
+	r := probeTCP(context.Background(), "192.0.2.1:80", 400*time.Millisecond, defaultDNS)
 	if !r.Lost {
 		t.Fatal("probe to unroutable IP not lost")
 	}
@@ -3006,7 +3006,7 @@ func TestProbeTCPTimeout(t *testing.T) {
 func TestProbeTCPDNSFailure(t *testing.T) {
 	// RFC 2606 .invalid: guaranteed not to resolve (same pattern as
 	// ping_test.go's resolver tests).
-	r := probeTCP(context.Background(), "nonexistent-host-pulsemon-test.invalid:5432", 2*time.Second)
+	r := probeTCP(context.Background(), "nonexistent-host-pulsemon-test.invalid:5432", 2*time.Second, defaultDNS)
 	if !r.Lost {
 		t.Fatal("unresolvable host not lost")
 	}
@@ -3073,7 +3073,7 @@ func TestSensorSpecValidateTCP(t *testing.T) {
 // no IPv4 (resolveICMP returns nil, nil). Before the fix probeTCP dialed
 // ":port" (an empty host is localhost); now it is a clean loss.
 func TestProbeTCPIPv6LiteralIsCleanLoss(t *testing.T) {
-	res := probeTCP(context.Background(), "[2001:db8::1]:80", time.Second)
+	res := probeTCP(context.Background(), "[2001:db8::1]:80", time.Second, defaultDNS)
 	if !res.Lost {
 		t.Fatalf("probeTCP on an IPv6 literal: want Lost, got %+v", res)
 	}
