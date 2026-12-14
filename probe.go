@@ -1033,6 +1033,17 @@ func (pw *ProbeWorker) SetPaused(id string, paused bool) {
 	// to skip the bump, leaving an in-flight pass that read the freshly
 	// active row with no fingerprint to compare against.
 	pw.bumpGen(id) // invalidate an in-flight syncSensors pass's stale read
+	if !ok && !paused {
+		// Resume with no live state: mark the resume so the spawn's
+		// `resumed` check (spawnedIDs || wasPaused) sees it — without
+		// the mark the first tick waits out the FULL staggered phase
+		// (up to an hour) instead of the respawn cap. Set under the
+		// same lock the spawn path reads it under.
+		if pw.wasPaused == nil { // bare test workers
+			pw.wasPaused = make(map[string]bool)
+		}
+		pw.wasPaused[id] = true
+	}
 	pw.mu.Unlock()
 	if !ok && !paused {
 		// Resume with no live state: the sync pass dropped the loop while
@@ -1053,6 +1064,43 @@ func (pw *ProbeWorker) SetPaused(id string, paused bool) {
 		// harmless.
 		select {
 		case ps.kick <- struct{}{}:
+		default:
+		}
+	}
+}
+
+// SetPausedMany pauses/resumes a batch of sensors. On RESUME, sensors with
+// a LIVE loop are dropped (cancel+delete) so syncSensors respawns them
+// through the respawn-cap path (respawnFirstTickCap scales with the batch)
+// instead of kicking N loops awake in the same millisecond — the
+// phase-lock a per-sensor kick would cause (every loop re-anchors its
+// timer to the same instant and stays locked for the fleet's lifetime).
+// Pause needs no staggering (loops go idle), so the pause path is the
+// per-sensor flag write. History: docs/DECISIONS.md ->
+// m-batch-20261214-m7-resume-phase-lock.
+func (pw *ProbeWorker) SetPausedMany(ids []string, paused bool) {
+	if len(ids) == 0 {
+		return
+	}
+	dropped := false
+	pw.mu.Lock()
+	if !paused {
+		for _, id := range ids {
+			if cancel, ok := pw.loops[id]; ok {
+				cancel()
+				delete(pw.loops, id)
+				dropped = true
+			}
+		}
+	}
+	pw.mu.Unlock()
+	for _, id := range ids {
+		pw.SetPaused(id, paused) // flag write + gen bump; kicks are no-ops on dropped loops
+	}
+	if dropped {
+		// The respawn is the NEXT sync pass — ask for it now.
+		select {
+		case pw.syncReq <- struct{}{}:
 		default:
 		}
 	}

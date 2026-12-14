@@ -571,9 +571,7 @@ func (s *Server) applyMaintenanceEffects(m maintenanceOutcome) {
 	}
 	if m.entering {
 		s.probeWorker.reloadAlertSettings()
-		for _, id := range m.ids {
-			s.probeWorker.SetPaused(id, true)
-		}
+		s.probeWorker.SetPausedMany(m.ids, true)
 		s.probeWorker.ResetAlertStates()
 		if len(m.ids) > 0 {
 			log.Printf("API: maintenance mode ON (%d sensors paused)", len(m.ids))
@@ -584,9 +582,7 @@ func (s *Server) applyMaintenanceEffects(m maintenanceOutcome) {
 	}
 	s.probeWorker.ResetAlertStates()
 	s.probeWorker.reloadAlertSettings()
-	for _, id := range m.ids {
-		s.probeWorker.SetPaused(id, false)
-	}
+	s.probeWorker.SetPausedMany(m.ids, false)
 	log.Printf("API: maintenance mode off (%d sensors resumed)", len(m.ids))
 }
 

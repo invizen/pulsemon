@@ -7985,4 +7985,36 @@ callers are bounded by the retry ceiling and release when it settles.
 `context.Canceled`, cancelled ctx: Lost, no Broken, counter unmoved.
 Sabotage-verified (ctx check removed -> Broken + counter -> pin red).
 Gate on esthero-zentest: gofmt, go vet, full
-`go test -race -count=1 -timeout 25m ./...`.
+`go test -race -count=1 -timeout 25m ./...`.## m-batch-20261214-m7-resume-phase-lock (probe.go, api_settings.go, 2026-12-14)
+
+**Decision:** two resume defects fixed. (1) `SetPaused`'s no-live-state
+resume branch (`!ok && !paused`) now marks `pw.wasPaused[id] = true`
+under the same lock the spawn path reads it under — a create-then-resume
+inside the 5s sync window previously spawned with `resumed=false` and
+waited out the FULL `staggerPhase` (up to an hour for an hourly sensor)
+instead of the respawn cap. (2) New `SetPausedMany(ids, paused)`: on
+RESUME it drops live loops (cancel+delete) so `syncSensors` respawns
+them through the batch-scaled `respawnCapFor` path;
+`applyMaintenanceEffects` uses it for both directions. A maintenance
+ON→OFF inside 5s previously kicked N live loops in the same millisecond,
+re-anchoring every `timer.Reset` to one instant — a permanent
+thundering herd until restart. REVIEW-FINDING M7 (external review,
+2026-12-14), on top of m5-respawn-window-scales-with-batch +
+m9-sync-gens-paused-and-removed-sweeps.
+
+**Why:** the UI's primary create-then-resume workflow went dark for up
+to a full interval on slow sensors; a quick maintenance toggle
+phase-locked the whole fleet against probeDB (MaxOpenConns(1)).
+
+**Tradeoffs:** bulk resume now pays one sync pass (~instant via syncReq)
+before probes flow, instead of an immediate kick — the respawn-cap
+stagger is the point. Pause needs no staggering (loops go idle), so the
+pause path is unchanged in behavior. `pausedObs` still fires per sensor
+(SetPausedMany delegates).
+
+**Pin:** TestCreateThenResumeFirstTickCapped (hourly sensor whose
+staggerPhase > 5s; resume pre-sync; first probe must land ≤2.5s) +
+TestBulkResumeDropsLoopsForCappedRespawn (3 live loops → SetPausedMany
+→ 0 loops → sync pass → 3 respawned). Sabotage-verified (wasPaused mark
+removed / drop block neutered → pins red). Gate on esthero-zentest:
+gofmt, go vet, full `go test -race -count=1 -timeout 25m ./...`.
