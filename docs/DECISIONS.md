@@ -7784,3 +7784,40 @@ against a ctx-honoring fake driver (ctxTestDriver in store_hygiene_test.go)
 (restore back on the pass ctx → RED with "busy_timeout = 2000 ... want
 15000"). Gate on esthero-zentest: gofmt, go vet, full `go test -race
 -count=1 -timeout 25m ./...`.
+
+## m-batch-20261214-m3-session-hash-binding (auth.go, auth_session.go, 2026-12-14)
+
+**Decision:** sessions now carry the `password_hash` they were minted under
+(`authSession.passwordHash`), and the per-request session re-check binds to
+that hash instead of existence: `SessionUserAndRenewal` queries the row's
+CURRENT hash (`userHashQuery`, replacing the existence-only
+`userExistsQuery` — the seam stays as the m15 mint-path canary) and rejects
+on `sql.ErrNoRows` (out-of-band remove) or hash mismatch (delete+recreate /
+out-of-band CLI password change — bcrypt's random salt guarantees the
+mismatch). The liveness cache (`userOKCache`) now stores
+`{at, hash}` and a cache entry whose hash no longer matches the session's
+forces a re-query. Mint sites stamp: `CreateSession` (the KDF-matched hash)
+and `RotateUserSessions` (the stored hash re-read before the lock).
+REVIEW-FINDING M3 (external review, 2026-12-14), adjacent to
+c2-login-recreate-hash-recheck which hardened MINTS only.
+
+**Why:** the CLI runs in a separate process and cannot touch the server's
+session map; the existence re-check (`COUNT(*)`) passes a delete+recreate
+(COUNT=1), so a compromised viewer's session survived account replacement
+for up to authSessionMaxAge (inheriting admin if recreated first). This was
+the design's own stated goal half-met — userOKTTL's comment already said
+"removed user's sessions die within this window"; recreate defeated it.
+
+**Tradeoffs:** (1) query ERROR keeps the userExists fail-open tradeoff (a DB
+hiccup must not log the operator out) and is NOT cached — the next request
+re-queries (the old code stamped on fail-open to bound retries; stamping a
+hash entry unverified would be unsound). (2) Pre-M3 sessions carry "" and
+are rejected on first renewal — a deliberate fail-closed upgrade (one
+re-login), not a grandfathering hole.
+
+**Pin:** TestSessionRevokedOnOutBandRecreate (session_revoke_test.go) — raw
+DELETE+INSERT recreates the user out-of-band (the literal finding scenario);
+the existence-only re-check used to pass it. Sabotage-verified. n4 test
+migrated to the new seam (sleep moves inside userHashQuery; coverage
+unchanged). Gate on esthero-zentest: gofmt, go vet, full
+`go test -race -count=1 -timeout 25m ./...`.

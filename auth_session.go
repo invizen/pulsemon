@@ -6,7 +6,10 @@ package main
 import (
 	"context"
 	"crypto/rand"
+	"database/sql"
 	"encoding/base64"
+	"errors"
+	"log"
 	"net/http"
 	"strings"
 	"time"
@@ -153,7 +156,7 @@ func (a *AuthState) CreateSession(ctx context.Context, username, password string
 			delete(a.sessions, oldestTok)
 		}
 	}
-	a.sessions[tok] = authSession{user: user, expiry: now.Add(authSessionTTL), created: now, cookieIssued: now, cookieSecure: cookieSecure}
+	a.sessions[tok] = authSession{user: user, expiry: now.Add(authSessionTTL), created: now, cookieIssued: now, cookieSecure: cookieSecure, passwordHash: matchedHash}
 	a.mu.Unlock()
 	return tok, true, true
 }
@@ -179,8 +182,8 @@ func (a *AuthState) sweepExpiredSessions(now time.Time) {
 			delete(a.sessions, tok)
 		}
 	}
-	for u, t := range a.userOKCache {
-		if now.After(t.Add(userOKTTL)) {
+	for u, e := range a.userOKCache {
+		if now.After(e.at.Add(userOKTTL)) {
 			delete(a.userOKCache, u)
 		}
 	}
@@ -241,26 +244,49 @@ func (a *AuthState) SessionUserAndRenewal(ctx context.Context, tok string, renew
 		return "", false, false, false, 0
 	}
 	queried := false
-	if t, fresh := a.userOKCache[s.user]; !fresh || time.Since(t) >= userOKTTL {
+	queriedOK := false
+	cachedHash := ""
+	// The re-check binds to the HASH, not just existence — an
+	// out-of-band delete+recreate or CLI password change (separate
+	// process, invisible to this map) passes an existence-only
+	// COUNT(*) but always changes the hash (bcrypt's random salt), and
+	// the session carries the hash it was MINTED under. A cache entry
+	// whose hash no longer matches the session's forces a re-query.
+	if e, fresh := a.userOKCache[s.user]; !fresh || time.Since(e.at) >= userOKTTL || e.hash != s.passwordHash {
 		a.mu.Unlock()
-		exists := userExistsQuery(a, ctx, s.user)
+		nowHash, err := userHashQuery(a, ctx, s.user)
+		reject := false
+		switch {
+		case errors.Is(err, sql.ErrNoRows):
+			reject = true // out-of-band remove
+		case err != nil:
+			// Query error keeps the userExists fail-open tradeoff (a
+			// DB hiccup must not kill live sessions) and is NOT
+			// cached — the next request re-queries.
+			log.Printf("auth: account re-check failed for %q (keeping session): %v", s.user, err)
+		case nowHash != s.passwordHash:
+			reject = true // delete+recreate or out-of-band password change
+		default:
+			queriedOK = true
+			cachedHash = nowHash
+		}
 		a.mu.Lock()
 		queried = true
-		if !exists {
+		if reject {
 			delete(a.sessions, tok)
 			a.mu.Unlock()
 			return "", false, false, false, 0
 		}
 		if ctx.Err() != nil {
 			// the request ctx died (client
-			// disconnect, or pre-cancelled) and userExists FAILED OPEN
-			// on the resulting read error. That fail-open is a
+			// disconnect, or pre-cancelled) and the re-check FAILED
+			// OPEN on the resulting read error. That fail-open is a
 			// DB-hiccup tradeoff for a LIVE session, not a validation
 			// verdict for a dead request: stamping userOKCache (or
 			// sliding the session) on it would extend the tradeoff to
 			// ordinary client disconnects. Fail THIS request closed —
 			// no stamp, no slide, no delete; the next live validation
-			// re-queries. The !exists arm stays first: a reliable
+			// re-queries. The reject arm stays first: a reliable
 			// negative (query completed before the cancel landed)
 			// still drops the session.
 			a.mu.Unlock()
@@ -278,8 +304,8 @@ func (a *AuthState) SessionUserAndRenewal(ctx context.Context, tok string, renew
 	}
 	now := time.Now()
 	s.expiry = now.Add(authSessionTTL)
-	if queried {
-		a.userOKCache[s.user] = now
+	if queried && queriedOK {
+		a.userOKCache[s.user] = userOKEntry{at: now, hash: cachedHash}
 	}
 	if renew {
 		maxAge = authSessionTTL
@@ -368,6 +394,14 @@ func (a *AuthState) dropUserSessionsExcept(username, keepTok string) {
 // user may survive.
 // History: docs/DECISIONS.md → m11-password-change-session-rotation
 func (a *AuthState) RotateUserSessions(username string, cookieSecure bool) (string, error) {
+	// The minted session carries the hash the row carries NOW — the
+	// renewal binding (docs/DECISIONS.md ->
+	// m-batch-20261214-m3-session-hash-binding) compares against it.
+	// The query runs BEFORE
+	// a.mu (IsPattern — no lock across I/O); a read failure stamps ""
+	// (the session is inert at the next renewal — fail-closed, the same
+	// direction as the mint-error path below).
+	newHash, _ := userHashQuery(a, context.Background(), username)
 	tok, err := newSessionTokenFn()
 	if err != nil {
 		a.dropUserSessionsExcept(username, "")
@@ -381,7 +415,7 @@ func (a *AuthState) RotateUserSessions(username string, cookieSecure bool) (stri
 			delete(a.sessions, t)
 		}
 	}
-	a.sessions[tok] = authSession{user: username, expiry: now.Add(authSessionTTL), created: now, cookieIssued: now, cookieSecure: cookieSecure}
+	a.sessions[tok] = authSession{user: username, expiry: now.Add(authSessionTTL), created: now, cookieIssued: now, cookieSecure: cookieSecure, passwordHash: newHash}
 	a.removeGen++
 	a.credGen[username]++
 	delete(a.userOKCache, username)

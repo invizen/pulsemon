@@ -341,8 +341,11 @@ func TestHealthzVersionGated(t *testing.T) {
 		if err := s.auth.AddUser(context.Background(), "admin", "secretpw"); err != nil {
 			t.Fatalf("AddUser: %v", err)
 		}
-		s.auth.sessions["tok"] = authSession{user: "admin", expiry: time.Now().Add(time.Hour), created: time.Now()}
-		if v := healthz(t, s, "tok")["version"]; v != Version {
+		tok, ok, _ := s.auth.CreateSession(context.Background(), "admin", "secretpw", false)
+		if !ok {
+			t.Fatal("CreateSession: mint failed")
+		}
+		if v := healthz(t, s, tok)["version"]; v != Version {
 			t.Fatalf("authenticated healthz version = %v, want %q", v, Version)
 		}
 	})

@@ -170,6 +170,16 @@ type authSession struct {
 	// renewal; the pin only ever ratchets UP (a non-secure mint plus an
 	// https renewal still sets Secure for that response).
 	cookieSecure bool
+	// passwordHash is the users.password_hash this session was MINTED
+	// under (docs/DECISIONS.md -> m-batch-20261214-m3-session-hash-binding).
+	// Session validation compares it against the row's
+	// CURRENT hash: an out-of-band delete+recreate or CLI password
+	// change (separate process) passes an existence-only re-check but
+	// always changes the hash (bcrypt's random salt), so the mismatch
+	// revokes the session. Sessions minted before this field existed
+	// carry "" and are rejected on the first renewal — a deliberate
+	// fail-closed upgrade (one re-login).
+	passwordHash string
 }
 
 type AuthState struct {
@@ -208,15 +218,15 @@ type AuthState struct {
 	// Disable's map reset. Guarded by mu.
 	credGenSeq uint64
 
-	// userOKCache: username → last time we confirmed the account exists
-	// in the users table (see userOKTTL). Guarded by mu. Sessions are
-	// in-memory, so an out-of-band `pulsemon auth-user remove` (a separate
-	// process with its own AuthState) cannot touch this map — session
-	// validation therefore re-checks the users table at most once per
-	// userOKTTL per user. Populated only by
-	// validation, never by CreateSession: a freshly minted session gets a
-	// LIVE existence check on first use (the login/remove race).
-	userOKCache map[string]time.Time
+	// userOKCache: username → last account-liveness answer (see
+	// userOKEntry and userOKTTL). Guarded by mu. Sessions are in-memory,
+	// so an out-of-band `pulsemon auth-user remove` (a separate process
+	// with its own AuthState) cannot touch this map — session validation
+	// therefore re-checks the users table at most once per userOKTTL per
+	// user. Populated only by validation, never by CreateSession: a
+	// freshly minted session gets a LIVE check on first use (the
+	// login/remove race).
+	userOKCache map[string]userOKEntry
 
 	// adminCache: username → last IsAdmin answer + when it was read
 	// (see userOKTTL). Guarded by mu. Caches BOTH answers: non-admins are
@@ -334,7 +344,7 @@ func NewAuthState(db *store.Store) *AuthState {
 	a := &AuthState{
 		db:          db,
 		sessions:    map[string]authSession{},
-		userOKCache: map[string]time.Time{},
+		userOKCache: map[string]userOKEntry{},
 		adminCache:  map[string]adminEntry{},
 		credGen:     map[string]uint64{},
 		// GOMAXPROCS not NumCPU: cgroup-aware, so a CPU-quota'd container
@@ -359,6 +369,20 @@ type adminEntry struct {
 	admin bool
 }
 
+// userOKEntry is one cached account-liveness answer: `at` is when the
+// check ran and `hash` is the password_hash the users row carried then.
+// Session validation compares the cached/queried hash against the
+// session's MINT-TIME hash (docs/DECISIONS.md ->
+// m-batch-20261214-m3-session-hash-binding): existence alone passes a
+// delete+recreate
+// (COUNT(*) = 1), and the CLI runs in a separate process that cannot
+// touch the session map — so this hash is the only revocation path for
+// out-of-band account changes.
+type userOKEntry struct {
+	at   time.Time
+	hash string
+}
+
 // userExists reports whether the account exists in the users table — the
 // cross-process source of truth for session validity. A read error is
 // treated as "exists" (fail open for the session): a transient DB hiccup
@@ -375,10 +399,27 @@ func (a *AuthState) userExists(ctx context.Context, username string) bool {
 	return n > 0
 }
 
-// userExistsQuery is the live users-table check session validation runs
-// OUTSIDE a.mu (IsAdmin pattern — no lock held across I/O); a var so tests
-// can stub it to prove the lock is free while the query runs.
+// userExistsQuery is the live users-table existence check — kept as the
+// mint-path canary (TestCreateSessionOneQueryPerLogin asserts the mint path
+// never regresses to an existence query) and as a test seam (a var so
+// tests can stub it to prove the lock is free while the query runs).
+// Session validation moved to userHashQuery (docs/DECISIONS.md ->
+// m-batch-20261214-m3-session-hash-binding): existence alone cannot
+// see a delete+recreate.
 var userExistsQuery = func(a *AuthState, ctx context.Context, username string) bool { return a.userExists(ctx, username) }
+
+// userHashQuery returns the password_hash the users row carries NOW
+// (sql.ErrNoRows when the row is gone) — the out-of-lock seam session
+// validation runs (IsPattern — no lock held across I/O; same stubbing
+// contract as userExistsQuery). The renewal check compares this
+// against the session's mint-time hash, so an out-of-band delete+recreate
+// or CLI password change revokes live sessions instead of passing the
+// old existence-only COUNT(*).
+var userHashQuery = func(a *AuthState, ctx context.Context, username string) (string, error) {
+	var h string
+	err := a.db.QueryRowContext(ctx, "SELECT password_hash FROM users WHERE username = ?", username).Scan(&h)
+	return h, err
+}
 
 // userHashMatches reports whether the users row STILL carries the EXACT
 // password_hash the login KDF matched — the post-KDF hash re-check. A

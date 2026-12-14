@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -4107,6 +4108,20 @@ func TestAuthUserPasswordDeleteErrorStatuses(t *testing.T) {
 	if _, err := db.Exec("INSERT INTO users (username, is_admin, password_hash) VALUES ('admin', 1, ?), ('other', 0, '')", string(reauthHash)); err != nil {
 		t.Fatalf("seed minimal users table: %v", err)
 	}
+	// The table recreation changed the stored hash, which (per the
+	// m-batch-20261214-m3-session-hash-binding renewal check) revokes
+	// the session minted under the old one. Mint the request's session
+	// directly bound to reauthHash — the test's target is the handler's
+	// broken UPDATE, not the login path (which the minimal table
+	// deliberately breaks elsewhere).
+	srv.auth.mu.Lock()
+	srv.auth.sessions["reauth-tok"] = authSession{
+		user: "admin", expiry: time.Now().Add(time.Hour), created: time.Now(),
+		passwordHash: string(reauthHash),
+	}
+	srv.auth.mu.Unlock()
+	jarURL, _ := url.Parse(httpSrv.URL)
+	jar.SetCookies(jarURL, []*http.Cookie{{Name: authSessionName, Value: "reauth-tok", Path: "/"}})
 	if code, body := do(http.MethodDelete, "/api/auth/users/admin", `{"current_password": "secretpw123"}`); code != 500 {
 		t.Fatalf("delete user with broken db: got %d (%s), want 500", code, body)
 	} else if strings.Contains(body, "no such column") || strings.Contains(body, "no such table") {
@@ -4946,12 +4961,12 @@ func TestSessionUserDroppedMidQueryRejected(t *testing.T) {
 	a, tok := newAuthSessionFixture(t)
 	expireUserOKCache(a, "admin")
 
-	restored := userExistsQuery
-	userExistsQuery = func(st *AuthState, ctx context.Context, u string) bool {
-		st.DropSession(tok) // logout arrives while the query runs
-		return true
+	orig := userHashQuery
+	userHashQuery = func(st *AuthState, ctx context.Context, u string) (string, error) {
+		st.DropSession(tok)     // logout arrives while the query runs
+		return orig(st, ctx, u) // matching hash: the reject must come from the post-query re-validation
 	}
-	t.Cleanup(func() { userExistsQuery = restored })
+	t.Cleanup(func() { userHashQuery = orig })
 
 	if u, ok := a.SessionUser(context.Background(), tok); ok || u != "" {
 		t.Fatalf("SessionUser = %q, %v; want empty, false (dropped mid-query)", u, ok)
@@ -4965,9 +4980,11 @@ func TestSessionUserDeletedUserRejected(t *testing.T) {
 	a, tok := newAuthSessionFixture(t)
 	expireUserOKCache(a, "admin")
 
-	restored := userExistsQuery
-	userExistsQuery = func(st *AuthState, ctx context.Context, u string) bool { return false }
-	t.Cleanup(func() { userExistsQuery = restored })
+	restored := userHashQuery
+	userHashQuery = func(st *AuthState, ctx context.Context, u string) (string, error) {
+		return "", sql.ErrNoRows
+	}
+	t.Cleanup(func() { userHashQuery = restored })
 
 	if u, ok := a.SessionUser(context.Background(), tok); ok || u != "" {
 		t.Fatalf("SessionUser = %q, %v; want empty, false (user gone)", u, ok)
@@ -5859,7 +5876,7 @@ func TestDropUserSessionsExceptBumpsGensAndEvictsCache(t *testing.T) {
 	credBefore := a.credGen["admin"]
 	a.mu.Unlock()
 
-	a.userOKCache["admin"] = time.Now() // seed a fresh cache entry
+	a.userOKCache["admin"] = userOKEntry{at: time.Now()} // seed a fresh cache entry
 	a.dropUserSessionsExcept("admin", "")
 
 	a.mu.Lock()
@@ -5883,7 +5900,7 @@ func TestDropUserSessionsExceptBumpsGensAndEvictsCache(t *testing.T) {
 // entry.
 func TestDisableBumpsGenAndEvictsCache(t *testing.T) {
 	a := m6NewAuth(t)
-	a.userOKCache["admin"] = time.Now()
+	a.userOKCache["admin"] = userOKEntry{at: time.Now()}
 	a.mu.Lock()
 	genBefore := a.removeGen
 	a.mu.Unlock()

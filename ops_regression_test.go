@@ -329,23 +329,23 @@ func TestM14bSessionUserThreadsRequestCtx(t *testing.T) {
 
 	var seenErr error
 	var seenCalls int
-	orig := userExistsQuery
-	userExistsQuery = func(as *AuthState, ctx context.Context, username string) bool {
+	orig := userHashQuery
+	userHashQuery = func(as *AuthState, ctx context.Context, username string) (string, error) {
 		seenCalls++
 		seenErr = ctx.Err()
-		return true
+		return orig(as, ctx, username)
 	}
-	t.Cleanup(func() { userExistsQuery = orig })
+	t.Cleanup(func() { userHashQuery = orig })
 
 	expireUserOKCache(a, "admin")
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	a.SessionUser(ctx, tok)
 	if seenCalls == 0 {
-		t.Fatal("userExistsQuery seam never reached — the cache-expiry fixture is stale")
+		t.Fatal("userHashQuery seam never reached — the cache-expiry fixture is stale")
 	}
 	if seenErr != context.Canceled {
-		t.Errorf("userExistsQuery saw ctx.Err() = %v; want context.Canceled — SessionUser must thread the caller's ctx to the DB seam", seenErr)
+		t.Errorf("userHashQuery saw ctx.Err() = %v; want context.Canceled — SessionUser must thread the caller's ctx to the DB seam", seenErr)
 	}
 
 	// Live control: re-expire, run with a live ctx — the seam must see nil.

@@ -94,14 +94,16 @@ func TestFix_n4_ExpiredSessionDeletedOnRevalidation(t *testing.T) {
 	ss.expiry = time.Now().Add(50 * time.Millisecond)
 	a.sessions[tok] = ss
 	a.mu.Unlock()
-	a.userOKCache = map[string]time.Time{} // force the re-validation query
+	a.userOKCache = map[string]userOKEntry{} // force the re-validation query
 
-	orig := userExistsQuery
-	userExistsQuery = func(as *AuthState, ctx context.Context, username string) bool {
+	// M3 moved the re-validation query from existence to the hash seam;
+	// the sleep stays inside whatever query the renewal path runs.
+	orig := userHashQuery
+	userHashQuery = func(as *AuthState, ctx context.Context, username string) (string, error) {
 		time.Sleep(200 * time.Millisecond)
 		return orig(as, ctx, username)
 	}
-	defer func() { userExistsQuery = orig }()
+	defer func() { userHashQuery = orig }()
 
 	if _, ok, _, _, _ := a.SessionUserAndRenewal(context.Background(), tok, false); ok {
 		t.Fatal("SessionUserAndRenewal succeeded on a session that expired during re-validation")
