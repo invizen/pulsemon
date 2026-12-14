@@ -8412,3 +8412,23 @@ acceptance silently ignored operator typos.
 
 Provenance: external review MINOR m8 (2026-12-14); cross-ref
 maintenance-scheduler.
+## m-batch-20261214-minor-m1-ctx-first
+
+**Question:** `acquireBcryptSem` is a bare `select` on `{bcryptSem <- slot, ctx.Done()}`.
+When the ctx is ALREADY cancelled and a slot is free, Go picks
+pseudo-randomly (~50/50) — half of disconnected clients acquired a slot
+and paid a full dummy bcrypt KDF (`kdfRan=true` → no throttle refund,
+CPU burned for a request nobody waits for).
+
+**Decision:** `if ctx.Err() != nil { return false }` before the select.
+A cancelled ctx never acquires; the select keeps its job (cancelling a
+WAIT that is still queued). `kdfRan=false` becomes deterministic for
+cancelled requests, so the login/change-password refund arms fire as
+documented (c2-login-recreate-hash-recheck).
+
+**Why not drop the ctx case:** the select must still unblock queued
+waiters when the ctx cancels mid-wait — the pre-check only covers the
+already-cancelled shape.
+
+Provenance: external review MINOR m1 (2026-12-14); cross-ref
+m2-bcryptsem-cpubudget.

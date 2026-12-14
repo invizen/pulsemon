@@ -132,6 +132,14 @@ var dummyBcryptHash = []byte(fmt.Sprintf("$2a$%02d$N9qo8uLOickgx2ZMRZoMyeIjZAgcf
 // multi-IP burst whose clients time out no longer parks handlers on the
 // semaphore (and burns CPU on the queued KDFs) after the flood stops.
 func (a *AuthState) acquireBcryptSem(ctx context.Context) bool {
+	// An ALREADY-cancelled ctx must never take a free slot: Go's select
+	// picks pseudo-randomly when both cases are ready, so ~50% of
+	// disconnected clients would acquire and pay a full dummy KDF
+	// (kdfRan=true → no throttle refund) for a request nobody waits for.
+	// History: docs/DECISIONS.md -> m-batch-20261214-minor-m1-ctx-first.
+	if ctx.Err() != nil {
+		return false
+	}
 	select {
 	case a.bcryptSem <- struct{}{}:
 		return true
