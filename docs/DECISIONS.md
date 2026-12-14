@@ -8372,3 +8372,25 @@ affects, and `updateSetSummary` reads SETTINGS directly.
 
 Provenance: external review M23 (2026-12-14); source-shape pins in
 web/test/m23_frontend_contract.test.mjs (added to the CI frontend list).
+## m-batch-20261214-minor-m3-gzip-contract
+
+**Question:** `gzipResponseWriter` broke two contract edges: after a
+bodyless status (204/304, `bypass=true`) `Write(b)` returned `(0, nil)`
+— claiming "all written", which stalls io.Copy-style loops and diverges
+from net/http (which returns `http.ErrBodyNotAllowed`); and `Flush()`
+(or a zero-length `Write`) before any body byte called `beginBody()` +
+`ensureGz()`, committing `Content-Encoding: gzip` and borrowing the
+~800 KB pooled writer without sniffing Content-Type.
+
+**Decision:** bypass writes return `(0, http.ErrBodyNotAllowed)`; a
+zero-length write on a not-yet-forwarded response returns `(0, nil)`
+touching nothing; `Flush()` only flushes an already-created `g.gz` and
+never begins the body. The stale doc comment claiming net/http returns
+(0, nil) is corrected.
+
+**Why ErrBodyNotAllowed:** it is net/http's documented contract for
+204/304 body writes — mirroring it keeps handlers that wrap the writer
+(from io.Copy through logging middleware) behaving identically to the
+uncompressed path.
+
+Provenance: external review MINOR m3 (2026-12-14).

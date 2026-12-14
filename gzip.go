@@ -169,9 +169,10 @@ func (g *gzipResponseWriter) ensureGz() *gzip.Writer {
 	return g.gz
 }
 
-// Write streams the body through gzip. Writes after a bodyless status are
-// discarded (matching net/http's checkWrite: 0, nil) WITHOUT touching the
-// compressor, so no trailer can appear after a 204.
+// Write streams the body through gzip. Writes after a bodyless status
+// are rejected with ErrBodyNotAllowed — the same contract net/http's
+// response.Write enforces for 204/304 — WITHOUT touching the compressor,
+// so no trailer can appear after a 204.
 //
 // If the handler never set a Content-Type, the FIRST write sniffs one
 // (http.DetectContentType) BEFORE the headers are forwarded: flushHeaders
@@ -181,9 +182,18 @@ func (g *gzipResponseWriter) ensureGz() *gzip.Writer {
 // every body this wrapper forwards.
 func (g *gzipResponseWriter) Write(b []byte) (int, error) {
 	if g.bypass {
+		// io.Writer contract: a bodyless status (204/304) rejects body
+		// writes — (0, nil) claims "all written" and stalls
+		// io.Copy-style loops forever.
+		// History: docs/DECISIONS.md -> m-batch-20261214-minor-m3-gzip-contract.
+		return 0, http.ErrBodyNotAllowed
+	}
+	if !g.forwarded && len(b) == 0 {
+		// A zero-length write must not commit the gzip headers or
+		// borrow the ~800 KB writer before any real body byte.
 		return 0, nil
 	}
-	if !g.forwarded && len(b) > 0 && g.ResponseWriter.Header().Get("Content-Type") == "" {
+	if !g.forwarded && g.ResponseWriter.Header().Get("Content-Type") == "" {
 		g.ResponseWriter.Header().Set("Content-Type", http.DetectContentType(b))
 	}
 	g.beginBody()
@@ -197,9 +207,13 @@ func (g *gzipResponseWriter) Flush() {
 	if g.bypass {
 		return
 	}
-	g.beginBody()
-	gz := g.ensureGz()
-	gz.Flush()
+	// Do NOT beginBody/ensureGz here: a Flush before any body write
+	// must not commit Content-Encoding: gzip or borrow the writer —
+	// only an already-started gzip stream gets flushed.
+	// History: docs/DECISIONS.md -> m-batch-20261214-minor-m3-gzip-contract.
+	if g.gz != nil {
+		g.gz.Flush()
+	}
 	if f, ok := g.ResponseWriter.(http.Flusher); ok {
 		f.Flush()
 	}
