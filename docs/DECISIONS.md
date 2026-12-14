@@ -8694,3 +8694,15 @@ Chat card deliberately omits the neutralizer).
 Google Chat path keeps raw names/targets. Emphasis escaping (`mdEscape`
 on the name) and `alertDisplayTarget` percent-encoding are unchanged
 for both platforms.
+
+## m-batch-20261214-m21-permanent-urlerr
+
+**Question:** an unparseable webhook URL (corrupt env/DB value) failed
+`http.NewRequestWithContext`, and `postJSON` treated that as retryable
+— burning 3 attempts + the FIFO stall + the outer retry window on a
+request that can never be built.
+
+**Decision:** wrap the `NewRequestWithContext` error in
+`&permanentDeliveryError{...}` in `doWebhookPost`, so every classifier
+(downstream postJSON, retry scheduling) stands down immediately — a
+config error never enters the retry ladder.

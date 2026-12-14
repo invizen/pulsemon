@@ -842,7 +842,12 @@ func (pw *ProbeWorker) retryAlert(try func() (retryable bool, retryAfter time.Du
 func (pw *ProbeWorker) doWebhookPost(ctx context.Context, url string, body []byte) (int, http.Header, []byte, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
 	if err != nil {
-		return 0, nil, nil, redactErr(err)
+		// An unparseable URL (corrupt env/DB value) is a CONFIG error,
+		// not a transient one: retrying burns 3 attempts + the FIFO
+		// stall + the outer retry window on a request that can never
+		// be built. Mark it permanent so every classifier stands down.
+		// History: docs/DECISIONS.md -> m-batch-20261214-m21-permanent-urlerr.
+		return 0, nil, nil, &permanentDeliveryError{redactErr(err)}
 	}
 	req.Header.Set("Content-Type", "application/json")
 	resp, err := webhookClientFor(req.URL).Do(req)
