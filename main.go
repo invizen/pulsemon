@@ -361,6 +361,39 @@ func bindServeWithRetry(retry bool, stop <-chan struct{}, label string, bind fun
 // m-batch-20261214-m14-live-listener-probe.
 var boundListenerAddr atomic.Value
 
+// tlsPairFatalMsg returns the certFatal message for an unservable
+// CONFIGURED TLS pair, or "" when TLS is off, the pair is loadable, or
+// PULSEMON_ALLOW_PLAINTEXT_FALLBACK=1 opts into warn-and-serve-plain.
+// runServer calls it BEFORE any worker starts (a certFatal mid-WAL-write
+// used to terminate the process with the probe worker and maint scheduler
+// already writing, no ctx cancel, no db.Close); startListener re-runs the
+// same checks so its fail-closed contract (and the test stubs on
+// certFatal) are unchanged. The duplication is deliberate: startListener
+// keeps its exact historical shape.
+// History: docs/DECISIONS.md -> m-batch-20261214-m29-validate-before-workers.
+func tlsPairFatalMsg(db *store.Store) string {
+	cfg := loadListenerCfg(db)
+	if cfg.certPath == "" {
+		return ""
+	}
+	var missing string
+	if _, err := os.Stat(cfg.certPath); err != nil {
+		missing = cfg.certPath + ": " + err.Error()
+	} else if _, err := os.Stat(cfg.keyPath); err != nil {
+		missing = cfg.keyPath + ": " + err.Error()
+	}
+	if missing != "" {
+		if os.Getenv("PULSEMON_ALLOW_PLAINTEXT_FALLBACK") == "1" {
+			return ""
+		}
+		return "CRITICAL: TLS is configured (" + cfg.source + ") but " + missing + " — fix the files, or set PULSEMON_ALLOW_PLAINTEXT_FALLBACK=1 to serve plain HTTP in the meantime"
+	}
+	if _, perr := tls.LoadX509KeyPair(cfg.certPath, cfg.keyPath); perr != nil {
+		return fmt.Sprintf("TLS: %s + %s are in place but cannot be loaded: %v", cfg.certPath, cfg.keyPath, perr)
+	}
+	return ""
+}
+
 // startListener starts the HTTP (and, when a TLS pair is in place,
 // HTTPS) listener in the background and wires its fatal errors to
 // log.Fatalf.
@@ -914,6 +947,17 @@ func runServer(stop <-chan struct{}, onReady func()) {
 	// every per-sensor probe loop has exited (see ProbeWorker.Run), which is
 	// the guarantee that no probe write is in flight when we close the DB.
 	workerDone := make(chan struct{})
+	// Validate the TLS pair BEFORE any worker starts writing: the
+	// certFatal inside startListener used to fire only after pw.Run and
+	// the maint scheduler were already running, so log.Fatal terminated
+	// mid-WAL-write with no ctx cancel and no db.Close. Production
+	// certFatal exits here with a quiet DB; the stubbed-fatal test path
+	// is unchanged (startListener re-runs the check).
+	// History: docs/DECISIONS.md ->
+	// m-batch-20261214-m29-validate-before-workers.
+	if msg := tlsPairFatalMsg(db); msg != "" {
+		certFatal(msg)
+	}
 	// Finish interrupted sensor deletions BEFORE the worker starts and
 	// before startListener binds: pw.Run and the HTTP server run
 	// concurrently, and the sweep's unbatched FK-cascade DELETE would

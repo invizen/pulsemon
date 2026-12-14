@@ -8807,3 +8807,17 @@ GitHub API as a tag), and `validVersionToken` accepted `v--foo` (only
 before any update machinery runs; require a digit right after the `v`
 (plain semver and pre-release suffixes stay valid).
 
+
+## m-batch-20261214-m29-validate-before-workers
+
+**Question:** the `certFatal` validation inside `startListener` fired
+only after `pw.Run` and the maint scheduler were already writing — a
+fatal terminated the process mid-WAL-write with no ctx cancel and no
+`db.Close`.
+
+**Decision:** hoist the pair check into `tlsPairFatalMsg` and run it in
+`runServer` BEFORE the interrupted-delete sweep and any worker.
+`startListener` re-runs the same checks, so its fail-closed contract
+and the `certFatal` test stubs are unchanged (the duplication is
+deliberate).
+
