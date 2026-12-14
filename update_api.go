@@ -343,6 +343,15 @@ func (s *Server) handleUpdate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Safety copy BEFORE the 202 goes out: VACUUM INTO running after
+	// WriteHeader+Flush holds the chunked response open — the client's
+	// r.json() blocks for the whole backup and the restart waits on it.
+	// Still AFTER the restart decision so the install-and-hint branch
+	// (no watchdog consumer) never strands a copy, and after the deadline
+	// refresh so the backup is inside the fresh 90s budget.
+	// History: docs/DECISIONS.md -> m-batch-20261214-m25-backup-before-202.
+	backupPreUpdateForWatchdog(s.db)
+
 	// Answer first, then die: the restart SIGTERMs this process, so the
 	// response must be on the wire (and flushed) before performRestart.
 	res := updateResponse{Status: "restarting", Running: Version, Target: rel.TagName, Bus: d}

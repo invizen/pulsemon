@@ -8749,3 +8749,19 @@ binary unguarded.
 `reexecBindDeadline`. The comment now spells out the shutdown sum (the
 old one omitted the 5s `schedDone` wait).
 
+
+## m-batch-20261214-m25-backup-before-202
+
+**Question:** `handleUpdate` ran `backupPreUpdateForWatchdog`
+(`VACUUM INTO`) AFTER `WriteHeader(202)` + `Flush()`, holding the
+chunked response open for the whole backup (blocking
+`fetch().then(r => r.json())`) and contradicting the before-the-202
+contract (`n6-updater-cli-cleanup`).
+
+**Decision:** move the backup before the 202 — still AFTER the restart
+decision, so the install-and-hint (no-watchdog) branch never strands a
+full DB copy, and inside the freshly refreshed 90s write deadline. The
+old call site at the spawn point is removed in the m26 commit (the
+hunk carries the `stopWatchdog` capture); until then the m25 pin's
+exactly-one-call assertion is temporarily red on intermediate commits.
+
