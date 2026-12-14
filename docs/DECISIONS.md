@@ -8579,3 +8579,15 @@ empty-fleet window stayed permanently silent.
 **Decision:** `schedReconcile` resets the latch in its no-active-window
 branch, so each empty-fleet window logs its own stand-by line (the
 latch dedupes WITHIN one streak, not across windows).
+
+## m-batch-20261214-m12-rowerr-failopen
+
+**Question:** the warmStats publish existence re-check stopped
+iteration silently on a mid-scan cursor error (`aliveAll == false`),
+discarding warmed 24h series for every remaining live sensor in the
+chunk — asymmetric with its query-error path, which fails open.
+
+**Decision:** capture `rows.Err()` before `rows.Close()`; on a cursor
+error with a live ctx, log and set `aliveAll = true` (publish
+unfiltered) — the same fail-open policy as the query-error arm. A
+cancelled ctx still aborts quietly (shutdown is not an error).

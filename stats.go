@@ -513,7 +513,18 @@ func (pw *ProbeWorker) warmStats(ctx context.Context) {
 				alive[id] = true
 			}
 		}
+		// A mid-scan cursor error must fail OPEN like the query-error
+		// path above: silently stopping leaves aliveAll false and
+		// discards the warmed 24h series for every remaining live
+		// sensor in the chunk.
+		// History: docs/DECISIONS.md -> m-batch-20261214-m12-rowerr-failopen.
+		rerr := rows.Err()
 		rows.Close()
+		if rerr != nil && ctx.Err() == nil {
+			log.Printf("stats warm: publish existence re-check cursor error: %v (publishing unfiltered)", rerr)
+			aliveAll = true
+			break
+		}
 		if ctx.Err() != nil {
 			log.Printf("stats warm: aborted during publish re-check (shutdown)")
 			pw.statsMu.Unlock()
