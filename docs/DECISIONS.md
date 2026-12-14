@@ -8863,3 +8863,15 @@ so a hung GitHub connection blocks the install forever.
 curls get `--connect-timeout 15 --max-time 120`; both healthz curls get
 `--max-time 5`.
 
+
+## m-batch-20261214-m33-relnotes-first
+
+**Question:** `release.sh`'s ELF check accepted EITHER architecture's
+magic for BOTH builds (an amd64 artifact passed the arm64 leg), and a
+missing `RELEASE_NOTES.md` only failed `gh release create` AFTER the
+tag push had already triggered `windows-release.yml`.
+
+**Decision:** per-architecture ELF expectations, and a non-empty
+`RELEASE_NOTES.md` assert before tag/push — nothing irreversible runs
+first.
+

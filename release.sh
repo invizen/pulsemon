@@ -64,7 +64,7 @@ for ARCH in amd64 arm64; do
   echo "pulsemon: building linux/$ARCH ..."
   CGO_ENABLED=0 GOOS=linux GOARCH="$ARCH" \
     go build -trimpath -ldflags "-s -w -X main.Version=$VERSION" -o "$OUT" .
-  file "$OUT" | grep -q "ARM aarch64\|x86-64" || { echo "release.sh: bad ELF for $ARCH"; exit 1; }
+  file "$OUT" | grep -q "$( [ "$ARCH" = amd64 ] && echo 'x86-64' || echo 'ARM aarch64' )" || { echo "release.sh: bad ELF for $ARCH"; exit 1; }
   ( cd "dist" && sha256sum "pulsemon-linux-$ARCH" > "pulsemon-linux-$ARCH.sha256" )
 done
 
@@ -144,6 +144,11 @@ EOF
 fi
 
 # --- 3. tag + push (annotated, BEFORE the release) -----------------------------
+# A missing/empty RELEASE_NOTES.md fails `gh release create` AFTER the tag
+# push already triggered windows-release.yml — assert it here, before
+# anything irreversible happens.
+# History: docs/DECISIONS.md -> m-batch-20261214-m33-relnotes-first.
+[[ -s RELEASE_NOTES.md ]] || { echo "release.sh: RELEASE_NOTES.md is missing or empty — refusing to tag/push" >&2; exit 1; }
 # [m17]#3 (2026-12-10 review): the annotated tag is pushed BEFORE
 # `gh release create`. gh would otherwise CREATE A REMOTE LIGHTWEIGHT TAG at
 # the default branch's HEAD — windows-release.yml would then build main's
