@@ -452,6 +452,10 @@ func waitHealthyWithTimeout(db *store.Store, timeout time.Duration) (bool, strin
 		Transport: &http.Transport{
 			TLSClientConfig: &tls.Config{InsecureSkipVerify: true},
 		},
+		// Never follow a 3xx: TLS verification is skipped (the question
+		// is "did the process come up and answer", not cert trust), so
+		// a redirect to an arbitrary host would leak the probe unverified.
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}
 	// Short-lived client (one healthz poll): a bare &http.Client{} leaks its
 	// transport's idle TLS connections until GC, so close them on the way out.
@@ -580,6 +584,9 @@ func waitSensorCount(db *store.Store, timeout time.Duration) (count int, ok bool
 		Transport: &http.Transport{
 			TLSClientConfig: &tls.Config{InsecureSkipVerify: true},
 		},
+		// Never follow a 3xx (see waitHealthyWithTimeout): verification
+		// is skipped, so a redirect would leak the probe unverified.
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}
 	// Same short-lived client as waitHealthyWithTimeout: close idle TLS
 	// connections on the way out.

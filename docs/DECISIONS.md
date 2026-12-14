@@ -8781,3 +8781,17 @@ removal rides in this commit's `update_api.go` hunk (co-located with
 the `stopWatchdog` capture); the `buildWatchdogCommand` arity change
 propagates to the C1/m20/update pins in the same commit.
 
+
+## m-batch-20261214-m27-healthz-noredirect
+
+**Question:** the three localhost healthz clients (`runHealthcheckHTTP`,
+`waitHealthyWithTimeout`, `waitSensorCount`) run with
+`InsecureSkipVerify` and no `CheckRedirect` — a 3xx from anything
+answering on `:443` would be followed up to 10 hops to arbitrary hosts
+with verification disabled.
+
+**Decision:** `CheckRedirect: http.ErrUseLastResponse` on all three.
+Verification stays off on purpose (the probe asks "did the process come
+up and answer", not cert trust) — the comments say so; redirects must
+not be followed.
+

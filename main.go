@@ -223,6 +223,12 @@ func runHealthcheckHTTP() dispatchKind {
 		Transport: &http.Transport{
 			TLSClientConfig: &tls.Config{InsecureSkipVerify: true},
 		},
+		// A 3xx from whatever answers :443 must NOT be followed: the
+		// client skips TLS verification, so a redirect to an arbitrary
+		// host would leak the probe to a third party unverified. Take
+		// the last response as-is (the healthz contract already treats
+		// a foreign answer as "not pulsemon").
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}
 	for _, t := range healthzTargets(db, loadListenerCfg(db).certPath == "") {
 		resp, gerr := client.Get(t + "/api/healthz")
