@@ -4672,17 +4672,27 @@ func TestStormSummaryMarkdownEscapesAsterisks(t *testing.T) {
 // TestStormSummaryMentionNeutralizationScopedToMarkdown:
 // discordMentionSafe injects an invisible \u200b into @everyone/@here to
 // defuse Discord mass-mentions. That neutralization belongs ONLY to the
-// Discord/Google Chat Markdown path — the Telegram (HTML) and SMTP (plain)
-// summaries must carry the sensor name verbatim, or the invisible char
-// corrupts email copy-paste and renders as tofu in non-UTF-8 readers.
+// Discord markdown path (m20 scoped it: the discord flag selects it) —
+// the Google Chat markdown path keeps mention tokens verbatim (the
+// neutralizer corrupts copy-pasteable URLs containing @here/@everyone,
+// and Google Chat's mass-mention surface is the URL shape
+// alertDisplayTarget already percent-encodes), and the Telegram (HTML)
+// and SMTP (plain) summaries must carry the sensor name verbatim, or
+// the invisible char corrupts email copy-paste and renders as tofu in
+// non-UTF-8 readers.
+// History: docs/DECISIONS.md -> m-batch-20261214-m20-storm-mention-scope.
 func TestStormSummaryMentionNeutralizationScopedToMarkdown(t *testing.T) {
 	entries := []stormEntry{
 		{id: "a", name: "@everyone", target: "10.0.0.1", oldState: "up", state: "error"},
 	}
 	const zwsp = "\u200b"
-	// Markdown (Discord/Google Chat): the mention IS neutralized.
-	if md := stormSummaryMarkdown(entries, 0, stormDirOutage, false); !strings.Contains(md, zwsp) {
-		t.Errorf("markdown summary must neutralize the mention (want %q present): %q", zwsp, md)
+	// Markdown (Discord): the mention IS neutralized.
+	if md := stormSummaryMarkdown(entries, 0, stormDirOutage, true); !strings.Contains(md, zwsp) {
+		t.Errorf("discord markdown summary must neutralize the mention (want %q present): %q", zwsp, md)
+	}
+	// Markdown (Google Chat): raw mention tokens survive (m20).
+	if md := stormSummaryMarkdown(entries, 0, stormDirOutage, false); strings.Contains(md, zwsp) {
+		t.Errorf("google chat markdown summary must NOT carry the zero-width space: %q", md)
 	}
 	// Plain (SMTP) and HTML (Telegram): the mention is NOT neutralized.
 	if p := stormSummaryPlain(entries, 0, stormDirOutage); strings.Contains(p, zwsp) {
@@ -4706,14 +4716,16 @@ func TestStormSummaryMentionNeutralizationScopedToMarkdown(t *testing.T) {
 // summary's target would slip past: a target path like
 // https://example.com/@everyone would mass-ping the channel. The target
 // stays verbatim w.r.t. mdEscape (n4) and the non-Markdown paths are
-// untouched — only the mention tokens are neutralized.
+// untouched — only the mention tokens are neutralized. m20 scoped the
+// neutralizer to discord=true; this pin exercises the Discord contract.
+// History: docs/DECISIONS.md -> m-batch-20261214-m20-storm-mention-scope.
 func TestStormSummaryMarkdownTargetMentionNeutralized(t *testing.T) {
 	const zwsp = "\u200b"
 	entries := []stormEntry{
 		{id: "a", name: "nas", target: "https://example.com/@everyone", oldState: "up", state: "error"},
 		{id: "b", name: "cam", target: "https://user:pass@nas.lan/@here", oldState: "up", state: "error"},
 	}
-	md := stormSummaryMarkdown(entries, 0, stormDirOutage, false)
+	md := stormSummaryMarkdown(entries, 0, stormDirOutage, true)
 	// The target path's @everyone is neutralized (ZWSP right after the @).
 	if !strings.Contains(md, "https://example.com/@"+zwsp+"everyone") {
 		t.Errorf("storm markdown must neutralize the target's @everyone: %q", md)

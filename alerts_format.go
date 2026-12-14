@@ -141,22 +141,30 @@ func stormSummaryMarkdown(entries []stormEntry, maxRunes int, dir stormDir, disc
 		"✅ "+bold+"pulsemon: recovery storm — %d sensors recovered (coalesced to limit alert noise)"+bold,
 		"🔁 "+bold+"pulsemon: re-alert storm — %d sensors still error (coalesced to limit alert noise)"+bold, dir, len(entries))
 	lines := make([]string, len(entries))
+	// Escape the emphasis chars in the NAME only (free text — a name like
+	// db_primary_01 would otherwise render "primary" in italics, and a raw *
+	// in the name renders as literal formatting). The mention neutralizer
+	// (\u200b insertion) applies to DISCORD ONLY: on Google Chat it corrupts
+	// copy-pasteable URLs containing @here/@everyone (the single Google
+	// Chat card deliberately omits it), and Google Chat's mass-mention
+	// surface is the URL shape alertDisplayTarget already percent-encodes.
+	// The TARGET is a URL/hostname: mdEscape would inject backslashes into
+	// _ and ~ and break the clickable link — it is mention-neutralized and
+	// markup-percent-encoded (alertDisplayTarget) exactly like the
+	// per-sensor discordCard/discordCardRe on Discord, where a target path
+	// like https://example.com/@everyone would mass-ping the channel on
+	// clients that ignore allowed_mentions.parse = []. The emphasis markers
+	// come from the format string.
+	// History: docs/DECISIONS.md -> m-batch-20261214-m20-storm-mention-scope.
+	neutralize := discordMentionSafe
+	if !discord {
+		neutralize = func(s string) string { return s }
+	}
 	for i, e := range entries {
-		// Escape the emphasis chars in the NAME only (free text — a name like
-		// db_primary_01 would otherwise render "primary" in italics, and a raw *
-		// in the name renders as literal formatting), with mention tokens
-		// neutralized. The TARGET is a URL/hostname: mdEscape would inject
-		// backslashes into _ and ~ and break the clickable link — but it IS
-		// mention-neutralized AND markup-percent-encoded (alertDisplayTarget),
-		// exactly like the per-sensor discordCard/discordCardRe: a target path
-		// like https://example.com/@everyone would mass-ping the channel on
-		// clients that ignore allowed_mentions.parse = [], and
-		// https://host/<users/all> would mass-mention in Google Chat. The
-		// emphasis markers come from the format string.
 		if dir == stormDirRealert {
-			lines[i] = bold + mdEscape(discordMentionSafe(e.name)) + ": still " + e.state + " (re-alert) (" + discordMentionSafe(stormDisplayTarget(e.target)) + ")" + bold
+			lines[i] = bold + mdEscape(neutralize(e.name)) + ": still " + e.state + " (re-alert) (" + neutralize(stormDisplayTarget(e.target)) + ")" + bold
 		} else {
-			lines[i] = bold + mdEscape(discordMentionSafe(e.name)) + ": " + e.oldState + " → " + e.state + " (" + discordMentionSafe(stormDisplayTarget(e.target)) + ")" + bold
+			lines[i] = bold + mdEscape(neutralize(e.name)) + ": " + e.oldState + " → " + e.state + " (" + neutralize(stormDisplayTarget(e.target)) + ")" + bold
 		}
 	}
 	return truncateSummaryLines(header, lines, maxRunes)

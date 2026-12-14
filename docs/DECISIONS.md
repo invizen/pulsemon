@@ -8682,3 +8682,15 @@ the SMTP branch's bulk read.
 the URL, the telegram chat_id, the SMTP gate and the SMTP config; a
 transient lock still surfaces as "database error reading provider
 settings" (the fail-loud contract the per-key reads had).
+
+## m-batch-20261214-m20-storm-mention-scope
+
+**Question:** `stormSummaryMarkdown` applied `discordMentionSafe`
+(\u200b insertion) unconditionally — on Google Chat it corrupted
+copy-pasteable URLs containing `@here`/`@everyone` (the single Google
+Chat card deliberately omits the neutralizer).
+
+**Decision:** apply the neutralizer only when `discord` is true; the
+Google Chat path keeps raw names/targets. Emphasis escaping (`mdEscape`
+on the name) and `alertDisplayTarget` percent-encoding are unchanged
+for both platforms.
