@@ -203,7 +203,13 @@ type AuthState struct {
 	// actually stops the per-request query. Guarded by enabledMu.
 	userCountFn func() (int, error)
 
-	mu       sync.Mutex
+	mu sync.Mutex
+	// latchMu guards the one-time bootstrapped latch transition so
+	// refreshEnabledNow completes before the flag is visible — the
+	// old Swap-then-refresh order let healthz read a torn
+	// (Bootstrapped, stale-Enabled) pair. See the Bootstrapped()
+	// comment for the DECISIONS citation.
+	latchMu  sync.Mutex
 	sessions map[string]authSession // session token → owner + expiry
 
 	// removeGen: monotonic counter bumped in dropUserSessions under mu
@@ -769,25 +775,25 @@ func (a *AuthState) Bootstrapped() bool {
 	if a.bootstrapped.Load() {
 		return true
 	}
+	// The latch transition is mutex-guarded: refreshEnabledNow must
+	// COMPLETE before the flag becomes visible — a concurrent
+	// healthz/gate seeing (Bootstrapped=true, Enabled=stale-false)
+	// leaks Version unauthenticated. The lock is held only at the
+	// one-time transition; after it, every caller takes the fast path
+	// above. (The old Swap-then-refresh exposed that torn pair.)
+	// History: docs/DECISIONS.md -> m-batch-20261214-minor-m6-latch-order.
+	a.latchMu.Lock()
+	defer a.latchMu.Unlock()
+	if a.bootstrapped.Load() {
+		return true
+	}
 	read := func() string { return a.db.GetSetting("auth_bootstrapped") }
 	if a.bootstrappedFn != nil {
 		read = a.bootstrappedFn
 	}
 	if read() == "1" {
-		if !a.bootstrapped.Swap(true) {
-			// First in-process latch: refresh the Enabled() cache NOW.
-			// An out-of-band (CLI) first-user add commits the user row
-			// and this flag together, so the moment this process first
-			// sees '1', an Enabled() cache holding a stale 'false'
-			// (enabledTTL = 2s) makes the pair (Enabled=false,
-			// Bootstrapped=true) read as "operator disabled auth" — the
-			// gate and requireAuth/requireAdmin would stand down and
-			// open the dashboard for up to 2s. Refreshing at the latch
-			// moment heals the cache at the source, for every consumer,
-			// not just the gate. Swap (not Store) so the refresh fires
-			// exactly once: the latch ratchets true and never moves.
-			a.refreshEnabledNow()
-		}
+		a.refreshEnabledNow()
+		a.bootstrapped.Store(true)
 		return true
 	}
 	return false

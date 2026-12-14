@@ -8488,3 +8488,25 @@ gigabytes of trailing data must be told "too large", not "malformed",
 or it will retry the same oversized payload against a 400.
 
 Provenance: external review MINOR m5 (2026-12-14).
+## m-batch-20261214-minor-m6-latch-order
+
+**Question:** `Bootstrapped()` published the latch with
+`Swap(true)` BEFORE `refreshEnabledNow()` completed. A concurrent
+handleHealthz could then read the torn pair (Bootstrapped=true,
+Enabled=stale-false-within-TTL) — the exact condition healthz uses to
+reveal `Version` to unauthenticated pollers — for the duration of the
+refresh (a COUNT query).
+
+**Decision:** the one-time latch transition is mutex-guarded
+(`latchMu`): refresh runs, THEN `Store(true)` makes the flag visible.
+The fast path (`Load()`) is unchanged, so post-latch callers pay
+nothing; the lock is held only at the single transition per process.
+
+**Why a mutex, not reordering under the existing `mu`:**
+`refreshEnabledNow` takes `enabledMu` and the gate paths take `mu` —
+reusing `mu` risked lock-order inversions with consumers that hold it
+while calling Bootstrapped(); a dedicated latch lock has exactly one
+holder shape.
+
+Provenance: external review MINOR m6 (2026-12-14); cross-ref
+n5-http-json-formatting-polish.
