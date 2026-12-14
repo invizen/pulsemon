@@ -63,7 +63,13 @@ fi
 # (RHEL 9+, Fedora, Ubuntu/Debian) ships it wide via /usr/lib/sysctl.d/
 # 50-default.conf, but RHEL 8 (systemd 239) does NOT. Check now, so the
 # install fails loudly instead of the service running with silent no-pings.
-PGG="$(sysctl -n net.ipv4.ping_group_range 2>/dev/null | tr '\t' ' ')"
+# Read the kernel knob DIRECTLY from /proc: a non-root Debian user's $PATH
+# does not include /usr/sbin, so `sysctl` exits 127 — under `set -euo
+# pipefail` that aborted the installer with ZERO output (stderr went to
+# /dev/null) and made the "could not read" fallback below unreachable.
+# /proc/sys is always readable, on every distro.
+# History: docs/DECISIONS.md -> m-batch-20261214-m18-proc-ping-group.
+PGG="$(tr '\t' ' ' < /proc/sys/net/ipv4/ping_group_range 2>/dev/null || true)"
 if [ -n "$PGG" ]; then
   PGG_LO="$(echo "$PGG" | awk '{print $1}')"
   PGG_HI="$(echo "$PGG" | awk '{print $2}')"
@@ -93,7 +99,7 @@ if [ -n "$PGG" ]; then
     fi
   fi
 else
-  echo "pulsemon: preflight: could not read net.ipv4.ping_group_range (sysctl missing?)."
+  echo "pulsemon: preflight: could not read net.ipv4.ping_group_range (/proc/sys unreadable — is /proc mounted?)."
 fi
 
 echo "pulsemon: installing ${VERSION} for user '$USER'"

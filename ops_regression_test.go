@@ -12,6 +12,7 @@ import (
 	"net/http/cookiejar"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"pulsemon/internal/store"
 	"regexp"
@@ -1523,5 +1524,30 @@ func TestValidateRangeBeforeCrossField(t *testing.T) {
 	}
 	if msg := out["error"].(string); msg != "timeout_ms must not exceed interval_s*1000" {
 		t.Fatalf("POST 5s+6000ms error = %q, want the cross-field message (range-first broke the in-range path)", msg)
+	}
+}
+
+// TestInstallerReadsPingGroupFromProc (M18): install.sh must read
+// ping_group_range from /proc/sys, NOT `sysctl` — a non-root Debian user
+// has no /usr/sbin in $PATH, so sysctl exits 127 and `set -euo pipefail`
+// aborted the installer with ZERO output, making the "could not read"
+// fallback unreachable.
+func TestInstallerReadsPingGroupFromProc(t *testing.T) {
+	sh := readSource(t, "install.sh")
+	if strings.Contains(sh, "sysctl -n net.ipv4.ping_group_range") {
+		t.Error("install.sh still reads ping_group_range via `sysctl -n` — non-root Debian aborts the installer silently")
+	}
+	if !strings.Contains(sh, "/proc/sys/net/ipv4/ping_group_range") {
+		t.Error("install.sh must read /proc/sys/net/ipv4/ping_group_range directly")
+	}
+	// The fixed read must survive the failure shape: set -euo pipefail
+	// with a PATH that lacks /usr/sbin (the non-root Debian shape —
+	// sysctl unreachable, tr still available).
+	out, err := exec.Command("bash", "-c", `set -euo pipefail; PATH=/usr/bin:/bin; PGG="$(tr '	' ' ' < /proc/sys/net/ipv4/ping_group_range 2>/dev/null || true)"; printf '%s' "$PGG"`).Output()
+	if err != nil {
+		t.Fatalf("the /proc read shape failed under empty PATH + pipefail: %v", err)
+	}
+	if len(out) == 0 {
+		t.Fatal("ping_group_range read produced nothing — the pin's premise (readable /proc) does not hold on this host")
 	}
 }

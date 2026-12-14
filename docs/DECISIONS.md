@@ -8241,3 +8241,22 @@ the wipe. Measuring the rendered output is the only shape that is correct
 for all three providers at once.
 
 Provenance: external review M17 (2026-12-14); cross-ref m10-target-markup-caps.
+## m-batch-20261214-m18-proc-ping-group
+
+**Question:** `install.sh` read `net.ipv4.ping_group_range` via
+`sysctl -n ... | tr ...` under `set -euo pipefail`. On non-root Debian
+(/usr/sbin not in $PATH) `sysctl` exits 127, pipefail propagates it, and
+the installer aborts with ZERO output (stderr went to /dev/null) — the
+"could not read" fallback below was unreachable dead code. Bare-metal
+installs on Debian were completely broken.
+
+**Decision:** read `/proc/sys/net/ipv4/ping_group_range` directly
+(`tr '\t' ' ' < /proc/... || true`) — always readable on every distro, no
+`sysctl` dependency; the fallback message now says what actually failed
+(/proc unreadable).
+
+**Why /proc over keeping sysctl:** the kernel knob lives at that path on
+every Linux the installer supports; sysctl is only a convenience wrapper,
+and its absence is exactly the failure being fixed.
+
+Provenance: external review M18 (2026-12-14); cross-ref m17-auth-gzip-smtp-installer-hardening.
