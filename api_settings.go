@@ -321,10 +321,12 @@ func (s *Server) validateSettingsPut(w http.ResponseWriter, r *http.Request, req
 // serializes (wait-then-400) instead of failing with a spurious
 // SQLITE_BUSY_SNAPSHOT 500. Returns false after 400/500ing w; the
 // deferred rollback leaves the store untouched on any error path.
-// maintAlreadyOn is the pre-flight mode read (validateSettingsPut's
-// snapshot); the in-tx mode re-checks inside the transitions remain
-// authoritative.
-func (s *Server) applySettingsTx(w http.ResponseWriter, r *http.Request, req *settingsPutReq, storedExtras []map[string]string, maintAlreadyOn bool) (maintenanceOutcome, bool) {
+// applySettingsTx applies a validated PUT in one transaction. The
+// maintenance transition dispatches on req.MaintMode UNCONDITIONALLY —
+// the in-tx mode re-checks inside the transitions are authoritative; a
+// pre-flight snapshot would silently drop a legitimate transition when
+// the mode flipped between the pre-read and the lock.
+func (s *Server) applySettingsTx(w http.ResponseWriter, r *http.Request, req *settingsPutReq, storedExtras []map[string]string) (maintenanceOutcome, bool) {
 	// All valid: apply. Provider writes first (the dashboard saves them
 	// alongside the routing fields), then ONLY the routing fields that were
 	// sent — nil means keep, so a partial save no longer resets routing.
@@ -453,9 +455,14 @@ func (s *Server) applySettingsTx(w http.ResponseWriter, r *http.Request, req *se
 	// the maintenance transition runs in THIS transaction — settings
 	// and maintenance commit or roll back together. The write lock is
 	// already pinned above, so the InTx transitions don't re-pin; their
-	// in-tx mode re-checks are authoritative over the pre-flight read.
+	// in-tx mode re-checks are authoritative — dispatch is UNCONDITIONAL
+	// on req.MaintMode, so a mode flip between a pre-flight read and the
+	// lock can never skip a legitimate transition (a stale gate would
+	// return 200 with the transition silently dropped).
+	// History: docs/DECISIONS.md ->
+	// m-batch-20261214-m13-unconditional-maint-dispatch.
 	var maintRes maintenanceOutcome
-	if req.MaintMode != nil && *req.MaintMode && !maintAlreadyOn {
+	if req.MaintMode != nil && *req.MaintMode {
 		// Entering (off→on): pause + snapshot + mode flag, in-tx.
 		ids, err := enterMaintenanceInTx(r.Context(), tx)
 		if err != nil {
@@ -486,7 +493,7 @@ func (s *Server) applySettingsTx(w http.ResponseWriter, r *http.Request, req *se
 			}
 			maintRes = maintenanceOutcome{ran: true, entering: true, ids: ids}
 		}
-	} else if req.MaintMode != nil && !*req.MaintMode && maintAlreadyOn {
+	} else if req.MaintMode != nil && !*req.MaintMode {
 		// Leaving (on→off): resume exactly the snapshot set, in-tx.
 		ids, changed, err := leaveMaintenanceInTx(r.Context(), tx)
 		if err != nil {
@@ -631,7 +638,7 @@ func (s *Server) handleSettingsPut(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	maintRes, ok := s.applySettingsTx(w, r, &req, storedExtras, maintAlreadyOn)
+	maintRes, ok := s.applySettingsTx(w, r, &req, storedExtras)
 	if !ok {
 		return
 	}

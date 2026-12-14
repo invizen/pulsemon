@@ -8072,3 +8072,32 @@ nothing oversized persists) + TestSettingsPutAcceptsCapLengthSMTPCred
 (exactly-256 accepted). Sabotage-verified (raw check removed -> padding
 persists -> pin red). Gate on esthero-zentest: gofmt, go vet, full
 `go test -race -count=1 -timeout 25m ./...`.
+## m-batch-20261214-m13-unconditional-maint-dispatch (api_settings.go, 2026-12-14)
+
+**Decision:** applySettingsTx dispatches the maintenance transition on
+`req.MaintMode` UNCONDITIONALLY — the `maintAlreadyOn` pre-flight gate
+is gone from both branch conditions (and from the signature); the
+in-tx mode re-checks inside enterMaintenanceInTx /
+leaveMaintenanceInTx remain the authoritative gate. The pre-check UX
+gate in validateSettingsPut (the "no active sensors" 400) keeps its
+maintAlreadyOn condition — it is a UX pre-check, not a transition gate.
+REVIEW-FINDING M13 (external review, 2026-12-14), on top of
+M16-settings-maintenance-atomic + maintenance-scheduler.
+
+**Why:** the pre-flight snapshot goes stale when the 30s maintenance
+scheduler (or another admin) flips the mode between the pre-read and
+PinSettingsWriteLock: an admin's leave was skipped (mode stayed ON,
+200 OK reporting true) and an admin's enter was skipped (mode stayed
+OFF, 200 OK reporting false) — legitimate transitions silently dropped.
+The in-tx re-checks already handle every concurrent-flip shape safely
+(ids == nil / changed == false no-ops).
+
+**Tradeoffs:** a no-op PUT (mode already in the target state) now runs
+the in-tx transition query before the no-op — one extra indexed read
+per redundant PUT; the race window closes completely.
+
+**Pin:** TestApplySettingsTxMaintenanceDispatchIsUnconditional (enter
+then leave via direct applySettingsTx calls; a stale pre-read can no
+longer skip the leave). Sabotage-verified (branch conditions re-gated
+-> leave skipped -> pin red). Gate on esthero-zentest: gofmt, go vet,
+full `go test -race -count=1 -timeout 25m ./...`.
