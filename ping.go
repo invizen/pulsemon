@@ -568,6 +568,20 @@ func (e *Engine) readRaw() {
 // keeps Run's wg.Wait() (and main's 10s shutdown budget) honest for sensors
 // with long timeouts (up to 30s).
 func (e *Engine) Ping(ctx context.Context, dst net.IP, timeout time.Duration) PingResult {
+	// An already-cancelled/expired ctx must not transmit: the pending
+	// insert, the Echo send, the probeErrCount reset and the timer are
+	// all wasted work for a caller that gave up, and on a fast reply
+	// the select picks p.ch vs ctx.Done() non-deterministically. Mirror
+	// the ctx.Done arm's shapes exactly (deadline = clean loss, cancel
+	// keeps its error) so the doc contract above holds from the first
+	// instruction.
+	// History: docs/DECISIONS.md -> m-batch-20261214-m14-ping-ctx-first.
+	if ctx.Err() != nil {
+		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			return PingResult{Lost: true}
+		}
+		return PingResult{Lost: true, Error: ctx.Err()}
+	}
 	// A reader that gave up (readerGiveUpStreak immediate failures) will
 	// never deliver another reply, yet sends can still succeed — without
 	// this gate every probe waits out its timeout and reports an ordinary

@@ -8603,3 +8603,16 @@ cert from the metadata endpoint would be accepted.
 **Decision:** add `imdsV4 = 169.254.169.254` to the early `return true`
 check (split literal, house style for IMDS constants). Exact entry, not
 the whole link-local range — non-IMDS link-locals stay private.
+
+## m-batch-20261214-m14-ping-ctx-first
+
+**Question:** `Engine.Ping` inserted into `pending`, transmitted an
+Echo, reset `probeErrCount` and armed a timer even for an
+already-cancelled/expired ctx; on a fast reply the select picked
+`p.ch` vs `ctx.Done()` non-deterministically.
+
+**Decision:** early return at the top of `Ping` mirroring the ctx.Done
+arm's shapes exactly (deadline -> clean loss, cancel -> keeps its
+error). The pin asserts the GLOBALS moved not at all (`probeErrCount`,
+`pending`) — the result shape alone cannot tell the fix from the
+ctx.Done arm doing the same result after the wasted work.
