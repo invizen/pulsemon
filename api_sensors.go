@@ -269,6 +269,28 @@ func (s *Server) fillHTTPView(v *SensorView) {
 	v.HTTPStatus, v.CertExpiry = s.probeWorker.LastHTTPStatus(v.ID)
 }
 
+// fillHTTPViews fills HTTPStatus/CertExpiry for a whole list under ONE
+// lock acquisition (see LastHTTPStatusesFor); fillHTTPView stays for
+// single-view callers.
+// History: docs/DECISIONS.md -> m-batch-20261214-m35-pollscalability.
+func (s *Server) fillHTTPViews(views []SensorView) {
+	ids := make([]string, 0, len(views))
+	for _, v := range views {
+		if v.Type == "http" {
+			ids = append(ids, v.ID)
+		}
+	}
+	pairs := s.probeWorker.LastHTTPStatusesFor(ids)
+	for i := range views {
+		if views[i].Type != "http" {
+			continue
+		}
+		if p, ok := pairs[views[i].ID]; ok {
+			views[i].HTTPStatus, views[i].CertExpiry = p.status, p.expiry
+		}
+	}
+}
+
 // viewerRedact returns scheme://host[:port] for a URL-shaped target: the
 // PATH can carry secrets (token-in-path health URLs, /api/<uuid>/health)
 // and viewers have no use for it — only admins can open the edit modal.
@@ -340,9 +362,12 @@ func (s *Server) handleSensors(w http.ResponseWriter, r *http.Request) {
 				// the N+1 load this release eliminates.
 				v.Stats = s.probeWorker.GetStats(sn.ID)
 			}
-			s.fillHTTPView(&v)
 			views = append(views, v)
 		}
+		// ONE lock acquisition for the whole fleet (was: pw.mu per
+		// sensor via fillHTTPView).
+		// History: docs/DECISIONS.md -> m-batch-20261214-m35-pollscalability.
+		s.fillHTTPViews(views)
 		respondWithJSON(w, http.StatusOK, views)
 
 	case http.MethodPost:

@@ -223,6 +223,11 @@ async function doLogin(username, password) {
     // consistent before doLogin() resolves for its callers.
     await refreshAdminState();
     refresh();
+    // The boot-time update check ran before login (authBlocking bailed
+    // it), and startPolling is idempotent — re-check now that a session
+    // exists instead of waiting for the 10-minute interval.
+    // History: docs/DECISIONS.md -> m-batch-20261214-m35-login-checkupdate.
+    checkUpdate(false);
     return true;
   } catch (e) {
     const err = $('auth-err');
@@ -600,6 +605,12 @@ function reconcileKeyed(container, items, htmlFor) {
   }
 }
 
+// m35-pollscalability: render() caches its three unconditional
+// innerHTML writes — identical markup between 5s polls must not
+// destroy focus/hover state or re-run the parser.
+// History: docs/DECISIONS.md -> m-batch-20261214-m35-pollscalability.
+let _lastTagChips = null, _lastTypeSeg = null, _lastFeed = null;
+
 function render() {
   const up = SENSORS.filter(s => s.state === 'active' && s.status === 'up').length;
   const warn = SENSORS.filter(s => s.state === 'active' && s.status === 'warning').length;
@@ -618,7 +629,7 @@ function render() {
   const tags = ['ALL'].concat([...new Set(SENSORS.flatMap(s => s.tags || []))]);
   const on = 'bg-surface-700 text-white font-semibold border border-surface-600';
   const off = 'text-slate-400 hover:text-white bg-surface-950/60 border border-surface-800';
-  $('tag-chips').innerHTML = tags.map(t => {
+  const tagChipsHtml = tags.map(t => {
     if (t === 'ALL') {
       return '<button data-act="setTag" ' + dataArgs('ALL') + ' class="px-2.5 py-1 rounded-md whitespace-nowrap transition ' +
         (activeTags.size === 0 ? on : off) + '">ALL</button>';
@@ -626,6 +637,14 @@ function render() {
     return '<button data-act="setTag" ' + dataArgs(t) + ' class="px-2.5 py-1 rounded-md whitespace-nowrap transition ' +
       (activeTags.has(t) ? on : off) + '">' + esc(t) + '</button>';
   }).join('');
+  // Cache-compare before writing: an unconditional innerHTML on every
+  // 5s poll destroys focus/hover state and re-runs the parser for
+  // markup that is usually byte-identical.
+  // History: docs/DECISIONS.md -> m-batch-20261214-m35-pollscalability.
+  if (tagChipsHtml !== _lastTagChips) {
+    $('tag-chips').innerHTML = tagChipsHtml;
+    _lastTagChips = tagChipsHtml;
+  }
 
   // Sensor-type segmented control in the toolbar: ALL + one segment per
   // type present, with fleet-wide counts. A persisted selection whose type
@@ -643,20 +662,26 @@ function render() {
     lsSet('pulsemon_type', typeFilter);
   }
   const typeSeg = $('type-seg');
-  if (tabs.length >= 2) {
-    typeSeg.className = 'flex items-center bg-surface-950 border border-surface-800 rounded-lg p-0.5 font-mono text-[11px] overflow-x-auto scrollbar-none';
-    const segBtn = 'px-2 py-1 rounded whitespace-nowrap transition ';
-    const segOn = 'text-white bg-surface-800';
-    const segOff = 'text-slate-400 hover:text-white';
-    typeSeg.innerHTML =
-      '<span class="text-slate-500 px-1.5 text-[10px] font-semibold tracking-wider shrink-0">TYPE</span>' +
+  const segBtn = 'px-2 py-1 rounded whitespace-nowrap transition ';
+  const segOn = 'text-white bg-surface-800';
+  const segOff = 'text-slate-400 hover:text-white';
+  // Cache-compare (see tag-chips): identical markup on an unchanged
+  // fleet/poll must not rewrite the segment (focus + parser churn).
+  const typeSegHtml = tabs.length >= 2
+    ? '<span class="text-slate-500 px-1.5 text-[10px] font-semibold tracking-wider shrink-0">TYPE</span>' +
       '<button data-act="setType" ' + dataArgs('all') + ' aria-pressed="' + (typeFilter === 'all') + '" class="' + segBtn + (typeFilter === 'all' ? segOn : segOff) + '">ALL <span class="opacity-70">' + SENSORS.length + '</span></button>' +
       tabs.map(tb =>
         '<button data-act="setType" ' + dataArgs(tb.type) + ' aria-pressed="' + (typeFilter === tb.type) + '" class="' + segBtn + (typeFilter === tb.type ? segOn : segOff) + '">' + esc(tb.label) + ' <span class="opacity-70">' + tb.count + '</span></button>'
-      ).join('');
+      ).join('')
+    : '';
+  if (tabs.length >= 2) {
+    typeSeg.className = 'flex items-center bg-surface-950 border border-surface-800 rounded-lg p-0.5 font-mono text-[11px] overflow-x-auto scrollbar-none';
   } else {
     typeSeg.className = 'hidden';
-    typeSeg.innerHTML = '';
+  }
+  if (typeSegHtml !== _lastTypeSeg) {
+    typeSeg.innerHTML = typeSegHtml;
+    _lastTypeSeg = typeSegHtml;
   }
 
   let list = SENSORS.filter(s => (typeFilter === 'all' || (s.type || 'icmp') === typeFilter) &&
@@ -706,7 +731,7 @@ function render() {
     }
   }
 
-  $('feed').innerHTML = EVENTS.length ? EVENTS.map(ev => {
+  const feedHtml = EVENTS.length ? EVENTS.map(ev => {
     const icon = ev.to === 'error' ? 'ph-arrow-down text-bad' : ev.to === 'warning' ? 'ph-arrow-up text-warn' : 'ph-arrow-up text-ok';
     const d = new Date(ev.ts);
     const t = (d.toDateString() === new Date().toDateString())
@@ -718,6 +743,12 @@ function render() {
       '<span class="text-slate-500">' + esc(ev.from) + ' → <span class="text-slate-300">' + esc(ev.to) + '</span></span>' +
       '<span class="ml-auto text-slate-500 text-[11px]">' + t + '</span></li>';
   }).join('') : '<li class="px-4 py-3 text-slate-500">no recent state transitions</li>';
+  // Cache-compare (see tag-chips): the feed is usually byte-identical
+  // between polls; rewriting it destroys hover state and re-parses.
+  if (feedHtml !== _lastFeed) {
+    $('feed').innerHTML = feedHtml;
+    _lastFeed = feedHtml;
+  }
   layoutSparklines();
   rearmDeleteConfirm();
 }
@@ -745,6 +776,20 @@ function layoutSparklines() {
   // cards write nothing at all).
   const dpr = window.devicePixelRatio || 1;
   const gap = 2;
+  // Fleet-wide skip: container widths derive from the viewport and the
+  // card grid — with both unchanged, every container's inner width is
+  // unchanged and the (already change-guarded) width writes would emit
+  // nothing. Heights are data-h-driven and still applied every pass.
+  // The skip removes the per-container getComputedStyle + 60-node bar
+  // walk from the steady-state 5s poll (the forced style recalc was
+  // the jank source at 100+ sensors).
+  // History: docs/DECISIONS.md -> m-batch-20261214-m35-pollscalability.
+  const fleetSig = window.innerWidth + 'x' + (window.devicePixelRatio || 1) + 'x' + SENSORS.length;
+  if (window._sparkFleetSig === fleetSig) {
+    document.querySelectorAll('[data-h]').forEach(b => { if (b.style.height !== b.dataset.h) b.style.height = b.dataset.h; });
+    return;
+  }
+  window._sparkFleetSig = fleetSig;
   const plans = [];
   document.querySelectorAll('[data-sparkline]').forEach(c => {
     const bars = c.querySelectorAll('.spark-bar');
@@ -1154,7 +1199,16 @@ async function togglePause(id) {
   } catch (e) { toast(e.message, 'bad'); }
 }
 
+// m35-busy-guards: in-flight guard matching submitAccountModal's shape —
+// a double-click must not clone twice.
+let _cloneBusy = false;
 async function cloneSensor(id) {
+  if (_cloneBusy) return;
+  _cloneBusy = true;
+  try { await cloneSensorRun(id); } finally { _cloneBusy = false; }
+}
+
+async function cloneSensorRun(id) {
   try {
     const c = await api('/api/sensors/' + id + '/clone', { method: 'POST' });
     toast('cloned → ' + c.name, 'ok');
@@ -1274,7 +1328,14 @@ function nameErr(name) {
   return '';
 }
 
+let _submitSensorBusy = false;
 async function submitSensor(ev) {
+  if (_submitSensorBusy) return;
+  _submitSensorBusy = true;
+  try { await submitSensorRun(ev); } finally { _submitSensorBusy = false; }
+}
+
+async function submitSensorRun(ev) {
   ev.preventDefault();
   const id = $('f-id').value;
   const body = {
@@ -1759,7 +1820,14 @@ async function logoutAuth() {
   location.reload();
 }
 
+let _applyTlsBusy = false;
 async function applyTLSCert() {
+  if (_applyTlsBusy) return;
+  _applyTlsBusy = true;
+  try { await applyTLSCertRun(); } finally { _applyTlsBusy = false; }
+}
+
+async function applyTLSCertRun() {
   const port = parseInt($('f-tls-port').value || '443', 10);
   const certF = $('f-tls-cert-file').files[0];
   const keyF = $('f-tls-key-file').files[0];
@@ -1796,7 +1864,11 @@ async function removeTLSCert() {
       setMsg('certificate removed — the service is restarting on plain HTTP; reopen the dashboard at its HTTP address in a moment', 'ok');
       return;
     }
-    renderTLSStatus({ enabled: false, http_addr: location.hostname + ':' + (location.port || '80') });
+    // Use the server payload — it carries the STORED port: the old
+    // synthetic object omitted port, so renderTLSStatus reset
+    // #f-tls-port to 443 even when the DB stored e.g. 8443.
+    // History: docs/DECISIONS.md -> m-batch-20261214-m35-delete-tls-payload.
+    renderTLSStatus(r.tls || { enabled: false, http_addr: location.hostname + ':' + (location.port || '80') });
     setMsg('certificate removed — restart the pulsemon service to stop serving HTTPS', 'ok');
   } catch (e) { setMsg('remove failed: ' + e.message, 'bad'); }
 }
@@ -1933,7 +2005,14 @@ async function schedDelete(id) {
     setMsg('failed: ' + e.message, 'bad');
   }
 }
+let _schedCreateBusy = false;
 async function schedCreate(ev) {
+  if (_schedCreateBusy) return;
+  _schedCreateBusy = true;
+  try { await schedCreateRun(ev); } finally { _schedCreateBusy = false; }
+}
+
+async function schedCreateRun(ev) {
   ev.preventDefault();
   const repeat = $('sched-repeat').value;
   const days = repeat === 'weekly'
@@ -2148,7 +2227,14 @@ async function toggleProvider(kind) {
   } catch (e) { setMsg(e.message, 'bad', 'alerts'); }
 }
 
+let _saveAlertsBusy = false;
 async function saveAlerts() {
+  if (_saveAlertsBusy) return;
+  _saveAlertsBusy = true;
+  try { await saveAlertsRun(); } finally { _saveAlertsBusy = false; }
+}
+
+async function saveAlertsRun() {
   const body = {
     alert_scope: $('f-scope').value,
     alert_filter: selectedFilterItems(),

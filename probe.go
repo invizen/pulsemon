@@ -1625,6 +1625,29 @@ func (pw *ProbeWorker) LastHTTPStatus(id string) (*int, *time.Time) {
 	return nil, nil
 }
 
+// httpStatusPair is one sensor's last HTTP status + cert expiry.
+type httpStatusPair struct {
+	status *int
+	expiry *time.Time
+}
+
+// LastHTTPStatusesFor returns the pair for the given ids under ONE lock
+// acquisition: the sensors list fills every view per poll, and the old
+// per-sensor LastHTTPStatus took pw.mu once per sensor (N lock/unlock
+// round-trips per poll).
+// History: docs/DECISIONS.md -> m-batch-20261214-m35-pollscalability.
+func (pw *ProbeWorker) LastHTTPStatusesFor(ids []string) map[string]httpStatusPair {
+	pw.mu.Lock()
+	defer pw.mu.Unlock()
+	out := make(map[string]httpStatusPair, len(ids))
+	for _, id := range ids {
+		if ps, ok := pw.sensors[id]; ok {
+			out[id] = httpStatusPair{ps.lastHTTPStatus, ps.lastCertExpiry}
+		}
+	}
+	return out
+}
+
 // probeOutcome is the transport-agnostic result of one probe: the round-trip
 // time (meaningful only when not lost), whether the probe was lost, the
 // resolved IP (diagnostic), and, for HTTP sensors, the status code when a

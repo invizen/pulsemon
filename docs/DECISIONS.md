@@ -8884,3 +8884,45 @@ container user write the data dir.
 
 **Decision:** `RUN mkdir -m 0700 -p /app/empty-data`.
 
+
+## m-batch-20261214-m35-pollscalability
+
+**Question:** at 100+ sensors the 5s poll was expensive end to end:
+`render()` rewrote `tag-chips`/`type-seg`/`feed` innerHTML unconditionally
+(focus/hover churn + parser re-runs), `layoutSparklines` walked every
+container (`getComputedStyle` per card per poll), the sensors list
+filled HTTP status through `LastHTTPStatus` (one `pw.mu`
+lock/unlock per sensor per poll), and five mutating actions
+(`cloneSensor`, `submitSensor`, `applyTLSCert`, `schedCreate`,
+`saveAlerts`) had no in-flight guard (double-click = double action).
+
+**Decision:** cache-compare the three innerHTML writes against the last
+rendered markup; fleet-signature skip in `layoutSparklines` (viewport x
+dpr x sensor count — heights stay data-driven and apply every pass);
+`LastHTTPStatusesFor` + `fillHTTPViews` read the fleet under ONE lock
+acquisition; wrapper+Run busy guards matching `submitAccountModal`'s
+shape. Frontend pins in `web/test/m35_poll_scalability.test.mjs` (added
+to the CI `node --test` line in the same commit).
+
+## m-batch-20261214-m35-delete-tls-payload
+
+**Question:** `removeTLSCert()` re-rendered the TLS panel from a
+synthetic object that omitted `port` — `renderTLSStatus` reset
+`#f-tls-port` to 443 even when the DB stored e.g. 8443.
+
+**Decision:** `DELETE /api/settings/tls` now carries
+`"tls": s.tlsPayload()` (the server half rides in the m23 commit's
+tls_settings.go hunk); the frontend renders `r.tls` with the synthetic
+object only as a fallback for pre-fix servers.
+
+## m-batch-20261214-m35-login-checkupdate
+
+**Question:** `boot()`'s initial `checkUpdate(false)` bails while auth
+is blocking (`authBlocking()`), and the login path never re-fired it —
+an auth-enabled dashboard showed no update state until a manual reload
+or the 10-minute interval.
+
+**Decision:** `doLogin()` calls `checkUpdate(false)` after the session
+exists (`startPolling` is idempotent, so its boot-time copy never runs
+again on the login path).
+
