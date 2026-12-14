@@ -374,11 +374,12 @@ func (s *Server) handleUpdate(w http.ResponseWriter, r *http.Request) {
 	// runs the PREVIOUS binary (exe may now be the broken one) and, on
 	// systemd, in its own scope cgroup so the restart cannot kill it. If
 	// the spawn fails, proceed with the restart and log it (per spec).
-	// Write the pre-update safety copy now (the watchdog is the sole
-	// consumer). On failure, drop any stale copy so the watchdog skips
-	// verification rather than restoring a months-old baseline.
-	backupPreUpdateForWatchdog(s.db)
-	if werr := spawnUpdateWatchdog(exe, d); werr != nil {
+	// The pre-update safety copy was written BEFORE the 202 (see above —
+	// the watchdog is its sole consumer). If the spawn fails, drop the
+	// copy so the watchdog skips verification rather than restoring a
+	// months-old baseline.
+	stopWatchdog, werr := spawnUpdateWatchdog(exe, d)
+	if werr != nil {
 		fmt.Fprintf(os.Stderr, "pulsemon: watchdog spawn failed (proceeding without it): %v\n", werr)
 		// No watchdog means no consumer for the safety copy: drop
 		// it rather than strand a full DB copy (secrets included) and
@@ -400,11 +401,19 @@ func (s *Server) handleUpdate(w http.ResponseWriter, r *http.Request) {
 		// The response is already sent; the only audience left is the log.
 		fmt.Fprintf(os.Stderr, "pulsemon: update restart failed after install: %v (check: %s)\n", err, journalHint(d))
 		// this server KEEPS serving, so it must give the locks back
-		// (keepLocks stays false — the deferred unlocks run) and drop the
-		// safety copy: a spawned watchdog waits for THIS process to exit,
-		// and it never will, so no consumer will ever run. A surviving
-		// preupdate would strand a full plaintext DB copy and a stale
-		// baseline for the next update.
+		// (keepLocks stays false — the deferred unlocks run).
+		// Safety copy: a spawned watchdog waits for THIS process to
+		// exit, and it never will, so no consumer will ever run. A
+		// surviving preupdate would strand a full plaintext DB copy
+		// and a stale baseline for the next update.
+		// Stop the orphaned watchdog FIRST: left alive it times out on
+		// the old-PID wait and removes .preupdate — by then a LATER
+		// update may have replaced the backup with a fresh one, and
+		// the orphan would delete that.
+		// History: docs/DECISIONS.md -> m-batch-20261214-m26-orphanwatchdog.
+		if stopWatchdog != nil {
+			stopWatchdog()
+		}
 		removeStalePreUpdateBackup()
 	} else {
 		// the restart is queued and this process is on its way out —

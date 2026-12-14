@@ -8765,3 +8765,19 @@ old call site at the spawn point is removed in the m26 commit (the
 hunk carries the `stopWatchdog` capture); until then the m25 pin's
 exactly-one-call assertion is temporarily red on intermediate commits.
 
+
+## m-batch-20261214-m26-orphanwatchdog
+
+**Question:** a failed `performRestart` left the spawned watchdog alive
+for `wdOldProcTimeout`; a second update inside that window wrote a
+fresh `.preupdate` that the orphan then deleted on timeout.
+
+**Decision:** `spawnUpdateWatchdog` returns a stopper and every spawn
+gets a unique transient unit (`--unit=pulsemon-watchdog-<pid>-<ns>`,
+reaped by `--collect`); the failure path stops the watchdog BEFORE the
+stale-backup sweep. The stopper is best effort — a failed stop just
+means the orphan times out (the old shape). The old backup call site
+removal rides in this commit's `update_api.go` hunk (co-located with
+the `stopWatchdog` capture); the `buildWatchdogCommand` arity change
+propagates to the C1/m20/update pins in the same commit.
+

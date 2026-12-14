@@ -607,8 +607,15 @@ var watchdogSpawnTimeout = 15 * time.Second
 // (the default) kills it with the service on the very restart it was
 // guarding. (The transient unit is NOT a --scope — see
 // buildWatchdogCommand.)
-func spawnUpdateWatchdog(exe, bus string) error {
-	cmd := buildWatchdogCommand(exe, bus)
+func spawnUpdateWatchdog(exe, bus string) (func(), error) {
+	// A UNIQUE unit name per spawn: an orphaned watchdog (performRestart
+	// failed — this process lives on) waits out its old-PID timeout and
+	// then removes .preupdate; a LATER update's fresh backup would be
+	// that removal's target. A named unit lets the caller stop THIS
+	// watchdog when the restart does not proceed.
+	// History: docs/DECISIONS.md -> m-batch-20261214-m26-orphanwatchdog.
+	unit := fmt.Sprintf("pulsemon-watchdog-%d-%d", os.Getpid(), time.Now().UnixNano())
+	cmd := buildWatchdogCommand(exe, bus, unit)
 	// systemd-run --no-block exits as soon as the transient unit's
 	// start job is queued, so run it SYNCHRONOUSLY: dispatch is
 	// complete when Run returns. The old Start() returned before
@@ -625,9 +632,41 @@ func spawnUpdateWatchdog(exe, bus string) error {
 		defer cancel()
 		bcmd := exec.CommandContext(ctx, cmd.Path, cmd.Args[1:]...)
 		bcmd.WaitDelay = 2 * time.Second
-		return bcmd.Run()
+		if err := bcmd.Run(); err != nil {
+			return nil, err
+		}
+		return watchdogUnitStopper(unit, bus), nil
 	}
-	return detachSpawn(cmd)
+	if err := detachSpawn(cmd); err != nil {
+		return nil, err
+	}
+	// Plain detach: no unit to stop — kill the process directly.
+	// detachSpawn has started cmd by the time it returns, so
+	// cmd.Process is set.
+	return func() {
+		if cmd.Process != nil {
+			_ = cmd.Process.Kill()
+		}
+	}, nil
+}
+
+// watchdogUnitStopper stops a spawned transient unit best-effort:
+// bounded like every other systemctl call in the updater, and a
+// failure only means the orphan times out on its own (the old shape).
+func watchdogUnitStopper(unit, bus string) func() {
+	return func() {
+		args := []string{"stop", unit}
+		if bus == "user" {
+			args = append([]string{"--user"}, args...)
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), watchdogSpawnTimeout)
+		defer cancel()
+		c := exec.CommandContext(ctx, "systemctl", args...)
+		c.WaitDelay = 2 * time.Second
+		if err := c.Run(); err != nil {
+			fmt.Fprintf(os.Stderr, "pulsemon: stopping watchdog unit %s: %v\n", unit, err)
+		}
+	}
 }
 
 // buildWatchdogCommand returns the command that spawns the detached
@@ -662,7 +701,7 @@ func spawnUpdateWatchdog(exe, bus string) error {
 //     fresh detectRestart() there reports no bus and the restart is
 //     lost. An empty bus (non-systemd host) keeps the argv shape
 //     constant; the watchdog then falls back to detection.
-func buildWatchdogCommand(exe, bus string) *exec.Cmd {
+func buildWatchdogCommand(exe, bus, unit string) *exec.Cmd {
 	watchdogBin := exe + ".prev"
 	if _, err := os.Stat(watchdogBin); err != nil {
 		watchdogBin = exe
@@ -692,9 +731,9 @@ func buildWatchdogCommand(exe, bus string) *exec.Cmd {
 		// miss a PULSEMON_ADDR/PULSEMON_DB the SERVER got from its
 		// own environment. `--` ends the option scan so a binary
 		// path can never be parsed as a flag.
-		prefix := []string{"--no-block", "--collect"}
+		prefix := []string{"--no-block", "--collect", "--unit=" + unit}
 		if bus == "user" {
-			prefix = []string{"--user", "--no-block", "--collect"}
+			prefix = []string{"--user", "--no-block", "--collect", "--unit=" + unit}
 		}
 		for _, k := range []string{"PULSEMON_DB", "PULSEMON_ADDR", "PULSEMON_CERT", "PULSEMON_KEY"} {
 			if v, ok := os.LookupEnv(k); ok {

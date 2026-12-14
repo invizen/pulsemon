@@ -23,7 +23,10 @@ func TestSpawnUpdateWatchdogSystemdRunIsBounded(t *testing.T) {
 	t.Cleanup(func() { systemdRunPath, watchdogSpawnTimeout = oldRun, oldTO })
 
 	done := make(chan error, 1)
-	go func() { done <- spawnUpdateWatchdog("/bin/true", "user") }()
+	go func() {
+		_, err := spawnUpdateWatchdog("/bin/true", "user")
+		done <- err
+	}()
 	select {
 	case err := <-done:
 		if err == nil {

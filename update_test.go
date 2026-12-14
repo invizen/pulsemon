@@ -1600,13 +1600,14 @@ func TestM11HandleUpdateKeepsLocksUntilRestartSucceeds(t *testing.T) {
 	if iFail < 0 {
 		t.Fatal("performRestart-failure branch not found")
 	}
-	// Clamp the 700-byte scan window at EOF: the anchor sits near the end
+	// Clamp the window at EOF: the anchor sits near the end
 	// of update_api.go, so a comment-length change before the anchor can
 	// push the raw slice past the end and panic the test. The window's
 	// intent (the backup drop lives in the failed-restart branch, not
-	// somewhere later in the file) survives the clamp — the call sits
-	// ~450 bytes after the anchor.
-	end := iFail + 700
+	// somewhere later in the file) survives the clamp. m26 inserted
+	// stopWatchdog() + its comment between the anchor and the drop,
+	// pushing it past the old 700-byte window — widened to 1200.
+	end := iFail + 1200
 	if end > len(api) {
 		end = len(api)
 	}
@@ -1800,8 +1801,14 @@ func TestSpawnWatchdogRunsSystemdRunSynchronously(t *testing.T) {
 	if !strings.Contains(src, "cmd.Run()") {
 		t.Fatal("spawnUpdateWatchdog no longer runs the systemd-run command synchronously (m16)")
 	}
-	if !strings.Contains(src, "return detachSpawn(cmd)") {
+	// m26: the plain path still detaches via detachSpawn, but returns a
+	// kill-stopper instead of the bare detach error — the systemd path
+	// returns the unit stopper.
+	if !strings.Contains(src, "detachSpawn(cmd)") {
 		t.Fatal("the plain (non-systemd) watchdog path must stay detached")
+	}
+	if !strings.Contains(src, "cmd.Process.Kill()") {
+		t.Fatal("the plain-path stopper is gone — a failed restart cannot reap the orphan (m26)")
 	}
 	if strings.Index(src, "cmd.Run()") > strings.Index(src, "detachSpawn(cmd)") {
 		t.Fatal("the synchronous Run must gate the systemd-run path before the detach fallback")
@@ -4912,7 +4919,7 @@ func TestBuildWatchdogCommandPrefersPrevBinary(t *testing.T) {
 	systemdRunPath = func() string { return "" } // plain command shape
 	t.Cleanup(func() { systemdRunPath = oldRun })
 
-	cmd := buildWatchdogCommand(exe, "user")
+	cmd := buildWatchdogCommand(exe, "user", "pw-unit-test")
 	if cmd.Args[0] != prev {
 		t.Fatalf("watchdog binary = %q, want the previous binary %q (the new one may be the broken one)", cmd.Args[0], prev)
 	}
@@ -4937,7 +4944,7 @@ func TestBuildWatchdogCommandFallsBackToExe(t *testing.T) {
 	oldRun := systemdRunPath
 	systemdRunPath = func() string { return "" }
 	t.Cleanup(func() { systemdRunPath = oldRun })
-	if cmd := buildWatchdogCommand(exe, ""); cmd.Args[0] != exe {
+	if cmd := buildWatchdogCommand(exe, "", "pw-unit-test"); cmd.Args[0] != exe {
 		t.Fatalf("watchdog binary = %q, want %q (no .prev to prefer)", cmd.Args[0], exe)
 	}
 }
@@ -4975,12 +4982,14 @@ func TestBuildWatchdogCommandSystemdScope(t *testing.T) {
 	}{
 		// C1 (deliberate pin update): --scope dropped (immediate rc=1
 		// rejection on systemd 259); transient .service + `--`.
-		{"user", []string{"--user", "--no-block", "--collect", "--"}},
-		{"system", []string{"--no-block", "--collect", "--"}},
+		// m26: --unit rides the prefix (unique per spawn so an orphan
+		// can be stopped without touching a later update's unit).
+		{"user", []string{"--user", "--no-block", "--collect", "--unit=pw-unit-test", "--"}},
+		{"system", []string{"--no-block", "--collect", "--unit=pw-unit-test", "--"}},
 		{"", nil}, // unknown bus: no unit wrapping
 	}
 	for _, tc := range cases {
-		cmd := buildWatchdogCommand(exe, tc.bus)
+		cmd := buildWatchdogCommand(exe, tc.bus, "pw-unit-test")
 		if tc.bus == "" {
 			if cmd.Args[0] != exe {
 				t.Fatalf("bus=%q: args[0] = %q, want the plain binary %q (no unit wrapping)", tc.bus, cmd.Args[0], exe)
@@ -5669,7 +5678,7 @@ func TestBuildWatchdogCommandPassesBus(t *testing.T) {
 		t.Cleanup(func() { systemdRunPath = oldRun })
 
 		for _, bus := range []string{"user", "system", ""} {
-			cmd := buildWatchdogCommand(exe, bus)
+			cmd := buildWatchdogCommand(exe, bus, "pw-unit-test")
 			want := []string{prev, "update", "watchdog", "--prev", prev, "--dst", exe,
 				"--bus", bus,
 				"--timeout", watchdogTimeout().String(), "--old-pid", strconv.Itoa(os.Getpid())}
@@ -5701,11 +5710,12 @@ func TestBuildWatchdogCommandPassesBus(t *testing.T) {
 			// C1 (deliberate pin update): --scope is GONE — systemd 259
 			// rejects `--scope --no-block` with an immediate rc=1, so
 			// the spawn is a transient .service unit; `--` separates
-			// the options from the binary path.
-			{"user", []string{"--user", "--no-block", "--collect", "--"}},
-			{"system", []string{"--no-block", "--collect", "--"}},
+			// the options from the binary path. m26: --unit rides the
+			// prefix (unique per spawn).
+			{"user", []string{"--user", "--no-block", "--collect", "--unit=pw-unit-test", "--"}},
+			{"system", []string{"--no-block", "--collect", "--unit=pw-unit-test", "--"}},
 		} {
-			cmd := buildWatchdogCommand(exe, tc.bus)
+			cmd := buildWatchdogCommand(exe, tc.bus, "pw-unit-test")
 			want := append([]string{"/usr/bin/systemd-run"}, append(tc.prefix, prev, "update", "watchdog")...)
 			if !reflect.DeepEqual(cmd.Args[:len(want)], want) {
 				t.Fatalf("bus=%q: args = %v, want prefix %v", tc.bus, cmd.Args, want)

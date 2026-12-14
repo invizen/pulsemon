@@ -74,7 +74,7 @@ func TestR1C1RealSpawnThroughFakeSystemdRun(t *testing.T) {
 	}
 	for _, bus := range []string{"user", "system"} {
 		os.Remove(out)
-		if err := spawnUpdateWatchdog(exe, bus); err != nil {
+		if _, err := spawnUpdateWatchdog(exe, bus); err != nil {
 			t.Fatalf("bus=%s spawn failed against systemd-259 semantics: %v", bus, err)
 		}
 		var got string

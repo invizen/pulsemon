@@ -63,7 +63,7 @@ func c1Fixture(t *testing.T) (exe string) {
 func TestC1WatchdogSpawnNoScopeToken(t *testing.T) {
 	exe := c1Fixture(t)
 	for _, bus := range []string{"user", "system"} {
-		cmd := buildWatchdogCommand(exe, bus)
+		cmd := buildWatchdogCommand(exe, bus, "pw-unit-test")
 		for _, a := range cmd.Args {
 			if a == "--scope" || strings.HasPrefix(a, "--scope=") {
 				t.Fatalf("bus=%q: argv carries --scope (%v) — systemd 259 rejects --scope --no-block with an immediate rc=1 and the spawn dies before any watchdog exists", bus, cmd.Args)
@@ -110,7 +110,7 @@ func TestC1WatchdogSpawnSetenvPassthrough(t *testing.T) {
 	t.Run("set vars pass through", func(t *testing.T) {
 		t.Setenv("PULSEMON_DB", "/srv/pulsemon/pulsemon.db")
 		t.Setenv("PULSEMON_ADDR", ":9300")
-		cmd := buildWatchdogCommand(exe, "system")
+		cmd := buildWatchdogCommand(exe, "system", "pw-unit-test")
 		joined := strings.Join(cmd.Args, " ")
 		for _, want := range []string{
 			"--setenv=PULSEMON_DB=/srv/pulsemon/pulsemon.db",
@@ -144,7 +144,7 @@ func TestC1WatchdogSpawnSetenvPassthrough(t *testing.T) {
 		for _, k := range []string{"PULSEMON_DB", "PULSEMON_ADDR", "PULSEMON_CERT", "PULSEMON_KEY"} {
 			os.Unsetenv(k)
 		}
-		cmd := buildWatchdogCommand(exe, "system")
+		cmd := buildWatchdogCommand(exe, "system", "pw-unit-test")
 		for _, a := range cmd.Args {
 			if strings.HasPrefix(a, "--setenv=") {
 				t.Errorf("clean env produced %q — unset vars must not emit a setenv token: %v", a, cmd.Args)
@@ -162,7 +162,7 @@ func TestC1WatchdogSpawnPlainPathUnchanged(t *testing.T) {
 	systemdRunPath = func() string { return "" }
 	t.Cleanup(func() { systemdRunPath = oldRun })
 
-	cmd := buildWatchdogCommand(exe, "system")
+	cmd := buildWatchdogCommand(exe, "system", "pw-unit-test")
 	if cmd.Args[0] != exe+".prev" {
 		t.Fatalf("args[0] = %q, want the .prev binary", cmd.Args[0])
 	}
