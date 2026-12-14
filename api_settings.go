@@ -742,7 +742,19 @@ func validateProviderUpdateInternal(ctx context.Context, kind string, url *strin
 		}
 		vv := strings.TrimSpace(v)
 		// bound the free-text provider fields (chat id, SMTP creds).
-		if (k == "chat_id" || k == "username" || k == "password") && len(vv) > maxProviderFieldLen {
+		// chat_id is stored trimmed, so the trimmed length is the
+		// persisted length. username/password are stored RAW (a leading
+		// or trailing space in an SMTP credential is part of the value),
+		// so their cap must be checked against the RAW length — a
+		// whitespace-padding payload would otherwise slip under the
+		// trimmed check and persist up to the body limit, then ride
+		// every settings poll and AUTH PLAIN.
+		// History: docs/DECISIONS.md ->
+		// m-batch-20261214-m12-raw-cred-cap.
+		if k == "chat_id" && len(vv) > maxProviderFieldLen {
+			return fmt.Errorf("%s %s: too long (max %d bytes)", kind, k, maxProviderFieldLen)
+		}
+		if (k == "username" || k == "password") && len(v) > maxProviderFieldLen {
 			return fmt.Errorf("%s %s: too long (max %d bytes)", kind, k, maxProviderFieldLen)
 		}
 		if kind == "smtp" && k == "port" && vv != "" {

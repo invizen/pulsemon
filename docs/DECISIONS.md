@@ -8047,3 +8047,28 @@ TestTransientRecvErrorsWiredInAllReaders (source-shape for the
 Windows/raw paths). Sabotage-verified (transient-continue removed ->
 give-up fires). Gate on esthero-zentest: gofmt, go vet (linux +
 windows/amd64), full `go test -race -count=1 -timeout 25m ./...`.
+## m-batch-20261214-m12-raw-cred-cap (api_settings.go, 2026-12-14)
+
+**Decision:** the provider field cap splits by storage shape: chat_id
+keeps the TRIMMED-length check (it persists trimmed); username/password
+are checked against the RAW length (they persist RAW — a leading or
+trailing space in an SMTP credential is part of the value). REVIEW-
+FINDING M12 (external review, 2026-12-14), on top of
+m10-webhook-validation-caps-and-dns-bound.
+
+**Why:** validation checked `len(strings.TrimSpace(v))` while
+applyProviderUpdateInTx stores username/password untrimmed — a payload
+of "a" + 500_000 spaces passed the cap (trimmed length 1), persisted
+raw, and rode every settings poll / GET /api/settings / AUTH PLAIN.
+The 256-byte cap was defeatable by whitespace padding up to the 1 MiB
+body limit.
+
+**Tradeoffs:** a credential that is 256 bytes of spaces + content is
+now rejected even though its trimmed form fits — correct: the RAW form
+is what persists and what the providers receive.
+
+**Pin:** TestSettingsPutCapsRawSMTPCredPadding (padded username -> 400,
+nothing oversized persists) + TestSettingsPutAcceptsCapLengthSMTPCred
+(exactly-256 accepted). Sabotage-verified (raw check removed -> padding
+persists -> pin red). Gate on esthero-zentest: gofmt, go vet, full
+`go test -race -count=1 -timeout 25m ./...`.
