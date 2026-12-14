@@ -8452,3 +8452,22 @@ one device; only the cookies THIS request presented are stale.
 
 Provenance: external review MINOR m2 (2026-12-14); cross-ref
 no-renew-cookie-stamp, m6-password-change-norenew-or-pin-rotate-error.
+## m-batch-20261214-minor-m4-dberr-log
+
+**Question:** `verifyUserHash` funneled every `UserHashCtx` error into
+the dummy-KDF branch silently — a real DB failure (SQLITE_BUSY, I/O)
+401'd legitimate operators AND charged their throttle/lockout budget,
+with zero log line explaining why.
+
+**Decision:** log `err != nil && !errors.Is(err, sql.ErrNoRows) &&
+ctx.Err() == nil` (a cancelled-ctx miss stays silent — it is not a DB
+error). The response stays 401: a 500 would leak DB health to
+unauthenticated callers and change the auth contract mid-flow, and the
+throttle penalty on a genuine DB outage is the safer side of the
+fail-closed fence.
+
+**Why log, not 500+refund (the finding's alternative):** refunding on DB
+errors hands an attacker who can induce BUSY a free retry channel; the
+log gives operators the visibility without moving the auth contract.
+
+Provenance: external review MINOR m4 (2026-12-14).

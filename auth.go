@@ -909,6 +909,15 @@ func (a *AuthState) SetUserPassword(ctx context.Context, username, password stri
 func (a *AuthState) verifyUserHash(ctx context.Context, username, password string) (string, string, bool, bool) {
 	username = strings.ToLower(username)
 	hash, err := a.db.UserHashCtx(ctx, username)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) && ctx.Err() == nil {
+		// A real DB failure (BUSY, I/O) must not vanish into the
+		// dummy-KDF branch silently: log it so an operator sees WHY
+		// legitimate logins 401 during an outage. The response stays
+		// 401 — a 500 would leak DB health to unauthenticated callers
+		// and change the auth contract mid-flow.
+		// History: docs/DECISIONS.md -> m-batch-20261214-minor-m4-dberr-log.
+		log.Printf("auth: UserHashCtx(%q): %v", username, err)
+	}
 	if err != nil || hash == "" {
 		// Constant-time-ish compare against dummyBcryptHash (built at bcryptCost,
 		// so unknown-user and wrong-password ALWAYS run the same KDF cost — no
