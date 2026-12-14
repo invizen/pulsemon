@@ -1286,8 +1286,16 @@ func probeHTTP(ctx context.Context, target string, timeout time.Duration, cert *
 			}
 		}
 	}
-	if resp.Request == nil || !resp.Request.Close {
+	// Opportunistic keep-alive drain, bounded two ways: a body larger
+	// than the cap can never reach EOF within it — draining would waste
+	// the read for zero reuse gain — and a streaming/slow-drip body must
+	// not pin the probe loop for the remaining timeout just to attempt
+	// reuse, so the drain carries a short hard bound. History:
+	// docs/DECISIONS.md -> m-batch-20261214-m8-bounded-body-drain.
+	if (resp.Request == nil || !resp.Request.Close) && resp.ContentLength <= drainBodyCap {
+		bound := time.AfterFunc(250*time.Millisecond, func() { _ = resp.Body.Close() })
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, drainBodyCap))
+		bound.Stop()
 	}
 	resp.Body.Close()
 

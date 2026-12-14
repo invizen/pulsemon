@@ -7935,4 +7935,24 @@ pre-reset); the stub recreates a cache entry there (an in-flight
 recordProbe that passed its check before the bump) and the post-commit
 reset must remove it; empty at the end. Sabotage-verified. Gate on
 esthero-zentest: gofmt, go vet, full
+`go test -race -count=1 -timeout 25m ./...`.## m-batch-20261214-m8-bounded-body-drain (http.go, 2026-12-14)
+
+**Decision:** the opportunistic keep-alive drain in probeHTTP is
+bounded two ways: `resp.ContentLength > drainBodyCap` skips it (the
+drain can never reach EOF within the cap — zero reuse gain for the
+read), and the drain carries a 250ms hard bound (a timer closes the
+body; the io.Copy returns with an error; keep-alive reuse is simply
+lost). REVIEW-FINDING M8 (external review, 2026-12-14), on top of
+m2-probe-deadline-budget.
+
+**Why:** against a streaming (SSE/chunked) or slow-drip 200, the
+unbounded io.Copy blocks for the entire remaining probe timeout (up to
+30s) solely to attempt connection reuse — wedging the sensor loop and
+pinning PingNow's pulseSem. A monitored streaming endpoint is a
+supported target class; the reuse attempt was never worth the stall.
+
+**Pin:** TestProbeHTTPDrainBoundedOnStreamingBody — chunked 200
+dripping 1B/50ms for 10s, probe timeout 30s: pre-fix the probe times
+out Lost (~30s); post-fix it returns healthy in well under 5s.
+Sabotage-verified. Gate on esthero-zentest: gofmt, go vet, full
 `go test -race -count=1 -timeout 25m ./...`.
