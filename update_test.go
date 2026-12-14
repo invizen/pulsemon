@@ -1615,6 +1615,33 @@ func TestM11HandleUpdateKeepsLocksUntilRestartSucceeds(t *testing.T) {
 	}
 }
 
+// TestHandleUpdateRetainsLockFileForGC pins the mechanism that makes
+// keepLocks real (v1.4.0 re-review C2): skipping the deferred Close is
+// not enough — an unreachable *os.File is collected, its finalizer
+// closes the fd, and the flock dies mid-drain (probe-verified on the
+// gate box: GC released the flock within seconds of unreachability; a
+// retained reference kept it held). The success branch must store
+// lockFile in a package-level slot so it stays reachable until process
+// exit. Source-level like the M11 pin (handleUpdate is wired to the
+// full install machinery — the behavioral surface is the watchdog).
+func TestHandleUpdateRetainsLockFileForGC(t *testing.T) {
+	api := readSource(t, "update_api.go")
+	if !strings.Contains(api, "heldUpdateLockFile *os.File") {
+		t.Error("update_api.go must declare the package-level retention slot for the flock's *os.File (an unreachable file's finalizer closes the fd and releases the flock)")
+	}
+	i := strings.Index(api, "keepLocks = true")
+	if i < 0 {
+		t.Fatal("keepLocks = true success branch not found")
+	}
+	end := i + 700
+	if end > len(api) {
+		end = len(api)
+	}
+	if seg := api[i:end]; !strings.Contains(seg, "heldUpdateLockFile = lockFile") {
+		t.Error("the keepLocks success branch must retain lockFile in the package-level slot — without it GC finalizes the unreachable *os.File, closes the fd, and releases the flock while this process still drains (the watchdog's guard order waits for this process's exit)")
+	}
+}
+
 // TestM11VerifierOutcomeGatesExitCode pins the verifier's bool return
 // and its call-site gate: a restore/rollback failure must exit 1, every
 // failure path must return false, and both early exits must drop the

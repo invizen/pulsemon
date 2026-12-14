@@ -14,6 +14,23 @@ import (
 	"time"
 )
 
+// heldUpdateLockFile intentionally retains the update flock's *os.File
+// after a successful --no-block restart dispatch (handleUpdate's
+// keepLocks branch). keepLocks skips the deferred Close, but that is
+// not enough on its own: an UNREACHABLE *os.File is collected and its
+// finalizer closes the fd — and the flock dies with the descriptor
+// (probe-verified on Go 1.27.5: the flock was released within seconds
+// of the file becoming unreachable after GC, while a retained
+// reference kept it held through 4 GC cycles). Dropping it mid-drain
+// lets a concurrent `pulsemon update` clobber <exe>.prev — the
+// rollback baseline the watchdog needs — while this process is still
+// alive. One slot is enough: the flock itself serializes every other
+// updater (a second handleUpdate gets 409 at acquireUpdateLock before
+// it can reach the branch), and a successful dispatch means the
+// process is exiting.
+// History: docs/DECISIONS.md → update-lockfile-gc-retention
+var heldUpdateLockFile *os.File
+
 // containerUpdateCommand is what the dashboard tells an operator to run when
 // the install is a Docker container (the binary in the running image cannot
 // be swapped from inside the container). It is deliberately generic — the
@@ -385,5 +402,8 @@ func (s *Server) handleUpdate(w http.ResponseWriter, r *http.Request) {
 		// keep both locks until the OS releases the flock at process exit
 		// (the watchdog's guard order depends on it).
 		keepLocks = true
+		// Retain the file so GC cannot finalize it and close the fd
+		// mid-drain (see heldUpdateLockFile's comment).
+		heldUpdateLockFile = lockFile
 	}
 }
