@@ -14,6 +14,7 @@ import (
 	"pulsemon/internal/store"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -345,6 +346,15 @@ func bindServeWithRetry(retry bool, stop <-chan struct{}, label string, bind fun
 	}
 }
 
+// boundListenerAddr holds the address THIS process binds, set by
+// startListener before the bind: pulsemon binds exactly ONE listener
+// (TLS replaces plain on restart), so the TLS test-bind probe must not
+// reject a target port equal to the live bind address — the restart
+// REPLACES the socket. Empty until the first bind.
+// History: docs/DECISIONS.md ->
+// m-batch-20261214-m14-live-listener-probe.
+var boundListenerAddr atomic.Value
+
 // startListener starts the HTTP (and, when a TLS pair is in place,
 // HTTPS) listener in the background and wires its fatal errors to
 // log.Fatalf.
@@ -428,6 +438,11 @@ func startListener(srv *http.Server, db *store.Store, stop <-chan struct{}) bool
 		log.Println("Starting server on " + addr)
 	}
 	srv.Addr = addr // listener is created explicitly below; keep srv.Addr in sync
+	// Record the address this process binds — the TLS test-bind probe
+	// skips a target port equal to it (restart REPLACES the single
+	// listener). History: docs/DECISIONS.md ->
+	// m-batch-20261214-m14-live-listener-probe.
+	boundListenerAddr.Store(addr)
 	// bound signals the FIRST successful bind. startListener waits on it
 	// (or stop) before returning, so the onReady the caller fires right
 	// after startListener reports a LISTENING server: the Windows SCM

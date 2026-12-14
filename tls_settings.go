@@ -492,6 +492,22 @@ func tlsRollbackPair(dir string, oldCert []byte, hadCert bool, oldKey []byte, ha
 	restore("cert.pem", oldCert, hadCert)
 }
 
+// tlsBindConflictMsg builds the 409 message for a failed target-port
+// bind probe — shared by the preflight probe and the in-lock re-probe
+// so both reject with the same wording.
+func tlsBindConflictMsg(targetPort int, err error) string {
+	msg := "cannot bind to " + httpsAddrFor(targetPort)
+	switch {
+	case errors.Is(err, syscall.EACCES):
+		msg = fmt.Sprintf("port %d requires root privileges (CAP_NET_BIND_SERVICE); use a port above 1024 such as 8443, or run with the capability", targetPort)
+	case errors.Is(err, syscall.EADDRINUSE):
+		msg = fmt.Sprintf("port %d is already in use", targetPort)
+	default:
+		msg += ": " + err.Error()
+	}
+	return msg
+}
+
 // handleTLSSettingsPut: POST /api/settings/tls
 // Body: {"cert": "<pem-or-base64>", "key": "<pem-or-base64>", "port": 443}
 // cert+key together = install/replace the pair; port alone = change port.
@@ -568,25 +584,34 @@ func (s *Server) handleTLSSettingsPut(w http.ResponseWriter, r *http.Request) {
 	// install (Docker USER 1000, systemd user unit) gets EACCES on 443,
 	// and write-pair-then-restart turns that into a crash loop. Skip the
 	// probe when this process already serves HTTPS on the target port —
-	// probing our own live port would report EADDRINUSE by us.
+	// probing our own live port would report EADDRINUSE by us. ALSO skip
+	// when the target port IS the live listener's address: pulsemon binds
+	// exactly ONE socket and the restart REPLACES it, so a same-port
+	// HTTP->HTTPS upgrade (Docker -p 9299:9299) or a pre-restart port
+	// revert is the same port, not a conflict. probedTarget records
+	// whether the target port was validated (probe ran clean, or the
+	// live-listener skip) — the in-lock re-probe below relies on it.
+	// History: docs/DECISIONS.md ->
+	// m-batch-20261214-m14-live-listener-probe.
 	targetPort := c.httpsPort
 	if req.Port != nil {
 		targetPort = *req.Port
 	}
-	if !(c.certPath != "" && c.httpsPort == targetPort) && (cert != "" || (req.Port != nil && c.certPath != "")) {
+	liveAddr, liveOK := boundListenerAddr.Load().(string)
+	targetLive := liveOK && liveAddr == httpsAddrFor(targetPort)
+	probedTarget := targetLive
+	// skippedNoCert: a port-only PUT whose PRE-LOCK snapshot had no cert
+	// pair — the probe was skipped for lack of a cert, not because the
+	// port is safe. The in-lock re-probe below only fires for this case
+	// (a cert may have landed under the lock); the DB-cert same-port
+	// skip and the live-listener skip are both safe without a probe.
+	skippedNoCert := req.Port != nil && cert == "" && c.certPath == ""
+	if !targetLive && !(c.certPath != "" && c.httpsPort == targetPort) && (cert != "" || (req.Port != nil && c.certPath != "")) {
 		if err := tlsTestBind("tcp", httpsAddrFor(targetPort)); err != nil {
-			msg := "cannot bind to " + httpsAddrFor(targetPort)
-			switch {
-			case errors.Is(err, syscall.EACCES):
-				msg = fmt.Sprintf("port %d requires root privileges (CAP_NET_BIND_SERVICE); use a port above 1024 such as 8443, or run with the capability", targetPort)
-			case errors.Is(err, syscall.EADDRINUSE):
-				msg = fmt.Sprintf("port %d is already in use", targetPort)
-			default:
-				msg += ": " + err.Error()
-			}
-			respondWithError(w, http.StatusConflict, msg)
+			respondWithError(w, http.StatusConflict, tlsBindConflictMsg(targetPort, err))
 			return
 		}
+		probedTarget = true
 	}
 
 	// Serialize the disk/DB/restart critical section against concurrent
@@ -619,6 +644,19 @@ func (s *Server) handleTLSSettingsPut(w http.ResponseWriter, r *http.Request) {
 		// History: docs/DECISIONS.md → m3-tls-restart-state.
 		c := loadListenerCfg(s.db)
 		restartNow = c.certPath != "" || cert != ""
+		// Port-only PUT race: the preflight skipped the probe because the
+		// PRE-LOCK snapshot had no cert pair; a concurrent cert upload
+		// landed before this lock. The restarted process would now serve
+		// TLS on an UNPROBED port — probe it here and reject the save
+		// instead of writing a crash-loop config.
+		// History: docs/DECISIONS.md ->
+		// m-batch-20261214-m14-live-listener-probe.
+		if req.Port != nil && !probedTarget && skippedNoCert && c.certPath != "" {
+			if err := tlsTestBind("tcp", httpsAddrFor(*req.Port)); err != nil {
+				errCode, errMsg = http.StatusConflict, tlsBindConflictMsg(*req.Port, err)
+				return
+			}
+		}
 
 		// snapshot the pre-install pair BEFORE any rename lands — if
 		// the port save below fails AFTER install() renamed the new pair

@@ -8153,3 +8153,37 @@ TestRealertRetryBailsWhileAlertsSilenced (maintenance snapshot -> no
 backdate). Sabotage-verified (guard clause + bail removed -> backdate
 lands -> pins red). Gate on esthero-zentest: gofmt, go vet, full
 `go test -race -count=1 -timeout 25m ./...`.
+## m-batch-20261214-m14-live-listener-probe (tls_settings.go, main.go, 2026-12-14)
+
+**Decision:** the TLS preflight probe now consults the RUNNING
+listener, not the DB config: `startListener` records its bind address
+in `boundListenerAddr` (pulsemon binds exactly ONE socket — TLS
+replaces plain on restart); a target port whose address equals the
+live bind address SKIPS the probe (the restart REPLACES the socket, so
+it is the same port, not a conflict). A `probedTarget` flag tracks
+whether the target port was validated; if a port-only PUT skipped the
+probe (pre-lock snapshot had no cert) and the in-lock reload finds a
+cert pair present, the port is RE-PROBED inside the lock and a failed
+probe rejects the save (409) instead of writing a crash-loop config.
+The 409 message construction moved to `tlsBindConflictMsg` (shared by
+both probes). REVIEW-FINDING M14 (external review, 2026-12-14), on top
+of m3-tls-restart-state.
+
+**Why:** (1) a same-port HTTP->HTTPS upgrade (Docker `-p 9299:9299`)
+probed its own live HTTP listener and rejected the upload with a false
+409 "port already in use"; (2) a Windows port revert (443->8443->443
+before restart) probed 443 against the still-live 443 socket and
+failed the same way; (3) a port-only PUT racing a concurrent cert
+upload could save an unprobed port and restart into an EACCES crash
+loop.
+
+**Tradeoffs:** the DB-config skip (`certPath != "" && httpsPort ==
+targetPort`) is kept as-is — the live-listener check only ADDS skips,
+never removes them; the in-lock re-probe costs one extra bind probe on
+the rare race path only.
+
+**Pin:** TestTLSPutSkipsProbeOnLiveListenerPort (linux; real listener
+on the target port: 200 + zero probes; control port: probe still
+fires). Sabotage-verified (live-listener skip removed -> self-probe
+-> 409 -> pin red). Gate on esthero-zentest: gofmt, go vet, full
+`go test -race -count=1 -timeout 25m ./...`.
