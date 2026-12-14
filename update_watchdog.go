@@ -512,15 +512,27 @@ func verifySensorsIntactWatchdog(db *store.Store, prevBin, dstBin, bus string) b
 		restartBus = detectRestart()
 	}
 	if restartBus == "" {
-		logLine("no service bus known (none passed and none detected) — if the service's recovery action is configured it will start the service on the restored pair by itself; otherwise start the pulsemon service manually")
-		return true
+		// A CLEAN stop does not trigger recovery actions (systemd
+		// Restart=on-failure and SCM `sc failure` both stay quiet
+		// after a clean stop) — returning true here exited 0 with
+		// the monitor permanently down. Flag manual intervention.
+		// History: docs/DECISIONS.md ->
+		// m-batch-20261214-m21-restore-restart-false.
+		logLine("no service bus known (none passed and none detected) — start the pulsemon service manually on the restored pair")
+		return false
 	}
 	// Blocking restart: external process — the restart is confirmed
 	// complete before the watchdog exits (and before the flock drops).
 	// History: docs/DECISIONS.md → m8-noblock-only-in-process.
 	if err := performRestart(restartBus, false); err != nil {
-		logLine("restart after restore: %v — if the service's SCM recovery action is configured it will start the service on the restored pair by itself; otherwise start the pulsemon service manually", err)
-		return true
+		// Same reasoning as the no-bus path above: the service is
+		// STOPPED (we stopped it for the restore) and the restart
+		// failed — recovery actions do not fire after a clean stop.
+		// Exit 1 so systemd/journal flags manual intervention.
+		// History: docs/DECISIONS.md ->
+		// m-batch-20261214-m21-restore-restart-false.
+		logLine("restart after restore: %v — start the pulsemon service manually on the restored pair", err)
+		return false
 	}
 	logLine("service restarted on the restored database and previous binary")
 	return true

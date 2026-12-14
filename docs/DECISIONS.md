@@ -8284,3 +8284,25 @@ outcome is a successful stop, not an error.
 Provenance: external review M19 (2026-12-14); Windows-only — source-shape
 pin + GOOS=windows vet (no Linux behavioral surface), cross-ref
 m13-scm-startup-waithint-checkpoint.
+## m-batch-20261214-m21-restore-restart-false
+
+**Question:** after a detected data loss, `verifySensorsIntactWatchdog`
+cleanly stopped the service, restored DB + binary, and returned `true`
+(exit 0) when `restartBus == ""` or `performRestart` failed — assuming
+SCM/systemd recovery would start it. It would not: recovery actions
+(systemd `Restart=on-failure`, SCM `sc failure`) do not fire after a
+CLEAN stop, so the monitor stayed permanently down while the journal
+reported success. `runWatchdog` already exits 1 on post-ROLLBACK restart
+failure; the post-RESTORE paths were inconsistent.
+
+**Decision:** both failure paths return `false` — `runWatchdog` exits 1
+and the operator is told to start the service manually. The success path
+is untouched.
+
+**Why exit 1 beats optimistic recovery:** a false "success" in the
+journal is the worst outcome for a watchdog whose whole job is telling
+you whether the monitor survived; a clean stop voids the recovery
+guarantee, so the only honest exit is failure.
+
+Provenance: external review M21 (2026-12-14); cross-ref
+m11-update-lock-hold-and-preupdate-lifecycle.
