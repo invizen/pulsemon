@@ -695,8 +695,8 @@ func TestMainGoServeWrappersRemoved(t *testing.T) {
 
 func TestRestartHelperSpawnShapeShared(t *testing.T) {
 	src := readSource(t, "listener_linux.go")
-	if !strings.Contains(src, "func newRestartHelperCmd() *exec.Cmd") {
-		t.Fatal("the shared restart-helper command builder is missing (N1)")
+	if !strings.Contains(src, "func newRestartHelperCmd() (*exec.Cmd, error)") {
+		t.Fatal("the shared restart-helper command builder is missing or stopped returning the executable-resolution error (N1/n6)")
 	}
 	// Builder definition + startRestartHelper + requestRestart call sites.
 	if n := strings.Count(src, "newRestartHelperCmd()"); n < 3 {

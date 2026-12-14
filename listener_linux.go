@@ -58,7 +58,11 @@ func autoRestarts() bool { return true }
 func requestRestart() restartOutcome {
 	switch {
 	case isSystemdManaged():
-		cmd := newRestartHelperCmd()
+		cmd, herr := newRestartHelperCmd()
+		if herr != nil {
+			uWarn("restart helper: " + herr.Error())
+			return restartOutcome{hint: "restart the pulsemon service to apply TLS"}
+		}
 		if err := cmd.Start(); err != nil {
 			return restartOutcome{hint: "restart the pulsemon service to apply TLS"}
 		}
@@ -147,12 +151,18 @@ func reexec() error {
 // the reaping Wait): the helper must NOT inherit SYSTEMD_EXEC_PID (it acts
 // as an external caller, not the service) and runs in its own session — one
 // spawn shape so the two paths cannot drift.
-func newRestartHelperCmd() *exec.Cmd {
-	exe, _ := os.Executable()
+func newRestartHelperCmd() (*exec.Cmd, error) {
+	// An unresolvable executable path must fail HERE, not produce an
+	// exec.Command("") that Start()s with a confusing error.
+	// History: docs/DECISIONS.md -> n-batch-20261214-n6-updater-nits
+	exe, err := os.Executable()
+	if err != nil {
+		return nil, fmt.Errorf("restart helper: resolve own executable: %w", err)
+	}
 	cmd := exec.Command(exe, "restart")
 	cmd.Env = filterEnv("SYSTEMD_EXEC_PID=")
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
-	return cmd
+	return cmd, nil
 }
 
 // startRestartHelper spawns the detached `pulsemon restart` helper that
@@ -160,7 +170,11 @@ func newRestartHelperCmd() *exec.Cmd {
 // startRestartHelperFn so the systemd-managed path of runRestartCommand is
 // testable WITHOUT spawning a real process.
 func startRestartHelper() error {
-	return newRestartHelperCmd().Start()
+	cmd, err := newRestartHelperCmd()
+	if err != nil {
+		return err
+	}
+	return cmd.Start()
 }
 
 // startRestartHelperFn and restartSystemdServiceFn are the two external side

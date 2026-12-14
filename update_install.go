@@ -116,7 +116,9 @@ func installBinary(src, dst, wantSHA string) error {
 	// fails with ERROR_ACCESS_DENIED and every Windows live update dies).
 	// The swap that follows is equally platform-specific (swapBinary).
 	prev := dst + ".prev"
+	hadDst := true
 	if _, err := os.Lstat(dst); err != nil {
+		hadDst = false
 		uWarn("no previous binary to keep at " + prev + " (nothing to roll back to later)")
 	} else if err := backupBinary(dst, prev); err != nil {
 		return err
@@ -124,9 +126,14 @@ func installBinary(src, dst, wantSHA string) error {
 	if err := swapBinary(tmpName, dst); err != nil {
 		// The previous binary was already moved to .prev; put it back so
 		// a failed swap never leaves the install without a current
-		// binary.
-		if _, perr := os.Stat(prev); perr == nil {
-			_ = os.Rename(prev, dst)
+		// binary — but ONLY when dst existed before the swap: restoring
+		// over a never-installed dst would resurrect an unrelated stale
+		// .prev as if it were the running binary.
+		// History: docs/DECISIONS.md -> n-batch-20261214-n6-updater-nits
+		if hadDst {
+			if _, perr := os.Stat(prev); perr == nil {
+				_ = os.Rename(prev, dst)
+			}
 		}
 		return err
 	}

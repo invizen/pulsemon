@@ -28,8 +28,6 @@ PUBLISH=0
 GOVULNCHECK="${GOVULNCHECK:-v1.10.0}"
 
 echo "pulsemon: releasing $VERSION (publish=$PUBLISH)"
-TMP="$(mktemp -d)"
-trap 'rm -rf "$TMP"' EXIT
 mkdir -p dist
 
 # --- 0. pre-build gates: clean tree + passing tests --------------------------
@@ -69,7 +67,8 @@ for ARCH in amd64 arm64; do
 done
 
 # --- 1b. sign each binary (release AUTHENTICITY) ----------------------------
-# The .sig is a detached ed25519 signature over the binary's exact bytes. At
+# The .sig is a detached ed25519 signature over a MANIFEST message (tag +
+# asset name + the binary's SHA-256), not over the raw bytes. At
 # update time the client verifies it against the embedded release_pubkeys —
 # the authenticity root the SHA-256 (integrity) cannot provide: a compromised
 # pipeline can publish a binary + its SHA, but not a valid signature.

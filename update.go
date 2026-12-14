@@ -573,7 +573,7 @@ func userAgent() string {
 // is not part of the update path and never runs on a client.
 func runSignRelease(args []string) int {
 	if len(args) == 0 {
-		fmt.Fprintln(os.Stderr, "usage: pulsemon sign <genkey|release <file> <keyfile>|verify <file>>")
+		fmt.Fprintln(os.Stderr, "usage: pulsemon sign <genkey|release <file> <keyfile> <tag> <asset-name>|verify <file> [tag asset-name]>")
 		return 1
 	}
 	switch args[0] {
@@ -626,8 +626,8 @@ func runSignRelease(args []string) int {
 			uErr("keyfile is " + strconv.Itoa(len(priv)) + " bytes, want " + strconv.Itoa(ed25519.PrivateKeySize))
 			return 1
 		}
-		relSum := sha256.Sum256(binBytes)
-		msg := releaseManifestMessage(args[3], args[4], hex.EncodeToString(relSum[:]))
+		sum := sha256.Sum256(binBytes) // hash ONCE: the manifest and the printed digest are the same value
+		msg := releaseManifestMessage(args[3], args[4], hex.EncodeToString(sum[:]))
 		form := "manifest (" + args[3] + ", " + args[4] + ")"
 		sig := ed25519.Sign(ed25519.PrivateKey(priv), msg)
 		sigPath := file + ".sig"
@@ -642,7 +642,6 @@ func runSignRelease(args []string) int {
 			return 1
 		}
 		uInfo("signed " + file + " -> " + sigPath + " [" + form + "]")
-		sum := sha256.Sum256(binBytes)
 		uInfo("sha256:  " + hex.EncodeToString(sum[:]))
 		return 0
 	case "verify":
@@ -710,7 +709,7 @@ func runSignRelease(args []string) int {
 		uErr("signature INVALID: " + file + " does not verify against the embedded release_pubkeys (wrong signing key, or tag/asset mismatch?)")
 		return 1
 	default:
-		fmt.Fprintln(os.Stderr, "usage: pulsemon sign <genkey|release <file> <keyfile> [tag asset-name]|verify <file> [tag asset-name]>")
+		fmt.Fprintln(os.Stderr, "usage: pulsemon sign <genkey|release <file> <keyfile> <tag> <asset-name>|verify <file> [tag asset-name]>")
 		return 1
 	}
 }

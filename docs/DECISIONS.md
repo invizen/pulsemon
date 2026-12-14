@@ -9019,3 +9019,23 @@ seed fresh state); the unused parameter is gone; provider bodies
 format lazily inside each provider's own goroutine. The lazy-format
 pins count formatter occurrences — one each, in-case.
 
+
+## n-batch-20261214-n6-updater-nits
+
+**Question:** updater/script cleanups: `release.sh` created an unused
+scratch dir and its signature comment still described raw-bytes
+signing (the code signs a manifest message); the signer hashed the
+release binary twice and both usage lines disagreed with the 4-arg
+release check; `newRestartHelperCmd` swallowed the
+`os.Executable()` error (a failed resolve produced an `exec.Command("")`
+with a confusing Start error); `installBinary` restored `.prev` over
+`dst` even when `dst` never existed (resurrecting an unrelated stale
+copy).
+
+**Decision:** scratch dir gone, comment says manifest; one
+`sha256.Sum256(binBytes)` feeds both the manifest and the printed
+digest; both usage lines match the check; `newRestartHelperCmd`
+returns `(*exec.Cmd, error)` and both callers handle it (the shared
+spawn-shape pin's signature needle updated in the same commit);
+`installBinary` tracks `hadDst` and restores only when it was true.
+
