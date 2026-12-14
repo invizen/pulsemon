@@ -1064,7 +1064,13 @@ function confirmInlineDelete(id, name, btn) {
 // Re-arm after every render() so the armed state is visible across the poll.
 function rearmDeleteConfirm() {
   if (!pendingDeleteId) return;
-  const btn = document.querySelector('[data-del="' + pendingDeleteId + '"]');
+  // Match via dataset, never interpolate the id into the selector
+  // grammar (n7a): same reason as clearPendingDelete — a quote or
+  // backslash in the id must not reshape the query.
+  let btn = null;
+  for (const el of document.querySelectorAll('[data-del]')) {
+    if (el.dataset.del === pendingDeleteId) { btn = el; break; }
+  }
   if (btn) armDeleteConfirm(btn); else clearPendingDelete();
 }
 // Click anywhere outside the armed button disarms (re-render-safe: keyed on
