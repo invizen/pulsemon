@@ -2,9 +2,11 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"net/http"
 	"sort"
 	"strings"
+	"unicode/utf8"
 
 	"pulsemon/internal/store"
 )
@@ -72,6 +74,10 @@ func (s *Server) handleMaintWindows(w http.ResponseWriter, r *http.Request) {
 			DurMin:   *req.DurMin,
 			Enabled:  true,
 		}); err != nil {
+			if errors.Is(err, store.ErrTooManyMaintWindows) {
+				respondWithError(w, http.StatusConflict, err.Error())
+				return
+			}
 			respondInternal(w, "insert maintenance window", err)
 			return
 		}
@@ -147,8 +153,20 @@ func (s *Server) respondMaintWindowsStatus(w http.ResponseWriter, r *http.Reques
 // minute of the local day), duration 1-1440 minutes (1440 = the whole
 // day, which is active always), weekly day set 0-6.
 func validateMaintWindow(req *maintWindowReq) string {
-	if len(strings.TrimSpace(req.Label)) > 64 {
+	label := strings.TrimSpace(req.Label)
+	// Rune count (not UTF-8 bytes — a 64-rune multibyte label is legal)
+	// and no ASCII control characters: a control char smuggled into a
+	// label renders raw in every list view and terminal. The days cap
+	// runs BEFORE dedupe (a pathological duplicate list must not reach
+	// the normalizer at all).
+	// History: docs/DECISIONS.md -> m-batch-20261214-m9-maintwin-input-bounds.
+	if utf8.RuneCountInString(label) > 64 {
 		return "label must be 64 characters or fewer"
+	}
+	for _, r := range label {
+		if r < 0x20 || r == 0x7f {
+			return "label must not contain control characters"
+		}
 	}
 	switch req.Repeat {
 	case "daily", "weekly":
@@ -158,6 +176,9 @@ func validateMaintWindow(req *maintWindowReq) string {
 	if req.Repeat == "weekly" {
 		if len(req.Days) == 0 {
 			return "weekly windows need at least one day"
+		}
+		if len(req.Days) > 64 {
+			return "too many days in the weekly set"
 		}
 		for _, d := range req.Days {
 			if d < 0 || d > 6 {

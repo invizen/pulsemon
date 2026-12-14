@@ -3,10 +3,23 @@ package store
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"sort"
 	"strconv"
 	"strings"
 )
+
+// maxMaintWindows caps the stored window table: the scheduler scans the
+// FULL table every tick (maintSchedTick), so an unbounded table is
+// unbounded per-tick work. The COUNT-then-INSERT is not atomic — two
+// concurrent POSTs can land one over the cap; the cap is a DoS bound,
+// not a strict invariant.
+// History: docs/DECISIONS.md -> m-batch-20261214-m9-maintwin-input-bounds.
+const maxMaintWindows = 100
+
+// ErrTooManyMaintWindows is returned by InsertMaintWindow at the cap;
+// the handler maps it to 409.
+var ErrTooManyMaintWindows = errors.New("too many maintenance windows (max 100)")
 
 // MaintWindow is one recurring scheduled-maintenance window. Repeat is
 // "daily" or "weekly"; Days is the weekly day-of-week set (0=Sunday ..
@@ -36,7 +49,10 @@ func (db *Store) ListMaintWindows(ctx context.Context) ([]MaintWindow, error) {
 		return nil, err
 	}
 	defer rows.Close()
-	var out []MaintWindow
+	// Initialized non-nil: an empty table must marshal as [] not null
+	// (the UI re-renders from this shape unconditionally).
+	// History: docs/DECISIONS.md -> m-batch-20261214-m9-maintwin-input-bounds.
+	out := []MaintWindow{}
 	for rows.Next() {
 		var (
 			w       MaintWindow
@@ -56,6 +72,13 @@ func (db *Store) ListMaintWindows(ctx context.Context) ([]MaintWindow, error) {
 // InsertMaintWindow adds one validated window; id and timestamp are
 // generated here so a caller can never collide or backdate one.
 func (db *Store) InsertMaintWindow(ctx context.Context, w MaintWindow) (MaintWindow, error) {
+	var n int
+	if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM maintenance_windows`).Scan(&n); err != nil {
+		return MaintWindow{}, err
+	}
+	if n >= maxMaintWindows {
+		return MaintWindow{}, ErrTooManyMaintWindows
+	}
 	if w.ID == "" {
 		w.ID = NewID()
 	}

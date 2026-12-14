@@ -8530,3 +8530,22 @@ places); one helper keeps the pre-check and the authoritative check
 identical forever.
 
 Provenance: external review MINOR m7 (2026-12-14).
+
+## m-batch-20261214-m9-maintwin-input-bounds
+
+**Question:** `validateMaintWindow` counted the label in UTF-8 BYTES
+(`len`), accepted ASCII control characters, imposed no bound on the
+weekly days list, and the store capped nothing — while
+`ListMaintWindows` used `var out []MaintWindow` (empty table marshals
+as `"windows": null`, not `[]`).
+
+**Decision:** label bounds count RUNES (`utf8.RuneCountInString`) and
+reject `< 0x20 || == 0x7f`; the days list caps at 64 entries BEFORE
+dedupe; `InsertMaintWindow` caps the stored table at 100
+(`ErrTooManyMaintWindows` -> 409 in the handler); `ListMaintWindows`
+initializes `out := []MaintWindow{}`.
+
+**Why a COUNT-then-INSERT cap:** two concurrent POSTs can land one over
+100; the cap is a DoS bound on the scheduler's full-table scan, not a
+strict invariant — an atomic upsert budget would be a bigger change for
+a pathological-input guard.
