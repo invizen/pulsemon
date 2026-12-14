@@ -8795,3 +8795,15 @@ Verification stays off on purpose (the probe asks "did the process come
 up and answer", not cert trust) — the comments say so; redirects must
 not be followed.
 
+
+## m-batch-20261214-m28-flagtoken
+
+**Question:** `runUpdate` treated unknown `-*` flags as version pins
+(`pulsemon update --restarts` became version `v--restarts` and hit the
+GitHub API as a tag), and `validVersionToken` accepted `v--foo` (only
+`v[0] == 'v'` plus a charset).
+
+**Decision:** reject unknown `-*` args and a second distinct positional
+before any update machinery runs; require a digit right after the `v`
+(plain semver and pre-release suffixes stay valid).
+

@@ -197,15 +197,18 @@ func newerRelease(releaseTag, running string) bool {
 }
 
 // validVersionToken reports whether v is safe to interpolate into the
-// GitHub releases URL path as a tag name: "v" + [A-Za-z0-9.+-] only, up to
-// 40 chars (semver releases incl. pre-release/build suffixes: v1.2.3,
-// v1.2.3-rc1, v1.2.3+build5). It blocks path traversal ("../evil"),
-// whitespace and control characters (which make http.NewRequest error)
-// from reaching the URL at all. GitHub tags are free-form, but pulsemon's
-// own releases are semver — pinning the accepted shape keeps the URL
-// surface closed.
+// GitHub releases URL path as a tag name: "v" + DIGIT + [A-Za-z0-9.+-],
+// up to 40 chars (semver releases incl. pre-release/build suffixes:
+// v1.2.3, v1.2.3-rc1, v1.2.3+build5). It blocks path traversal
+// ("../evil"), whitespace and control characters (which make
+// http.NewRequest error) from reaching the URL at all, and the digit
+// requirement kills flag-shaped tokens (`--restarts` -> "v--restarts"
+// passed the old charset check and 404'd on the API). GitHub tags are
+// free-form, but pulsemon's own releases are semver — pinning the
+// accepted shape keeps the URL surface closed.
+// History: docs/DECISIONS.md -> m-batch-20261214-m28-flagtoken.
 func validVersionToken(v string) bool {
-	if len(v) < 2 || len(v) > 40 || v[0] != 'v' {
+	if len(v) < 2 || len(v) > 40 || v[0] != 'v' || v[1] < '0' || v[1] > '9' {
 		return false
 	}
 	for i := 1; i < len(v); i++ {
@@ -368,6 +371,18 @@ func runUpdate(args []string) int {
 			fmt.Println("       pulsemon update watchdog --prev <bin.prev> --dst <bin> [--bus user|system|windows-service] [--timeout 30s] [--old-pid PID]")
 			return 0
 		default:
+			// An unknown -* is a typo'd flag, not a version: without
+			// this guard `--restarts` fell through as the version pin
+			// "v--restarts" and hit the GitHub API as a tag (404). A
+			// second positional arg is an operator error the same way.
+			if strings.HasPrefix(a, "-") {
+				uErr("unknown flag: " + a)
+				return 1
+			}
+			if version != "latest" && version != a {
+				uErr("multiple versions given: " + version + " and " + a)
+				return 1
+			}
 			version = a
 		}
 	}
