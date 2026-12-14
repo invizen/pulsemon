@@ -45,7 +45,7 @@ RUN V=$(cat VERSION 2>/dev/null | head -1 | tr -d '[:space:]'); \
 # the bind-mount comment warns about. Shipping the directory (ownership
 # applied at COPY below) makes the `pulsemon-data:/data` named-volume path
 # work with zero host steps. Bind mounts (./data) still need the host chown.
-RUN mkdir -p /app/empty-data
+RUN mkdir -m 0700 -p /app/empty-data
 
 FROM scratch
 # The binary is fully static (CGO_ENABLED=0, modernc.org/sqlite is pure Go):

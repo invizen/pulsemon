@@ -8875,3 +8875,12 @@ tag push had already triggered `windows-release.yml`.
 `RELEASE_NOTES.md` assert before tag/push — nothing irreversible runs
 first.
 
+
+## m-batch-20261214-m34-dockerfile-emptydata
+
+**Question:** the Dockerfile created `/app/empty-data` world-writable
+(default 0755) — a bind-mounted volume inheriting that mode lets any
+container user write the data dir.
+
+**Decision:** `RUN mkdir -m 0700 -p /app/empty-data`.
+
