@@ -13,6 +13,7 @@ package main
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"log"
 	"strings"
@@ -129,6 +130,9 @@ func (s *Server) schedReconcile(ctx context.Context, now time.Time) {
 	if !strings.HasPrefix(source, "sched:") {
 		return // manual wins — the operator's mode is never auto-left
 	}
+	if schedPreLeaveSeam != nil {
+		schedPreLeaveSeam()
+	}
 	s.schedLeave(ctx)
 }
 
@@ -181,6 +185,12 @@ func (s *Server) schedEnter(ctx context.Context, w store.MaintWindow) {
 	log.Printf("maint-sched: window %q started — maintenance mode ON (%d sensors paused)", w.Label, len(ids))
 }
 
+// schedPreLeaveSeam runs after schedReconcile's ownership pre-read and
+// before schedLeave's write-locked transaction — tests stub it to
+// interleave a manual leave+re-enter into the TOCTOU window.
+// Production nil.
+var schedPreLeaveSeam func()
+
 // schedLeave runs the store's leave transition — resume exactly the
 // snapshot set (sensors paused before the window are NOT in it and stay
 // paused) — and clears the source stamp in the SAME tx.
@@ -194,6 +204,20 @@ func (s *Server) schedLeave(ctx context.Context) {
 	if err := store.PinSettingsWriteLock(ctx, tx); err != nil {
 		log.Printf("maint-sched: pin lock: %v", err)
 		return
+	}
+	// Re-verify ownership IN the write-locked tx: schedReconcile's
+	// pre-read above is lock-free, and a manual leave+re-enter between
+	// that read and this lock would otherwise be resumed by
+	// LeaveMaintenanceInTx — which re-checks only the mode, never the
+	// source — killing the operator's fresh manual maintenance.
+	var src string
+	err = tx.QueryRowContext(ctx, `SELECT value FROM settings WHERE setting_key = ?`, maintSourceSetting).Scan(&src)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		log.Printf("maint-sched: recheck source: %v", err)
+		return
+	}
+	if !strings.HasPrefix(src, "sched:") {
+		return // manual took ownership before our write lock — hands off
 	}
 	ids, changed, err := store.LeaveMaintenanceInTx(ctx, tx)
 	if err != nil {

@@ -146,6 +146,38 @@ func TestSchedManualResumeMidWindowIsNoOp(t *testing.T) {
 	assertStates(t, db, map[string]string{"a1": "active", "u1": "paused"})
 }
 
+// TestSchedLeaveInTxRechecksSource pins M2: schedLeave must re-verify the
+// source stamp INSIDE its write-locked tx. schedReconcile's pre-read is
+// lock-free; a manual leave+re-enter interleaved before the tx (stubbed
+// here via schedPreLeaveSeam) would otherwise be resumed by
+// LeaveMaintenanceInTx — which re-checks only the mode — killing the
+// operator's fresh manual maintenance.
+func TestSchedLeaveInTxRechecksSource(t *testing.T) {
+	db := newMaintTestDB(t, []string{maintSeedActive, maintSeedPaused})
+	srv := NewServer(db, NewProbeWorker(db))
+	now := time.Date(2026, 12, 14, 5, 0, 0, 0, time.Local)
+	insertTestWindow(t, db, store.MaintWindow{Repeat: "daily", StartMin: 5 * 60, DurMin: 45, Enabled: true})
+	ctx := context.Background()
+
+	srv.schedReconcile(ctx, now) // 05:00 enter — scheduler owns the mode
+	// Interleave the TOCTOU window: at window end, before schedLeave's tx
+	// takes the write lock, the operator manually leaves AND re-enters.
+	schedPreLeaveSeam = func() {
+		putMaint(t, srv, false)
+		putMaint(t, srv, true)
+	}
+	defer func() { schedPreLeaveSeam = nil }()
+	srv.schedReconcile(ctx, now.Add(46*time.Minute)) // 05:46 window end
+
+	if db.GetSetting("maintenance_mode") != "1" {
+		t.Fatal("scheduler left a manual mode ON — schedLeave's in-tx source recheck failed")
+	}
+	if got := db.GetSetting(maintSourceSetting); got != "manual" {
+		t.Fatalf("source = %q, want manual (the operator's re-entry must survive)", got)
+	}
+	assertStates(t, db, map[string]string{"a1": "paused", "u1": "paused"})
+}
+
 // TestSchedManualEnterWins pins the mirror: a MANUAL mode ON before the
 // window is never touched — no re-stamp at window start, no auto-leave at
 // window end.

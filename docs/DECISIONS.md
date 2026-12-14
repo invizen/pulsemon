@@ -7849,3 +7849,26 @@ rotate: no token, no credGen resurrection; the m11 rotation test's existing
 Sabotage-verified (gate condition neutered → mint proceeds → pin red).
 Gate on esthero-zentest: gofmt, go vet, full
 `go test -race -count=1 -timeout 25m ./...`.
+## m-batch-20261214-m2-schedleave-in-tx-source-recheck (maint_sched.go, 2026-12-14)
+
+**Decision:** `schedLeave` re-verifies the `sched:` source stamp INSIDE its
+write-locked tx (after `PinSettingsWriteLock`, before
+`LeaveMaintenanceInTx`): a non-`sched:` source (manual took ownership
+between schedReconcile's lock-free pre-read and the lock) returns
+hands-off. `LeaveMaintenanceInTx` itself is unchanged (mode-only check —
+its other callers are manual paths). REVIEW-FINDING M2 (external review,
+2026-12-14), on top of maintenance-scheduler.
+
+**Why:** schedReconcile reads mode+source in lock-free queries; a manual
+leave+re-enter landing before schedLeave's tx would otherwise be resumed
+and source-wiped by LeaveMaintenanceInTx (which re-checks only the mode),
+killing the operator's fresh manual maintenance at window end. A query
+ERROR (not ErrNoRows) also returns hands-off — fail-closed for the
+operator's state.
+
+**Pin:** TestSchedLeaveInTxRechecksSource — deterministic interleaving via
+package seam `schedPreLeaveSeam` (nil in production; tests stub a manual
+leave+re-enter at window end): mode stays "1", source "manual", sensors
+paused. Sabotage-verified (recheck condition neutered -> pin red). Gate
+on esthero-zentest: gofmt, go vet, full
+`go test -race -count=1 -timeout 25m ./...`.
