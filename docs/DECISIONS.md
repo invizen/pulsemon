@@ -8996,3 +8996,26 @@ path. The finding's `BackupToCtx` suggestion is a design addition
 (new public API, no caller needs it yet) — deferred, recorded here so
 the omission is deliberate.
 
+
+## n-batch-20261214-n5-alert-nits
+
+**Question:** six alerting/SMTP edges: an SMTP port above 65535 was
+accepted (`p > 0` only); `sendSMTPWith` carried a `default:` arm for
+an out-of-domain `tls_mode` that the settings-PUT allowlist makes
+unreachable; `validateSMTPHost` hardcoded a 5s DNS timeout while
+`webhookLookupTimeout` exists for exactly this; the re-alert cache-miss
+path parsed `last_ts` twice (once to stamp mem, once for the interval
+check); `armStormFlushLocked` took an unused `now`; and
+`deliverStormSummary` pre-formatted every provider body before the
+dests loop, so a fleet without google_chat/discord dests paid their
+formatting.
+
+**Decision:** port bound `p <= 65535` (fallback 587); the dead arm is
+removed and the comment points at smtpDial's fail-closed backstop (the
+PUT allowlist is the real gate — removing the arm changes nothing
+reachable); `webhookLookupTimeout` replaces the literal; the miss path
+parses once (a zero stamp keeps the old parse-failure behaviour:
+seed fresh state); the unused parameter is gone; provider bodies
+format lazily inside each provider's own goroutine. The lazy-format
+pins count formatter occurrences — one each, in-case.
+

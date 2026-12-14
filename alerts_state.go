@@ -65,7 +65,6 @@ func (pw *ProbeWorker) maybeRealert(ctx context.Context, c sensorConfig, status 
 	now := time.Now().UTC()
 	var lastStatus string
 	var lastT time.Time // in-memory hit: the stamp IS a time.Time — no FormatTS→parse round-trip
-	var lastTs string   // DB-miss path: raw last_ts text, parsed below
 	pw.alertMemMu.Lock()
 	mem, inMem := pw.alertMem[c.id]
 	pw.alertMemMu.Unlock()
@@ -85,10 +84,16 @@ func (pw *ProbeWorker) maybeRealert(ctx context.Context, c sensorConfig, status 
 			}
 			return
 		}
-		// Stamp the in-memory copy so steady ticks hit no SELECT (see the
-		// function doc). Unparseable last_ts is not stamped: the parse
-		// failure below seeds a fresh state, which stamps on success.
-		if t, err := parseTSForRealert(lt); err == nil {
+		// Parse ONCE: the mem stamp and the interval check below share
+		// this single result (the miss path used to pay a second parse
+		// of the same text). Unparseable last_ts leaves lastT zero —
+		// the interval check treats a zero stamp as "seed fresh state",
+		// preserving the old parse-failure behavior.
+		var parsedT time.Time
+		if t, perr := parseTSForRealert(lt); perr == nil {
+			parsedT = t
+			// Stamp the in-memory copy so steady ticks hit no SELECT (see
+			// the function doc).
 			pw.alertMemMu.Lock()
 			if pw.alertMem == nil {
 				pw.alertMem = make(map[string]alertMemEntry)
@@ -96,7 +101,7 @@ func (pw *ProbeWorker) maybeRealert(ctx context.Context, c sensorConfig, status 
 			pw.alertMem[c.id] = alertMemEntry{status: ls, ts: t}
 			pw.alertMemMu.Unlock()
 		}
-		lastStatus, lastTs = ls, lt
+		lastStatus, lastT = ls, parsedT
 	}
 	if lastStatus != status {
 		pw.setAlertState(ctx, c.id, status, now)
@@ -111,13 +116,9 @@ func (pw *ProbeWorker) maybeRealert(ctx context.Context, c sensorConfig, status 
 		return
 	}
 	t := lastT
-	if t.IsZero() { // DB-miss path (or a degenerate zero stamp): parse the text
-		var err error
-		t, err = parseTSForRealert(lastTs)
-		if err != nil {
-			pw.setAlertState(ctx, c.id, status, now)
-			return
-		}
+	if t.IsZero() { // zero stamp = unparseable/absent last_ts: seed fresh state (the old parse-failure path)
+		pw.setAlertState(ctx, c.id, status, now)
+		return
 	}
 	if now.Sub(t) < time.Duration(pw.realertMin())*time.Minute {
 		return

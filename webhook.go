@@ -676,7 +676,7 @@ func validateSMTPHost(ctx context.Context, host string) error {
 	// webhookResolver seam (production = the system resolver), the same
 	// seam the webhook SSRF checks use, so the resolved-answer path is
 	// testable without live DNS.
-	lctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	lctx, cancel := context.WithTimeout(ctx, webhookLookupTimeout)
 	defer cancel()
 	ips, err := webhookResolver.LookupIP(lctx, "ip", host)
 	if err != nil {

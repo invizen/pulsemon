@@ -129,7 +129,7 @@ func (pw *ProbeWorker) stormAdmitLocked(dir stormDir, e stormEntry) bool {
 		return true
 	}
 	b.queue = appendStormEntry(b.queue, b.queueIdx, e)
-	pw.armStormFlushLocked(dir, now)
+	pw.armStormFlushLocked(dir)
 	return false
 }
 
@@ -225,7 +225,7 @@ func (pw *ProbeWorker) stormEntryAlertable(id string, rc stormRecheck) bool {
 // armStormFlushLocked schedules the one-shot flush of the coalesced queue
 // of ONE direction at the end of its current storm window. Caller holds
 // stormMu.
-func (pw *ProbeWorker) armStormFlushLocked(dir stormDir, now time.Time) {
+func (pw *ProbeWorker) armStormFlushLocked(dir stormDir) {
 	b := &pw.storms[dir]
 	if b.flushArmed {
 		return
@@ -446,10 +446,7 @@ func (pw *ProbeWorker) deliverStormSummary(entries []stormEntry, dir stormDir, r
 	case stormDirRealert:
 		kind = "re-alert"
 	}
-	mdChat := stormSummaryMarkdown(entries, googleChatMax, dir, false)
-	mdDiscord := stormSummaryMarkdown(entries, discordContentMax, dir, true)
 	subject := fmt.Sprintf("pulsemon: %s storm — %d sensors %s", kind, len(entries), stormSummaryCountNoun(dir))
-	body := stormSummaryPlain(entries, 0, dir)
 	var wg sync.WaitGroup
 	// Pre-filled Retryable: a provider goroutine that panics never writes
 	// its slot (same convention as sendWebhookDeliver).
@@ -464,8 +461,14 @@ func (pw *ProbeWorker) deliverStormSummary(entries []stormEntry, dir stormDir, r
 			defer alertPanicRecovered("deliver-" + d.p.Kind)
 			switch d.p.Kind {
 			case "google_chat":
+				// Provider bodies are formatted LAZILY, inside each
+				// provider's own goroutine: a fleet without google_chat/
+				// discord dests must not pay their formatting.
+				// History: docs/DECISIONS.md -> n-batch-20261214-n5-alert-nits
+				mdChat := stormSummaryMarkdown(entries, googleChatMax, dir, false)
 				outs[i] = outcomeOfPost(pw.postJSON(d.url, map[string]any{"text": mdChat}))
 			case "discord":
+				mdDiscord := stormSummaryMarkdown(entries, discordContentMax, dir, true)
 				outs[i] = outcomeOfPost(pw.postJSON(d.url, map[string]any{
 					"content":          mdDiscord,
 					"allowed_mentions": map[string]any{"parse": []string{}},
@@ -482,7 +485,7 @@ func (pw *ProbeWorker) deliverStormSummary(entries []stormEntry, dir stormDir, r
 				if d.smtp == nil {
 					outs[i] = deliveryPermanent
 				} else {
-					outs[i] = pw.sendSMTPWithRetry(*d.smtp, d.url, subject, body)
+					outs[i] = pw.sendSMTPWithRetry(*d.smtp, d.url, subject, stormSummaryPlain(entries, 0, dir))
 				}
 			default:
 				outs[i] = deliveryPermanent

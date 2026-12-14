@@ -609,13 +609,21 @@ func TestIsAdminCacheGenGuardsWriteBack(t *testing.T) {
 
 func TestSMTPLocalConfigValidatedBeforeSem(t *testing.T) {
 	src := readSource(t, "smtp.go")
-	iVal := strings.Index(src, `unknown tls_mode %q`)
+	// The pre-queue local-config verdict: the none+credentials refusal.
+	// (n5 moved the tls_mode DOMAIN gate to the settings-PUT allowlist —
+	// sendSMTPWith's default: arm was unreachable dead code — and smtpDial
+	// keeps the fail-closed backstop; both are asserted below.)
+	iVal := strings.Index(src, `cfg.TLS == "none" && cfg.User != ""`)
 	iSem := strings.Index(src, "case smtpSem <- struct{}{}:")
 	if iVal < 0 || iSem < 0 || iVal > iSem {
 		t.Fatal("sendSMTPWith must validate local config verdicts BEFORE the smtpSem queue (m17)")
 	}
-	if !strings.Contains(src, `case "starttls", "auto", "none", "tls":`) {
-		t.Fatal("the pre-dial tls_mode validation is missing")
+	as := readSource(t, "api_settings.go")
+	if !strings.Contains(as, "valid: auto, starttls, tls, none") {
+		t.Fatal("the settings-PUT tls_mode allowlist is missing (m17/n5)")
+	}
+	if !strings.Contains(src, `smtp: unknown tls_mode %q`) {
+		t.Fatal("smtpDial's fail-closed tls_mode backstop is missing (n5)")
 	}
 	if !strings.Contains(src, `cfg.TLS == "none" && cfg.User != ""`) {
 		t.Fatal("the pre-dial none+credentials check is missing")

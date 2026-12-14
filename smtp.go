@@ -64,7 +64,7 @@ func smtpConfigFromGet(get settingGet) (smtpConfig, error) {
 	if err != nil {
 		return smtpConfig{}, err
 	}
-	if p, aerr := strconv.Atoi(port); aerr == nil && p > 0 {
+	if p, aerr := strconv.Atoi(port); aerr == nil && p > 0 && p <= 65535 {
 		cfg.Port = p
 	} else {
 		cfg.Port = 587 // conventional submission port
@@ -291,11 +291,12 @@ func (pw *ProbeWorker) sendSMTPWith(ctx context.Context, cfg smtpConfig, subject
 	}
 	// local config verdicts BEFORE the sem queue, dial, TLS and
 	// AUTH — none of these can succeed on retry.
-	switch cfg.TLS {
-	case "starttls", "auto", "none", "tls":
-	default:
-		return fmt.Errorf("%w: unknown tls_mode %q", errSMTPPermanentConfig, cfg.TLS)
-	}
+	// The tls_mode domain is enforced at the settings PUT (validateSettingsPut:
+	// "valid: auto, starttls, tls, none") and nowhere else writes the key, so
+	// the defensive default: arm that used to live here was unreachable dead
+	// code — an out-of-domain value cannot be stored, and if one
+	// ever were, smtpDial's own mode switch is the backstop.
+	// History: docs/DECISIONS.md -> n-batch-20261214-n5-alert-nits
 	if cfg.TLS == "none" && cfg.User != "" {
 		return fmt.Errorf("%w: tls_mode none is plaintext — refusing to send credentials over it; set tls_mode=starttls or remove the username/password", errSMTPPermanentConfig)
 	}
