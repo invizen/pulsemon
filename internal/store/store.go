@@ -1251,17 +1251,25 @@ func (db *Store) SensorStatusesFor(ctx context.Context, ids []string) (map[strin
 // worse than stale tags: with alert_scope='tags' it silently changes which
 // sensors alert.
 func (db *Store) SetSensorTags(id string, tags []string) error {
-	tx, err := db.Begin()
+	return db.SetSensorTagsCtx(context.Background(), id, tags)
+}
+
+// SetSensorTagsCtx is SetSensorTags on the caller's context: the DELETE +
+// INSERTs run on the request's tx, so a client disconnect aborts the
+// replacement instead of running it to completion on a hidden Background
+// context (the Store context rule).
+func (db *Store) SetSensorTagsCtx(ctx context.Context, id string, tags []string) error {
+	tx, err := db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = tx.Rollback() }() // no-op after Commit succeeds
 
-	if _, err := tx.Exec("DELETE FROM sensor_tags WHERE sensor_id = ?", id); err != nil {
+	if _, err := tx.ExecContext(ctx, "DELETE FROM sensor_tags WHERE sensor_id = ?", id); err != nil {
 		return err
 	}
 	for _, t := range tags {
-		if _, err := tx.Exec("INSERT OR IGNORE INTO sensor_tags (sensor_id, tag) VALUES (?, ?)", id, t); err != nil {
+		if _, err := tx.ExecContext(ctx, "INSERT OR IGNORE INTO sensor_tags (sensor_id, tag) VALUES (?, ?)", id, t); err != nil {
 			return err
 		}
 	}
@@ -1780,8 +1788,15 @@ func (db *Store) DeleteTagReturning(ctx context.Context, tag string) ([]string, 
 
 // GetSetting reads a key from the settings table ("" when absent).
 func (db *Store) GetSetting(key string) string {
+	return db.GetSettingCtx(context.Background(), key)
+}
+
+// GetSettingCtx is GetSetting on the caller's context (the Store context
+// rule's autocommit twin): request-scoped readers pass r.Context() so an
+// aborted request does not run the read on a hidden Background context.
+func (db *Store) GetSettingCtx(ctx context.Context, key string) string {
 	var v string
-	if err := db.QueryRow("SELECT value FROM settings WHERE setting_key = ?", key).Scan(&v); err != nil {
+	if err := db.QueryRowContext(ctx, "SELECT value FROM settings WHERE setting_key = ?", key).Scan(&v); err != nil {
 		return ""
 	}
 	return v
@@ -2004,7 +2019,13 @@ type AuthUser struct {
 // ListUsers returns every account, oldest first (created_at is the standard
 // app timestamp, RFC3339Nano).
 func (db *Store) ListUsers() ([]AuthUser, error) {
-	rows, err := db.Query("SELECT username, created_at, is_admin FROM users ORDER BY created_at, username")
+	return db.ListUsersCtx(context.Background())
+}
+
+// ListUsersCtx is ListUsers on the caller's context (the Store context
+// rule's request-scoped twin — admin_handlers.go lists users per request).
+func (db *Store) ListUsersCtx(ctx context.Context) ([]AuthUser, error) {
+	rows, err := db.QueryContext(ctx, "SELECT username, created_at, is_admin FROM users ORDER BY created_at, username")
 	if err != nil {
 		return nil, err
 	}

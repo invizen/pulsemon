@@ -53,7 +53,15 @@ type tlsInfo struct {
 // settings GET on the 5s cycle doesn't re-read and re-parse the cert
 // file every time
 func (s *Server) tlsPayload() tlsInfo {
-	return s.tlsPayloadFrom(loadListenerCfg(s.db))
+	return s.tlsPayloadCtx(context.Background())
+}
+
+// tlsPayloadCtx is tlsPayload on the caller's context: the listener-port
+// read goes through loadListenerCfgCtx/GetSettingCtx, so the settings
+// PUT/DELETE responses do not read on a hidden Background context (the
+// Store context rule).
+func (s *Server) tlsPayloadCtx(ctx context.Context) tlsInfo {
+	return s.tlsPayloadFrom(loadListenerCfgCtx(ctx, s.db))
 }
 
 // tlsPayloadFrom is the db-read-free core of tlsPayload: it takes an
@@ -852,7 +860,7 @@ func (s *Server) handleTLSSettingsPut(w http.ResponseWriter, r *http.Request) {
 		respBody = map[string]any{
 			"status":     "applied",
 			"restarting": restartNow && autoRestarts(),
-			"tls":        s.tlsPayload(),
+			"tls":        s.tlsPayloadCtx(r.Context()),
 		}
 	}()
 	// the response write happens OUTSIDE tlsSettingsMu — the
@@ -951,7 +959,7 @@ func (s *Server) handleTLSSettingsDelete(w http.ResponseWriter, r *http.Request)
 			// a synthetic object that reset the port field to 443.
 			// History: docs/DECISIONS.md ->
 			// m-batch-20261214-m35-delete-tls-payload.
-			"tls": s.tlsPayload(),
+			"tls": s.tlsPayloadCtx(r.Context()),
 		}
 	}()
 	// the response write happens OUTSIDE tlsSettingsMu (see the PUT

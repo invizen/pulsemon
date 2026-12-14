@@ -347,7 +347,7 @@ func (s *Server) handleAuthUsers(w http.ResponseWriter, r *http.Request) {
 		// users panel that consumes it is admin-gated, and the client
 		// hiding the panel was never a server gate.
 		// A non-admin session sees only its own row.
-		users, err := s.db.ListUsers()
+		users, err := s.db.ListUsersCtx(r.Context())
 		if err != nil {
 			respondInternal(w, "list users", err)
 			return

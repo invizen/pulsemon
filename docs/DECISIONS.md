@@ -8945,3 +8945,24 @@ cache layer (the lookup-layer normalization is depth for the
 concurrent path; reverting only it leaves the pin green by design —
 the sabotage vector reverts the cache layer).
 
+
+## n-batch-20261214-n2-ctx-twins
+
+**Question:** three request-path DB calls ran on `context.Background()`
+despite the Store context rule (the rule doc itself lists
+SetSensorTags/GetSetting as ctx-threaded): the users roster
+(`ListUsers` in the GET /api/auth/users path), the TLS payload chain
+(`tlsPayload` -> `loadListenerCfg` -> `GetSetting` on both the PUT and
+DELETE responses). A cancelled request kept paying for a synchronous
+DB read.
+
+**Decision:** add the Ctx twins per the rule's documented shape —
+`ListUsersCtx`, `SetSensorTagsCtx`, `GetSettingCtx` carry the bodies
+(`QueryContext`/`ExecContext` throughout), the no-ctx names delegate
+with `context.Background()` for startup/CLI/test callers — and thread
+`r.Context()` at the request callers: `ListUsersCtx(r.Context())`,
+`tlsPayloadCtx(r.Context())` at both TLS handlers, and
+`loadListenerCfgCtx` in the listener startup path. The pin proves the
+mechanism behaviourally (cancelled ctx => error) plus the source
+threading.
+

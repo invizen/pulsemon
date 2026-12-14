@@ -42,7 +42,7 @@ func TestM23MemoInvalidatedOnPutAndDelete(t *testing.T) {
 		t.Fatal("DELETE respBody anchor not found — update this pin")
 	}
 	seg := src[iDel : iDel+400]
-	if !strings.Contains(seg, `"tls": s.tlsPayload()`) {
+	if !strings.Contains(seg, `tlsPayloadCtx(r.Context())`) {
 		t.Error("the DELETE response no longer carries the tls payload (m35-delete-tls-payload)")
 	}
 }

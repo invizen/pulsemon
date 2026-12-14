@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"net"
 	"os"
@@ -50,10 +51,16 @@ type listenerCfg struct {
 // loadListenerCfg resolves the listener configuration from env + settings.
 // db may be nil (pre-DB contexts); env is always read first.
 func loadListenerCfg(db *store.Store) listenerCfg {
+	return loadListenerCfgCtx(context.Background(), db)
+}
+
+// loadListenerCfgCtx is loadListenerCfg on the caller's context (the Store
+// context rule): request-scoped readers (tlsPayloadCtx) pass r.Context().
+func loadListenerCfgCtx(ctx context.Context, db *store.Store) listenerCfg {
 	if db == nil {
 		return loadListenerCfgFrom("")
 	}
-	return loadListenerCfgFrom(db.GetSetting("listener_https_port"))
+	return loadListenerCfgFrom(db.GetSettingCtx(ctx, "listener_https_port"))
 }
 
 // loadListenerCfgFrom is the db-read-free core of loadListenerCfg: it takes
