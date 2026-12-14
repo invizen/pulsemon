@@ -10,9 +10,13 @@ package store
 import (
 	"context"
 	"database/sql"
+	"database/sql/driver"
+	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -295,5 +299,112 @@ func TestStoreCloseBoundedWithHeldReaders(t *testing.T) {
 	}
 	if elapsed >= 5*time.Second {
 		t.Fatalf("Close took %v with a saturated pool + held readers, want < 5s (R1 follow-up 5b: the final pass must skip its acquisition, not park 30s)", elapsed)
+	}
+}
+
+// ctxTestDriver is a minimal database/sql driver that HONORS expired
+// contexts (ExecContext/QueryContext check ctx.Err() first).
+// The pinned modernc v1.29.1 does NOT (probe-verified 2026-12-14: an
+// expired-ctx Exec runs anyway; v1.64.0 rejects) — the pin below must not
+// depend on that leniency, so it exercises the restore contract against a
+// driver that enforces the documented ExecContext semantics.
+type ctxTestDriver struct{}
+
+type ctxTestConn struct{ busyMs int }
+
+func (ctxTestDriver) Open(string) (driver.Conn, error) { return &ctxTestConn{}, nil }
+
+func (c *ctxTestConn) ExecContext(ctx context.Context, query string, _ []driver.NamedValue) (driver.Result, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if v, err := parseBusyTimeoutSet(query); err == nil {
+		c.busyMs = v
+	}
+	return ctxTestResult{}, nil
+}
+
+func (c *ctxTestConn) QueryContext(ctx context.Context, query string, _ []driver.NamedValue) (driver.Rows, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if strings.TrimSpace(query) == "PRAGMA busy_timeout" {
+		return &ctxTestRows{val: strconv.Itoa(c.busyMs)}, nil
+	}
+	return nil, fmt.Errorf("ctxtest: unexpected query %q", query)
+}
+
+func (c *ctxTestConn) Prepare(string) (driver.Stmt, error) {
+	return nil, errors.New("ctxtest: unsupported")
+}
+func (c *ctxTestConn) Close() error              { return nil }
+func (c *ctxTestConn) Begin() (driver.Tx, error) { return nil, errors.New("ctxtest: unsupported") }
+
+type ctxTestResult struct{}
+
+func (ctxTestResult) LastInsertId() (int64, error) { return 0, nil }
+func (ctxTestResult) RowsAffected() (int64, error) { return 0, nil }
+
+type ctxTestRows struct {
+	val  string
+	done bool
+}
+
+func (r *ctxTestRows) Columns() []string { return []string{"busy_timeout"} }
+func (r *ctxTestRows) Close() error      { return nil }
+func (r *ctxTestRows) Next(dest []driver.Value) error {
+	if r.done {
+		return io.EOF
+	}
+	dest[0] = r.val
+	r.done = true
+	return nil
+}
+
+func parseBusyTimeoutSet(query string) (int, error) {
+	f := strings.Fields(query)
+	if len(f) != 2 || f[0] != "PRAGMA" || !strings.HasPrefix(f[1], "busy_timeout=") {
+		return 0, errors.New("ctxtest: not a busy_timeout set")
+	}
+	return strconv.Atoi(strings.TrimPrefix(f[1], "busy_timeout="))
+}
+
+func init() { sql.Register("ctxtest", ctxTestDriver{}) }
+
+// TestStoreHygieneRestoreOnExpiredCtx pins the M5 fix: a hygiene pass
+// whose ctx expires mid-pass (checkpoint I/O outrunning the bound) must
+// still restore the conn's busy_timeout — the restore runs on a
+// BACKGROUND ctx. Under the pinned modernc v1.29.1 an expired-ctx restore
+// runs anyway (the driver is lenient — probe-verified), but a
+// ctx-honoring driver (modernc v1.64.0+ already is) rejects it, and the
+// conn would return to the pool pinned at the short hygiene timeout — the
+// degradation the restore exists to prevent. The ctxTestDriver above makes
+// the pin enforce the documented ExecContext contract regardless of the
+// pinned driver's leniency.
+func TestStoreHygieneRestoreOnExpiredCtx(t *testing.T) {
+	db, err := sql.Open("ctxtest", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	conn, err := db.Conn(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	// Simulate the post-mid-pass state: the short timeout is already set
+	// on the conn (the pass body set it while the ctx was still valid).
+	if _, err := conn.ExecContext(context.Background(), fmt.Sprintf(`PRAGMA busy_timeout=%d`, shutdownHygieneBusyMs)); err != nil {
+		t.Fatal(err)
+	}
+	expired, cancel := context.WithTimeout(context.Background(), -time.Second)
+	defer cancel()
+	sqliteHygieneOnConn(expired, conn, shutdownHygieneBusyMs)
+	var got int
+	if err := conn.QueryRowContext(context.Background(), `PRAGMA busy_timeout`).Scan(&got); err != nil {
+		t.Fatal(err)
+	}
+	if got != mainDSNBusyMs {
+		t.Fatalf("busy_timeout = %d after an expired-ctx pass, want %d — the restore was skipped and the conn would return to the pool degraded", got, mainDSNBusyMs)
 	}
 }

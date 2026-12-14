@@ -7752,3 +7752,35 @@ semantics untouched (M8, R1-followup2 concern 4 intact).
 **Why:** m11's pin is source-text only (greps "keepLocks = true") and cannot see reachability — the deferred close was skipped, yet the fd was still closed by GC inside the drain window. The watchdog is a FRESH process (no fd inheritance; its guard order waits for the old PID to exit before acquiring the flock), so the flock lives on the old server's fd alone. Damage: the watchdog's rollback restores the broken binary — `.prev` was overwritten by the concurrent install. The reviewer's suggested mutex+slice was simplified to a single slot for the serialization reason above.
 
 **Pinned by:** `TestHandleUpdateRetainsLockFileForGC` (update_test.go) — source-level like m11's recorded verification limit (handleUpdate is wired to the full install machinery): asserts the package-level declaration and the retention assignment inside the keepLocks success branch (anchored on the unique `keepLocks = true` occurrence, 700-byte window clamped at EOF). The mechanism itself is probe-verified (throwaway program, not committed): unreachable `*os.File` → GC → flock released; retained → held through 4 GC cycles. Sabotage-verified (dropping the retention assignment reds the pin; see commit trailer). Gate on esthero-zentest: gofmt, go vet, GOOS=windows go vet, full `go test -race -count=1 .`.
+
+## m-batch-20261214-m5-hygiene-restore-ctx (internal/store/store.go, 2026-12-14)
+
+**Decision:** the hygiene pass's busy_timeout restore runs on
+context.Background() (matching immediateTx's rescueRollback), and a restore
+that fails on the background ctx evicts the conn (Raw + driver.ErrBadConn —
+probe-verified on the gate box: the conn is discarded, never re-enters the
+pool). The pass body keeps its bounded tctx; only the restore escapes it.
+Both callers (sqliteHygienePass and finalSQLiteHygiene) share the body, so
+both are covered.
+
+**Why:** the pass runs on a 30s tctx; checkpoint I/O that outruns the bound
+expires it, and a restore on the expired ctx fails instantly — handing the
+pool a conn pinned at the 2000ms hygiene busy_timeout instead of 15000, the
+exact degradation the r1-followup-m5-hygiene-bounds entry documents the
+restore as preventing. REVIEW-FINDING M5 (external review, 2026-12-14).
+
+**Probe-verified severity note:** the pinned modernc.org/sqlite v1.29.1 does
+NOT reject an expired-ctx Exec (it runs anyway — gate-box probe 2026-12-14:
+dedicated sql.Conn + expired ctx → err nil, PRAGMA applied), so under the
+pinned driver the old code restored correctly and the degradation was
+LATENT, not live. modernc v1.64.0 (and the documented ExecContext contract)
+DOES reject — the fix is correct today and future-proofs the driver bump.
+The finding's "live degradation" framing is overstated for the pinned
+version; the invariant break is real for any ctx-honoring driver.
+
+**Pin:** TestStoreHygieneRestoreOnExpiredCtx runs the restore contract
+against a ctx-honoring fake driver (ctxTestDriver in store_hygiene_test.go)
+— the pinned driver's leniency cannot make the pin vacuous. Sabotage-verified
+(restore back on the pass ctx → RED with "busy_timeout = 2000 ... want
+15000"). Gate on esthero-zentest: gofmt, go vet, full `go test -race
+-count=1 -timeout 25m ./...`.

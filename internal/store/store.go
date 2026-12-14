@@ -165,8 +165,20 @@ func (db *Store) sqliteHygienePass(ctx context.Context) {
 // never fail its caller (the WAL stays bounded by journal_size_limit and
 // the next tick retries).
 func sqliteHygieneOnConn(ctx context.Context, conn *sql.Conn, busyMs int) {
-	// The restore runs even when the pass below fails partway.
-	defer conn.ExecContext(ctx, fmt.Sprintf(`PRAGMA busy_timeout=%d`, mainDSNBusyMs))
+	// The restore runs even when the pass below fails partway — and on a
+	// BACKGROUND ctx, never the pass ctx: the pass runs on a bounded
+	// timeout ctx, and checkpoint I/O that outruns the bound EXPIRES it,
+	// so a restore on the pass ctx would fail instantly and hand the pool
+	// a conn pinned at the short hygiene busy_timeout — the exact
+	// degradation this function exists to prevent. A restore that fails
+	// on a background ctx means the conn is broken; evict it rather than
+	// return it (probe-verified on the gate box: Raw+driver.ErrBadConn
+	// discards the conn — it never re-enters the pool).
+	defer func() {
+		if _, err := conn.ExecContext(context.Background(), fmt.Sprintf(`PRAGMA busy_timeout=%d`, mainDSNBusyMs)); err != nil {
+			_ = conn.Raw(func(any) error { return driver.ErrBadConn })
+		}
+	}()
 	if _, err := conn.ExecContext(ctx, fmt.Sprintf(`PRAGMA busy_timeout=%d`, busyMs)); err != nil {
 		return
 	}
