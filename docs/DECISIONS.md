@@ -9039,3 +9039,33 @@ returns `(*exec.Cmd, error)` and both callers handle it (the shared
 spawn-shape pin's signature needle updated in the same commit);
 `installBinary` tracks `hadDst` and restores only when it was true.
 
+
+## n-batch-20261214-n7-settings-both
+
+**Question:** the legacy `webhook_url` alias and a `providers[]`
+entry for `google_chat` in the SAME settings PUT both targeted the
+same provider — the later write silently won, with no signal to the
+client which one survived.
+
+**Decision:** the two forms are mutually exclusive: a PUT carrying
+both is a 400 naming the ambiguity. Each form alone is unchanged
+(positive-control subtests). Frontend half:
+n-batch-20261214-n7-frontend-defensive.
+
+## n-batch-20261214-n7-frontend-defensive
+
+**Question:** four frontend defensive edges: the pending-delete reset
+interpolated the sensor id into a `querySelector` string; the
+echo-pulse busy flag was global (one timing-out sensor blocked every
+other sensor's pulse button while the backend admits 8 concurrent);
+the fallback user row hardcoded `is_admin: true`; and the TLS apply
+blocked port-only updates (`!certF || !keyF`) the backend explicitly
+supports.
+
+**Decision:** the delete button is matched via `dataset.del` (no
+selector-grammar interpolation); busy tracking is a per-id Set with a
+`finally` release; the fallback row rides `meIsAdmin`; the TLS apply
+blocks exactly-one-file-selected and builds a conditional payload
+(port-only stays legal). Source-shape pins against the real app.js;
+the new pin file rides the CI mjs list in the same commit.
+

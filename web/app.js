@@ -1038,7 +1038,13 @@ function clearPendingDelete() {
     // The 4s timer (or an outside click) can disarm the confirm while the
     // button is still painted "CONFIRM?" — reset it so the visual state
     // matches the logical one (v1.1.1: stuck-CONFIRM delete trap).
-    const btn = document.querySelector('[data-del="' + pendingDeleteId + '"]');
+    // Match via dataset, never interpolate the id into the selector
+    // grammar (review n7): a quote/backslash in the id must not be able
+    // to reshape the query.
+    let btn = null;
+    for (const el of document.querySelectorAll('[data-del]')) {
+      if (el.dataset.del === pendingDeleteId) { btn = el; break; }
+    }
     if (btn && btn.dataset.confirming === "true") resetDeleteBtn(btn);
   }
   pendingDeleteId = null;
@@ -1159,10 +1165,12 @@ async function confirmDisableAuth(btn) {
   armConfirmBtn(btn, 'Confirm Disable?');
 }
 
-let echoBusy = false;
+let echoBusyIds = new Set(); // PER-SENSOR busy: one in-flight pulse must not
+// block the others — the backend pulseSem admits 8 concurrent (probe.go),
+// a global flag made sensor B wait on a timing-out sensor A (review n7).
 async function echoPing(id, btn) {
-  if (echoBusy) return;
-  echoBusy = true;
+  if (echoBusyIds.has(id)) return;
+  echoBusyIds.add(id);
   if (btn) btn.disabled = true;
   try {
     const r = await api('/api/sensors/' + id + '/ping', { method: 'POST' });
@@ -1185,8 +1193,9 @@ async function echoPing(id, btn) {
     // left the button permanently dead in views that only re-render on
     // data change (review 2026-10-24).
     if (btn) btn.disabled = false;
+  } finally {
+    echoBusyIds.delete(id);
   }
-  echoBusy = false;
 }
 
 async function togglePause(id) {
@@ -1663,7 +1672,7 @@ async function renderAuthPanel() {
     $('auth-add-user-box').classList.toggle('hidden', !meIsAdmin);
     $('auth-disable-btn').classList.toggle('hidden', !meIsAdmin);
     const list = $('auth-user-list');
-    list.innerHTML = (users.length ? users : [{ username: status.user, is_admin: true }]).map(u =>
+    list.innerHTML = (users.length ? users : [{ username: status.user, is_admin: meIsAdmin }]).map(u =>
       '<div class="flex items-center justify-between px-2.5 py-1.5 rounded-lg bg-surface-900 border border-surface-800">' +
       '<span class="text-[12px] font-mono text-slate-200">' + esc(u.username) +
       (u.username === status.user ? ' <span class="text-[10px] text-ok font-mono">(you)</span>' : '') +
@@ -1831,12 +1840,18 @@ async function applyTLSCertRun() {
   const port = parseInt($('f-tls-port').value || '443', 10);
   const certF = $('f-tls-cert-file').files[0];
   const keyF = $('f-tls-key-file').files[0];
-  if (!certF || !keyF) { setMsg('select both cert and key files', 'bad'); return; }
+  // Cert+key are a PAIR; port-only updates are legal (the backend accepts
+  // "cert+key or a port"), so block exactly-one-selected, not both-missing
+  // (review n7).
+  if (!!certF !== !!keyF) { setMsg('select both cert and key files', 'bad'); return; }
   setMsg('applying certificate…', 'ok');
   try {
-    const cert = await certF.text();
-    const key = await keyF.text();
-    const r = await api('/api/settings/tls', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ cert, key, port }) });
+    const payload = { port };
+    if (certF) {
+      payload.cert = await certF.text();
+      payload.key = await keyF.text();
+    }
+    const r = await api('/api/settings/tls', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
     // m16 (2026-12-10 review): branch on r.restarting. Linux (restarting:
     // true) re-execs onto the HTTPS port ~200ms after the response flushes
     // — this page's origin is about to die, so claiming "running on port X"

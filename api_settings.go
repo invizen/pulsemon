@@ -302,6 +302,18 @@ func (s *Server) validateSettingsPut(w http.ResponseWriter, r *http.Request, req
 			return nil, nil, false
 		}
 	}
+	// The legacy webhook_url alias and a providers[] entry for the same
+	// kind both target google_chat: applying both silently overwrote one
+	// with the other. Ambiguity is a 400, not a merge.
+	// History: docs/DECISIONS.md -> n-batch-20261214-n7-settings-both
+	if req.WebhookURL != nil {
+		for _, prov := range req.Providers {
+			if prov.Kind == "google_chat" {
+				respondWithError(w, http.StatusBadRequest, "send either providers or the legacy webhook_url for google_chat, not both")
+				return nil, nil, false
+			}
+		}
+	}
 	if req.WebhookURL != nil {
 		if err := validateProviderUpdate(r.Context(), "google_chat", req.WebhookURL, nil, nil, nil); err != nil {
 			respondWithError(w, http.StatusBadRequest, err.Error())
