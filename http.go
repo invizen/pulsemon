@@ -937,11 +937,15 @@ func isPublicProbeIP(host string) bool {
 	}
 	// the cloud metadata services are never "private homelab
 	// devices", whatever range they sit in — the Alibaba one is inside
-	// CGNAT (private under PULSEMON_ALLOW_CGNAT) and the AWS IPv6 one
-	// inside ULA. Judge them public BEFORE those exemptions so no
-	// self-signed cert is ever accepted from them (webhook.go keeps the
-	// same two entries hard-blocked under the opt-out).
-	if ip.Equal(imdsAlibabaV4) || ip.Equal(imdsAWSV6) {
+	// CGNAT (private under PULSEMON_ALLOW_CGNAT), the AWS IPv6 one
+	// inside ULA, and the AWS/GCP/Azure IPv4 one inside link-local
+	// (169.254/16 would otherwise classify private, accepting a
+	// self-signed cert from the metadata endpoint itself). Judge them
+	// public BEFORE those exemptions so no self-signed cert is ever
+	// accepted from them (webhook.go keeps the same entries
+	// hard-blocked under the opt-out).
+	// History: docs/DECISIONS.md -> m-batch-20261214-m13-imds-v4-public.
+	if ip.Equal(imdsAlibabaV4) || ip.Equal(imdsAWSV6) || ip.Equal(imdsV4) {
 		return true
 	}
 	if ip4 := ip.To4(); ip4 != nil {
@@ -969,16 +973,18 @@ func isPublicProbeIP(host string) bool {
 }
 
 // Cloud instance-metadata addresses that sit inside otherwise-private
-// ranges (see isPublicProbeIP and webhook.go blockedSubnets). Same two
+// ranges (see isPublicProbeIP and webhook.go blockedSubnets). Same
 // entries webhook.go hard-blocks.
 var (
 	imdsAlibabaV4 = net.ParseIP(imdsAlibabaV4Lit)
 	imdsAWSV6     = net.ParseIP(imdsAWSV6Lit)
+	imdsV4        = net.ParseIP(imdsV4Lit)
 )
 
 const (
 	imdsAlibabaV4Lit = "100.100.100" + ".200"
 	imdsAWSV6Lit     = "fd00:ec2::" + "254"
+	imdsV4Lit        = "169.254.169" + ".254"
 )
 
 // drainBodyCap bounds how much of a response body probeHTTP will read so

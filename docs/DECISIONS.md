@@ -8591,3 +8591,15 @@ chunk — asymmetric with its query-error path, which fails open.
 error with a live ctx, log and set `aliveAll = true` (publish
 unfiltered) — the same fail-open policy as the query-error arm. A
 cancelled ctx still aborts quietly (shutdown is not an error).
+
+## m-batch-20261214-m13-imds-v4-public
+
+**Question:** `isPublicProbeIP` treated the Alibaba IMDS (inside CGNAT)
+and the AWS IPv6 IMDS (inside ULA) as public before the private checks,
+but `169.254.169.254` (AWS/GCP/Azure IPv4 IMDS) fell into the
+`169.254/16` link-local branch and classified PRIVATE — a self-signed
+cert from the metadata endpoint would be accepted.
+
+**Decision:** add `imdsV4 = 169.254.169.254` to the early `return true`
+check (split literal, house style for IMDS constants). Exact entry, not
+the whole link-local range — non-IMDS link-locals stay private.
