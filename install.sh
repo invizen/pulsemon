@@ -17,6 +17,10 @@
 set -euo pipefail
 
 REPO="invizen/pulsemon"
+# $USER is unset in minimal/cron/systemd environments and `set -u` would
+# abort the install at the first reference — fall back to the passwd name.
+# History: docs/DECISIONS.md -> m-batch-20261214-m32-install-robust.
+USER="${USER:-$(id -un)}"
 PREFIX="${HOME}/pulsemon"
 BIN="$PREFIX/pulsemon"
 UNIT_DIR="$HOME/.config/systemd/user"
@@ -123,7 +127,7 @@ if [ "$VERSION" = "latest" ]; then
   # How often it trips depends on whether the whole API response fits in
   # a single write before the pipe closes.
   API_JSON="$TMP/api.json"
-  curl -sf --proto '=https' --proto-redir '=https' --tlsv1.2 "https://api.github.com/repos/$REPO/releases/latest" -o "$API_JSON" || {
+  curl -sf --connect-timeout 15 --max-time 120 --proto '=https' --proto-redir '=https' --tlsv1.2 "https://api.github.com/repos/$REPO/releases/latest" -o "$API_JSON" || {
     echo "pulsemon: could not reach the GitHub API (latest release lookup failed)" >&2
     exit 1; }
   VERSION="$(grep -m1 '"tag_name"' "$API_JSON" | sed 's/.*"tag_name": *"//;s/".*//')"
@@ -141,8 +145,8 @@ fi
 
 BASE="https://github.com/$REPO/releases/download/$VERSION"
 
-curl -sfL --proto '=https' --proto-redir '=https' --tlsv1.2 -o "$TMP/$ASSET" "$BASE/$ASSET"
-curl -sfL --proto '=https' --proto-redir '=https' --tlsv1.2 -o "$TMP/$ASSET.sha256" "$BASE/$ASSET.sha256" || {
+curl -sfL --connect-timeout 15 --max-time 120 --proto '=https' --proto-redir '=https' --tlsv1.2 -o "$TMP/$ASSET" "$BASE/$ASSET"
+curl -sfL --connect-timeout 15 --max-time 120 --proto '=https' --proto-redir '=https' --tlsv1.2 -o "$TMP/$ASSET.sha256" "$BASE/$ASSET.sha256" || {
   echo "pulsemon: release $VERSION has no published $ASSET.sha256 digest — refusing to install" >&2
   echo "        (an unverified binary is worse than no update; check github.com/$REPO/releases/$VERSION)" >&2
   exit 1; }
@@ -219,10 +223,10 @@ PUBKEYS_PROTO=""
 case "$PUBKEYS_URL" in
 	https://*) PUBKEYS_PROTO="--proto =https --proto-redir =https --tlsv1.2" ;;
 esac
-curl -sfL $PUBKEYS_PROTO -o "$TMP/release_pubkeys" "$PUBKEYS_URL" || {
+curl -sfL --connect-timeout 15 --max-time 120 $PUBKEYS_PROTO -o "$TMP/release_pubkeys" "$PUBKEYS_URL" || {
   echo "pulsemon: could not fetch release_pubkeys from main — refusing to install an unverifiable binary" >&2
   exit 1; }
-curl -sfL --proto '=https' --proto-redir '=https' --tlsv1.2 -o "$TMP/$ASSET.sig" "$BASE/$ASSET.sig" || {
+curl -sfL --connect-timeout 15 --max-time 120 --proto '=https' --proto-redir '=https' --tlsv1.2 -o "$TMP/$ASSET.sig" "$BASE/$ASSET.sig" || {
   echo "pulsemon: release $VERSION has no published $ASSET.sig signature — refusing to install" >&2
   echo "        (the in-app updater requires it; a first install must not be weaker)" >&2
   exit 1; }
@@ -361,11 +365,11 @@ case "$PULSEMON_ADDR" in
   *)   HOST="localhost"; PULSEMON_ADDR=":$PULSEMON_ADDR" ;;
 esac
 PORT="${PULSEMON_ADDR##*:}"
-if curl -sf -g "http://$HOST:$PORT/api/healthz" >/dev/null 2>&1; then
+if curl -sf --max-time 5 -g "http://$HOST:$PORT/api/healthz" >/dev/null 2>&1; then
   echo "pulsemon: healthy — open http://$HOST:$PORT"
   echo "pulsemon: fronting with a TLS-terminating reverse proxy (Caddy/nginx https->http)?"
   echo "       add PULSEMON_TRUSTED_PROXIES=<proxy-ip> or the dashboard 403s — README 'Behind a reverse proxy'"
-elif curl -sfk -g "https://$HOST:$PORT/api/healthz" >/dev/null 2>&1; then
+elif curl -sfk --max-time 5 -g "https://$HOST:$PORT/api/healthz" >/dev/null 2>&1; then
   # [m17]#5: the install may already run with TLS (PULSEMON_CERT/PULSEMON_KEY
   # set, or a TLS-terminating proxy on the port) — an http-only probe
   # false-warned "not answering" on those installs. -k: this is an

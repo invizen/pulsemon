@@ -1966,8 +1966,8 @@ func TestM17InstallShAddrValidationAndHTTPSHealth(t *testing.T) {
 	if valIdx > unitIdx {
 		t.Errorf("the PULSEMON_ADDR allowlist check (%d) must run BEFORE the unit file write (%d) — an invalid value must fail before any file is written", valIdx, unitIdx)
 	}
-	httpIdx := strings.Index(sh, `curl -sf -g "http://$HOST:$PORT/api/healthz"`)
-	httpsIdx := strings.Index(sh, `curl -sfk -g "https://$HOST:$PORT/api/healthz"`)
+	httpIdx := strings.Index(sh, `curl -sf --max-time 5 -g "http://$HOST:$PORT/api/healthz"`)
+	httpsIdx := strings.Index(sh, `curl -sfk --max-time 5 -g "https://$HOST:$PORT/api/healthz"`)
 	warnIdx := strings.Index(sh, "is answering yet")
 	if httpIdx < 0 || httpsIdx < 0 || warnIdx < 0 {
 		t.Fatalf("the health probe must try http, then https, then warn (idx: %d, %d, %d)", httpIdx, httpsIdx, warnIdx)

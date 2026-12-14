@@ -50,7 +50,7 @@ func TestInstallPubkeysProtoPin(t *testing.T) {
 	if strings.Contains(s, `PUBKEYS_PROTO="--proto '=https' --tlsv1.2"`) {
 		t.Error("install.sh: the proto pin value carries shell quotes — the unquoted $PUBKEYS_PROTO expansion passes them to curl verbatim")
 	}
-	if !strings.Contains(s, `curl -sfL $PUBKEYS_PROTO -o "$TMP/release_pubkeys"`) {
+	if !strings.Contains(s, `curl -sfL --connect-timeout 15 --max-time 120 $PUBKEYS_PROTO -o "$TMP/release_pubkeys"`) {
 		t.Error("install.sh: the release_pubkeys curl no longer consumes $PUBKEYS_PROTO")
 	}
 
@@ -65,7 +65,7 @@ func TestInstallPubkeysProtoPin(t *testing.T) {
 	t.Run("https-argv", func(t *testing.T) {
 		const url = "https://raw.githubusercontent.com/invizen/pulsemon/main/release_pubkeys"
 		args, dir := protoArgv(t, block, url)
-		want := []string{"-sfL", "--proto", "=https", "--proto-redir", "=https", "--tlsv1.2", "-o", filepath.Join(dir, "release_pubkeys"), url}
+		want := []string{"-sfL", "--connect-timeout", "15", "--max-time", "120", "--proto", "=https", "--proto-redir", "=https", "--tlsv1.2", "-o", filepath.Join(dir, "release_pubkeys"), url}
 		if !reflect.DeepEqual(args, want) {
 			t.Fatalf("https URL curl argv = %q, want %q", args, want)
 		}
@@ -81,7 +81,7 @@ func TestInstallPubkeysProtoPin(t *testing.T) {
 	t.Run("file-argv", func(t *testing.T) {
 		const url = "file:///tmp/pm-fx/pubkeys"
 		args, dir := protoArgv(t, block, url)
-		want := []string{"-sfL", "-o", filepath.Join(dir, "release_pubkeys"), url}
+		want := []string{"-sfL", "--connect-timeout", "15", "--max-time", "120", "-o", filepath.Join(dir, "release_pubkeys"), url}
 		if !reflect.DeepEqual(args, want) {
 			t.Fatalf("file URL curl argv = %q, want %q (the PULSEMON_PUBKEYS_URL hook must stay unrestricted)", args, want)
 		}

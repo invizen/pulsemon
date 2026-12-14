@@ -8851,3 +8851,15 @@ release fetch.
 (nil-guarded for directly-constructed test servers; the field defaults
 to `context.Background()`).
 
+
+## m-batch-20261214-m32-install-robust
+
+**Question:** `install.sh` runs under `set -euo pipefail` with `$USER`
+referenced unguarded — unset in minimal/cron/systemd environments,
+`set -u` aborts the whole install — and every curl lacked a timeout,
+so a hung GitHub connection blocks the install forever.
+
+**Decision:** `USER="${USER:-$(id -un)}"` at the top; all five download
+curls get `--connect-timeout 15 --max-time 120`; both healthz curls get
+`--max-time 5`.
+
