@@ -2173,10 +2173,15 @@ func (s *Store) BackupTo(dst string) error {
 	if err != nil {
 		return err
 	}
+	// RemoveAll, not Remove: a failed VACUUM INTO can leave a journal
+	// sidecar inside stage, and os.Remove on a non-empty dir fails
+	// silently — leaking the .pulsemon-backup-* dir (with whatever the
+	// VACUUM wrote into it). Best-effort either way; the snapshot file
+	// itself is removed eagerly on every error path below.
+	defer func() { _ = os.RemoveAll(stage) }()
 	tmp := filepath.Join(stage, "backup."+NewID())
 	if _, err := s.Exec("VACUUM INTO ?", tmp); err != nil {
 		_ = os.Remove(tmp)
-		_ = os.Remove(stage)
 		return err
 	}
 	// VACUUM INTO creates the file with umask-filtered permissions; the
@@ -2185,7 +2190,6 @@ func (s *Store) BackupTo(dst string) error {
 	// world-readable.
 	if err := os.Chmod(tmp, 0o600); err != nil {
 		_ = os.Remove(tmp)
-		_ = os.Remove(stage)
 		return fmt.Errorf("chmod backup %s: %w", tmp, err)
 	}
 	if err := os.Rename(tmp, dst); err != nil {
@@ -2193,10 +2197,8 @@ func (s *Store) BackupTo(dst string) error {
 		// temp name: the rename is the last step, and a failed rename
 		// would otherwise strand the snapshot on disk.
 		_ = os.Remove(tmp)
-		_ = os.Remove(stage)
 		return err
 	}
-	_ = os.Remove(stage) // empty now; best-effort cleanup
 	return nil
 }
 

@@ -8983,3 +8983,16 @@ while the entry is still inside `knownGoodTTL` (same TTL the allow
 check enforces); the scheme is bound once and the three compares share
 it. Behavioural pins for the first two, a count pin for the third.
 
+
+## n-batch-20261214-n4-backup-stage
+
+**Question:** `BackupTo` cleaned its staging dir with `os.Remove` on
+three paths — a failed `VACUUM INTO` can leave a journal sidecar in
+the stage dir, and `os.Remove` on a non-empty dir fails silently,
+leaking `.pulsemon-backup-*` dirs in the data dir.
+
+**Decision:** one deferred `os.RemoveAll(stage)` covers every exit
+path. The finding's `BackupToCtx` suggestion is a design addition
+(new public API, no caller needs it yet) — deferred, recorded here so
+the omission is deliberate.
+
