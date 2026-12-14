@@ -558,6 +558,11 @@ var (
 	// alone still admits "password" and "qwerty123", the first entries of any
 	// cracking list. Maps to a 400 (a client error, not a 500).
 	errPasswordCommon = fmt.Errorf("password is too common — choose one not in the most-used passwords list")
+	// errUserChangedMidRotation: the account died (or the removal
+	// generation moved) between the handler's capture and the rotation's
+	// lock — the rotation aborts WITHOUT minting. The handler's error
+	// path clears the cookie; the user re-authenticates.
+	errUserChangedMidRotation = fmt.Errorf("user changed during password rotation")
 	// errUserExists is the ONLY db error AddUser maps to a user-facing
 	// message; every other db failure propagates as a raw error so the
 	// handler can 500 it (respondInternal) instead of misreporting it as

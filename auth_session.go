@@ -392,16 +392,16 @@ func (a *AuthState) dropUserSessionsExcept(username, keepTok string) {
 // hash, and the cache eviction stops a zombie riding it. A token-mint
 // failure fails CLOSED: when the hash already changed, no session of the
 // user may survive.
-// History: docs/DECISIONS.md → m11-password-change-session-rotation
-func (a *AuthState) RotateUserSessions(username string, cookieSecure bool) (string, error) {
+// History: docs/DECISIONS.md → m11-password-change-session-rotation,
+// m-batch-20261214-m4-rotation-generation-gate
+func (a *AuthState) RotateUserSessions(username string, cookieSecure bool, genBefore uint64) (string, error) {
 	// The minted session carries the hash the row carries NOW — the
 	// renewal binding (docs/DECISIONS.md ->
 	// m-batch-20261214-m3-session-hash-binding) compares against it.
-	// The query runs BEFORE
-	// a.mu (IsPattern — no lock across I/O); a read failure stamps ""
-	// (the session is inert at the next renewal — fail-closed, the same
-	// direction as the mint-error path below).
-	newHash, _ := userHashQuery(a, context.Background(), username)
+	// The query runs BEFORE a.mu (IsPattern — no lock across I/O); it
+	// doubles as the rotation's existence gate (a vanished user fails
+	// it — fail-closed, the same direction as the mint-error path).
+	newHash, hashErr := userHashQuery(a, context.Background(), username)
 	tok, err := newSessionTokenFn()
 	if err != nil {
 		a.dropUserSessionsExcept(username, "")
@@ -410,6 +410,21 @@ func (a *AuthState) RotateUserSessions(username string, cookieSecure bool) (stri
 	now := time.Now()
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	// Rotation gate: a removal-generation change (delete/disable after
+	// the handler's capture) OR a failed hash re-read drops the user's
+	// sessions WITHOUT minting. The abort deletes credGen (dropUserSessions
+	// semantics, NOT ++) so it cannot resurrect what RemoveUser cleaned.
+	if hashErr != nil || a.removeGen != genBefore {
+		for t, s := range a.sessions {
+			if s.user == username {
+				delete(a.sessions, t)
+			}
+		}
+		a.removeGen++
+		delete(a.credGen, username)
+		delete(a.userOKCache, username)
+		return "", errUserChangedMidRotation
+	}
 	for t, s := range a.sessions {
 		if s.user == username {
 			delete(a.sessions, t)
@@ -420,6 +435,16 @@ func (a *AuthState) RotateUserSessions(username string, cookieSecure bool) (stri
 	a.credGen[username]++
 	delete(a.userOKCache, username)
 	return tok, nil
+}
+
+// removeGenSnapshot captures the removal generation for the rotation
+// gate: the handler reads it BEFORE SetUserPassword commits, so a
+// delete/disable landing during the rotation aborts the mint instead of
+// returning a live session for a user that no longer exists.
+func (a *AuthState) removeGenSnapshot() uint64 {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.removeGen
 }
 
 // SessionCookieSecure reports the session's mint-time Secure pin (false

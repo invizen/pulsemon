@@ -7821,3 +7821,31 @@ the existence-only re-check used to pass it. Sabotage-verified. n4 test
 migrated to the new seam (sleep moves inside userHashQuery; coverage
 unchanged). Gate on esthero-zentest: gofmt, go vet, full
 `go test -race -count=1 -timeout 25m ./...`.
+
+## m-batch-20261214-m4-rotation-generation-gate (auth.go, auth_session.go, auth_handlers.go, 2026-12-14)
+
+**Decision:** `RotateUserSessions` takes the handler's `removeGen` capture
+(`genBefore`, read BEFORE `SetUserPassword` commits via
+`removeGenSnapshot`) and gates the mint: a removal-generation change OR a
+failed hash re-read (`userHashQuery` before the lock, IsPattern) drops every
+session of the user WITHOUT minting — `errUserChangedMidRotation`, the
+handler's existing error path clears the cookie. The abort deletes
+`credGen[username]` (dropUserSessions semantics, NOT `++`) so an aborted
+rotation cannot resurrect the entry RemoveUser cleaned up. The minted
+session stamps the re-read stored hash (the m3 binding). REVIEW-FINDING M4
+(external review, 2026-12-14), on top of
+m11-password-change-session-rotation.
+
+**Why:** the handler committed the new password and then minted
+unconditionally — a DELETE/Disable landing in the gap returned 200 +
+Set-Cookie for a user that no longer existed, and (with m3 absent) the
+orphaned token would validate for the recreated name. removeGen is global
+(a concurrent removal of ANOTHER user also aborts — fail-closed, rare,
+owner re-authenticates); the hash re-read doubles as the existence gate.
+
+**Pin:** TestRotateAbortsWhenUserRemovedMidRotation — capture, RemoveUser,
+rotate: no token, no credGen resurrection; the m11 rotation test's existing
+`genBefore` capture became the call-site argument (happy path unchanged).
+Sabotage-verified (gate condition neutered → mint proceeds → pin red).
+Gate on esthero-zentest: gofmt, go vet, full
+`go test -race -count=1 -timeout 25m ./...`.

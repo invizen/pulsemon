@@ -680,6 +680,10 @@ func (s *Server) handleAuthUserPassword(w http.ResponseWriter, r *http.Request) 
 		// session rotating over HTTPS must end up pinned Secure).
 		pin = pin || s.auth.SessionCookieSecure(tok)
 	}
+	// Capture the removal generation BEFORE the password commit: a
+	// delete/disable landing during the rotation aborts the mint.
+	// History: docs/DECISIONS.md -> m-batch-20261214-m4-rotation-generation-gate
+	genBefore := s.auth.removeGenSnapshot()
 	if err := s.auth.SetUserPassword(r.Context(), user, req.Password); err != nil {
 		// Client gone while queued on bcryptSem:
 		// nothing left to tell.
@@ -698,7 +702,7 @@ func (s *Server) handleAuthUserPassword(w http.ResponseWriter, r *http.Request) 
 		respondInternal(w, "change password", err)
 		return
 	}
-	newTok, err := s.auth.RotateUserSessions(user, pin)
+	newTok, err := s.auth.RotateUserSessions(user, pin, genBefore)
 	if err != nil {
 		// RotateUserSessions failed CLOSED (every session of the user is
 		// gone): log it and clear the client's now-dead cookie so the UI

@@ -285,7 +285,7 @@ func TestM11RotateUserSessionsDropsAllAndMints(t *testing.T) {
 	genBefore, credBefore := a.removeGen, a.credGen["admin"]
 	a.mu.Unlock()
 
-	newTok, err := a.RotateUserSessions("admin", true)
+	newTok, err := a.RotateUserSessions("admin", true, genBefore)
 	if err != nil {
 		t.Fatalf("RotateUserSessions: %v", err)
 	}
