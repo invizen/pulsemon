@@ -1158,7 +1158,7 @@ func probeHTTP(ctx context.Context, target string, timeout time.Duration, cert *
 		// so a pooled conn's cert is at most that old. A fresh handshake
 		// is forced only when the cert is stale, keeping the displayed
 		// expiry current without paying one handshake per probe.
-		hostKey := req.URL.Scheme + "://" + req.URL.Host
+		hostKey := strings.ToLower(req.URL.Scheme + "://" + req.URL.Host)
 		cert.mu.RLock()
 		lastRead, ok := cert.readTimes[hostKey]
 		na, hasNA := cert.notAfter[hostKey]
@@ -1257,7 +1257,7 @@ func probeHTTP(ctx context.Context, target string, timeout time.Duration, cert *
 			strings.EqualFold(req.URL.Scheme, "https") && !firstHopCertNA.IsZero()
 		mu.Unlock()
 		if writeCert {
-			hostKey := req.URL.Scheme + "://" + req.URL.Host
+			hostKey := strings.ToLower(req.URL.Scheme + "://" + req.URL.Host)
 			cert.mu.Lock()
 			now := time.Now()
 			cert.readTimes[hostKey] = now

@@ -8926,3 +8926,22 @@ or the 10-minute interval.
 exists (`startPolling` is idempotent, so its boot-time copy never runs
 again on the login path).
 
+
+## n-batch-20261214-n1-cache-keys
+
+**Question:** DNS names are case-insensitive (RFC 4343), and
+`redirectPins` already lowercased targets for exactly that reason —
+but `dnsResolver` keyed its singleflight calls and cache on the raw
+target, and `certTracker` keyed its per-host state on the raw
+`scheme://host`. "Router.Local" and "router.local" split both key
+spaces: duplicated resolution, duplicated cache entries, duplicated
+cert state.
+
+**Decision:** normalize ONCE per layer: `lookup` lowercases at entry
+(singleflight key + storeCache agree), `resolveICMP` lowercases before
+its cache read, and both `hostKey` construction sites in `http.go`
+wrap the key in `strings.ToLower`. The pin exercises the resolveICMP
+cache layer (the lookup-layer normalization is depth for the
+concurrent path; reverting only it leaves the pin green by design —
+the sabotage vector reverts the cache layer).
+

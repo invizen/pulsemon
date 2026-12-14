@@ -11,6 +11,7 @@ import (
 	"net"
 	"net/netip"
 	"os"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -899,6 +900,12 @@ var defaultDNS = newDNSResolver()
 // slow-but-healthy resolver that outlives a caller's sub-budget is not
 // discarded. History: docs/DECISIONS.md → m11-dns-callback-cache
 func (d *dnsResolver) lookup(ctx context.Context, target string) (*net.IPAddr, error) {
+	// DNS names are case-insensitive (RFC 4343): normalize the target ONCE
+	// here so the singleflight key and every cache key agree — a sensor
+	// named "Router.Local" and one named "router.local" must share ONE
+	// resolution and ONE cache entry, not duplicate them (the
+	// redirectPins map already lowercases for the same reason).
+	target = strings.ToLower(target)
 	// Capture the resolver once, before the shared goroutine is spawned: the
 	// shared call outlives this caller (tests and shutdown paths), so it must
 	// not read a mutable field after the caller has returned.
@@ -982,6 +989,7 @@ func (d *dnsResolver) resolveICMP(ctx context.Context, target string) (net.IP, e
 	}
 	var stale dnsCacheEntry
 	d.mu.RLock()
+	target = strings.ToLower(target) // case-insensitive DNS: one cache key per name (see lookup)
 	if e, ok := d.cache[target]; ok {
 		if time.Now().Before(e.expires) {
 			d.mu.RUnlock()
