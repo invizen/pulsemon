@@ -138,13 +138,22 @@ func (s *Server) handleUpdateCheck(w http.ResponseWriter, r *http.Request) {
 	// Miss (or an honored refresh): coalesce on ONE upstream fetch. The
 	// flight updates state under the lock at attempt and completion; the
 	// returned outcome is what every joining caller serves.
+	// A hung upstream fetch must not outlive server shutdown: thread the
+	// server-lifetime context (cancelled at shutdown) into the flight —
+	// the field defaults to context.Background(), and the nil guard keeps
+	// directly-constructed test servers safe.
+	// History: docs/DECISIONS.md -> m-batch-20261214-m31-checkctx.
+	sctx := s.shutdownCtx
+	if sctx == nil {
+		sctx = context.Background()
+	}
 	v, _, _ := updateCheckFlight.Do("latest", func() (any, error) {
 		updateCheckMu.Lock()
 		updateCheckAttemptAt = time.Now()
 		updateCheckMu.Unlock()
 
 		client := newUpdaterClient(10 * time.Second)
-		rel, err := fetchRelease(context.Background(), client, "latest")
+		rel, err := fetchRelease(sctx, client, "latest")
 
 		updateCheckMu.Lock()
 		defer updateCheckMu.Unlock()

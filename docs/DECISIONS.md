@@ -8840,3 +8840,14 @@ missing; a stat that succeeds or fails differently is a real error).
 The m10 source pin's body assertion was updated to the new shape in
 the same commit.
 
+
+## m-batch-20261214-m31-checkctx
+
+**Question:** the update-check singleflight fetched with
+`context.Background()` — a shutdown could not cancel an in-flight
+release fetch.
+
+**Decision:** thread the server-lifetime `shutdownCtx` into the flight
+(nil-guarded for directly-constructed test servers; the field defaults
+to `context.Background()`).
+
