@@ -65,6 +65,12 @@ type stormBucket struct {
 	queue       []stormEntry
 	queueIdx    map[string]int
 	flushArmed  bool
+	// flushStop is the per-arm stop channel: flushStorm closes it so an
+	// armed timer exits at once instead of holding alertWG until its
+	// window ends — during the shutdown pre-drain that stalled the drain
+	// and logged a false timeout warning. Guarded by stormMu.
+	// History: docs/DECISIONS.md -> m-batch-20261214-m16-storm-arm-stop.
+	flushStop chan struct{}
 }
 
 // stormLimitAddrs points at the package-level budget/window vars so the
@@ -203,6 +209,13 @@ func (pw *ProbeWorker) armStormFlushLocked(dir stormDir, now time.Time) {
 	// (that doubled the burst: the old flush zeroed the new window's count,
 	// permitting a second full budget <1ms later).
 	armedAt := b.windowStart
+	// Per-arm stop channel: the shutdown flush closes it so the armed
+	// timer exits at once instead of holding alertWG until its window
+	// ends (which stalled the pre-drain + logged a false timeout
+	// warning). History: docs/DECISIONS.md ->
+	// m-batch-20261214-m16-storm-arm-stop.
+	stopCh := make(chan struct{})
+	b.flushStop = stopCh
 	due := time.Until(b.windowStart.Add(*stormLimitAddrs[dir].window))
 	if due < 0 {
 		due = 0
@@ -210,10 +223,10 @@ func (pw *ProbeWorker) armStormFlushLocked(dir stormDir, now time.Time) {
 	// Track the flush in alertWG from ARM time: the arming caller is an alert
 	// path that already holds a launchAlert count (sendWebhook runs inside
 	// launchAlert), so this Add can never be the "Add called concurrently with
-	// Wait" case at counter 0. DrainAlerts JOINS a pending flush; the goroutine
-	// exits promptly on stopCtx, so shutdown is not delayed (a flush due
-	// within main's shutdown pre-drain fires before stopCtx cancels; one due
-	// after it drops — see shutdownAlerts).
+	// Wait" case at counter 0. DrainAlerts JOINS a pending flush; the
+	// per-arm stopCh lets the shutdown flush release it at once (a flush
+	// due within the pre-drain still fires first; one due after it drops —
+	// see shutdownAlerts).
 	pw.alertWG.Add(1)
 	go func() {
 		defer pw.alertWG.Done()
@@ -221,6 +234,7 @@ func (pw *ProbeWorker) armStormFlushLocked(dir stormDir, now time.Time) {
 		select {
 		case <-time.After(due):
 			pw.flushStorm(dir, armedAt)
+		case <-stopCh:
 		case <-pw.stopCtx.Done():
 		}
 	}()
@@ -249,6 +263,13 @@ func (pw *ProbeWorker) flushStorm(dir stormDir, armedAt time.Time) {
 		b.count = 0
 	}
 	b.flushArmed = false
+	// Release any armed timer for this bucket: it exits at once instead
+	// of holding alertWG until its window ends (the shutdown pre-drain
+	// joins only active work). Harmless when the timer already fired.
+	if b.flushStop != nil {
+		close(b.flushStop)
+		b.flushStop = nil
+	}
 	pw.stormMu.Unlock()
 	if len(q) == 0 {
 		return
@@ -468,6 +489,8 @@ func (pw *ProbeWorker) scheduleStormSummaryRetry(entries []stormEntry, dir storm
 		select {
 		case <-time.After(delay):
 		case <-pw.stopCtx.Done():
+			return
+		case <-pw.retrySleepCtx.Done():
 			return
 		}
 		if !pw.alertsEnabled() {

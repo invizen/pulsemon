@@ -8187,3 +8187,34 @@ on the target port: 200 + zero probes; control port: probe still
 fires). Sabotage-verified (live-listener skip removed -> self-probe
 -> 409 -> pin red). Gate on esthero-zentest: gofmt, go vet, full
 `go test -race -count=1 -timeout 25m ./...`.
+## m-batch-20261214-m16-storm-arm-stop (alerts_storm.go, alerts.go, probe.go, 2026-12-14)
+
+**Decision:** two shutdown-stall fixes. (1) stormBucket carries a
+per-arm `flushStop` channel: armStormFlushLocked creates it, the armed
+timer selects on it, and flushStorm closes it under stormMu — the
+shutdown flush releases the timer at once instead of it holding
+alertWG until its window ends. (2) New `retrySleepCtx` on ProbeWorker,
+cancelled at the TOP of shutdownAlerts (before the pre-drain): the
+three idle retry sleepers (recovery, error, storm summary) select on
+it and exit without cancelling active HTTP/SMTP deliveries (those ride
+stopCtx, cancelled later by StopAlerts). REVIEW-FINDING M16 (external
+review, 2026-12-14), on top of storm-bucket-refactor +
+m9-shutdown-drain-reap.
+
+**Why:** every shutdown during an active storm (or a sleeping retry)
+stalled the full 3s shutdownPreDrain — the armed timer / sleeper held
+alertWG while stopCtx only cancelled AFTER the drain — and logged a
+false "in-flight webhook deliveries may be aborted" warning.
+
+**Tradeoffs:** closing flushStop inside flushStorm also fires on
+normal window-end flushes (the timer already fired — harmless no-close
+race: the channel is captured per-arm and the goroutine is past its
+select). A retry sleeper cancelled mid-sleep does not re-offer — the
+process is shutting down; state rows are correct.
+
+**Pin:** TestStormShutdownArmedTimerDoesNotStallPreDrain (10-min-out
+armed timer + shrunk drains: summary delivered, NO drain-timeout
+warning, elapsed < 400ms). Sabotage-verified (stopCh case removed ->
+timer holds alertWG -> warning + stall -> pin red). Gate on
+esthero-zentest: gofmt, go vet, full `go test -race -count=1 -timeout
+25m ./...`.

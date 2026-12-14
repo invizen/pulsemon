@@ -414,6 +414,14 @@ var (
 // aborts what is genuinely hung at its next read; the short cleanup drain
 // reaps the aborting jobs.
 func shutdownAlerts(pw *ProbeWorker) {
+	// Release the idle retry sleepers FIRST: they hold alertWG while
+	// sleeping 60-90s, which would stall the pre-drain below (and log a
+	// false timeout warning) on every shutdown with a pending retry.
+	// Active deliveries ride stopCtx and are untouched.
+	// History: docs/DECISIONS.md -> m-batch-20261214-m16-storm-arm-stop.
+	if pw.retrySleepCancel != nil {
+		pw.retrySleepCancel()
+	}
 	// flush non-empty storm queues FIRST — a summary due after the
 	// pre-drain would drop on stopCtx, permanently for the recovery
 	// direction (alert_state already says "up"; no re-alert tick comes for

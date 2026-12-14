@@ -361,6 +361,8 @@ func (pw *ProbeWorker) scheduleRecoveryRetry(id, name, target, oldStatus, newSta
 		case <-time.After(delay):
 		case <-pw.stopCtx.Done():
 			return
+		case <-pw.retrySleepCtx.Done():
+			return
 		}
 		if !pw.alertRetryMayFire(id, newStatus) {
 			return // flapped back, paused, mid-delete, maintenance, or out of scope
@@ -387,6 +389,8 @@ func (pw *ProbeWorker) scheduleErrorRetry(id, name, target, oldStatus, newStatus
 		select {
 		case <-time.After(delay):
 		case <-pw.stopCtx.Done():
+			return
+		case <-pw.retrySleepCtx.Done():
 			return
 		}
 		if !pw.alertRetryMayFire(id, newStatus) {

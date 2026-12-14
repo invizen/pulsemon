@@ -511,6 +511,16 @@ type ProbeWorker struct {
 	stopCtx    context.Context
 	stopCancel context.CancelFunc
 
+	// retrySleepCtx bounds the IDLE retry sleepers (the 60-90s delayed
+	// recovery/error/storm-summary re-offers). shutdownAlerts cancels
+	// it BEFORE the pre-drain so the sleepers exit without holding
+	// alertWG through the drain — active HTTP/SMTP deliveries ride
+	// stopCtx and are untouched.
+	// History: docs/DECISIONS.md ->
+	// m-batch-20261214-m16-storm-arm-stop.
+	retrySleepCtx    context.Context
+	retrySleepCancel context.CancelFunc
+
 	// stats cache: the in-memory source of truth for the dashboard's
 	// per-sensor stats (v0.1.18). Written by doProbe (one append per probe)
 	// and by the startup warm-up; read by GetStats, which the API serves
@@ -630,6 +640,7 @@ const retentionSeconds int64 = 24 * 3600
 
 func NewProbeWorker(db *store.Store) *ProbeWorker {
 	ctx, cancel := context.WithCancel(context.Background())
+	retryCtx, retryCancel := context.WithCancel(context.Background())
 	pw := &ProbeWorker{
 		sensors:         make(map[string]*ProbeState),
 		loops:           make(map[string]context.CancelFunc),
@@ -653,6 +664,9 @@ func NewProbeWorker(db *store.Store) *ProbeWorker {
 		},
 		stopCtx:    ctx,
 		stopCancel: cancel,
+
+		retrySleepCtx:    retryCtx,
+		retrySleepCancel: retryCancel,
 	}
 	// Store a safe default BEFORE the first DB load so the alert hot path
 	// never derefs a nil snapshot, then replace it with the real DB state.
