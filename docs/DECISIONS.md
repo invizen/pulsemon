@@ -8706,3 +8706,15 @@ request that can never be built.
 `&permanentDeliveryError{...}` in `doWebhookPost`, so every classifier
 (downstream postJSON, retry scheduling) stands down immediately — a
 config error never enters the retry ladder.
+
+## m-batch-20261214-m22-gate-before-stamp
+
+**Question:** `maybeRealert` persisted the `alert_state` stamp BEFORE
+checking `pw.alertGates(c)` — an out-of-scope sensor (maintenance,
+routing) wrote SQLite every `realert_min`, and a fresh stamp delayed
+its first in-scope re-alert by up to `realert_min`.
+
+**Decision:** gate check FIRST, stamp second. The stamp-before-send
+invariant (m4-realert-persist-before-send — a failed stamp must not
+send) is preserved for every sensor that actually alerts; the
+parse-repair stamp path (degenerate last_ts) is untouched.

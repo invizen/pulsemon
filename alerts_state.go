@@ -122,6 +122,17 @@ func (pw *ProbeWorker) maybeRealert(ctx context.Context, c sensorConfig, status 
 	if now.Sub(t) < time.Duration(pw.realertMin())*time.Minute {
 		return
 	}
+	// Gate FIRST, stamp second: an out-of-scope sensor (maintenance,
+	// routing) must not write SQLite every realert_min, and a fresh
+	// stamp delays its first in-scope re-alert by up to realert_min.
+	// The stamp-before-send invariant below (m4-realert-persist-before-
+	// send) is preserved for every sensor that actually alerts.
+	// A sustained error re-alerts on its own schedule (error -> error is
+	// not a transition); only the maintenance + routing gates apply.
+	// History: docs/DECISIONS.md -> m-batch-20261214-m22-gate-before-stamp.
+	if !pw.alertGates(c) {
+		return
+	}
 	// stamp BEFORE sending and only send when the stamp persisted. A
 	// failed write (SQLITE_BUSY, disk full, read-only FS) leaves last_ts
 	// stale, so sending anyway re-alerts again on the very next tick
@@ -132,22 +143,18 @@ func (pw *ProbeWorker) maybeRealert(ctx context.Context, c sensorConfig, status 
 	if !pw.setAlertState(ctx, c.id, status, now) {
 		return
 	}
-	// A sustained error re-alerts on its own schedule (error -> error is
-	// not a transition); only the maintenance + routing gates apply.
-	if pw.alertGates(c) {
-		pw.launchAlert(func() {
-			switch out := pw.sendRealert(c.id, c.name, c.target, status, rttMs); {
-			case pw.shouldRetryDelivery(out):
-				pw.scheduleAlertRetry(c.id, status, now) // transient failure everywhere: try again soon, not in 30 min
-			case out == deliveryPermanent:
-				// every provider refused permanently (535 bad
-				// credentials, 401/403/404, ...). Backdating the stamp
-				// would re-send it every ~minute; the stamp already
-				// written above keeps it on the realert_min cadence.
-				log.Printf("alert: re-alert for sensor %s failed permanently on every provider; not retrying until the next re-alert interval", logSafe(c.id))
-			}
-		})
-	}
+	pw.launchAlert(func() {
+		switch out := pw.sendRealert(c.id, c.name, c.target, status, rttMs); {
+		case pw.shouldRetryDelivery(out):
+			pw.scheduleAlertRetry(c.id, status, now) // transient failure everywhere: try again soon, not in 30 min
+		case out == deliveryPermanent:
+			// every provider refused permanently (535 bad
+			// credentials, 401/403/404, ...). Backdating the stamp
+			// would re-send it every ~minute; the stamp already
+			// written above keeps it on the realert_min cadence.
+			log.Printf("alert: re-alert for sensor %s failed permanently on every provider; not retrying until the next re-alert interval", logSafe(c.id))
+		}
+	})
 }
 
 // setAlertState upserts a sensor's alert state on the capped probe-write
