@@ -156,10 +156,15 @@ func (s *Server) schedReconcile(ctx context.Context, now time.Time) {
 		s.schedEnter(ctx, active[0])
 		return
 	}
-	// No active window: clear a stale dismissal marker (housekeeping — the
+	// No active window: reset the empty-fleet log latch — a LATER
+	// empty-fleet window must log its own stand-by line, not inherit
+	// this window's silence (the latch only dedupes WITHIN one streak).
+	// Also clear a stale dismissal marker (housekeeping — the
 	// marker only suppresses entry under an occurrence that was running
-	// when the operator left; a future occurrence enters regardless of how
-	// stale the marker is).
+	// when the operator left; a future occurrence enters regardless of
+	// how stale the marker is).
+	// History: docs/DECISIONS.md -> m-batch-20261214-m11-latch-reset.
+	s.schedNoSensorsLogged = false
 	if v, err := s.db.GetSettingErr(maintDismissedAtSetting); err == nil && v != "" {
 		if err := s.db.SetSettingCtx(ctx, maintDismissedAtSetting, ""); err != nil {
 			log.Printf("maint-sched: clear dismissal: %v", err)

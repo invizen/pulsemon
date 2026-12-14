@@ -8569,3 +8569,13 @@ always".
 **Why {0,-1} candidates:** a midnight-spanning window started yesterday
 reaches into today; two days back can never reach (1439 + 1440 min
 still lands yesterday).
+
+## m-batch-20261214-m11-latch-reset
+
+**Question:** `schedNoSensorsLogged` was set once on an empty fleet and
+reset only after a successful non-empty `schedEnter` — every later
+empty-fleet window stayed permanently silent.
+
+**Decision:** `schedReconcile` resets the latch in its no-active-window
+branch, so each empty-fleet window logs its own stand-by line (the
+latch dedupes WITHIN one streak, not across windows).
