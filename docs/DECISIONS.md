@@ -8616,3 +8616,16 @@ arm's shapes exactly (deadline -> clean loss, cancel -> keeps its
 error). The pin asserts the GLOBALS moved not at all (`probeErrCount`,
 `pending`) — the result shape alone cannot tell the fix from the
 ctx.Done arm doing the same result after the wasted work.
+
+## m-batch-20261214-m15-purgeold-61st
+
+**Question:** `hasProbesOlderThan` probed `MIN(ts_ms)`: a paused >24h
+or slow (`interval_s > 1440`) sensor keeps its newest 60 probes
+forever, so MIN ages past the cutoff while the purgeable set (outside
+the tail) stays empty — every hourly pass took the write lock for a
+0-row DELETE.
+
+**Decision:** probe the (tail+1)-th newest row
+(`ORDER BY ts_ms DESC LIMIT 1 OFFSET seriesTailProbes`): `ErrNoRows`
+(tail covers everything) or `ts >= cutoff` -> skip. The covering
+index (sk, ts_ms) serves the OFFSET scan without row lookups.

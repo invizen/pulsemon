@@ -2101,9 +2101,28 @@ func (pw *ProbeWorker) purgeOld(ctx context.Context) {
 	}
 }
 
-// hasProbesOlderThan reports whether sensor sk has any probe row strictly
-// older than cutoffMS. MIN(ts_ms) on (sk, ts_ms) is a single index probe.
+// hasProbesOlderThan reports whether the sensor has probes OLDER than
+// the cutoff OUTSIDE its retained newest-seriesTailProbes tail. MIN(ts_ms)
+// alone is not enough: a paused >24h or slow (interval_s > 1440) sensor
+// keeps its tail forever, so MIN ages past the cutoff while the purgeable
+// set (everything outside the tail) stays empty — every hourly pass would
+// acquire the write lock for a 0-row DELETE. The COUNT guard closes that
+// (<= tail probes -> nothing purgeable, whatever their age); above the
+// tail the MIN is the oldest purgeable row (the tail holds the newest
+// rows, so the oldest row sits outside it). Both probes are covered-index
+// scans on (sk, ts_ms).
+// NOTE: the review's proposed OFFSET-tail+1 probe checks the NEWEST
+// purgeable row — a sensor can have a young one with older purgeable rows
+// beneath (TestPurgeOldNoEarlyDeletion), so the gate would skip real
+// work. History: docs/DECISIONS.md -> m-batch-20261214-m15-purgeold-tailguard.
 func hasProbesOlderThan(ctx context.Context, db *store.Store, sk int64, cutoffMS int64) (bool, error) {
+	var n int
+	if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM probes WHERE sk = ?`, sk).Scan(&n); err != nil {
+		return false, err
+	}
+	if n <= seriesTailProbes {
+		return false, nil // the tail covers everything — nothing purgeable
+	}
 	var minTS sql.NullInt64
 	if err := db.QueryRowContext(ctx, `SELECT MIN(ts_ms) FROM probes WHERE sk = ?`, sk).Scan(&minTS); err != nil {
 		return false, err
