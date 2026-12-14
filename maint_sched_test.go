@@ -146,6 +146,33 @@ func TestSchedManualResumeMidWindowIsNoOp(t *testing.T) {
 	assertStates(t, db, map[string]string{"a1": "active", "u1": "paused"})
 }
 
+// TestSchedManualLeaveMidWindowNotReEntered pins M1: a manual leave
+// mid-window must not be re-entered by the next tick ("manual always
+// wins" — the scheduler realizes it's already unpaused), and the next
+// day's occurrence enters normally.
+func TestSchedManualLeaveMidWindowNotReEntered(t *testing.T) {
+	db := newMaintTestDB(t, []string{maintSeedActive, maintSeedPaused})
+	srv := NewServer(db, NewProbeWorker(db))
+	now := time.Date(2026, 12, 14, 5, 0, 0, 0, time.Local)
+	insertTestWindow(t, db, store.MaintWindow{Repeat: "daily", StartMin: 5 * 60, DurMin: 45, Enabled: true})
+	ctx := context.Background()
+
+	srv.schedReconcile(ctx, now)                     // 05:00 enter
+	putMaint(t, srv, false)                          // 05:30 the operator resumes manually
+	srv.schedReconcile(ctx, now.Add(31*time.Minute)) // 05:31 — must NOT re-enter
+	srv.schedReconcile(ctx, now.Add(44*time.Minute)) // 05:44 still in window — must NOT re-enter
+
+	if db.GetSetting("maintenance_mode") != "0" {
+		t.Fatal("scheduler re-entered mid-window after a manual leave")
+	}
+	assertStates(t, db, map[string]string{"a1": "active", "u1": "paused"})
+
+	srv.schedReconcile(ctx, now.Add(24*time.Hour+5*time.Minute)) // next day 05:05 — new occurrence
+	if db.GetSetting("maintenance_mode") != "1" {
+		t.Fatal("next-day occurrence did not enter — dismissal marker over-suppresses")
+	}
+}
+
 // TestSchedLeaveInTxRechecksSource pins M2: schedLeave must re-verify the
 // source stamp INSIDE its write-locked tx. schedReconcile's pre-read is
 // lock-free; a manual leave+re-enter interleaved before the tx (stubbed

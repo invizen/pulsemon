@@ -7871,4 +7871,32 @@ package seam `schedPreLeaveSeam` (nil in production; tests stub a manual
 leave+re-enter at window end): mode stays "1", source "manual", sensors
 paused. Sabotage-verified (recheck condition neutered -> pin red). Gate
 on esthero-zentest: gofmt, go vet, full
-`go test -race -count=1 -timeout 25m ./...`.
+`go test -race -count=1 -timeout 25m ./...`.## m-batch-20261214-m1-manual-leave-dismissal (maint_sched.go, api_settings.go, 2026-12-14)
+
+**Decision:** the manual settings path stamps `maintenance_dismissed_at`
+(unix seconds) in the SAME tx as a manual leave; `schedReconcile` skips
+`schedEnter` while every active window's current occurrence began at or
+before the dismissal (`occurrenceStart` — today's StartMin for a start-day
+occurrence, yesterday's for a midnight-spanning one, AddDate for DST), and
+clears the marker when no window is active. A LATER occurrence (next day,
+new window) enters normally. REVIEW-FINDING M1 (external review, 2026-12-14).
+
+**Why:** the reconciler re-entered on the next 30s tick whenever a window was
+active and the mode was OFF — a manual leave mid-window was re-paused within
+one tick (permanently for a dur_min=1440 window), violating the file header's
+and the maintenance-scheduler entry's "manual always wins" contract (the
+user's stated semantics: "the scheduler realizes it's already unpaused").
+TestSchedManualResumeMidWindowIsNoOp missed it by jumping 05:30→05:46
+without a mid-window tick.
+
+**Mechanic notes:** the marker is stamped on ANY manual leave (a manual
+enter + manual leave mid-window has the same re-entry shape); garbage marker
+values fail open to the old behaviour; the marker is self-expiring by
+occurrence-start comparison, so the empty-active clear is housekeeping, not
+correctness. Boot reconciliation is unchanged (a window already running at
+boot enters — no manual leave has occurred).
+
+**Pin:** TestSchedManualLeaveMidWindowNotReEntered — enter 05:00, manual
+leave 05:30, ticks at 05:31/05:44 (no re-entry, sensors stay resumed), next
+day 05:05 tick (enters). Sabotage-verified. Gate on esthero-zentest: gofmt,
+go vet, full `go test -race -count=1 -timeout 25m ./...`.

@@ -16,6 +16,7 @@ import (
 	"database/sql"
 	"errors"
 	"log"
+	"strconv"
 	"strings"
 	"time"
 
@@ -36,6 +37,14 @@ const (
 	// leave (applySettingsTx in api_settings.go). An empty value means
 	// "nobody owns it" (mode off).
 	maintSourceSetting = "maintenance_source"
+
+	// maintDismissedAtSetting records when the operator last manually left
+	// maintenance (unix seconds). The reconciler must not re-enter an
+	// occurrence that was already running at the dismissal ("manual always
+	// wins" — the scheduler realizes it's already unpaused); a LATER
+	// occurrence enters normally. Stamped by the manual leave path in
+	// applySettingsTx; cleared when no window is active.
+	maintDismissedAtSetting = "maintenance_dismissed_at"
 )
 
 // windowActiveAt reports whether window w covers local time t. A window
@@ -67,6 +76,19 @@ func windowActiveAt(w store.MaintWindow, t time.Time) bool {
 		return true
 	}
 	return dayOK((today+6)%7) && mod < wrapEnd
+}
+
+// occurrenceStart returns the latest window-start instant ≤ t that began
+// the currently-active occurrence: today's StartMin for a start-day
+// occurrence, yesterday's StartMin for a midnight-spanning one. Only
+// meaningful for windows active at t (windowActiveAt). AddDate (not
+// Add(-24h)) keeps the calendar arithmetic DST-safe.
+func occurrenceStart(w store.MaintWindow, t time.Time) time.Time {
+	start := time.Date(t.Year(), t.Month(), t.Day(), 0, 0, 0, 0, t.Location()).Add(time.Duration(w.StartMin) * time.Minute)
+	if t.Before(start) {
+		start = start.AddDate(0, 0, -1) // active only via yesterday's midnight-spanning occurrence
+	}
+	return start
 }
 
 // StartMaintScheduler runs the reconcile loop on ctx: one immediate pass
@@ -121,8 +143,20 @@ func (s *Server) schedReconcile(ctx context.Context, now time.Time) {
 		if mode == "1" {
 			return // manual or scheduler already owns the mode — hands off
 		}
+		if s.dismissedCoversActive(active, now) {
+			return // the operator manually left mid-window — manual wins (the dismissal marker)
+		}
 		s.schedEnter(ctx, active[0])
 		return
+	}
+	// No active window: clear a stale dismissal marker (housekeeping — the
+	// marker only suppresses entry under an occurrence that was running
+	// when the operator left; a future occurrence enters regardless of how
+	// stale the marker is).
+	if v, err := s.db.GetSettingErr(maintDismissedAtSetting); err == nil && v != "" {
+		if err := s.db.SetSettingCtx(ctx, maintDismissedAtSetting, ""); err != nil {
+			log.Printf("maint-sched: clear dismissal: %v", err)
+		}
 	}
 	if mode != "1" {
 		return
@@ -134,6 +168,30 @@ func (s *Server) schedReconcile(ctx context.Context, now time.Time) {
 		schedPreLeaveSeam()
 	}
 	s.schedLeave(ctx)
+}
+
+// dismissedCoversActive reports whether the operator's last manual leave
+// (maintDismissedAtSetting) covers every active window — i.e. no active
+// window's current occurrence began after the dismissal. A manual leave
+// mid-window must not be re-entered ("manual always wins"); a LATER
+// occurrence (next day, new window) enters normally. A missing/garbage
+// marker fails open to the old behaviour (entry).
+func (s *Server) dismissedCoversActive(active []store.MaintWindow, now time.Time) bool {
+	v, err := s.db.GetSettingErr(maintDismissedAtSetting)
+	if err != nil || v == "" {
+		return false
+	}
+	d, err := strconv.ParseInt(v, 10, 64)
+	if err != nil {
+		return false // garbage marker: fail open to the old behaviour
+	}
+	dismissed := time.Unix(d, 0)
+	for _, w := range active {
+		if occurrenceStart(w, now).After(dismissed) {
+			return false // a newer occurrence began after the dismissal
+		}
+	}
+	return true
 }
 
 // schedEnter runs the store's enter transition on its own transaction and

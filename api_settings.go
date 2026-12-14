@@ -507,6 +507,15 @@ func (s *Server) applySettingsTx(w http.ResponseWriter, r *http.Request, req *se
 				respondInternal(w, "clear setting maintenance_source", err)
 				return maintenanceOutcome{}, false
 			}
+			// Record the manual leave so the scheduler does not
+			// re-enter mid-window ("manual always wins" — the scheduler
+			// realizes it's already unpaused). The marker suppresses
+			// entry for occurrences that began before it; a later
+			// occurrence enters normally. Same tx as the transition.
+			if err := store.SetSettingInTx(r.Context(), tx, maintDismissedAtSetting, strconv.FormatInt(time.Now().Unix(), 10)); err != nil {
+				respondInternal(w, "stamp maintenance dismissal", err)
+				return maintenanceOutcome{}, false
+			}
 			maintRes = maintenanceOutcome{ran: true, ids: ids}
 		}
 	}
