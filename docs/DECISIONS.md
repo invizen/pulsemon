@@ -8394,3 +8394,21 @@ never begins the body. The stale doc comment claiming net/http returns
 uncompressed path.
 
 Provenance: external review MINOR m3 (2026-12-14).
+## m-batch-20261214-minor-m8-maint-decode
+
+**Question:** `maint_api.go` was the only JSON handler calling
+`dec.Decode` directly — it accepted trailing garbage after the JSON
+value, mapped >1 MiB bodies to 400 instead of 413, and leaked the raw
+`err.Error()` on POST.
+
+**Decision:** both POST and PATCH use `decodeJSONBody` +
+`requestBodyErr` like every other handler; PATCH keeps its
+`req.Enabled == nil` shape check as a separate 400.
+
+**Why it matters:** the maintenance-window endpoints are
+admin-authed, but the leak/raw-error and 400-vs-413 shapes are
+inconsistent with the rest of the API surface — and the trailing-garbage
+acceptance silently ignored operator typos.
+
+Provenance: external review MINOR m8 (2026-12-14); cross-ref
+maintenance-scheduler.

@@ -34,8 +34,13 @@ func (s *Server) handleMaintWindows(w http.ResponseWriter, r *http.Request) {
 		var req maintWindowReq
 		dec := json.NewDecoder(r.Body)
 		dec.DisallowUnknownFields()
-		if err := dec.Decode(&req); err != nil {
-			respondWithError(w, http.StatusBadRequest, "invalid request body: "+err.Error())
+		// decodeJSONBody + requestBodyErr like every other JSON
+		// handler: trailing garbage is rejected, >1 MiB surfaces as
+		// 413, and the raw err.Error() no longer leaks on POST.
+		// History: docs/DECISIONS.md -> m-batch-20261214-minor-m8-maint-decode.
+		if err := decodeJSONBody(dec, &req); err != nil {
+			code, msg := requestBodyErr(err)
+			respondWithError(w, code, msg)
 			return
 		}
 		if msg := validateMaintWindow(&req); msg != "" {
@@ -85,7 +90,14 @@ func (s *Server) handleMaintWindowByID(w http.ResponseWriter, r *http.Request) {
 		}
 		dec := json.NewDecoder(r.Body)
 		dec.DisallowUnknownFields()
-		if err := dec.Decode(&req); err != nil || req.Enabled == nil {
+		// decodeJSONBody + requestBodyErr like every other JSON
+		// handler (m8-maint-decode).
+		if err := decodeJSONBody(dec, &req); err != nil {
+			code, msg := requestBodyErr(err)
+			respondWithError(w, code, msg)
+			return
+		}
+		if req.Enabled == nil {
 			respondWithError(w, http.StatusBadRequest, `body must be {"enabled": true|false}`)
 			return
 		}
