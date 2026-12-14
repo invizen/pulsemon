@@ -8432,3 +8432,23 @@ already-cancelled shape.
 
 Provenance: external review MINOR m1 (2026-12-14); cross-ref
 m2-bcryptsem-cpubudget.
+## m-batch-20261214-minor-m2-login-norenew
+
+**Question:** `POST /api/auth/login` was missing from authGate's
+`noRenew` list: re-logging in (or switching accounts) with an aged
+session cookie emitted a renewal `Set-Cookie` for the OLD token ahead of
+the new one, and the prior session was never revoked from `a.sessions`
+— an aged cookie kept working after re-login.
+
+**Decision:** (1) `/api/auth/login` joins the `noRenew` list (the handler
+mints a new session cookie; a renewal here would double-Set-Cookie).
+(2) `handleAuthLogin` drops every previous token the request carried
+(`sessionCookieValues` minus the new `tok`) via `DropSession` after
+`CreateSession` succeeds — the same drop mechanism logout uses.
+
+**Why drop by carried tokens, not all sessions:** an operator with
+several live devices must not be logged out everywhere by a re-login on
+one device; only the cookies THIS request presented are stale.
+
+Provenance: external review MINOR m2 (2026-12-14); cross-ref
+no-renew-cookie-stamp, m6-password-change-norenew-or-pin-rotate-error.

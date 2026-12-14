@@ -532,7 +532,12 @@ func (s *Server) authGate() http.Handler {
 				// session live, and a stamped check would delay the next
 				// real renewal by half a TTL. The stamp happens on the
 				// emit below.
-				noRenew := r.URL.Path == "/api/auth/logout" || r.URL.Path == "/api/auth/disable"
+				noRenew := r.URL.Path == "/api/auth/logout" || r.URL.Path == "/api/auth/disable" ||
+					r.URL.Path == "/api/auth/login"
+					// /api/auth/login mints a NEW session cookie: a renewal
+					// here would emit a second Set-Cookie carrying the old
+					// token ahead of the new one (and the handler drops the
+					// old session — m2-login-norenew).
 				if !noRenew && r.Method == http.MethodDelete {
 					if name, ok := strings.CutPrefix(r.URL.Path, "/api/auth/users/"); ok && strings.ToLower(name) == user {
 						noRenew = true

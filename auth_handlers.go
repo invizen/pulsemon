@@ -273,6 +273,17 @@ func (s *Server) handleAuthLogin(w http.ResponseWriter, r *http.Request) {
 	}
 	s.auth.loginSuccess(userKey, key)
 	s.auth.clearUserFail(userKey) // success resets the account's budget
+	// A re-login (or account switch) must not leave the prior session
+	// alive: drop every previous token the request carried (the new
+	// one excepted) so an aged cookie cannot keep working — and
+	// authGate's renewal cannot emit a second Set-Cookie for it
+	// (noRenew covers the renewal side).
+	// History: docs/DECISIONS.md -> m-batch-20261214-minor-m2-login-norenew.
+	for _, old := range sessionCookieValues(r) {
+		if old != tok {
+			s.auth.DropSession(old)
+		}
+	}
 	s.setAuthCookie(w, r, tok, false)
 	respondWithJSON(w, http.StatusOK, authStatusPayload{Enabled: true, Authed: true, User: strings.ToLower(req.Username), IsAdmin: s.auth.IsAdmin(r.Context(), strings.ToLower(req.Username)), Bootstrapped: true})
 }
