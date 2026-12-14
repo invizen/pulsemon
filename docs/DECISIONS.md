@@ -8306,3 +8306,24 @@ guarantee, so the only honest exit is failure.
 
 Provenance: external review M21 (2026-12-14); cross-ref
 m11-update-lock-hold-and-preupdate-lifecycle.
+## m-batch-20261214-m20-bounded-spawn
+
+**Question:** `spawnUpdateWatchdog` ran the synchronous `systemd-run`
+dispatch with bare `exec.Command` + unbounded `cmd.Run()` — the one
+updater command without `exec.CommandContext` + `WaitDelay`. A wedged
+D-Bus/systemd-run hung `handleUpdate` indefinitely while holding
+`updateMu` and the update flock, and `performRestart` never ran even
+though the client had already received `202 {"status":"restarting"}`.
+
+**Decision:** the systemd-run branch now runs under
+`exec.CommandContext` with `watchdogSpawnTimeout` (15s, package var so
+pins can shrink it) + `WaitDelay = 2s`, matching every other updater
+systemctl call. The plain (non-systemd) watchdog command stays detached
+unchanged — it is the long-running guard.
+
+**Why bounded beats a longer timeout:** the spawn's only job is queueing
+the transient unit; if that has not happened in 15s, the spawn is wedged
+and the restart path must proceed (or fail loudly) — holding the flock
+forever is strictly worse than a timeout error.
+
+Provenance: external review M20 (2026-12-14); cross-ref c1-watchdog-transient-service.

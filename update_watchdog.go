@@ -582,6 +582,13 @@ func watchdogTimeout() time.Duration {
 	return d
 }
 
+// watchdogSpawnTimeout bounds the synchronous systemd-run spawn: a wedged
+// D-Bus/systemd-run must not hang handleUpdate (it holds updateMu + the
+// update flock) and starve performRestart after the client already got
+// its 202.
+// History: docs/DECISIONS.md -> m-batch-20261214-m20-bounded-spawn.
+var watchdogSpawnTimeout = 15 * time.Second
+
 // spawnUpdateWatchdog detaches `pulsemon update --watchdog ...` (I2) so the
 // API's auto-restart path keeps a guardian after this process dies. The
 // watchdog polls healthz and rolls back to <exe>.prev if the new binary
@@ -605,7 +612,15 @@ func spawnUpdateWatchdog(exe, bus string) error {
 	// The plain (non-systemd) command IS the long-running
 	// watchdog and must stay detached.
 	if run := systemdRunPath(); run != "" && cmd.Path == run {
-		return cmd.Run()
+		// Bounded: every other systemctl call in the updater uses
+		// CommandContext + WaitDelay; this one was the unbounded
+		// exception (bare Run()). History: docs/DECISIONS.md ->
+		// m-batch-20261214-m20-bounded-spawn.
+		ctx, cancel := context.WithTimeout(context.Background(), watchdogSpawnTimeout)
+		defer cancel()
+		bcmd := exec.CommandContext(ctx, cmd.Path, cmd.Args[1:]...)
+		bcmd.WaitDelay = 2 * time.Second
+		return bcmd.Run()
 	}
 	return detachSpawn(cmd)
 }
