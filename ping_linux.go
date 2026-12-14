@@ -135,6 +135,13 @@ func (t *linuxDgram) readDgram(e *Engine) {
 		}
 		n, addr, err := read(buf)
 		if err != nil {
+			// Known transient/per-packet errors: continue (a burst must
+			// not feed the supervisor's give-up streak).
+			// History: docs/DECISIONS.md ->
+			// m-batch-20261214-m9-transient-recv-errors.
+			if errors.Is(err, syscall.EINTR) || errors.Is(err, syscall.EAGAIN) || errors.Is(err, syscall.ENOBUFS) {
+				continue
+			}
 			// errors.Is, not ==: ReadFrom wraps it in a *net.OpError.
 			if !errors.Is(err, net.ErrClosed) {
 				log.Printf("pulsemon: icmp reader (linux dgram): read: %v (reader stopping)", err)

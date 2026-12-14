@@ -8017,4 +8017,33 @@ staggerPhase > 5s; resume pre-sync; first probe must land ≤2.5s) +
 TestBulkResumeDropsLoopsForCappedRespawn (3 live loops → SetPausedMany
 → 0 loops → sync pass → 3 respawned). Sabotage-verified (wasPaused mark
 removed / drop block neutered → pins red). Gate on esthero-zentest:
-gofmt, go vet, full `go test -race -count=1 -timeout 25m ./...`.
+gofmt, go vet, full `go test -race -count=1 -timeout 25m ./...`.## m-batch-20261214-m9-transient-recv-errors (ping.go, ping_linux.go, ping_windows.go, 2026-12-14)
+
+**Decision:** all three reader loops (`Engine.readRaw`,
+`linuxDgram.readDgram`, `winDgram.readDgram`) now `continue` on known
+transient/per-packet receive errors instead of returning: EINTR /
+EAGAIN / ENOBUFS on POSIX, WSAECONNRESET / WSAEMSGSIZE / WSAENOBUFS on
+Windows. REVIEW-FINDING M9 part 1 (external review, 2026-12-14), on
+top of n4-reader-supervisor-and-windows-parity.
+
+**Why:** the supervisor gives the reader up permanently after 5
+near-immediate returns (`readerGaveUp` -> `EngineDead()` -> healthz
+dead). A burst of per-packet errors — an ICMP unreachable surfacing as
+10054 on a Winsock datagram socket, an oversized reply, a receive-buffer
+overrun — exited the reader each time and, 5 quick ones later, bricked
+ICMP monitoring fleet-wide until process restart, with a 1s reply
+blackout (`readerRestartDelay`) per transient error before that.
+
+**Part 2 — NOT asserted (flagged by the reviewer, unverifiable here):**
+the Windows `SOCK_DGRAM/IPPROTO_ICMP` runtime question (ping.exe uses
+iphlpapi; Winsock may reject the socket family outright). The gate box
+has no Windows host; the path is compile-verified only. If a Windows
+VSA service reports the socket unsupported, that is a follow-up with a
+real Windows box — the transient-continue fix is correct either way.
+
+**Pin:** TestReaderContinuesOnTransientErrors (ENOBUFS-forever readFn:
+pre-fix gave up at 5 calls; post-fix survives, calls >= 10) +
+TestTransientRecvErrorsWiredInAllReaders (source-shape for the
+Windows/raw paths). Sabotage-verified (transient-continue removed ->
+give-up fires). Gate on esthero-zentest: gofmt, go vet (linux +
+windows/amd64), full `go test -race -count=1 -timeout 25m ./...`.

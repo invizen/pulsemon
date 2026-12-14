@@ -158,6 +158,15 @@ func (t *winDgram) readDgram(e *Engine) {
 		}
 		n, from, err := windows.Recvfrom(fd, buf, 0)
 		if err != nil {
+			// Known transient/per-packet errors (an ICMP unreachable
+			// surfacing as 10054 on the datagram socket, an oversized
+			// reply, a receive-buffer overrun): continue — the socket is
+			// fine. A burst of them must not feed the supervisor's
+			// give-up streak. History: docs/DECISIONS.md ->
+			// m-batch-20261214-m9-transient-recv-errors.
+			if errors.Is(err, windows.WSAECONNRESET) || errors.Is(err, windows.WSAEMSGSIZE) || errors.Is(err, windows.WSAENOBUFS) {
+				continue
+			}
 			// WSAENOTSOCK (the handle was closed by stop) is the normal
 			// shutdown path — exit quietly. Any other error stops the reader
 			// (logged, never silent: a dead probe path must leave a trace).

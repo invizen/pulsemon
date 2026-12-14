@@ -13,6 +13,7 @@ import (
 	"os"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"golang.org/x/net/icmp"
@@ -516,6 +517,15 @@ func (e *Engine) readRaw() {
 		}
 		n, src, err := e.rawConn.ReadFrom(buf)
 		if err != nil {
+			// Known transient/per-packet errors: the socket is fine, this
+			// read failed — continue instead of returning. A burst of
+			// them must not feed the supervisor's give-up streak (5 in
+			// quick succession bricked ICMP until restart).
+			// History: docs/DECISIONS.md ->
+			// m-batch-20261214-m9-transient-recv-errors.
+			if errors.Is(err, syscall.EINTR) || errors.Is(err, syscall.EAGAIN) || errors.Is(err, syscall.ENOBUFS) {
+				continue
+			}
 			// errors.Is, not ==: ReadFrom wraps it in a *net.OpError, so the
 			// bare sentinel compare never matched.
 			if !errors.Is(err, net.ErrClosed) {
