@@ -1542,12 +1542,16 @@ func TestInstallerReadsPingGroupFromProc(t *testing.T) {
 	}
 	// The fixed read must survive the failure shape: set -euo pipefail
 	// with a PATH that lacks /usr/sbin (the non-root Debian shape —
-	// sysctl unreachable, tr still available).
-	out, err := exec.Command("bash", "-c", `set -euo pipefail; PATH=/usr/bin:/bin; PGG="$(tr '	' ' ' < /proc/sys/net/ipv4/ping_group_range 2>/dev/null || true)"; printf '%s' "$PGG"`).Output()
-	if err != nil {
-		t.Fatalf("the /proc read shape failed under empty PATH + pipefail: %v", err)
-	}
-	if len(out) == 0 {
-		t.Fatal("ping_group_range read produced nothing — the pin's premise (readable /proc) does not hold on this host")
+	// sysctl unreachable, tr still available). The live bash repro is
+	// Linux-only: the Windows CI leg has no real /proc, so the shape
+	// check above carries the pin there (batch-4 CI red lesson).
+	if runtime.GOOS == "linux" {
+		out, err := exec.Command("bash", "-c", `set -euo pipefail; PATH=/usr/bin:/bin; PGG="$(tr '	' ' ' < /proc/sys/net/ipv4/ping_group_range 2>/dev/null || true)"; printf '%s' "$PGG"`).Output()
+		if err != nil {
+			t.Fatalf("the /proc read shape failed under empty PATH + pipefail: %v", err)
+		}
+		if len(out) == 0 {
+			t.Fatal("ping_group_range read produced nothing — the pin's premise (readable /proc) does not hold on this host")
+		}
 	}
 }
