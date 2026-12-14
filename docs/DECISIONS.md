@@ -7955,4 +7955,34 @@ supported target class; the reuse attempt was never worth the stall.
 dripping 1B/50ms for 10s, probe timeout 30s: pre-fix the probe times
 out Lost (~30s); post-fix it returns healthy in well under 5s.
 Sabotage-verified. Gate on esthero-zentest: gofmt, go vet, full
+`go test -race -count=1 -timeout 25m ./...`.## m-batch-20261214-m10-cancelled-ctx-not-broken (ping.go, 2026-12-14)
+
+**Decision:** `pingHost` checks `ctx.Err()` before classifying a
+`SharedEngine` failure: a cancelled caller ctx (deadline fired during
+engine init) returns a clean Lost — no `Broken` flag, no
+`probeErrCount` bump. A `newEngineSeam` var (production `NewEngine`)
+lets the pin force the open-failure shape deterministically.
+REVIEW-FINDING M10 (external review, 2026-12-14), part 1 of 2.
+
+**Why:** the Windows boot-retry inside `NewEngine` can run up to 22.5s;
+a short-timeout pulse whose ctx expires mid-init got `Broken: true` +
+a `probeErrCount` bump — falsely tripping the degraded-ICMP healthz
+banner for a pulse that was merely cancelled. (The engine itself was
+already spared: `SharedEngine` never caches a cancelled-ctx failure.)
+
+**Part 2 — ACCEPTED, not fixed:** concurrent callers during the one-shot
+open still block on `initMu` ignoring `ctx.Done()`. Accepted because:
+(1) the window is the Windows boot retry only (Linux opens in
+milliseconds); (2) healthz is already decoupled (readers take only
+`sharedEngineMu`, never `initMu` — documented at `SharedEngine`);
+(3) a cancellable-wait redesign (done-channel/singleflight/TryLock-poll)
+touches subtle one-shot-init code that cannot be reproduced on the gate
+box (no Windows boot-retry there) — an untestable change to a
+correct-under-load path is a regression risk, not a fix. The blocking
+callers are bounded by the retry ceiling and release when it settles.
+
+**Pin:** TestPingHostCancelledCtxNotBroken — seam returns
+`context.Canceled`, cancelled ctx: Lost, no Broken, counter unmoved.
+Sabotage-verified (ctx check removed -> Broken + counter -> pin red).
+Gate on esthero-zentest: gofmt, go vet, full
 `go test -race -count=1 -timeout 25m ./...`.

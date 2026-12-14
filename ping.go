@@ -675,6 +675,12 @@ var (
 	initMu           sync.Mutex
 )
 
+// newEngineSeam is the test seam for SharedEngine's one-shot engine open
+// (the pattern: deleteRowsBatched, schedPreLeaveSeam): production is
+// NewEngine; pins stub it to force open-failure shapes without a real
+// socket. SharedEngine must call the seam, never NewEngine directly.
+var newEngineSeam = NewEngine
+
 // SharedEngine returns the process-wide ICMP engine, opening it on first use.
 // The open is memoized under the write lock: concurrent callers block until
 // it settles, and a failed open (both transports down) is cached for the
@@ -702,7 +708,7 @@ func SharedEngine(ctx context.Context) (*Engine, error) {
 	// boot-retry inside NewEngine can sleep up to 22.5s — healthz never
 	// waits on it, because EngineMode/EngineDead take only
 	// sharedEngineMu's read lock and never touch initMu.
-	e, err := NewEngine(ctx)
+	e, err := newEngineSeam(ctx)
 	if err != nil {
 		// a CANCELLED caller ctx (a short-timeout sensor's PingNow at
 		// boot, racing the Windows up-to-22.5s retryOpenDgram loop) is not a
@@ -1052,6 +1058,13 @@ func pingHost(ctx context.Context, target string, timeout time.Duration, dns *dn
 	}
 	e, err := SharedEngine(ctx)
 	if err != nil {
+		// A cancelled caller ctx (deadline fired during engine init) is
+		// not a broken engine — the pulse is cancelled, not the ICMP
+		// path; marking Broken would trip the degraded banner falsely.
+		// History: docs/DECISIONS.md -> m-batch-20261214-m10-cancelled-ctx-not-broken.
+		if ctx.Err() != nil {
+			return PingResult{Lost: true, Error: ctx.Err(), ResolvedIP: dst.String()}
+		}
 		probeErrCount.Add(1)
 		return PingResult{Lost: true, Error: err, ResolvedIP: dst.String(), Broken: true}
 	}
