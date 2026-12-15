@@ -1,29 +1,22 @@
-# pulsemon v1.4.1
+# pulsemon v1.5.0
 
 ## What's new
 
-Hardening and small fixes from the final external-review batch — no
-user-visible feature changes.
+### Scheduled silent time
+- New "Silent hours" section in the Alerts modal: recurring windows
+  (daily or weekly, start–end times, midnight wrap supported) that
+  mute alert delivery while the fleet keeps watching — probes, status
+  transitions, and the event log all keep running.
+- When a silent window ends, alerts resume at the normal re-alert
+  cadence — no overnight flood of everything that happened while you
+  slept.
+- Maintenance mode wins when both are active. Scheduled maintenance
+  windows (which pause probes) are unchanged; silent windows never
+  pause probing.
 
-### Fixes and hardening
-- Case-insensitive DNS: mixed-case hostnames no longer duplicate
-  probe resolution, cache entries, or TLS certificate state.
-- Request-scoped database reads: a cancelled HTTP request now also
-  cancels the database work behind it (sensor tags, user list, TLS
-  settings responses).
-- Login throttling: bracketed IPv6 trusted-proxy entries parse;
-  failed-login tallies no longer accumulate against expired
-  exemptions; the CSRF origin check computes the request scheme once.
-- Settings: sending both the legacy `webhook_url` and a
-  `google_chat` provider entry in one save is now rejected with a
-  clear error instead of silently picking one.
-- TLS panel: port-only updates work again (the form previously
-  required both certificate files); certificate and key are still
-  enforced as a pair.
-- SMTP: out-of-range ports fall back to 587 instead of being stored.
-- Alerts: storm summaries format provider bodies lazily; the
-  re-alert cache no longer parses timestamps twice.
-- Updater: cleaner restart-helper error reporting, safer `.prev`
-  rollback handling, single release-binary hash in signing output.
-- Backup: staging directories are always cleaned up, even after a
-  failed backup.
+### Toolbar polish
+- The New Sensor control is now a compact icon button in the header,
+  matching the theme, alerts, and settings controls.
+- Header icon buttons are optically centered.
+
+The fleet keeps its pulse even when you don't want to hear it.
