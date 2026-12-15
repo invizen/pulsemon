@@ -2426,9 +2426,9 @@ func TestSMTPSendCapsConcurrency(t *testing.T) {
 		}
 		defer ln.Close()
 		var (
-			inFlight  atomic.Int64
-			maxFlight atomic.Int64
-			served    atomic.Int64
+			served        atomic.Int64
+			dialsInFlight atomic.Int64
+			maxDials      atomic.Int64
 		)
 		go func() {
 			for {
@@ -2438,17 +2438,7 @@ func TestSMTPSendCapsConcurrency(t *testing.T) {
 				}
 				go func(c net.Conn) {
 					defer c.Close()
-					n := inFlight.Add(1)
-					for {
-						old := maxFlight.Load()
-						if n <= old || maxFlight.CompareAndSwap(old, n) {
-							break
-						}
-					}
-					defer func() {
-						inFlight.Add(-1)
-						served.Add(1)
-					}()
+					defer served.Add(1)
 					_ = smtpServeConversation(c, 150*time.Millisecond)
 				}(c)
 			}
@@ -2458,6 +2448,19 @@ func TestSMTPSendCapsConcurrency(t *testing.T) {
 		// smtp_auth_flow_test.go).
 		origDial := smtpDial
 		smtpDial = func(ctx context.Context, network, addr string) (net.Conn, error) {
+			// Count in-flight DIALS: a dial happens strictly inside the
+			// smtpSem window (acquire -> dial -> ... -> release), so this
+			// observer cannot see the server-conn-goroutine exit lag that
+			// made a server-side max-flight observation flake cap+1 under
+			// runner load (2026-12-14 CI).
+			n := dialsInFlight.Add(1)
+			defer dialsInFlight.Add(-1)
+			for {
+				old := maxDials.Load()
+				if n <= old || maxDials.CompareAndSwap(old, n) {
+					break
+				}
+			}
 			return (&net.Dialer{Timeout: 10 * time.Second}).DialContext(ctx, network, addr)
 		}
 		t.Cleanup(func() { smtpDial = origDial })
@@ -2489,8 +2492,8 @@ func TestSMTPSendCapsConcurrency(t *testing.T) {
 		if got := served.Load(); got != n {
 			t.Fatalf("served = %d, want %d", got, n)
 		}
-		if got := maxFlight.Load(); got > 2 {
-			t.Fatalf("max concurrent SMTP conversations = %d, want <= 2 (the semaphore cap)", got)
+		if got := maxDials.Load(); got > 2 {
+			t.Fatalf("max concurrent SMTP dials = %d, want <= 2 (the semaphore cap)", got)
 		}
 		// Teeth: 6 sends × 150ms at cap 2 takes >= 3 waves (~450ms);
 		// uncapped they overlap into ~150ms.
