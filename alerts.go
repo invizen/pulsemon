@@ -154,6 +154,7 @@ func (pw *ProbeWorker) alertGateConsumer(id string, ch chan func(), idleDur time
 // on, routing stays put, and the hot path is lock-free.
 type alertSettings struct {
 	maintenance bool            // maintenance_mode == "1"
+	silent      bool            // silent_active == "1" (scheduled silent time)
 	scope       string          // alert_scope, normalized to "all" when empty
 	filter      map[string]bool // alert_filter items (tag names, or sensor ids)
 	realertMin  int             // realert_min (0 = alert once only)
@@ -192,6 +193,11 @@ func loadAlertSettings(db *store.Store) (*alertSettings, error) {
 	s := defaultAlertSettings()
 
 	s.maintenance = m["maintenance_mode"] == "1"
+	// silent_active is DERIVED state the maintenance scheduler writes from
+	// the silent-window schedule (schedReconcileSilent) — same snapshot,
+	// same last-good guarantee: a settings hiccup mid-window never
+	// re-arms delivery.
+	s.silent = m["silent_active"] == "1"
 
 	scope := m["alert_scope"]
 	if scope == "" {
@@ -268,12 +274,15 @@ func (pw *ProbeWorker) alertSettings() *alertSettings {
 	return defaultAlertSettings()
 }
 
-// alertsEnabled reports whether any alert may fire: maintenance mode
-// silences everything. It reads the SNAPSHOT, not the DB: a transient DB
-// lock between reloads must never read maintenance_mode as "0" and fire
-// alerts during maintenance.
+// alertsEnabled reports whether any alert may fire: maintenance mode and
+// scheduled silent time both silence everything (silent time keeps probes
+// and event logging running — it mutes DELIVERY only). It reads the
+// SNAPSHOT, not the DB: a transient DB lock between reloads must never
+// read maintenance_mode or silent_active as "0" and fire alerts during
+// either.
 func (pw *ProbeWorker) alertsEnabled() bool {
-	return !pw.alertSettings().maintenance
+	s := pw.alertSettings()
+	return !s.maintenance && !s.silent
 }
 
 // alertableTransition reports whether a status CHANGE sends an alert.

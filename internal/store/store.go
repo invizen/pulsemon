@@ -929,6 +929,16 @@ var schemaMigrations = []schemaMigration{
 			return nil
 		},
 	},
+	{
+		// 17: purpose discriminator on maintenance_windows — "maintenance"
+		// (drive the maintenance transitions, the original meaning) or
+		// "silent" (scheduled silent time: probes keep running, alerts
+		// mute). The guarded ALTER is the replay guard; legacy rows take
+		// the default.
+		name: "maintenance_windows.purpose column",
+		run: addColumnIfMissing("maintenance_windows", "purpose",
+			`ALTER TABLE maintenance_windows ADD COLUMN purpose TEXT NOT NULL DEFAULT 'maintenance'`),
+	},
 }
 
 // schemaVersionHead is the applied-migration count a fully-migrated DB

@@ -9069,3 +9069,37 @@ blocks exactly-one-file-selected and builds a conditional payload
 (port-only stays legal). Source-shape pins against the real app.js;
 the new pin file rides the CI mjs list in the same commit.
 
+## feature-20261215-silent-time
+
+**Question:** scheduled maintenance pauses probes AND mutes alerts —
+but sometimes the fleet should keep watching (and logging) while the
+operator sleeps: errors recorded, status transitions logged, only alert
+DELIVERY silenced. ("Scheduled silent time / do-not-disturb.")
+
+**Decision:** reuse the v1.4.0 window machinery — one table
+(`maintenance_windows`), one CRUD surface (`/api/maintenance-windows`),
+one reconciler — with a `purpose` discriminator (`migration 17`,
+default `maintenance` for legacy rows): `maintenance` drives the
+mode transitions; `silent` sets the DERIVED `silent_active` setting,
+which the alert-settings snapshot reads (`alertSettings.silent`) and
+`alertsEnabled()` gates alongside maintenance. Probes, status
+transitions, and event logging never consult the flag — silent time
+mutes delivery only, so the event log keeps the full overnight picture.
+The flag is write-on-transition by the reconciler (idempotent, crash-
+safe: purely derived from the window table, the boot pass self-heals a
+stale value), and the snapshot reload rides the same
+`reloadAlertSettings` seam as the maintenance transitions, so the
+last-good-state guarantee extends to silent windows for free. Window
+exit does not flood: alerts resume at the normal re-alert cadence
+(consistent with the maintenance-exit suppression precedent).
+Maintenance mode wins when both are active (it already mutes
+everything); silent windows never touch `maintenance_mode`/`_source`
+and maintenance windows never set `silent_active` (the purpose split
+in `schedReconcile` — pinned both directions). UI lives in the Alerts
+modal (alert-routing concern), rendering the shared feed filtered to
+`purpose === "silent"`; the UI never writes `silent_active` itself.
+Pins: `silent_test.go` (store round-trip, reconciler flag-only, no
+cross-contamination, delivery-level mute with positive control, API
+purpose validation) + `web/test/silent_frontend.test.mjs`; each
+sabotage-verified (gate line, flag write, purpose split, snapshot
+load, create purpose).

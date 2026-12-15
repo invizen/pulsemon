@@ -514,6 +514,48 @@
         </div>
       </div>
 
+      <!-- Silent hours (scheduled silent time: same window shape as the
+           maintenance scheduler, purpose "silent" — probes keep running,
+           alert delivery mutes while a window is active) -->
+      <div class="border border-surface-800 rounded-lg p-3 bg-surface-950/40 space-y-2.5">
+        <div class="flex items-center justify-between">
+          <span class="font-semibold text-slate-300 flex items-center gap-1.5"><i class="ph-bold ph-moon-stars text-slate-400"></i> Silent hours</span>
+          <button type="button" data-act="silentFormToggle" class="px-2.5 py-1 rounded-lg bg-surface-800 border border-surface-700 text-slate-300 hover:text-white text-[11px] font-mono transition">+ Add</button>
+        </div>
+        <p class="text-[11px] text-slate-500">Recurring windows silence alert delivery while probes keep running — status transitions and events are still logged. Maintenance mode always wins; alerts resume at normal cadence when a window ends.</p>
+        <div id="silent-list" class="space-y-1"></div>
+        <div id="silent-empty" class="hidden text-[11px] text-slate-600 font-mono">No silent hours scheduled.</div>
+        <form id="silent-form" class="hidden space-y-2 border-t border-surface-800 pt-2">
+          <div class="flex items-center gap-2">
+            <input id="silent-label" type="text" maxlength="64" placeholder="Label (optional)" class="flex-1 min-w-0 bg-surface-900 border border-surface-700 rounded-lg px-2.5 py-1.5 text-[12px] font-mono text-slate-200 focus:outline-none">
+            <select id="silent-repeat" class="bg-surface-900 border border-surface-700 rounded-lg px-2 py-1.5 text-[12px] font-mono text-slate-200">
+              <option value="daily">Daily</option>
+              <option value="weekly">Weekly</option>
+            </select>
+          </div>
+          <div id="silent-days" class="hidden flex-wrap gap-1">
+            <label class="flex items-center gap-1 px-1.5 py-0.5 rounded border border-surface-700 bg-surface-900 text-[11px] font-mono text-slate-300"><input type="checkbox" value="0" class="accent-emerald-500">Sun</label>
+            <label class="flex items-center gap-1 px-1.5 py-0.5 rounded border border-surface-700 bg-surface-900 text-[11px] font-mono text-slate-300"><input type="checkbox" value="1" class="accent-emerald-500">Mon</label>
+            <label class="flex items-center gap-1 px-1.5 py-0.5 rounded border border-surface-700 bg-surface-900 text-[11px] font-mono text-slate-300"><input type="checkbox" value="2" class="accent-emerald-500">Tue</label>
+            <label class="flex items-center gap-1 px-1.5 py-0.5 rounded border border-surface-700 bg-surface-900 text-[11px] font-mono text-slate-300"><input type="checkbox" value="3" class="accent-emerald-500">Wed</label>
+            <label class="flex items-center gap-1 px-1.5 py-0.5 rounded border border-surface-700 bg-surface-900 text-[11px] font-mono text-slate-300"><input type="checkbox" value="4" class="accent-emerald-500">Thu</label>
+            <label class="flex items-center gap-1 px-1.5 py-0.5 rounded border border-surface-700 bg-surface-900 text-[11px] font-mono text-slate-300"><input type="checkbox" value="5" class="accent-emerald-500">Fri</label>
+            <label class="flex items-center gap-1 px-1.5 py-0.5 rounded border border-surface-700 bg-surface-900 text-[11px] font-mono text-slate-300"><input type="checkbox" value="6" class="accent-emerald-500">Sat</label>
+          </div>
+          <div class="flex flex-wrap items-center gap-2">
+            <label for="silent-start" class="text-[11px] text-slate-500 font-mono">Start</label>
+            <input id="silent-start" type="time" value="23:00" class="bg-surface-900 border border-surface-700 rounded-lg px-2 py-1 text-[12px] font-mono text-slate-200">
+            <label for="silent-end" class="text-[11px] text-slate-500 font-mono">End</label>
+            <input id="silent-end" type="time" value="07:00" class="bg-surface-900 border border-surface-700 rounded-lg px-2 py-1 text-[12px] font-mono text-slate-200">
+            <span class="ml-auto flex items-center gap-2">
+              <button type="button" data-act="silentFormToggle" class="px-2.5 py-1 rounded-lg bg-surface-800 border border-surface-700 text-slate-400 hover:text-white text-[11px] font-mono transition">Cancel</button>
+              <button type="submit" class="px-2.5 py-1 rounded-lg bg-ok/15 border border-ok/40 text-ok hover:bg-ok/25 text-[11px] font-mono transition">Add window</button>
+            </span>
+          </div>
+          <div id="silent-err" class="hidden text-[11px] text-bad font-mono"></div>
+        </form>
+      </div>
+
       <div id="alert-msg" class="hidden text-[12px] font-mono px-3 py-2 rounded-lg border"></div>
     </div>
 

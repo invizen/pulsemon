@@ -35,7 +35,23 @@ type MaintWindow struct {
 	StartMin  int    `json:"start_min"`
 	DurMin    int    `json:"dur_min"`
 	Enabled   bool   `json:"enabled"`
+	Purpose   string `json:"purpose"`
 	CreatedAt string `json:"created_at"`
+}
+
+// Window purposes: "maintenance" drives the maintenance-mode transitions
+// (probes pause); "silent" is scheduled silent time (probes keep running,
+// alerts mute). The discriminator rides the same table + CRUD surface —
+// one schedule shape, two effects.
+const (
+	PurposeMaintenance = "maintenance"
+	PurposeSilent      = "silent"
+)
+
+// ValidPurpose reports whether p is a known window purpose ("" is accepted
+// as the default at insert time by callers, never stored).
+func ValidPurpose(p string) bool {
+	return p == PurposeMaintenance || p == PurposeSilent
 }
 
 // ListMaintWindows returns every window, oldest first (created_at, id as
@@ -43,7 +59,7 @@ type MaintWindow struct {
 // renders disabled rows greyed so an operator can re-enable without
 // re-creating.
 func (db *Store) ListMaintWindows(ctx context.Context) ([]MaintWindow, error) {
-	rows, err := db.QueryContext(ctx, `SELECT id, label, repeat_kind, days, start_min, dur_min, enabled, created_at
+	rows, err := db.QueryContext(ctx, `SELECT id, label, repeat_kind, days, start_min, dur_min, enabled, purpose, created_at
 		FROM maintenance_windows ORDER BY created_at, id`)
 	if err != nil {
 		return nil, err
@@ -59,7 +75,7 @@ func (db *Store) ListMaintWindows(ctx context.Context) ([]MaintWindow, error) {
 			days    string
 			enabled int
 		)
-		if err := rows.Scan(&w.ID, &w.Label, &w.Repeat, &days, &w.StartMin, &w.DurMin, &enabled, &w.CreatedAt); err != nil {
+		if err := rows.Scan(&w.ID, &w.Label, &w.Repeat, &days, &w.StartMin, &w.DurMin, &enabled, &w.Purpose, &w.CreatedAt); err != nil {
 			return nil, err
 		}
 		w.Days = parseMaintDays(days)
@@ -82,14 +98,17 @@ func (db *Store) InsertMaintWindow(ctx context.Context, w MaintWindow) (MaintWin
 	if w.ID == "" {
 		w.ID = NewID()
 	}
+	if w.Purpose == "" {
+		w.Purpose = PurposeMaintenance
+	}
 	w.CreatedAt = Now()
 	enabled := 0
 	if w.Enabled {
 		enabled = 1
 	}
-	_, err := db.ExecContext(ctx, `INSERT INTO maintenance_windows (id, label, repeat_kind, days, start_min, dur_min, enabled, created_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-		w.ID, w.Label, w.Repeat, formatMaintDays(w.Days), w.StartMin, w.DurMin, enabled, w.CreatedAt)
+	_, err := db.ExecContext(ctx, `INSERT INTO maintenance_windows (id, label, repeat_kind, days, start_min, dur_min, enabled, purpose, created_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		w.ID, w.Label, w.Repeat, formatMaintDays(w.Days), w.StartMin, w.DurMin, enabled, w.Purpose, w.CreatedAt)
 	if err != nil {
 		return MaintWindow{}, err
 	}

@@ -1,6 +1,9 @@
-// Scheduled maintenance: recurring windows that drive the EXISTING
-// maintenance-mode transitions. The reconciler is idempotent and
-// manual-wins: it enters at a window's start only when the mode is OFF,
+// Scheduled windows: recurring windows that drive the EXISTING
+// maintenance-mode transitions, plus SCHEDULED SILENT TIME — silent
+// windows (purpose "silent") never touch the mode; they set the derived
+// silent_active setting that mutes alert DELIVERY while probes, status
+// transitions, and event logging keep running. The reconciler is idempotent
+// and manual-wins: it enters at a window's start only when the mode is OFF,
 // and leaves at the last window's end only when the SCHEDULER owns the
 // mode (maintenance_source = "sched:<window id>"). A manual toggle always
 // wins — mode ON with a "manual" source is never touched, and a manual
@@ -45,6 +48,14 @@ const (
 	// occurrence enters normally. Stamped by the manual leave path in
 	// applySettingsTx; cleared when no window is active.
 	maintDismissedAtSetting = "maintenance_dismissed_at"
+
+	// silentActiveSetting is the DERIVED "a silent window is active right
+	// now" flag ("1" / ""): scheduled silent time keeps probes running and
+	// mutes alert delivery via the alert-settings snapshot (silent_active
+	// is read by loadAlertSettings). Purely derived state — recomputed
+	// from the window table every tick — so a crash mid-window self-heals
+	// on the boot pass; nothing else writes it.
+	silentActiveSetting = "silent_active"
 )
 
 // windowActiveAt reports whether window w covers local time t. A window
@@ -118,24 +129,36 @@ func (s *Server) StartMaintScheduler(ctx context.Context) {
 	}
 }
 
-// schedReconcile is one pass: compute the active-window set, then move the
-// mode toward it — enter when a window is active and the mode is OFF,
-// leave when no window is active and the scheduler owns the mode. Every
-// read failure skips the tick (the next one retries). A transition is one
-// transaction that stamps/clears maintenance_source atomically with the
-// mode flag, so a crash can never strand the mode with an unknown owner.
+// schedReconcile is one pass: compute the active-window set per purpose,
+// then move the mode toward it — enter when a window is active and the
+// mode is OFF, leave when no window is active and the scheduler owns the
+// mode. Every read failure skips the tick (the next one retries). A
+// transition is one transaction that stamps/clears maintenance_source
+// atomically with the mode flag, so a crash can never strand the mode
+// with an unknown owner.
+//
+// SILENT windows are reconciled FIRST and unconditionally: they never
+// touch the maintenance mode (probes keep running), and the maintenance
+// path must never see them — a silent window entering would otherwise
+// pause the fleet it exists to keep watching.
 func (s *Server) schedReconcile(ctx context.Context, now time.Time) {
 	wins, err := s.db.ListMaintWindows(ctx)
 	if err != nil {
 		log.Printf("maint-sched: list windows: %v", err)
 		return
 	}
-	var active []store.MaintWindow
+	var active, silentActive []store.MaintWindow
 	for _, w := range wins {
-		if w.Enabled && windowActiveAt(w, now) {
+		if !w.Enabled || !windowActiveAt(w, now) {
+			continue
+		}
+		if w.Purpose == store.PurposeSilent {
+			silentActive = append(silentActive, w)
+		} else {
 			active = append(active, w)
 		}
 	}
+	s.schedReconcileSilent(ctx, silentActive)
 	mode, err := s.db.GetSettingErr("maintenance_mode")
 	if err != nil {
 		log.Printf("maint-sched: read mode: %v", err)
@@ -180,6 +203,42 @@ func (s *Server) schedReconcile(ctx context.Context, now time.Time) {
 		schedPreLeaveSeam()
 	}
 	s.schedLeave(ctx)
+}
+
+// schedReconcileSilent moves the derived silent_active flag toward the
+// active silent-window set: "1" while any silent window covers now, ""
+// otherwise. The flag is read by the alert-settings snapshot
+// (loadAlertSettings), so a transition swaps the snapshot through the
+// same reloadAlertSettings seam the maintenance transitions use — the
+// gate then mutes delivery lock-free, and a settings-read hiccup can
+// never re-arm alerts mid-window (the snapshot keeps its last good
+// state). Probes, status transitions, and event logging are untouched:
+// silent time mutes DELIVERY only. No ownership concept — the flag is
+// purely derived from the window table, so the boot pass self-heals a
+// stale value after a crash.
+func (s *Server) schedReconcileSilent(ctx context.Context, active []store.MaintWindow) {
+	want := ""
+	if len(active) > 0 {
+		want = "1"
+	}
+	cur, err := s.db.GetSettingErr(silentActiveSetting)
+	if err != nil {
+		log.Printf("silent-sched: read state: %v", err)
+		return
+	}
+	if cur == want {
+		return // no transition — the common case
+	}
+	if err := s.db.SetSettingCtx(ctx, silentActiveSetting, want); err != nil {
+		log.Printf("silent-sched: write state: %v", err)
+		return
+	}
+	s.probeWorker.reloadAlertSettings()
+	if want == "1" {
+		log.Printf("silent-sched: silent time started (%d window(s)) — alerts muted, probes running", len(active))
+	} else {
+		log.Printf("silent-sched: silent time ended — alerts resumed at normal cadence")
+	}
 }
 
 // dismissedCoversActive reports whether the operator's last manual leave

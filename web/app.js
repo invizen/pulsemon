@@ -60,7 +60,8 @@ const ACT = {
   togglePause, cloneSensor, confirmInlineDelete, removeFormTag, startUpdate,
   undismissUpdate, dismissUpdate, copyCmd, removeAuthUser, toggleScopeItem,
   toggleProvider, testWebhook, clearFilters, setType,
-  schedFormToggle, schedToggle, schedDelete
+  schedFormToggle, schedToggle, schedDelete,
+  silentFormToggle, silentToggle, silentDelete
 };
 document.addEventListener('click', e => {
   const el = e.target.closest ? e.target.closest('[data-act]') : null;
@@ -1419,6 +1420,7 @@ async function openAlerts() {
   $('alert-msg').classList.add('hidden');
   $('set-summary').textContent = 'loading…';
   $('alerts-backdrop').classList.remove('hidden');
+  loadSilentWindows(); // independent of the settings load below
   try {
     const s = await api('/api/settings');
     SETTINGS = s;
@@ -2068,6 +2070,128 @@ function schedShowErr(m) { const el = $('sched-err'); el.textContent = m; el.cla
 // Direct wiring (the script tag is end-of-body, so the DOM is ready):
 // form submit + the repeat select's day-row visibility.
 $('sched-form').addEventListener('submit', schedCreate);
+
+// ---------- Scheduled silent time (Alerts modal) ----------
+// The same window shape as the maintenance scheduler, purpose "silent":
+// probes, status transitions, and event logging keep running while a
+// window is active; only alert DELIVERY mutes (the reconciler's derived
+// silent_active flag gates the alert snapshot). The list is the shared
+// /api/maintenance-windows feed filtered client-side — one CRUD surface.
+let silentWindows = [];
+function renderSilentList() {
+  const list = $('silent-list'), empty = $('silent-empty');
+  if (!list) return;
+  if (!silentWindows.length) {
+    list.innerHTML = '';
+    empty.classList.remove('hidden');
+    return;
+  }
+  empty.classList.add('hidden');
+  // innerHTML is safe here exactly as in renderSchedList: every
+  // interpolated string goes through esc(), w.id is server-generated.
+  list.innerHTML = silentWindows.map(w => {
+    const label = w.label ? ' <span class="text-slate-500">(' + esc(w.label) + ')</span>' : '';
+    const dim = w.enabled ? '' : ' line-through text-slate-600';
+    return '<div class="flex items-center justify-between gap-2 border border-surface-800 rounded-lg px-2 py-1.5 bg-surface-900/60">' +
+      '<label class="flex items-center gap-2 min-w-0 cursor-pointer">' +
+      '<input type="checkbox"' + (w.enabled ? ' checked' : '') + ' data-act="silentToggle" ' + dataArgs(w.id) + ' class="accent-emerald-500 shrink-0">' +
+      '<span class="text-[11px] font-mono truncate' + dim + '">' + esc(schedSummary(w)) + label + '</span>' +
+      '</label>' +
+      '<button type="button" data-act="silentDelete" ' + dataArgs(w.id) + ' title="Delete window" class="p-1 rounded text-slate-500 hover:text-bad transition shrink-0"><i class="ph ph-trash text-[13px]"></i></button>' +
+      '</div>';
+  }).join('');
+}
+async function loadSilentWindows() {
+  try {
+    const r = await api('/api/maintenance-windows');
+    silentWindows = (r.windows || []).filter(w => w.purpose === 'silent');
+  } catch (e) {
+    silentWindows = [];
+    setMsg('Failed to load silent windows: ' + (e.message || 'request failed'), 'bad', 'alerts');
+  }
+  renderSilentList();
+}
+function silentFormToggle() {
+  const f = $('silent-form');
+  f.classList.toggle('hidden');
+  if (f.classList.contains('hidden')) return;
+  silentShowErr('');
+  $('silent-label').value = '';
+  $('silent-repeat').value = 'daily';
+  $('silent-start').value = '23:00';
+  $('silent-end').value = '07:00';
+  document.querySelectorAll('#silent-days input').forEach(c => { c.checked = false; });
+  silentSyncDays();
+}
+function silentSyncDays() {
+  const weekly = $('silent-repeat').value === 'weekly';
+  const d = $('silent-days');
+  d.classList.toggle('hidden', !weekly);
+  d.classList.toggle('flex', weekly);
+}
+async function silentToggle(id) {
+  const w = silentWindows.find(x => x.id === id);
+  const next = !(w && w.enabled);
+  try {
+    await api('/api/maintenance-windows/' + encodeURIComponent(id), { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ enabled: next }) });
+  } catch (e) {
+    setMsg('failed: ' + e.message, 'bad', 'alerts');
+  }
+  loadSilentWindows();
+}
+async function silentDelete(id) {
+  try {
+    await api('/api/maintenance-windows/' + encodeURIComponent(id), { method: 'DELETE' });
+    setMsg('window deleted', 'ok', 'alerts');
+  } catch (e) {
+    setMsg('failed: ' + e.message, 'bad', 'alerts');
+  }
+  loadSilentWindows();
+}
+let _silentCreateBusy = false;
+async function silentCreate(ev) {
+  if (_silentCreateBusy) return;
+  _silentCreateBusy = true;
+  try { await silentCreateRun(ev); } finally { _silentCreateBusy = false; }
+}
+async function silentCreateRun(ev) {
+  ev.preventDefault();
+  const repeat = $('silent-repeat').value;
+  const days = repeat === 'weekly'
+    ? Array.from(document.querySelectorAll('#silent-days input:checked')).map(c => parseInt(c.value, 10))
+    : [];
+  const startV = $('silent-start').value;
+  const endV = $('silent-end').value;
+  if (!/^\d{2}:\d{2}$/.test(startV)) { silentShowErr('start time required'); return; }
+  if (!/^\d{2}:\d{2}$/.test(endV)) { silentShowErr('end time required'); return; }
+  const start = parseInt(startV.slice(0, 2), 10) * 60 + parseInt(startV.slice(3), 10);
+  const end = parseInt(endV.slice(0, 2), 10) * 60 + parseInt(endV.slice(3), 10);
+  if (end === start) { silentShowErr('end must differ from start'); return; }
+  const body = {
+    label: $('silent-label').value.trim(),
+    repeat: repeat,
+    days: days,
+    start_min: start,
+    // End-before-start wraps past midnight; the API keeps start+duration.
+    dur_min: (end - start + 1440) % 1440,
+    purpose: 'silent'
+  };
+  try {
+    await api('/api/maintenance-windows', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+    loadSilentWindows();
+    $('silent-form').classList.add('hidden');
+    setMsg('silent window added', 'ok', 'alerts');
+  } catch (e) {
+    silentShowErr(e.message || 'request failed');
+  }
+}
+function silentShowErr(m) {
+  const el = $('silent-err');
+  el.textContent = m;
+  el.classList.toggle('hidden', !m);
+}
+$('silent-form').addEventListener('submit', silentCreate);
+$('silent-repeat').addEventListener('change', silentSyncDays);
 $('sched-repeat').addEventListener('change', schedSyncDays);
 
 // allow_unauth_update: opt-in to the in-dashboard self-update button on

@@ -26,6 +26,10 @@ type maintWindowReq struct {
 	Days     []int  `json:"days"`
 	StartMin *int   `json:"start_min"`
 	DurMin   *int   `json:"dur_min"`
+	// Purpose selects the window's effect: "maintenance" (default when
+	// omitted — the historical shape) or "silent" (scheduled silent time:
+	// probes keep running, alerts mute). One CRUD surface, two effects.
+	Purpose string `json:"purpose"`
 }
 
 func (s *Server) handleMaintWindows(w http.ResponseWriter, r *http.Request) {
@@ -50,6 +54,10 @@ func (s *Server) handleMaintWindows(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		label := strings.TrimSpace(req.Label)
+		purpose := req.Purpose
+		if purpose == "" {
+			purpose = store.PurposeMaintenance
+		}
 		days := req.Days
 		if req.Repeat != "weekly" {
 			days = nil // daily ignores the day set entirely
@@ -73,6 +81,7 @@ func (s *Server) handleMaintWindows(w http.ResponseWriter, r *http.Request) {
 			StartMin: *req.StartMin,
 			DurMin:   *req.DurMin,
 			Enabled:  true,
+			Purpose:  purpose,
 		}); err != nil {
 			if errors.Is(err, store.ErrTooManyMaintWindows) {
 				respondWithError(w, http.StatusConflict, err.Error())
@@ -172,6 +181,9 @@ func validateMaintWindow(req *maintWindowReq) string {
 	case "daily", "weekly":
 	default:
 		return `repeat must be "daily" or "weekly"`
+	}
+	if !store.ValidPurpose(req.Purpose) && req.Purpose != "" {
+		return `purpose must be "maintenance" or "silent"`
 	}
 	if req.Repeat == "weekly" {
 		if len(req.Days) == 0 {
