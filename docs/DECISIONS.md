@@ -9271,3 +9271,18 @@ TestSensorCapEnvOverrideWidens (positive control), TestSensorCapDefault
 (default 1000; garbage/zero env falls back). Sabotage: removing either
 gate or the invalidation each reds the pin.
 **Gate:** gofmt/vet/diet clean; full -race suite green (Commit (backfilled)).
+## readme-maintenance-dnd (2026-12-16)
+
+**Decision:** the README's maintenance-mode line is corrected (it pauses
+probing for every active sensor and silences alerts — what it described
+was DND), and a "Scheduled windows & Do Not Disturb" subsection documents
+the two schedulers: server-local times (Docker TZ; unset stays UTC; the
+dashboard labels the zone), the 30s reconcile cadence, manual-wins, and
+DND-exit alert replay.
+**Why:** an operator choosing between maintenance and DND got the two
+features' behavior backwards from the README; neither scheduled window
+(v1.4.0) nor DND (v1.5.x) was documented at all.
+**Pinned by:** nothing (docs; claims quoted from EnterMaintenanceInTx,
+silent_active semantics, maintSchedTick, and the
+dst-occurrence-single-source / sensor-count-cap entries).
+**Gate:** docs-only; no compiled change (Commit (backfilled)).

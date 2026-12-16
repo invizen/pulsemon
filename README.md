@@ -272,8 +272,28 @@ its most recent probes, checked in this order:
 - Alerts fan out to **every enabled destination** with a configured URL
   (Google Chat, Discord, Telegram, and SMTP). A fresh install has none
   configured — nothing sends until you add a URL in Settings.
-- **Maintenance mode** (Settings) silences all alerts without stopping
-  probes; re-alert timers reset when it's turned off.
+- **Maintenance mode** (Settings) pauses probing for every active sensor
+  and silences all alerts; sensors you paused beforehand stay paused
+  afterwards. Recurring maintenance windows drive this automatically —
+  see **Scheduled windows & Do Not Disturb** below.
+
+### Scheduled windows & Do Not Disturb
+
+Two schedulers, both configured in the Alerts modal:
+
+- **Maintenance windows** pause monitoring on a schedule: each window
+  enters maintenance mode at its start and leaves at its end. **Do Not
+  Disturb windows** keep probes running but mute alert *delivery* — the
+  data keeps logging while you sleep.
+- Times are **server-local**, and the dashboard labels the server's zone
+  ("Times are in CST (UTC-06:00)"). In Docker, set `TZ` (for example
+  `TZ=America/Chicago` in the compose environment); unset stays UTC.
+- Windows take effect within **30 s** of their start/end (the reconcile
+  cadence). A **manual Pause/Resume always wins**: leaving maintenance
+  mid-window is not undone by the window, and the next occurrence enters
+  normally.
+- Alerts swallowed by a Do Not Disturb window are **not lost**: a sensor
+  still down when the window ends gets its alert once the window exits.
 
 ## API
 
