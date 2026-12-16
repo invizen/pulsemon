@@ -46,7 +46,13 @@ func newCanaryFixture(t *testing.T, up bool) *canaryFixture {
 	}
 	pw.canaryRetryGapOverride = time.Millisecond
 	pw.canaryKeepEveryOverride = 20 * time.Millisecond
-	pw.canaryDigestGraceOverride = 20 * time.Millisecond
+	pw.canaryRoundDeadlineOverride = 50 * time.Millisecond
+	// Default probe stub: every sensor answers instantly (lost=false), so
+	// the fresh-evidence digest round is immediate in tests. Tests that
+	// need per-sensor verdicts override pw.probe.
+	pw.probe = func(ctx context.Context, probeType, target string, timeout time.Duration) probeOutcome {
+		return probeOutcome{}
+	}
 	return f
 }
 
@@ -170,6 +176,16 @@ func TestCanaryExitSendsOneDigestCard(t *testing.T) {
 		fcSensor(t, f.db, "d1", "alpha", "active")
 		fcSensor(t, f.db, "d2", "beta", "active")
 		fcSensor(t, f.db, "d3", "gamma", "active")
+		// Distinct targets so the probe stub can discriminate sensors
+		// (the seam sees target, not id).
+		f.db.Exec(`UPDATE sensors SET target = '10.0.0.1' WHERE id = 'd1'`)
+		f.db.Exec(`UPDATE sensors SET target = '10.0.0.2' WHERE id = 'd2'`)
+		f.db.Exec(`UPDATE sensors SET target = '10.0.0.3' WHERE id = 'd3'`)
+		// Stale blind-window poisoning: ALL THREE read error in the status
+		// column. The fresh round must override it — alpha+beta actually
+		// answer, gamma does not (v1.5.3 fix: the card counts fresh probe
+		// results, not the poisoned column).
+		f.db.Exec(`UPDATE sensors SET status = 'error'`)
 		var hits atomic.Int32
 		var body atomic.Value
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -182,15 +198,16 @@ func TestCanaryExitSendsOneDigestCard(t *testing.T) {
 		defer srv.Close()
 		fcProviders(t, f.db, map[string]string{"discord": srv.URL})
 		f.pw.reloadAlertSettings()
+		// Fresh evidence: alpha + beta answered; gamma lost.
+		f.pw.probe = func(ctx context.Context, probeType, target string, timeout time.Duration) probeOutcome {
+			return probeOutcome{lost: target == "10.0.0.3"}
+		}
 
 		ctx := context.Background()
 		f.pw.canaryClassify(ctx) // gateway down -> path-down ON, baseline d1..d3
 		if !f.pw.canaryDown() {
 			t.Fatal("setup: path-down must be engaged")
 		}
-		// During the blind window: d1,d2 recover; d3 stays error.
-		f.db.Exec(`UPDATE sensors SET status = 'up' WHERE id IN ('d1','d2')`)
-		f.db.Exec(`UPDATE sensors SET status = 'error' WHERE id = 'd3'`)
 		f.gwUp.Store(true)
 
 		f.pw.canaryExit(ctx)
@@ -207,6 +224,53 @@ func TestCanaryExitSendsOneDigestCard(t *testing.T) {
 		}
 		content, _ := body.Load().(string)
 		for _, want := range []string{"path restored", "2 sensors back to normal", "Still down (1)", "gamma"} {
+			if !strings.Contains(content, want) {
+				t.Fatalf("digest card missing %q:\n%s", want, content)
+			}
+		}
+	})
+}
+
+func TestCanaryDigestFallsBackToStatusWithoutFreshResult(t *testing.T) {
+	withPlainTransport(t, func() {
+		f := newCanaryFixture(t, false)
+		fcSensor(t, f.db, "s1", "fast-one", "active")
+		fcSensor(t, f.db, "s2", "slow-one", "active")
+		f.db.Exec(`UPDATE sensors SET target = '10.0.0.1' WHERE id = 's1'`)
+		f.db.Exec(`UPDATE sensors SET target = '10.0.0.2' WHERE id = 's2'`)
+		// Both stale-error in the column; the fresh round decides s1, and
+		// s2's probe outlives the round deadline -> no fresh result -> the
+		// derived status is the fallback (never a silent drop).
+		f.db.Exec(`UPDATE sensors SET status = 'error'`)
+		var body atomic.Value
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var p map[string]any
+			json.NewDecoder(r.Body).Decode(&p)
+			body.Store(p["content"])
+			w.WriteHeader(200)
+		}))
+		defer srv.Close()
+		fcProviders(t, f.db, map[string]string{"discord": srv.URL})
+		f.pw.reloadAlertSettings()
+		// s1 answers instantly; s2's probe ignores the 50ms round deadline
+		// and returns late -> cancelled -> not recorded.
+		f.pw.probe = func(ctx context.Context, probeType, target string, timeout time.Duration) probeOutcome {
+			if target == "10.0.0.2" {
+				time.Sleep(150 * time.Millisecond)
+			}
+			return probeOutcome{}
+		}
+
+		ctx := context.Background()
+		f.pw.canaryClassify(ctx) // path-down ON, baseline s1+s2
+		f.gwUp.Store(true)
+		f.pw.canaryExit(ctx)
+		f.pw.DrainAlerts(3 * time.Second)
+
+		content, _ := body.Load().(string)
+		// s1: fresh ok -> recovered (overrides the stale error).
+		// s2: no fresh result -> fallback status error -> still down.
+		for _, want := range []string{"1 sensors back to normal", "Still down (1)", "slow-one"} {
 			if !strings.Contains(content, want) {
 				t.Fatalf("digest card missing %q:\n%s", want, content)
 			}

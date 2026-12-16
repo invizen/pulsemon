@@ -9175,6 +9175,32 @@ TestCanaryKeepaliveExitsOnFirstSuccess, TestCanaryBootReconcile,
 TestCanaryManualUnmuteKeepsCanaryEngaged, TestCanaryOverlayInSensorsAPI,
 TestCanaryDigestRender. Spec: docs/spec-gateway-canary.md.
 
+## canary-fresh-digest (canary.go, probe.go, canary_test.go, 2026-12-16)
+
+**Decision:** v1.5.3 — the path-restored digest is built from FRESH probe
+evidence, not the derived status column. On path-down exit a bounded probe round
+(`canaryProbeRound`) pulses the entry-baseline sensors — one probe each with its
+own configured timeout, concurrent, bounded by `canaryRoundDeadline` (default
+35s; the API caps timeout_ms at 30000) — and the card counts the fresh results:
+lost → still-down, answered → recovered. Derived status is the fallback ONLY for
+sensors the round could not report (deleted mid-round, or probe cancelled at the
+deadline), never for one with a fresh result. The whole exit flow (round →
+digest → unmute → deliver) runs on the alert goroutine under `stopCtx`, so the
+sensor-error path that triggered the exit is not blocked by the round, and the
+unmute waits for the digest (no per-sensor transition wave in between). The
+round writes no probe rows — these are digest-evidence probes; the next
+scheduled tick records its own fresh row within one interval.
+**Why:** the blind window poisons the status window. A genuinely-up sensor still
+reads `error` until `down_after` consecutive successes flush the window loss
+under `loss_warn` — several probe ticks AFTER the gateway responds. The v1.5.2
+digest (built ~10s after recovery from `SensorStatusesFor`) over-listed those
+sensors as "still down": false alerts and an unknown state the operator cannot
+act on. The fresh round makes the card truthful at send time.
+**Pinned by:** canary_test.go — TestCanaryExitSendsOneDigestCard (rewritten:
+status column stale all-error, fresh verdicts override — the sabotage pin),
+TestCanaryDigestFallsBackToStatusWithoutFreshResult (probe outliving the round
+deadline → no fresh result → derived-status fallback, never a silent drop).
+
 ## major1-silent-swallow-replay (probe.go, alerts_state.go, maint_sched.go, internal/store/store.go, 2026-12-16)
 
 **Decision:** a DND (silent) window postpones outage alerts instead of

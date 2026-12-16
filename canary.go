@@ -40,9 +40,15 @@ const (
 
 // canary timing defaults (overridable per worker for tests).
 const (
-	canaryRetryGapDefault    = 2 * time.Second
-	canaryKeepEveryDefault   = 30 * time.Second
-	canaryDigestGraceDefault = 10 * time.Second
+	canaryRetryGapDefault  = 2 * time.Second
+	canaryKeepEveryDefault = 30 * time.Second
+	// canaryRoundDeadlineDefault bounds the fresh-evidence probe round on
+	// path-down exit. The API caps timeout_ms at 30000 (see the
+	// pingNowTimeout comment in probe.go), so 35s covers the slowest
+	// possible sensor probe plus margin. Probes run concurrently, so a
+	// healthy fleet finishes in ~one timeout; the deadline only catches
+	// stragglers whose probe outlived its own timeout.
+	canaryRoundDeadlineDefault = 35 * time.Second
 )
 
 // errNoDefaultRoute is returned by the platform derivations when no default
@@ -103,11 +109,11 @@ func (pw *ProbeWorker) canaryKeepEvery() time.Duration {
 	return canaryKeepEveryDefault
 }
 
-func (pw *ProbeWorker) canaryDigestGrace() time.Duration {
-	if pw.canaryDigestGraceOverride > 0 {
-		return pw.canaryDigestGraceOverride
+func (pw *ProbeWorker) canaryRoundDeadline() time.Duration {
+	if pw.canaryRoundDeadlineOverride > 0 {
+		return pw.canaryRoundDeadlineOverride
 	}
-	return canaryDigestGraceDefault
+	return canaryRoundDeadlineDefault
 }
 
 // canaryClassify runs the gateway check on a sensor error transition and
@@ -306,12 +312,25 @@ func (pw *ProbeWorker) canaryKeepalive(ctx context.Context) {
 	}
 }
 
-// canaryExit leaves path-down: wait the digest grace (recovering sensors
-// re-derive on their own probe tick), count the blind window against the
-// entry snapshot, unmute, and deliver ONE digest card. The individual
+// canaryExit leaves path-down and delivers ONE digest card built from
+// FRESH EVIDENCE (v1.5.3): the blind window poisons the status window, so
+// the card is built by pulsing the entry sensors in a bounded round and
+// counting the fresh results — not by reading the stale status column (a
+// genuinely-up sensor still reads error until down_after consecutive
+// successes flush the window; the column-based card over-lists it as
+// "still down").
+//
+// The whole exit flow (round → digest → unmute → deliver) runs on the
+// alert goroutine under stopCtx: the sensor-error path that triggered the
+// exit is not blocked by the round, and the unmute waits for the digest so
+// no per-sensor transition wave fires in between. The individual
 // transitions of the window are collapsed into it, not re-sent — sensors
 // that never recovered stay listed as still-down; the dashboard carries
 // their red after the overlay lifts.
+//
+// The ctx parameter is the caller's (tick or keepalive) context; the async
+// flow deliberately uses pw.stopCtx instead, because the caller's ctx can
+// be cancelled the moment this returns.
 func (pw *ProbeWorker) canaryExit(ctx context.Context) {
 	cw := &pw.canary
 	cw.mu.Lock()
@@ -325,26 +344,18 @@ func (pw *ProbeWorker) canaryExit(ctx context.Context) {
 	cw.entry = nil
 	cw.mu.Unlock()
 
-	select {
-	case <-time.After(pw.canaryDigestGrace()):
-	case <-ctx.Done():
-		return
-	}
-
-	dg := pw.canaryBuildDigest(ctx, since, entry)
-
-	// Unmute now: the digest is the first delivery of the restored path.
-	if pw.db != nil {
-		if err := pw.db.SetSetting(canarySilentSetting, "0"); err != nil {
-			log.Printf("canary: failed to clear %s: %v", canarySilentSetting, err)
-		}
-	}
-	pw.reloadAlertSettings()
-
 	pw.launchAlert(func() {
+		dg := pw.canaryFreshDigest(pw.stopCtx, since, entry)
+		// Unmute now: the digest is the first delivery of the restored path.
+		if pw.db != nil {
+			if err := pw.db.SetSetting(canarySilentSetting, "0"); err != nil {
+				log.Printf("canary: failed to clear %s: %v", canarySilentSetting, err)
+			}
+		}
+		pw.reloadAlertSettings()
 		pw.deliverCanaryDigest(dg)
+		log.Printf("canary: gateway reachable — path-down OFF; digest: %d recovered, %d still down", dg.recovered, len(dg.stillDown))
 	})
-	log.Printf("canary: gateway reachable — path-down OFF; digest: %d recovered, %d still down", dg.recovered, len(dg.stillDown))
 }
 
 // canarySnapshotActive is the digest baseline: every sensor the worker
@@ -371,7 +382,8 @@ func (pw *ProbeWorker) canarySnapshotActive(ctx context.Context) []canarySensorR
 }
 
 // canaryDigest is the blind-window summary: the entry baseline counted
-// against current derived status.
+// against fresh probe evidence (v1.5.3), with derived status only as the
+// fallback for sensors the round could not report.
 type canaryDigest struct {
 	since     time.Time // zero = booted into the outage
 	entryN    int
@@ -379,21 +391,43 @@ type canaryDigest struct {
 	stillDown []canarySensorRef // complete list; the card caps the names
 }
 
-func (pw *ProbeWorker) canaryBuildDigest(ctx context.Context, since time.Time, entry []canarySensorRef) canaryDigest {
+// canaryFreshDigest builds the recovery digest from FRESH EVIDENCE: a
+// bounded probe round pulses every entry sensor, a sensor whose fresh probe
+// was lost is still-down, one that answered is recovered. The derived status
+// column is poisoned by the blind window (a genuinely-up sensor still reads
+// error until down_after consecutive successes flush it), so it is only the
+// fallback for sensors the round could not report (deleted mid-round, or
+// probe cancelled at the deadline) — never for one with a fresh result.
+func (pw *ProbeWorker) canaryFreshDigest(ctx context.Context, since time.Time, entry []canarySensorRef) canaryDigest {
 	dg := canaryDigest{since: since, entryN: len(entry)}
 	if len(entry) == 0 || pw.db == nil {
 		return dg
 	}
+	fresh := pw.canaryProbeRound(ctx, entry)
+
 	ids := make([]string, len(entry))
 	for i, e := range entry {
 		ids[i] = e.id
 	}
 	statuses, err := pw.db.SensorStatusesFor(ctx, ids)
 	if err != nil {
-		log.Printf("canary: digest status read failed: %v", err)
-		return dg
+		// Degraded: no fallback and no deleted-check. Fresh results are
+		// still truthful; a sensor without one has nothing reliable to say.
+		log.Printf("canary: digest status read failed — building from fresh probes only: %v", err)
+		statuses = nil
 	}
 	for _, e := range entry {
+		if lost, reported := fresh[e.id]; reported {
+			if lost {
+				dg.stillDown = append(dg.stillDown, e)
+				continue
+			}
+			dg.recovered++
+			continue
+		}
+		if statuses == nil {
+			continue // degraded + no fresh result: nothing truthful to say
+		}
 		st, ok := statuses[e.id]
 		if !ok {
 			continue // deleted mid-window: out of the digest entirely
@@ -405,6 +439,50 @@ func (pw *ProbeWorker) canaryBuildDigest(ctx context.Context, since time.Time, e
 		dg.recovered++
 	}
 	return dg
+}
+
+// canaryProbeRound pulses each entry sensor once — concurrently, each with
+// its own configured timeout — and reports which were lost. Bounded by
+// canaryRoundDeadline: a sensor whose probe has not landed by then is absent
+// from the map (the caller falls back to derived status). Rows are NOT
+// written — these are digest-evidence probes; the next scheduled tick
+// records its own fresh row within one interval, and writing here would
+// duplicate the probe-write path (guarded INSERT + statsCache lockstep) in
+// the most-adjudicated region for no digest benefit.
+func (pw *ProbeWorker) canaryProbeRound(ctx context.Context, entry []canarySensorRef) map[string]bool {
+	if len(entry) == 0 || pw.db == nil {
+		return nil
+	}
+	roundCtx, cancel := context.WithTimeout(ctx, pw.canaryRoundDeadline())
+	defer cancel()
+	out := make(map[string]bool, len(entry))
+	var mu sync.Mutex
+	var wg sync.WaitGroup
+	for _, e := range entry {
+		wg.Add(1)
+		go func(e canarySensorRef) {
+			defer wg.Done()
+			var target, probeType string
+			var timeoutMS int
+			if err := pw.db.QueryRowContext(roundCtx,
+				`SELECT target, type, timeout_ms FROM sensors WHERE id = ?`, e.id).Scan(&target, &probeType, &timeoutMS); err != nil {
+				return // deleted or unreadable: no fresh result
+			}
+			timeout := time.Duration(timeoutMS) * time.Millisecond
+			if timeout <= 0 {
+				timeout = pingNowTimeout
+			}
+			o := pw.runProbe(roundCtx, probeType, target, timeout)
+			if roundCtx.Err() != nil {
+				return // a cancelled result is an artifact, not a measurement
+			}
+			mu.Lock()
+			out[e.id] = o.lost
+			mu.Unlock()
+		}(e)
+	}
+	wg.Wait() // every goroutine is bounded by roundCtx; writes finish before return
+	return out
 }
 
 // deliverCanaryDigest sends the ONE path-restored card to every active

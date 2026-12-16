@@ -637,12 +637,12 @@ type ProbeWorker struct {
 	// default-route derivation). The timing overrides are zero in
 	// production (the accessors fall back to the package defaults) and
 	// small in tests.
-	canary                    canaryState
-	canaryPing                canaryPingFunc
-	canaryGw                  canaryGatewayFunc
-	canaryRetryGapOverride    time.Duration
-	canaryKeepEveryOverride   time.Duration
-	canaryDigestGraceOverride time.Duration
+	canary                      canaryState
+	canaryPing                  canaryPingFunc
+	canaryGw                    canaryGatewayFunc
+	canaryRetryGapOverride      time.Duration
+	canaryKeepEveryOverride     time.Duration
+	canaryRoundDeadlineOverride time.Duration
 
 	// silentSuppressed records the error transitions the DND (silent)
 	// gate swallowed while delivery was muted (MAJOR-1): probes keep
