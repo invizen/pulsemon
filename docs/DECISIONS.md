@@ -9305,4 +9305,53 @@ build tags preserved (tls_linux_test.go, icmp_reader_restart_test.go),
 and no top-level identifier collisions (the merge script asserted per
 merge).
 **Gate:** gofmt/vet/GOOS=windows vet+build clean; full -race suite on
-both packages green (Commit (backfilled)).
+both packages green (Commit (backfilled)).## sched-settings-ctx-twins (2026-12-16)
+
+**Decision:** The scheduler's reconcile pass reads settings exactly once
+via getAllSettingsCtx — the ctx-carrying twin the alert snapshot uses —
+and derives mode/source/dismissal-marker/silent-active from that one
+consistent view; the five context-free GetSettingErr point reads are
+gone. dismissedCoversActive now takes the marker as a parameter and
+schedReconcileSilent the settings map.
+**Why:** Context-free reads cannot be cancelled at shutdown: a read
+parked on a busy lock would hold runServer's schedDone join up to the
+15s busy_timeout before db.Close, and the separate point reads could
+interleave with commits mid-pass.
+**Pinned by:** The existing reconciler battery rides the new read path
+(TestSchedEnterLeavesCycle, TestSchedManualLeaveMidWindowNotReEntered,
+TestSilentReconcileFlagOnly, TestMaintenance*,
+TestDismissedCoversActiveSpringForward); no new pin — behavior
+preserved.
+**Gate:** gofmt/vet clean; full -race suite on both packages green
+(Commit (backfilled)).## purgeold-bounded-tailguard (2026-12-16)
+
+**Decision:** hasProbesOlderThan's tail guard is now a bounded
+existence probe: SELECT 1 ... ORDER BY ts_ms DESC LIMIT 1 OFFSET
+seriesTailProbes, where ErrNoRows means <= tail rows. Same verdict as
+the m15 COUNT>tail guard, at O(60) instead of a full per-sensor range
+count (~17k entries at a 5s interval). MIN(ts_ms) still anchors the
+purge decision.
+**Why:** The COUNT walked the whole per-sensor index range every hour
+just to compare with 60. This is the OFFSET shape m15 rejected as a
+DELETE anchor — used here only as an existence guard, verdict-identical
+to COUNT.
+**Pinned by:** stats_test.go — TestM15PurgeOld61st (60 rows -> false,
+the 61st -> true) and TestPurgeOldNoEarlyDeletion ride unchanged, plus
+the bench_test.go sweep. Sabotage: OFFSET 60->1000 flips the 61-row
+verdict to false.
+**Gate:** gofmt/vet clean; full -race suite on both packages green
+(Commit (backfilled)).## purgeold-doc-index-drift (2026-12-16)
+
+**Decision:** purgeOld's doc comment rewritten against the current
+schema: idx_probes_cov(sk, ts_ms, rtt_ms, manual) from migration 14,
+sk leading and ts_ms second; the stale idx_probes_sensor_ts_cov
+(sensor_id, ts) description removed, the summary line placed first, and
+the merged duplicate-summary paragraph split (the ctx/shutdown
+paragraph stands on its own).
+**Why:** The doc described the pre-migration-14 index while the code
+below it already used sk/ts_ms — the next reader would range-scan the
+wrong index mentally.
+**Pinned by:** Nothing (comment-only; the DELETE SQL and its inline
+comments were the source of truth for the rewrite).
+**Gate:** gofmt/vet/build clean (the comment is the only compiled
+change).

@@ -2063,12 +2063,14 @@ func setErrorRetryInterval(d time.Duration) { atomic.StoreInt64(&errorRetryInter
 // (see the plan note in purgeOld).
 const purgeBatchSize = 5000
 
-// purgeOld enforces 24-hour retention on probes/events (SPEC §3). 24h is the
-// longest TIME window the dashboard reads; probes additionally keep each
-// sensor's newest seriesTailProbes rows (the raw-tier tail the live series
-// keeps for slow-interval sensors, exempted in the DELETE below) so the DB
-// always contains everything warmStats can load and a restart never shrinks
-// the 60-probe inspector window.
+// purgeOld enforces 24-hour retention on probes/events (SPEC §3) and
+// stops between batches when ctx is cancelled.
+//
+// 24h is the longest TIME window the dashboard reads; probes additionally
+// keep each sensor's newest seriesTailProbes rows (the raw-tier tail the
+// live series keeps for slow-interval sensors, exempted in the DELETE
+// below) so the DB always contains everything warmStats can load and a
+// restart never shrinks the 60-probe inspector window.
 //
 // probes' ts_ms is compared as an INTEGER (epoch ms): exact, no layout
 // assumptions. events' ts is still compared as a fixed-width TEXT string
@@ -2078,22 +2080,25 @@ const purgeBatchSize = 5000
 // boundary row once and ages out within a day - harmless for a 24h
 // window).
 //
-// The delete runs per sensor (the inner select is an index range scan on
-// the (sensor_id, ts) prefix) in bounded batches of purgeBatchSize rows:
-// ts is the SECOND column of
-// idx_probes_sensor_ts_cov(sensor_id, ts, rtt_ms, manual), so a single
-// `DELETE FROM <table> WHERE ts < ?` per table cannot range-seek it
-// (SQLite will not skip-scan a non-leading column without ANALYZE stats)
-// and would full-scan the whole table — ~1.7M rows at 100 sensors @ 5s —
-// deleting ~72k of them in ONE write transaction, with every probe INSERT
-// blocked behind it up to the 15s busy_timeout (stalled probes and timing
-// jitter right at the top of the hour). Batching holds the write lock for
-// one batch (a few ms) and releases it between batches; a sensor whose
-// rows are all inside the window costs one cheap empty round trip.
-// purgeOld deletes rows older than the retention window. ctx
-// lets shutdown stop the sweep between batches: a context-free loop would
-// run minutes of DELETEs uninterruptibly on a large retention backlog,
-// past the shutdown drain budget.
+// The delete runs per sensor in bounded batches of purgeBatchSize rows:
+// the inner select is an index range scan on idx_probes_cov(sk, ts_ms,
+// rtt_ms, manual) — sk leads and ts_ms is the second column (migration
+// 14 rebuilt probes on this index), so `WHERE sk = ? AND ts_ms < ?`
+// range-seeks the sensor's expired rows directly. A single
+// `DELETE FROM probes WHERE ts_ms < ?` per table cannot range-seek it
+// (ts_ms is not the leading column; SQLite will not skip-scan without
+// ANALYZE stats) and would full-scan the whole table — ~1.7M rows at
+// 100 sensors @ 5s — deleting ~72k of them in ONE write transaction,
+// with every probe INSERT blocked behind it up to the 15s busy_timeout
+// (stalled probes and timing jitter right at the top of the hour).
+// Batching holds the write lock for one batch (a few ms) and releases
+// it between batches; a sensor whose rows are all inside the window
+// costs one cheap empty round trip.
+//
+// ctx lets shutdown stop the sweep between batches: a context-free loop
+// would run minutes of DELETEs uninterruptibly on a large retention
+// backlog, past the shutdown drain budget.
+// History: docs/DECISIONS.md -> purgeold-doc-index-drift.
 func (pw *ProbeWorker) purgeOld(ctx context.Context) {
 	// One instant, two cutoffs: probes compare epoch-ms integers,
 	// events compare fixed-width TEXT (store.FormatTS).
@@ -2190,12 +2195,21 @@ func (pw *ProbeWorker) purgeOld(ctx context.Context) {
 // beneath (TestPurgeOldNoEarlyDeletion), so the gate would skip real
 // work. History: docs/DECISIONS.md -> m-batch-20261214-m15-purgeold-tailguard.
 func hasProbesOlderThan(ctx context.Context, db *store.Store, sk int64, cutoffMS int64) (bool, error) {
-	var n int
-	if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM probes WHERE sk = ?`, sk).Scan(&n); err != nil {
-		return false, err
+	// Bounded existence guard: OFFSET seriesTailProbes returns a row iff
+	// the sensor holds MORE rows than the retained tail, so the common
+	// "everything fits the tail" answer costs one O(tail) index descent
+	// instead of a full per-sensor range COUNT (~17k entries at a 5s
+	// interval). Same verdict as the COUNT>tail guard from
+	// m-batch-20261214-m15-purgeold-tailguard — the OFFSET shape that
+	// decision rejected used the OFFSET row's ts as the delete anchor;
+	// here MIN(ts_ms) still anchors the purge decision below.
+	var one int
+	err := db.QueryRowContext(ctx, `SELECT 1 FROM probes WHERE sk = ? ORDER BY ts_ms DESC LIMIT 1 OFFSET ?`, sk, seriesTailProbes).Scan(&one)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil // <= tail rows — nothing purgeable
 	}
-	if n <= seriesTailProbes {
-		return false, nil // the tail covers everything — nothing purgeable
+	if err != nil {
+		return false, err
 	}
 	var minTS sql.NullInt64
 	if err := db.QueryRowContext(ctx, `SELECT MIN(ts_ms) FROM probes WHERE sk = ?`, sk).Scan(&minTS); err != nil {
