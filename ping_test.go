@@ -1124,7 +1124,10 @@ func TestDoProbeRecordsDNSLossOnRow(t *testing.T) {
 	}
 	defer func() { pw.probe = orig }()
 
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	// 30s headroom: two sequential doProbe calls share this ctx, and on a
+	// slow/contended runner (Windows CI under -race) each probe-row write can
+	// take seconds — 5s expired between the two and dropped the second row.
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	pw.doProbe(ctx, sensorConfig{id: "dnsr", sk: sensorSK(t, db, "dnsr"), name: "dnsr", target: "no-such-host-pulsemon-test.invalid", probeType: "icmp", intervalS: 15, timeoutMS: 1000, lossWarn: 25, downAfter: 1})
 

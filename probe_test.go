@@ -1080,6 +1080,9 @@ func TestSensorLoopFastRetryMatchesInterval(t *testing.T) {
 // errorRetryInterval var) must re-check ~2s after the flip, not ~10s. Fails
 // on the pre-re-arm shape (gap ~10s).
 func TestSensorLoopFirstFastRetryNotDelayed(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("timing-sensitive integration pin: under Windows-runner contention the SQLite busy handler sleeps out the full busy_timeout, so the flip-probe→recheck gap lands at the full interval no matter what the fast cadence is. The cadence logic itself is already pinned directly by the pure-function TestNextTickDelay on every platform; this wiring test stays enforced by the Linux gate.")
+	}
 	dir := t.TempDir()
 	db, err := store.NewStore(filepath.Join(dir, "first-fast.db"))
 	if err != nil {

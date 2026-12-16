@@ -12,6 +12,7 @@ import (
 	"regexp"
 	"runtime/debug"
 	"sort"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -1754,6 +1755,35 @@ func realProbeTarget(ctx context.Context, probeType, target string, timeout time
 	return o
 }
 
+// isBusyErr reports whether err is a transient SQLite lock-contention error
+// (SQLITE_BUSY / "database is locked"). modernc.org/sqlite surfaces these as
+// error strings containing those markers; every other error is not retried.
+func isBusyErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	s := err.Error()
+	return strings.Contains(s, "database is locked") || strings.Contains(s, "SQLITE_BUSY")
+}
+
+// execRetryBusy runs fn once, retrying a single time on a transient
+// SQLITE_BUSY after a short ctx-aware backoff. Bounded and conservative: a
+// non-busy error, a nil result, or an already-cancelled ctx returns
+// immediately, so the only added latency is one extra busy_timeout park under
+// sustained contention — the accepted cost of not dropping the probe row.
+func execRetryBusy(ctx context.Context, fn func() error) error {
+	err := fn()
+	if err == nil || !isBusyErr(err) || ctx.Err() != nil {
+		return err
+	}
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-time.After(100 * time.Millisecond):
+	}
+	return fn()
+}
+
 func (pw *ProbeWorker) doProbe(ctx context.Context, c sensorConfig) {
 	// capture the sensor's generation AND state pointer BEFORE the probe
 	// (up to 30s). A history clear (ResetStatsFor/All) bumps gen; a
@@ -1828,7 +1858,16 @@ func (pw *ProbeWorker) doProbe(ctx context.Context, c sensorConfig) {
 	// epoch milliseconds — exact ordering, no string compare. The
 	// in-memory entry below keeps epoch SECONDS (the series layer's
 	// unchanged unit).
-	if _, err := pw.db.ProbeExecContext(ctx, "INSERT INTO probes (sk, ts_ms, rtt_ms, resolved_ip, http_status, dns_error) VALUES (?, ?, ?, ?, ?, ?)", c.sk, now.UnixMilli(), rttVal, o.ip, o.httpCode, dnsErrVal); err != nil {
+	// Bounded SQLITE_BUSY retry: the probe-write handle's busy handler sleeps
+	// out the full busy_timeout, so a contended write parks ~ProbeWriteTimeout
+	// then fails. One ctx-aware retry after a short backoff lets the lock drain
+	// and saves the sample (Windows runners under -race load hit this; without
+	// the retry the row is silently dropped). Non-busy errors and a cancelled
+	// ctx return immediately — worst case is one extra busy_timeout park.
+	if err := execRetryBusy(ctx, func() error {
+		_, err := pw.db.ProbeExecContext(ctx, "INSERT INTO probes (sk, ts_ms, rtt_ms, resolved_ip, http_status, dns_error) VALUES (?, ?, ?, ?, ?, ?)", c.sk, now.UnixMilli(), rttVal, o.ip, o.httpCode, dnsErrVal)
+		return err
+	}); err != nil {
 		log.Printf("ProbeWorker: failed to insert probe for %s: %v", c.id, err)
 		return
 	}
@@ -1998,7 +2037,12 @@ func (pw *ProbeWorker) currentStatus(ctx context.Context, id string) (string, er
 		return "", errStormNoDB
 	}
 	var s string
-	if err := pw.db.QueryRowContext(ctx, "SELECT status FROM sensors WHERE id = ?", id).Scan(&s); err != nil {
+	// Bounded SQLITE_BUSY retry — same rationale as the probe-row write: a
+	// transient lock must not strand the status read (which feeds fastRetry
+	// and the next-tick cadence).
+	if err := execRetryBusy(ctx, func() error {
+		return pw.db.QueryRowContext(ctx, "SELECT status FROM sensors WHERE id = ?", id).Scan(&s)
+	}); err != nil {
 		return "", err
 	}
 	return s, nil
