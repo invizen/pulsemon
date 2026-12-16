@@ -13,7 +13,7 @@ const here = join(dirname(fileURLToPath(import.meta.url)), "..");
 const app = readFileSync(join(here, "app.js"), "utf8");
 const html = readFileSync(join(here, "index.html"), "utf8");
 
-test("silent: the Alerts modal carries the silent-hours section", () => {
+test("silent: the Alerts modal carries the Do Not Disturb section", () => {
   for (const needle of [
     'id="silent-list"',
     'id="silent-form"',
@@ -22,6 +22,20 @@ test("silent: the Alerts modal carries the silent-hours section", () => {
   ]) {
     assert.ok(html.includes(needle), `index.html is missing ${needle}`);
   }
+  // User-visible rename (2026-12-15): the section is "Do Not Disturb";
+  // the old label must be gone everywhere in the markup (header included).
+  assert.ok(html.includes("Do Not Disturb"),
+    "index.html is missing the Do Not Disturb section label");
+  assert.ok(!/silent hours/i.test(html),
+    "index.html still carries the old Silent hours label");
+});
+
+test("silent: the Settings scheduled-windows list excludes silent windows", () => {
+  // The shared /api/maintenance-windows feed carries both purposes; the
+  // Settings list must filter to non-silent so DND windows do not show up
+  // among maintenance windows (the Alerts list keeps the inverse filter).
+  assert.ok(app.includes("filter(w => w.purpose !== 'silent')"),
+    "loadSchedWindows no longer filters the shared feed to maintenance windows");
 });
 
 test("silent: window create posts purpose silent and the list filters to it", () => {

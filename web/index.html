@@ -514,17 +514,17 @@
         </div>
       </div>
 
-      <!-- Silent hours (scheduled silent time: same window shape as the
+      <!-- Do Not Disturb (scheduled silent time: same window shape as the
            maintenance scheduler, purpose "silent" — probes keep running,
            alert delivery mutes while a window is active) -->
       <div class="border border-surface-800 rounded-lg p-3 bg-surface-950/40 space-y-2.5">
         <div class="flex items-center justify-between">
-          <span class="font-semibold text-slate-300 flex items-center gap-1.5"><i class="ph-bold ph-moon-stars text-slate-400"></i> Silent hours</span>
+          <span class="font-semibold text-slate-300 flex items-center gap-1.5"><i class="ph-bold ph-moon-stars text-slate-400"></i> Do Not Disturb</span>
           <button type="button" data-act="silentFormToggle" class="px-2.5 py-1 rounded-lg bg-surface-800 border border-surface-700 text-slate-300 hover:text-white text-[11px] font-mono transition">+ Add</button>
         </div>
         <p class="text-[11px] text-slate-500">Recurring windows silence alert delivery while probes keep running — status transitions and events are still logged. Maintenance mode always wins; alerts resume at normal cadence when a window ends.</p>
         <div id="silent-list" class="space-y-1"></div>
-        <div id="silent-empty" class="hidden text-[11px] text-slate-600 font-mono">No silent hours scheduled.</div>
+        <div id="silent-empty" class="hidden text-[11px] text-slate-600 font-mono">No Do Not Disturb windows scheduled.</div>
         <form id="silent-form" class="hidden space-y-2 border-t border-surface-800 pt-2">
           <div class="flex items-center gap-2">
             <input id="silent-label" type="text" maxlength="64" placeholder="Label (optional)" class="flex-1 min-w-0 bg-surface-900 border border-surface-700 rounded-lg px-2.5 py-1.5 text-[12px] font-mono text-slate-200 focus:outline-none">

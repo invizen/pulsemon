@@ -9103,3 +9103,29 @@ cross-contamination, delivery-level mute with positive control, API
 purpose validation) + `web/test/silent_frontend.test.mjs`; each
 sabotage-verified (gate line, flag write, purpose split, snapshot
 load, create purpose).
+
+## dnd-rename-maint-list-filter (web/app.js, web/index.html, 2026-12-15)
+
+**Decision:** the Alerts-modal silent-time section is renamed "Silent
+hours" → "Do Not Disturb" in every user-visible string (section header,
+empty state, add/load toasts, section comment); the internal `purpose`
+value stays `silent` (API + store contract unchanged). The Settings
+modal's "Scheduled windows" list now filters the shared feed to
+`purpose !== 'silent'`, so DND windows no longer appear among
+maintenance windows; the Alerts list keeps the inverse filter.
+
+**Why:** both features share one table/CRUD surface
+(`maintenance_windows` + `/api/maintenance-windows`, migration 17) and
+`loadSchedWindows` consumed the UNFILTERED feed — a DND window added in
+the Alerts modal showed up in the Maintenance section with a
+maintenance-style schedule summary (user report: adding a Silent Hours
+schedule added it into the Maintenance Window). The rename (user-
+directed) plus the list split make the two surfaces self-describing.
+`!== 'silent'` is legacy-safe: migration 17 stamps existing rows
+`maintenance` and the store normalizes an empty purpose.
+
+**Pinned by:** web/test/silent_frontend.test.mjs → "silent: the Alerts
+modal carries the Do Not Disturb section" (label present + old label
+absent) and "silent: the Settings scheduled-windows list excludes silent
+windows" (filter needle). Sabotage-verified: reverting the filter or the
+header label reds the matching pin.

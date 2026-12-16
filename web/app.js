@@ -1981,7 +1981,9 @@ function renderSchedList() {
 async function loadSchedWindows() {
   try {
     const r = await api('/api/maintenance-windows');
-    schedWindows = r.windows || [];
+    // The shared feed carries both purposes; this list is
+    // maintenance-only (Do Not Disturb windows live in the Alerts modal).
+    schedWindows = (r.windows || []).filter(w => w.purpose !== 'silent');
   } catch (e) {
     schedWindows = [];
     setMsg('Failed to load scheduled windows: ' + (e.message || 'request failed'), 'bad');
@@ -2071,7 +2073,7 @@ function schedShowErr(m) { const el = $('sched-err'); el.textContent = m; el.cla
 // form submit + the repeat select's day-row visibility.
 $('sched-form').addEventListener('submit', schedCreate);
 
-// ---------- Scheduled silent time (Alerts modal) ----------
+// ---------- Do Not Disturb (Alerts modal) ----------
 // The same window shape as the maintenance scheduler, purpose "silent":
 // probes, status transitions, and event logging keep running while a
 // window is active; only alert DELIVERY mutes (the reconciler's derived
@@ -2107,7 +2109,7 @@ async function loadSilentWindows() {
     silentWindows = (r.windows || []).filter(w => w.purpose === 'silent');
   } catch (e) {
     silentWindows = [];
-    setMsg('Failed to load silent windows: ' + (e.message || 'request failed'), 'bad', 'alerts');
+    setMsg('Failed to load do-not-disturb windows: ' + (e.message || 'request failed'), 'bad', 'alerts');
   }
   renderSilentList();
 }
@@ -2180,7 +2182,7 @@ async function silentCreateRun(ev) {
     await api('/api/maintenance-windows', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
     loadSilentWindows();
     $('silent-form').classList.add('hidden');
-    setMsg('silent window added', 'ok', 'alerts');
+    setMsg('do not disturb window added', 'ok', 'alerts');
   } catch (e) {
     silentShowErr(e.message || 'request failed');
   }
