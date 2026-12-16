@@ -9319,7 +9319,7 @@ parked on a busy lock would hold runServer's schedDone join up to the
 interleave with commits mid-pass.
 **Pinned by:** The existing reconciler battery rides the new read path
 (TestSchedEnterLeavesCycle, TestSchedManualLeaveMidWindowNotReEntered,
-TestSilentReconcileFlagOnly, TestMaintenance*,
+TestSilentReconcileFlagOnly, TestMaintenancePauseResume,
 TestDismissedCoversActiveSpringForward); no new pin — behavior
 preserved.
 **Gate:** gofmt/vet clean; full -race suite on both packages green

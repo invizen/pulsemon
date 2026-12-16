@@ -801,6 +801,13 @@ exit 0
 `
 
 func TestR1C1RealSpawnThroughFakeSystemdRun(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		// The fake systemd-run is a /bin/sh script; Windows cannot exec an
+		// extensionless file. This test's source file carried
+		// //go:build !windows before the 2026-12-16 feature-file
+		// consolidation moved it into the untagged update_watchdog_test.go.
+		t.Skip("POSIX-only: fake systemd-run is a /bin/sh script")
+	}
 	dir := t.TempDir()
 	sr := filepath.Join(dir, "systemd-run")
 	os.WriteFile(sr, []byte(fakeSystemdRun), 0o755)
