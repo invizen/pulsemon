@@ -1,9 +1,10 @@
 # v1.6.0 proposal — Gateway canary + auto path-down (silent semantics)
 
-Status: PROPOSAL (design agreed with operator 2026-12-15; trigger model
-REVISED by operator 2026-12-16 — canary is on-error, not always-on;
-entry retries and warning-status decisions confirmed 2026-12-16.
-Not implemented).
+Status: IMPLEMENTED on main (commit a024bca), UNRELEASED — previewed on
+zentest:9299 2026-12-16 (dormant there: manual maintenance is on by
+design; goes live on zenweb with the next release roll). Design agreed
+with operator 2026-12-15; trigger model REVISED 2026-12-16 (on-error,
+not always-on); entry retries, warning overlay, and digest all confirmed.
 Origin: the zenpve BMC/BIOS-update outage — NIC rename, fleet dark, nobody
 outside noticed, and the recovery fired 23 individual "recovered" cards.
 
