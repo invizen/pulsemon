@@ -19,6 +19,11 @@ services:
     environment:
       - PULSEMON_DB=/data/pulsemon.db
       - GOOGLE_CHAT_WEBHOOK_URL=${GOOGLE_CHAT_WEBHOOK_URL:-}
+      # MAJOR-2: the image embeds tzdata, so TZ now works in the scratch
+      # image — windows are minutes from server-LOCAL midnight. Unset
+      # stays UTC (the pre-fix behavior) so existing deployments do not
+      # silently shift their windows.
+      - TZ=${TZ:-UTC}
     restart: unless-stopped
     # F20 (2026-10-19 review): the shutdown budget is 30s (in-flight probes
     # drain, DB closes); Docker's 10s default SIGKILLs mid-drain.

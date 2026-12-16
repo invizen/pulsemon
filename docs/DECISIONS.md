@@ -9174,3 +9174,43 @@ TestCanaryExitSendsOneDigestCard (exactly one card + wording),
 TestCanaryKeepaliveExitsOnFirstSuccess, TestCanaryBootReconcile,
 TestCanaryManualUnmuteKeepsCanaryEngaged, TestCanaryOverlayInSensorsAPI,
 TestCanaryDigestRender. Spec: docs/spec-gateway-canary.md.
+
+## major1-silent-swallow-replay (probe.go, alerts_state.go, maint_sched.go, internal/store/store.go, 2026-12-16)
+
+**Decision:** a DND (silent) window postpones outage alerts instead of
+cancelling them. doProbe marks error transitions the silent gate swallowed
+(`silentSuppressed` map, alertMemMu); schedReconcileSilent's exit edge
+replays them through the normal sendAlert path (stormAdmit coalesces
+overflow). Sensors that recovered during the window get nothing; marks
+drain on replay.
+**Why:** with realert_min=0 ("alert once only", the zentest config), an
+up→error swallowed during DND had NO path to delivery: the transition was
+stamped, the silent gate ate the card, and maybeRealert's realertMin()==0
+early return meant no cadence fallback — the host was never reported, and
+a later recovery produced a lone "recovered" card for an outage nobody
+heard about. The maintenance-exit precedent does not carry over: maintenance
+PAUSES probes (real transitions happen after resume); DND keeps probing
+(the transition already happened and was swallowed). realert_min>0 worked
+only because the re-alert cadence eventually fired post-window. In-memory
+marks: a restart inside a window loses them (narrow; alert_state rows stay
+correct).
+**Pinned by:** silent_replay_test.go — TestSilentSuppressedReplayDeliversOneAlert
+(realt_min=0, error in window, still down at exit → exactly one card),
+TestSilentSuppressedReplayRecoveredGetsNothing (inverse),
+TestSilentSuppressedReplayDrains (no double-offer on flapping windows).
+
+## major2-window-tz (main.go, compose.yaml, maint_api.go, web/app.js, web/index.html, 2026-12-16)
+
+**Decision:** embed tzdata (`import _ "time/tzdata"`), pass `TZ=${TZ:-UTC}`
+through compose, expose `server_tz` in the windows API, and label both
+wall-clock forms ("Times are in <server_tz>.").
+**Why:** the Docker image is FROM scratch — no /usr/share/zoneinfo — so
+time.Local was hard-UTC and TZ could not help (Go cannot load zone files).
+Windows are "minutes from server-local midnight", so a Chicago operator
+setting DND 23:00–07:00 silently got 17:00–01:00 CST: muted evenings,
+alerted nights, no indication. Native systemd installs were unaffected.
+Unset TZ stays UTC (pre-fix behavior) so existing deployments do not shift
+silently; the UI label makes the zone visible either way.
+**Pinned by:** silent_replay_test.go — TestMaintWindowsServerTz (windows
+feed carries server_tz with the (UTC±hh:mm) suffix); tzdata membership in
+the binary verified via `go list -deps` at the gate.

@@ -354,6 +354,7 @@
                 <button type="submit" class="px-2.5 py-1 rounded-lg bg-ok/15 border border-ok/40 text-ok hover:bg-ok/25 text-[11px] font-mono transition">Add window</button>
               </span>
             </div>
+            <div id="sched-tz" class="hidden text-[10px] text-slate-600 font-mono"></div>
             <div id="sched-err" class="hidden text-[11px] text-bad font-mono"></div>
           </form>
         </div>
@@ -522,7 +523,7 @@
           <span class="font-semibold text-slate-300 flex items-center gap-1.5"><i class="ph-bold ph-moon-stars text-slate-400"></i> Do Not Disturb</span>
           <button type="button" data-act="silentFormToggle" class="px-2.5 py-1 rounded-lg bg-surface-800 border border-surface-700 text-slate-300 hover:text-white text-[11px] font-mono transition">+ Add</button>
         </div>
-        <p class="text-[11px] text-slate-500">Recurring windows silence alert delivery while probes keep running — status transitions and events are still logged. Maintenance mode always wins; alerts resume at normal cadence when a window ends.</p>
+        <p class="text-[11px] text-slate-500">Recurring windows silence alert delivery while probes keep running — status transitions and events are still logged. Maintenance mode always wins; alerts resume at normal cadence when a window ends.<span id="silent-tz" class="text-slate-400"></span></p>
         <div id="silent-list" class="space-y-1"></div>
         <div id="silent-empty" class="hidden text-[11px] text-slate-600 font-mono">No Do Not Disturb windows scheduled.</div>
         <form id="silent-form" class="hidden space-y-2 border-t border-surface-800 pt-2">

@@ -16,6 +16,12 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	// MAJOR-2: the Docker image is FROM scratch (no /usr/share/zoneinfo),
+	// so without the embedded tz database time.Local is hard-UTC and the
+	// TZ environment variable cannot help — maintenance/DND windows
+	// ("minutes from server-local midnight") would silently run in UTC.
+	// ~450 KB; native installs are unaffected either way.
+	_ "time/tzdata"
 )
 
 // listenAddr is the HTTP listen address. Override with PULSEMON_ADDR — a full

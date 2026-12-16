@@ -1987,11 +1987,26 @@ async function loadSchedWindows() {
     // The shared feed carries both purposes; this list is
     // maintenance-only (Do Not Disturb windows live in the Alerts modal).
     schedWindows = (r.windows || []).filter(w => w.purpose !== 'silent');
+    fillTzLabel('sched-tz', r.server_tz);
   } catch (e) {
     schedWindows = [];
     setMsg('Failed to load scheduled windows: ' + (e.message || 'request failed'), 'bad');
   }
   renderSchedList();
+}
+// fillTzLabel shows the server's zone next to the wall-clock window
+// inputs (MAJOR-2: windows are minutes from server-LOCAL midnight — the
+// browser's zone is not necessarily it, and the scratch image only
+// honors TZ with embedded tzdata).
+function fillTzLabel(id, tz) {
+  const el = $(id);
+  if (!el) return;
+  if (tz) {
+    el.textContent = ' Times are in ' + tz + '.';
+    el.classList.remove('hidden');
+  } else {
+    el.classList.add('hidden');
+  }
 }
 function schedFormToggle() {
   const f = $('sched-form');
@@ -2110,6 +2125,7 @@ async function loadSilentWindows() {
   try {
     const r = await api('/api/maintenance-windows');
     silentWindows = (r.windows || []).filter(w => w.purpose === 'silent');
+    fillTzLabel('silent-tz', r.server_tz);
   } catch (e) {
     silentWindows = [];
     setMsg('Failed to load do-not-disturb windows: ' + (e.message || 'request failed'), 'bad', 'alerts');

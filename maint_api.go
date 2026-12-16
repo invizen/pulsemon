@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"sort"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	"pulsemon/internal/store"
@@ -154,7 +155,13 @@ func (s *Server) respondMaintWindowsStatus(w http.ResponseWriter, r *http.Reques
 		respondInternal(w, "list maintenance windows", err)
 		return
 	}
-	respondWithJSON(w, code, map[string]any{"windows": wins})
+	respondWithJSON(w, code, map[string]any{
+		"windows": wins,
+		// MAJOR-2: windows are minutes from server-LOCAL midnight; the
+		// image embeds tzdata and honors TZ. Tell the UI which zone the
+		// times are in so the wall-clock inputs are honest.
+		"server_tz": time.Now().Format("MST (UTC-07:00)"),
+	})
 }
 
 // validateMaintWindow checks one create spec; the return is the 400 body
