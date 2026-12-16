@@ -6796,7 +6796,7 @@ kept) → red on body-write persistence (n=1). Tree MD5-verified restored.
 
 **Why:** (1) extending would red on ~7 functions today by approximate line counts (Run 44, PingNow 65, recordProbe 48, redirectTargetAllowed 49, probeDialTLS 51, verifyHTTPCert 84, probeHTTP 159 — comment vs code lines; the AST-based pin would confirm exact counts if extension were ever adopted); (2) three of those (probeDialTLS, verifyHTTPCert, redirectTargetAllowed) carry threat-model rationale that structure-and-comment-density (2026-11-11) explicitly ordered KEPT; (3) the review's volume argument (41.5% repo-wide comment ratio, 48 History back-references) re-litigates the same closed decision — the density is the deliberate trade, and the back-reference pointers are the comment convention's provenance mechanism. Dropping the cap would remove the diet's enforcement mechanism; the six dieted files would drift back.
 
-**Pinned by:** TestDietedFilesStayBelowCommentRatioOne (scope unchanged — the six files) + TestNoDateNamedNitTestFiles (feature-grouped test naming). Documentation-only verdict; no code change.
+**Pinned by:** TestDietedFilesStayBelowCommentRatioOne (scope unchanged — the six files) + TestNoBatchNamedTestFiles (feature-grouped test naming — guard renamed 2026-12-16 when the batch-named test files were consolidated). Documentation-only verdict; no code change.
 
 
 ## any-success-delivery-policy (alerts_transport.go sendWebhookDeliver, 2026-12-09)
@@ -9286,3 +9286,23 @@ features' behavior backwards from the README; neither scheduled window
 silent_active semantics, maintSchedTick, and the
 dst-occurrence-single-source / sensor-count-cap entries).
 **Gate:** docs-only; no compiled change (Commit a122438).
+## test-files-grouped-by-feature (2026-12-16)
+
+**Decision:** Consolidated 61 review-batch-named test files into 26
+feature test files (test tree 120 -> 60 files), enforcing the
+2026-11-24 comment-history-relocation decision ("tests are grouped by
+feature, not by review batch"). The existing guard only matched
+nits_YYYYMMDD_test.go; widened to batchFileRe covering the
+m*/n*/c* ID prefixes, batchN_, wNa_ and minor_batch, and renamed
+TestNoBatchNamedTestFiles.
+**Why:** File names told a maintainer which review produced a test, not
+which feature it protects; 61 of 120 files had drifted past the narrow
+guard.
+**Pinned by:** pins_test.go — TestNoBatchNamedTestFiles (directory
+enumeration; fails if a batch-named file reappears). The consolidation
+is mechanical: imports unioned (aliases and blank imports preserved),
+build tags preserved (tls_linux_test.go, icmp_reader_restart_test.go),
+and no top-level identifier collisions (the merge script asserted per
+merge).
+**Gate:** gofmt/vet/GOOS=windows vet+build clean; full -race suite on
+both packages green (Commit (backfilled)).

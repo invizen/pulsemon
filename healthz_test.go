@@ -11,12 +11,13 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
-	"pulsemon/internal/store"
 	"runtime"
 	"strings"
 	"sync"
 	"testing"
 	"time"
+
+	"pulsemon/internal/store"
 )
 
 // TestHealthzPragmaParity pins the -healthz DSN
@@ -785,5 +786,58 @@ func TestM15RunHealthcheckReadsLiveDB(t *testing.T) {
 	t.Setenv("PULSEMON_DB", path)
 	if kind := runHealthcheck(); kind != dExit0 {
 		t.Fatalf("runHealthcheck on a live initialized DB = %v, want dExit0", kind)
+	}
+}
+
+// ---- consolidated from m27_healthz_noredirect_test.go ----
+
+func TestM27HealthzClientsRejectRedirects(t *testing.T) {
+	srcM := readSource(t, "main.go")
+	if n := strings.Count(srcM, "http.ErrUseLastResponse"); n != 1 {
+		t.Errorf("main.go carries %d CheckRedirect guards, want 1 (runHealthcheckHTTP) — a healthz client without one follows redirects with verification disabled (m27)", n)
+	}
+	srcI := readSource(t, "update_install.go")
+	if n := strings.Count(srcI, "http.ErrUseLastResponse"); n != 2 {
+		t.Errorf("update_install.go carries %d CheckRedirect guards, want 2 (waitHealthyWithTimeout + waitSensorCount) (m27)", n)
+	}
+}
+
+// ---- consolidated from m30_openhealthz_test.go ----
+
+func TestM30MissingDBIsNilNil(t *testing.T) {
+	t.Setenv("PULSEMON_DB", filepath.Join(t.TempDir(), "nope", "pulsemon.db"))
+	db, err := openHealthzDB()
+	if db != nil {
+		t.Error("openHealthzDB returned a store for a missing DB — mode=ro must refuse to open (and create) it")
+	}
+	if err != nil {
+		t.Errorf("openHealthzDB(missing) err = %v, want nil — the first-run shape is (nil, nil)", err)
+	}
+}
+
+func TestM30RealOpenErrorFailsClosed(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("chmod-based EACCES fixture is POSIX-only (Windows CI leg)")
+	}
+	dir := t.TempDir()
+	locked := filepath.Join(dir, "locked")
+	if err := os.Mkdir(locked, 0o000); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(locked, 0o755) })
+	t.Setenv("PULSEMON_DB", filepath.Join(locked, "pulsemon.db"))
+	db, err := openHealthzDB()
+	if db != nil {
+		t.Error("openHealthzDB returned a store against an unreadable dir")
+	}
+	if err == nil {
+		t.Error("fail-open: a real open error (unreadable dir) collapsed to (nil, nil) — the downgrade guard would bypass the floor (m30)")
+	}
+}
+
+func TestM30GuardFailsClosedInCLI(t *testing.T) {
+	src := readSource(t, "update.go")
+	if !strings.Contains(src, "dbErr != nil") || !strings.Contains(src, `uErr("downgrade guard: "`) {
+		t.Error("the CLI downgrade guard no longer fails closed on a real openHealthzDB error (m30)")
 	}
 }

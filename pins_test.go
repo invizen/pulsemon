@@ -658,15 +658,20 @@ func TestDockerfileGoMatchesToolchain(t *testing.T) {
 	}
 }
 
-var nitsFileRe = regexp.MustCompile(`^nits_\d{8}_test\.go$`)
+// batchFileRe matches review-batch-named test files (incident IDs like
+// m12_, n3_, batch4_, c1_, w2a_, minor_batch, dated nits_YYYYMMDD). The
+// 2026-11-24 comment-history-relocation decision groups tests by FEATURE,
+// not by review batch; the old guard only caught nits_YYYYMMDD and 61 of
+// 120 test files had drifted past it (2026-12-16 consolidation).
+var batchFileRe = regexp.MustCompile(`^(nits_\d{8}|[mnc]\d+_.*|batch\d+_.*|w\d+[a-z]?_.*|minor_batch|c\d+_.*)_test\.go$`)
 
-func TestNoDateNamedNitTestFiles(t *testing.T) {
+func TestNoBatchNamedTestFiles(t *testing.T) {
 	entries, err := os.ReadDir(".")
 	if err != nil {
 		t.Fatalf("read dir: %v", err)
 	}
 	for _, e := range entries {
-		if nitsFileRe.MatchString(e.Name()) {
+		if batchFileRe.MatchString(e.Name()) {
 			abs, _ := filepath.Abs(e.Name())
 			t.Errorf("%s: tests are grouped by feature, not by incident batch — move these tests into the feature test files; %s", e.Name(), abs)
 		}

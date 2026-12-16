@@ -10,20 +10,24 @@ import (
 	"golang.org/x/crypto/bcrypt"
 	"io"
 	"log"
+	"math"
 	_ "modernc.org/sqlite"
 	"net"
 	"net/http"
 	"net/http/cookiejar"
 	"net/http/httptest"
+	"net/netip"
 	"net/url"
 	"path/filepath"
-	"pulsemon/internal/store"
+	"regexp"
 	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"pulsemon/internal/store"
 )
 
 func newTestDB(t *testing.T) *store.Store {
@@ -7384,5 +7388,772 @@ func TestSessionSweepRateLimited(t *testing.T) {
 	a.mu.Unlock()
 	if !still {
 		t.Fatal("session sweep ran inside the rate-limit window")
+	}
+}
+
+// ---- consolidated from batch3_c2_test.go ----
+
+// m17(1): Enabled()'s lock-free fast path guards the wall-clock diff so a
+// backward NTP step (negative diff) cannot pin the cached state for
+// delta+TTL and hide CLI auth-user changes.
+func TestEnabledFastPathClockJumpGuard(t *testing.T) {
+	src := readSource(t, "auth.go")
+	if !regexp.MustCompile(`diff := time\.Now\(\)\.UnixNano\(\) - at[\s\S]*?diff >= 0 && diff < enabledTTL\.Nanoseconds\(\)`).MatchString(src) {
+		t.Fatal("Enabled() must guard the wall-clock diff (diff >= 0) against a backward NTP step")
+	}
+}
+
+// m17(2): the hard-cap memory wipes run OUTSIDE the nextSweep gate, so a
+// distributed flood during the 30s sweep cooldown can't grow a layer unbounded.
+func TestBeginAttemptHardCapWipesOutsideSweepGate(t *testing.T) {
+	a := NewAuthState(newTestDB(t))
+	a.ensureThrottleMaps()
+	origT, origH := throttleSweepThreshold, throttleHardCap
+	throttleSweepThreshold, throttleHardCap = 2, 3
+	t.Cleanup(func() { throttleSweepThreshold, throttleHardCap = origT, origH })
+
+	// Force the sweep gate CLOSED (nextSweep in the future) so ONLY the m17
+	// out-of-gate wipe can bound the map.
+	a.loginThrottle.Lock()
+	a.loginThrottle.nextSweep = time.Now().Add(time.Hour)
+	for i := 0; i < 5; i++ {
+		a.loginThrottle.fails[fmt.Sprintf("ip%d", i)] = []time.Time{time.Now()}
+	}
+	a.loginThrottle.Unlock()
+
+	a.beginAttempt("newip")
+	a.loginThrottle.Lock()
+	n := len(a.loginThrottle.fails)
+	a.loginThrottle.Unlock()
+	if n > throttleHardCap {
+		t.Fatalf("hard-cap wipe must run outside the sweep gate (fails=%d, cap=%d)", n, throttleHardCap)
+	}
+}
+
+// m17(3): refundAttempt deletes the key when its slice drains to empty (a long
+// tail of refunds otherwise leaks one empty-slice entry per IP).
+func TestRefundAttemptDeletesDrainedKey(t *testing.T) {
+	a := NewAuthState(newTestDB(t))
+	a.ensureThrottleMaps()
+	a.loginThrottle.Lock()
+	a.loginThrottle.fails["ip1"] = []time.Time{time.Now()}
+	a.loginThrottle.Unlock()
+	a.refundAttempt("ip1")
+	a.loginThrottle.Lock()
+	_, ok := a.loginThrottle.fails["ip1"]
+	a.loginThrottle.Unlock()
+	if ok {
+		t.Fatal("refundAttempt must delete the key when its slice drains to empty")
+	}
+}
+
+// m18(1): purgeOld's events delete is a SINGLE batched statement (no
+// per-sensor loop, no sensor_id filter) — events has idx_events_ts and no tail
+// exemption, so the old per-sensor loop took N WAL write locks/hour for nothing.
+func TestPurgeOldEventsSingleBatched(t *testing.T) {
+	src := readSource(t, "probe.go")
+	if !regexp.MustCompile(`DELETE FROM events WHERE id IN \(\s*SELECT id FROM events WHERE ts < \? LIMIT \?\)`).MatchString(src) {
+		t.Fatal("purgeOld events must be a single batched delete (WHERE ts < ? LIMIT ?), not a per-sensor loop")
+	}
+	if regexp.MustCompile(`DELETE FROM events WHERE id IN \(\s*SELECT id FROM events WHERE sensor_id`).MatchString(src) {
+		t.Fatal("purgeOld events must NOT filter per-sensor (no sensor_id in the events delete)")
+	}
+}
+
+// m18(2): SensorKeys takes a context (shutdown-cancellable) and uses
+// QueryContext.
+func TestSensorKeysTakesContext(t *testing.T) {
+	src := readSource(t, "internal/store/store.go")
+	if !regexp.MustCompile(`func \(db \*Store\) SensorKeys\(ctx context\.Context\) \(\[\]SensorKey, error\) \{[\s\S]*?db\.QueryContext\(ctx,`).MatchString(src) {
+		t.Fatal("SensorKeys must take a context.Context and use QueryContext (shutdown-cancellable)")
+	}
+}
+
+// m18(3): NewStoreReadOnly converts slashes BEFORE escaping (the old order made
+// ToSlash dead code on Windows).
+func TestNewStoreReadOnlySlashBeforeEscape(t *testing.T) {
+	src := readSource(t, "internal/store/store.go")
+	if !regexp.MustCompile(`url\.PathEscape\(filepath\.ToSlash\(path\)\)`).MatchString(src) {
+		t.Fatal("NewStoreReadOnly must do url.PathEscape(filepath.ToSlash(path)) — ToSlash first, else it's dead code on Windows")
+	}
+}
+
+// m14(1): settingsPayload reuses its single GetAllSettings snapshot for the
+// provider and TLS reads (the old shape issued a second bulk read + a third
+// GetSetting, so a concurrent PUT could mix pre-/post-update values).
+func TestSettingsPayloadReusesSnapshot(t *testing.T) {
+	src := readSource(t, "api_settings.go")
+	if !regexp.MustCompile(`providerStatusesFrom\(settings\)`).MatchString(src) {
+		t.Fatal("settingsPayload must reuse the settings snapshot via providerStatusesFrom(settings)")
+	}
+	if !regexp.MustCompile(`tlsPayloadFrom\(loadListenerCfgFrom\(settings\["listener_https_port"\]\)\)`).MatchString(src) {
+		t.Fatal("settingsPayload must reuse the settings snapshot via tlsPayloadFrom(loadListenerCfgFrom(...))")
+	}
+}
+
+// m14(2): EnterMaintenanceWithFreshSnapshot fails closed with a typed sentinel
+// when the authoritative in-tx snapshot is 0 sensors (the old shape marshaled
+// "null" and enabled maintenance with 0 sensors — the state the 400 guard
+// forbids).
+func TestEnterMaintenanceNoActiveSensorsSentinel(t *testing.T) {
+	db := newTestDB(t)
+	// No sensors created → 0 active.
+	ids, err := db.EnterMaintenanceWithFreshSnapshot(context.Background())
+	if !errors.Is(err, store.ErrNoActiveSensors) {
+		t.Fatalf("EnterMaintenanceWithFreshSnapshot with 0 active sensors must return ErrNoActiveSensors (got ids=%v err=%v)", ids, err)
+	}
+	if ids != nil {
+		t.Fatalf("must return nil ids on the 0-sensor sentinel (got %v)", ids)
+	}
+	// Mode flag must NOT be set (the tx rolled back).
+	if v := db.GetSetting("maintenance_mode"); v == "1" {
+		t.Fatal("maintenance mode must not be enabled on the 0-sensor sentinel (tx must roll back)")
+	}
+}
+
+// m13(1): the DELETE cascade runs on the server-lifetime context (survives a
+// client disconnect, cancels on shutdown) — NOT context.WithoutCancel, which
+// stripped baseCancel and let a slow cascade write past db.Close().
+func TestDeleteCascadeUsesShutdownCtx(t *testing.T) {
+	asrc := readSource(t, "api.go")
+	if !regexp.MustCompile(`shutdownCtx context\.Context`).MatchString(asrc) {
+		t.Fatal("Server must carry a shutdownCtx context.Context field")
+	}
+	msrc := readSource(t, "main.go")
+	if !regexp.MustCompile(`func newHTTPServer\(handler http\.Handler\) \(\*http\.Server, context\.Context, context\.CancelFunc\)`).MatchString(msrc) {
+		t.Fatal("newHTTPServer must return the baseCtx (3-value) so runServer can wire Server.shutdownCtx")
+	}
+	if !regexp.MustCompile(`server\.shutdownCtx = baseCtx`).MatchString(msrc) {
+		t.Fatal("runServer must set server.shutdownCtx = baseCtx")
+	}
+	ssrc := readSource(t, "api_sensors.go")
+	if !regexp.MustCompile(`ctx := s\.shutdownCtx`).MatchString(ssrc) {
+		t.Fatal("the DELETE cascade must run on s.shutdownCtx (survives client disconnect, cancels on shutdown)")
+	}
+	if regexp.MustCompile(`ctx := context\.WithoutCancel\(r\.Context\(\)\)`).MatchString(ssrc) {
+		t.Fatal("the DELETE cascade must NOT use context.WithoutCancel(r.Context()) (it strips baseCancel)")
+	}
+}
+
+// m13(2): the four batched-delete endpoints extend the 30s server WriteTimeout
+// via SetWriteDeadline (a 1.7M-row wipe on slow storage can exceed 30s and
+// drop the HTTP response).
+func TestDeleteEndpointsExtendWriteDeadline(t *testing.T) {
+	src := readSource(t, "api_sensors.go")
+	n := len(regexp.MustCompile(`rc\.SetWriteDeadline\(time\.Now\(\)\.Add\(120 \* time\.Second\)\)`).FindAllString(src, -1))
+	if n < 4 {
+		t.Fatalf("the four batched-delete endpoints must extend the WriteTimeout (found %d SetWriteDeadline(120s) calls, want >= 4)", n)
+	}
+}
+
+// ---- consolidated from batch4_n1_n10_test.go ----
+
+// ---------- n1: RemoveUser delegates to the store's atomic check ----------
+
+// TestFix_n1_RemoveUserDelegatesToStore pins that RemoveUser no longer runs a
+// redundant non-atomic userExists pre-check (which failed OPEN on a DB error
+// and masked a 500 as a 400 ErrLastUser). The store's atomic in-tx check is
+// the single source of truth: last user -> ErrLastUser, missing user ->
+// ErrUserNotFound.
+func TestFix_n1_RemoveUserDelegatesToStore(t *testing.T) {
+	db := newTestDB(t)
+	a := NewAuthState(db)
+	ctx := context.Background()
+	if err := a.AddUser(ctx, "u1", "longenoughpw"); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.AddUser(ctx, "u2", "longenoughpw"); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.RemoveUser(ctx, "u1"); err != nil {
+		t.Fatalf("RemoveUser(u1): %v", err)
+	}
+	// Last remaining user: the store's atomic check must refuse with ErrLastUser.
+	if err := a.RemoveUser(ctx, "u2"); !errors.Is(err, store.ErrLastUser) {
+		t.Fatalf("RemoveUser(last) = %v, want store.ErrLastUser (not the old pre-check 400)", err)
+	}
+	// Missing user: the store's ErrUserNotFound, not a masked ErrLastUser.
+	if err := a.RemoveUser(ctx, "ghost"); !errors.Is(err, store.ErrUserNotFound) {
+		t.Fatalf("RemoveUser(ghost) = %v, want store.ErrUserNotFound", err)
+	}
+}
+
+// ---------- n2: password checks — trim + rune-count min length ----------
+
+// TestFix_n2_PasswordChecks pins: isCommonPassword trims surrounding spaces
+// ("password " must be caught), and the min-length check counts RUNES, not
+// UTF-8 bytes (a 7-rune multibyte password is rejected; an 8-rune one passes).
+func TestFix_n2_PasswordChecks(t *testing.T) {
+	if !isCommonPassword("password ") {
+		t.Error(`isCommonPassword("password ") = false — must trim spaces before the blocklist lookup`)
+	}
+	if !isCommonPassword("  PASSWORD  ") {
+		t.Error(`isCommonPassword("  PASSWORD  ") = false — must trim + casefold before lookup`)
+	}
+
+	db := newTestDB(t)
+	a := NewAuthState(db)
+	ctx := context.Background()
+	// 8 runes, each 2 bytes (16 bytes total): must PASS min length (rune count).
+	if err := a.AddUser(ctx, "u8", "éééééééé"); err != nil {
+		t.Errorf("AddUser with an 8-rune (16-byte) password: %v — min length must count runes, not bytes", err)
+	}
+	// 7 runes: must be REJECTED (min 8 runes), even though it's 14 bytes.
+	if err := a.AddUser(ctx, "u7", "ééééééé"); err == nil {
+		t.Error("AddUser with a 7-rune password succeeded — min length must count runes (7 < 8)")
+	}
+}
+
+// ---------- n4: expired session is deleted during re-validation ----------
+
+// TestFix_n4_ExpiredSessionDeletedOnRevalidation pins the leak fix: a session
+// that EXPIRES (not dropped) during the out-of-lock userExists re-validation
+// query must be deleted from a.sessions, not leaked.
+func TestFix_n4_ExpiredSessionDeletedOnRevalidation(t *testing.T) {
+	db := newTestDB(t)
+	a := NewAuthState(db)
+	ctx := context.Background()
+	if err := a.AddUser(ctx, "u", "longenoughpw"); err != nil {
+		t.Fatal(err)
+	}
+	tok, ok, _ := a.CreateSession(ctx, "u", "longenoughpw", false)
+	if !ok {
+		t.Fatal("CreateSession failed")
+	}
+	// The session must pass the FIRST expiry check, then expire during the
+	// out-of-lock query. Give the first check 50ms; the query sleeps 200ms.
+	a.mu.Lock()
+	ss := a.sessions[tok]
+	ss.expiry = time.Now().Add(50 * time.Millisecond)
+	a.sessions[tok] = ss
+	a.mu.Unlock()
+	a.userOKCache = map[string]userOKEntry{} // force the re-validation query
+
+	// M3 moved the re-validation query from existence to the hash seam;
+	// the sleep stays inside whatever query the renewal path runs.
+	orig := userHashQuery
+	userHashQuery = func(as *AuthState, ctx context.Context, username string) (string, error) {
+		time.Sleep(200 * time.Millisecond)
+		return orig(as, ctx, username)
+	}
+	defer func() { userHashQuery = orig }()
+
+	if _, ok, _, _, _ := a.SessionUserAndRenewal(context.Background(), tok, false); ok {
+		t.Fatal("SessionUserAndRenewal succeeded on a session that expired during re-validation")
+	}
+	a.mu.Lock()
+	_, leaked := a.sessions[tok]
+	a.mu.Unlock()
+	if leaked {
+		t.Error("expired session leaked in a.sessions during re-validation (n4)")
+	}
+}
+
+// ---------- n5: Enabled() rate-limits re-queries on sustained DB errors ----------
+
+// TestFix_n5_EnabledRateLimitsOnSustainedError pins that a sustained COUNT(*)
+// error re-queries at most once per TTL (the last-known value is kept and the
+// TTL refreshed), not on every Enabled() call.
+func TestFix_n5_EnabledRateLimitsOnSustainedError(t *testing.T) {
+	db := newTestDB(t)
+	a := NewAuthState(db)
+	ctx := context.Background()
+	if err := a.AddUser(ctx, "u", "longenoughpw"); err != nil {
+		t.Fatal(err)
+	}
+	a.Enabled() // prime the cache (enabled = true)
+
+	calls := 0
+	a.userCountFn = func() (int, error) { calls++; return 0, errors.New("database is locked") }
+	// Expire the cache with a NON-zero (known-state) timestamp: a zero
+	// timestamp would hit the fail-closed path (which sets enabledAt even
+	// without the n5 fix). A stale non-zero timestamp is the sustained-error
+	// case the fix targets.
+	a.enabledMu.Lock()
+	a.enabledAt = time.Now().Add(-3 * time.Second)
+	a.enabledAtFast.Store(0)
+	a.enabledMu.Unlock()
+
+	a.Enabled() // 1st query: calls = 1, TTL refreshed on the error
+	a.Enabled() // rate-limited: calls stays 1
+	a.Enabled() // rate-limited: calls stays 1
+	if calls != 1 {
+		t.Errorf("Enabled() re-queried %d times on a sustained DB error — must be rate-limited to 1 per TTL", calls)
+	}
+	if !a.Enabled() {
+		t.Error("Enabled() flipped to disabled on a sustained DB error — must keep the last-known state")
+	}
+}
+
+// ---------- n6: GET /api/sensors/{id} excludes deleting sensors ----------
+
+// TestFix_n6_ByIDGetExcludesDeleting pins that the by-id GET returns 404 for a
+// state='deleting' sensor (matching the list GET), so an inspector polling
+// mid-delete does not render the sensor as UP.
+func TestFix_n6_ByIDGetExcludesDeleting(t *testing.T) {
+	db := newTestDB(t)
+	srv := NewServer(db, NewProbeWorker(db))
+	ts := httptest.NewServer(srv.Mux())
+	defer ts.Close()
+	id := "n6s"
+	if _, err := db.Exec(`INSERT INTO sensors (id, name, target, interval_s, timeout_ms, loss_warn, down_after, spike_mult, state, status, created_at)
+		VALUES (?, ?, '10.0.0.1', 5, 1000, 25, 1, 5, 'deleting', 'up', '2026-01-01T00:00:00Z')`, id, "n6"); err != nil {
+		t.Fatal(err)
+	}
+	resp, err := http.Get(ts.URL + "/api/sensors/" + id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusNotFound {
+		t.Errorf("GET /api/sensors/%s (state=deleting) = %d — want 404 (n6)", id, resp.StatusCode)
+	}
+}
+
+// ---------- n7: optF.MarshalJSON guards NaN/Inf ----------
+
+// TestFix_n7_OptFIsInf pins that a corrupt REAL (NaN / +/-Inf) in optF
+// serializes to null, never to the invalid JSON tokens "NaN"/"+Inf".
+func TestFix_n7_OptFIsInf(t *testing.T) {
+	for _, v := range []optF{optF(math.Inf(1)), optF(math.Inf(-1)), optF(math.NaN())} {
+		b, err := v.MarshalJSON()
+		if err != nil {
+			t.Fatalf("optF(%v).MarshalJSON: %v", v, err)
+		}
+		var out interface{}
+		if err := json.Unmarshal(b, &out); err != nil {
+			t.Errorf("optF(%v).MarshalJSON produced invalid JSON %q: %v", v, b, err)
+		}
+		if string(b) != "null" {
+			t.Errorf("optF(%v).MarshalJSON = %q, want null", v, b)
+		}
+	}
+}
+
+// ---------- n8: deriveStatus guards down_after = 0 ----------
+
+// TestFix_n8_DeriveStatusZeroDownAfterNotError pins that a hand-edited
+// down_after = 0 row does not mark a SUCCEEDING newest probe (consec = 0) as
+// "error" via 0 >= 0. The newest probe succeeds but the previous one was a
+// loss, so the UP rule does not fire and the consec check is reached.
+func TestFix_n8_DeriveStatusZeroDownAfterNotError(t *testing.T) {
+	db := newTestDB(t)
+	pw := NewProbeWorker(db)
+	ctx := context.Background()
+	id := "n8s"
+	if _, err := db.Exec(`INSERT INTO sensors (id, name, target, interval_s, timeout_ms, loss_warn, down_after, spike_mult, state, status, created_at)
+		VALUES (?, ?, '10.0.0.1', 5, 1000, 25, 0, 5, 'active', 'up', '2026-01-01T00:00:00Z')`, id, "n8"); err != nil {
+		t.Fatal(err)
+	}
+	var sk int64
+	if err := db.QueryRow(`SELECT sk FROM sensors WHERE id = ?`, id).Scan(&sk); err != nil {
+		t.Fatal(err)
+	}
+	// Older probe: loss (rtt NULL). Newer probe: success (rtt 10ms).
+	if _, err := db.Exec(`INSERT INTO probes (sk, ts_ms, rtt_ms) VALUES (?, 1000, NULL)`, sk); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`INSERT INTO probes (sk, ts_ms, rtt_ms) VALUES (?, 2000, 10)`, sk); err != nil {
+		t.Fatal(err)
+	}
+	c := sensorConfig{id: id, sk: sk, downAfter: 0, lossWarn: 25}
+	if got := pw.deriveStatus(ctx, c, "up"); got == "error" {
+		t.Errorf("deriveStatus with down_after=0 and a succeeding newest probe = %q — must not be 'error' (n8: consec>0 guard)", got)
+	}
+}
+
+// ---------- n9: alertTarget trims leading whitespace ----------
+
+// TestFix_n9_AlertTargetTrimsWhitespace pins that a legacy whitespace-prefixed
+// URL still has its userinfo stripped (authorityStart expects the scheme at
+// offset 0).
+func TestFix_n9_AlertTargetTrimsWhitespace(t *testing.T) {
+	got := alertTarget("  https://user:pass@example.com/hook")
+	if got != "https://example.com/hook" {
+		t.Errorf("alertTarget(whitespace-prefixed URL) = %q, want %q (n9)", got, "https://example.com/hook")
+	}
+}
+
+// ---------- n10: pingKey uses netip.Addr (no per-ping string alloc) ----------
+
+// TestFix_n10_MkKeyUsesNetipAddr pins that mkKey normalizes the destination to
+// a netip.Addr (comparable, allocation-free) so the pending map key works for
+// v4 and v6 and is deterministic.
+func TestFix_n10_MkKeyUsesNetipAddr(t *testing.T) {
+	k := mkKey(1, net.ParseIP("10.0.0.1"))
+	if k.dst != netip.MustParseAddr("10.0.0.1") {
+		t.Errorf("mkKey(10.0.0.1).dst = %v, want netip 10.0.0.1", k.dst)
+	}
+	if k2 := mkKey(1, net.ParseIP("10.0.0.1")); k != k2 {
+		t.Error("mkKey is not deterministic — the pending map key would break")
+	}
+	if k3 := mkKey(1, net.ParseIP("10.0.0.2")); k == k3 {
+		t.Error("different destinations produced the same pingKey")
+	}
+}
+
+// ---- consolidated from m11_latch_reset_test.go ----
+
+// m11: the empty-fleet log latch resets when no window is active — a
+// later empty-fleet window logs its own stand-by line instead of
+// inheriting this window's silence.
+// History: docs/DECISIONS.md -> m-batch-20261214-m11-latch-reset.
+func TestM11LatchResetShape(t *testing.T) {
+	src := readSource(t, "maint_sched.go")
+	// Scope to schedReconcile's body: schedEnter has its own (legitimate)
+	// latch reset, so a whole-file containment check cannot tell.
+	i := strings.Index(src, "func (s *Server) schedReconcile")
+	if i < 0 {
+		t.Fatal("schedReconcile not found")
+	}
+	rest := src[i:]
+	if j := strings.Index(rest[1:], "\nfunc "); j >= 0 {
+		rest = rest[:j+1]
+	}
+	if !strings.Contains(rest, "s.schedNoSensorsLogged = false") {
+		t.Fatal("schedReconcile never resets the empty-fleet log latch")
+	}
+}
+
+// ---- consolidated from m1_bcrypt_sem_ctx_test.go ----
+
+func TestM1CancelledCtxNeverAcquiresBcryptSem(t *testing.T) {
+	a := NewAuthState(newTestDB(t))
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	for i := 0; i < 20; i++ {
+		if a.acquireBcryptSem(ctx) {
+			t.Fatal("acquireBcryptSem took a slot on a cancelled ctx — the select race lets ~50% of disconnected clients pay a dummy KDF")
+		}
+	}
+}
+
+func TestM1CancelledCtxVerifyUserHashPaysNoKDF(t *testing.T) {
+	a := NewAuthState(newTestDB(t))
+	if err := a.AddUser(context.Background(), "admin", "secretpw123"); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	for i := 0; i < 20; i++ {
+		_, _, kdfRan := a.VerifyUser(ctx, "admin", "secretpw123")
+		if kdfRan {
+			t.Fatal("verifyUserHash ran the KDF on a cancelled ctx — kdfRan=true blocks the throttle refund")
+		}
+	}
+}
+
+// ---- consolidated from m4_dberr_log_test.go ----
+
+func TestM4VerifyUserHashLogsRealDBErrors(t *testing.T) {
+	db := newTestDB(t)
+	a := NewAuthState(db)
+	buf := captureLogTo(t)
+	db.Close() // every subsequent query fails with a real error
+	a.verifyUserHash(context.Background(), "admin", "secretpw123")
+	if !strings.Contains(buf.String(), "UserHashCtx") {
+		t.Fatal("verifyUserHash swallowed a real DB error — no log, 401 + throttle penalty with zero operator visibility")
+	}
+}
+
+func TestM4VerifyUserHashSilentOnNoRows(t *testing.T) {
+	a := NewAuthState(newTestDB(t))
+	buf := captureLogTo(t)
+	a.verifyUserHash(context.Background(), "nobody", "secretpw123")
+	if strings.Contains(buf.String(), "UserHashCtx") {
+		t.Fatal("unknown-user (ErrNoRows) logged — the equalization path must stay silent")
+	}
+}
+
+// ---- consolidated from m6_latch_order_test.go ----
+
+func TestM6LatchNeverShowsTornEnabledPair(t *testing.T) {
+	for iter := 0; iter < 5; iter++ {
+		dir := t.TempDir()
+		path := filepath.Join(dir, "auth.db")
+		db, err := store.NewStore(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := db.InitSchema(); err != nil {
+			t.Fatal(err)
+		}
+		a := NewAuthState(db)
+		if a.Enabled() {
+			t.Fatal("Enabled before any user exists")
+		}
+		// Out-of-band first user (sibling handle): commits the user row
+		// + auth_bootstrapped='1' WITHOUT touching a's cache — a's
+		// Enabled() is now stale-false within the TTL.
+		sibling, err := store.NewStore(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := (NewAuthState(sibling)).AddUser(context.Background(), "cliuser", "secretpw123"); err != nil {
+			t.Fatal(err)
+		}
+		sibling.Close()
+
+		// Widen the refresh window; the latching reader's refresh will
+		// take 150 ms.
+		a.userCountFn = func() (int, error) {
+			time.Sleep(150 * time.Millisecond)
+			return 1, nil
+		}
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			a.Bootstrapped()
+		}()
+		// Pure observation: wait for the flag, then read Enabled.
+		deadline := time.Now().Add(2 * time.Second)
+		for !a.bootstrapped.Load() {
+			if time.Now().After(deadline) {
+				t.Fatal("latch never fired")
+			}
+		}
+		if a.Bootstrapped() && !a.Enabled() {
+			db.Close()
+			t.Fatalf("iteration %d: observed (Bootstrapped=true, Enabled=stale-false) — healthz leaks Version unauthenticated in that window", iter)
+		}
+		<-done
+		db.Close()
+	}
+}
+
+// ---- consolidated from m7_validate_first_test.go ----
+
+func TestM7ValidateNewUserSentinels(t *testing.T) {
+	if err := validateNewUser("admin", strings.Repeat("x", 73)); !errors.Is(err, errPasswordTooLong) {
+		t.Fatalf(">72-byte password = %v, want errPasswordTooLong", err)
+	}
+	if err := validateNewUser("admin", "abc"); !errors.Is(err, errPasswordWeak) {
+		t.Fatalf("short password = %v, want errPasswordWeak", err)
+	}
+	if err := validateNewUser("admin", "password"); !errors.Is(err, errPasswordCommon) {
+		t.Fatalf("blocklisted password = %v, want errPasswordCommon", err)
+	}
+	if err := validateNewUser("bad name!", "secretpw123"); !errors.Is(err, errUsernameInvalid) {
+		t.Fatalf("invalid username = %v, want errUsernameInvalid", err)
+	}
+	if err := validateNewUser("admin", "secretpw123"); err != nil {
+		t.Fatalf("valid pair = %v, want nil", err)
+	}
+}
+
+func TestM7HandlerValidatesBeforeReauth(t *testing.T) {
+	src := readSource(t, "auth_handlers.go")
+	i := strings.Index(src, "func (s *Server) handleAuthUsers(")
+	if i < 0 {
+		t.Fatal("handleAuthUsers not found (pin anchor drifted)")
+	}
+	end := strings.Index(src[i:], "\nfunc ")
+	body := src[i : i+end]
+	v := strings.Index(body, "validateNewUser(")
+	k := strings.Index(body, "s.reauthCurrentPassword(")
+	if v < 0 || k < 0 {
+		t.Fatal("validateNewUser or reauthCurrentPassword missing from handleAuthUsers")
+	}
+	if v > k {
+		t.Fatal("handleAuthUsers pays the reauth KDF BEFORE validating the new username/password")
+	}
+}
+
+// ---- consolidated from n3_small_edges_test.go ----
+
+// TestWhitespacePasswordsRejected: 8+ spaces pass the rune-count floor —
+// every creation gate must reject an all-whitespace password as weak.
+// Controls: a real password is accepted; surrounding whitespace with real
+// content is NOT rejected (whitespace inside a credential is part of the
+// credential, per the SMTP-trim stance).
+func TestWhitespacePasswordsRejected(t *testing.T) {
+	db := newTestDB(t)
+	a := NewAuthState(db)
+	for _, pw := range []string{"        ", "   \t  \t   ", "\n\n\n\n\n\n\n\n"} {
+		if err := a.AddUserMode(t.Context(), "ws.user", pw, false); !errors.Is(err, errPasswordWeak) {
+			t.Errorf("AddUserMode(%q) = %v, want errPasswordWeak", pw, err)
+		}
+	}
+	if err := a.AddUserMode(t.Context(), "real.user", "Xk9#mQ2vL$7p", false); err != nil {
+		t.Fatalf("control AddUserMode: %v", err)
+	}
+	if err := a.AddUserMode(t.Context(), "pad.user", " Xk9#mQ2vL$7p ", false); err != nil {
+		t.Fatalf("control padded AddUserMode: %v", err)
+	}
+	if err := a.SetUserPassword(t.Context(), "real.user", "         "); !errors.Is(err, errPasswordWeak) {
+		t.Errorf("SetUserPassword(whitespace) = %v, want errPasswordWeak", err)
+	}
+}
+
+// TestReauthEmptyCallerGuard: with auth off, sessionFrom is "" — the
+// destructive endpoints must get a 403 WITHOUT a dummy KDF and WITHOUT a
+// "" username bucket in the throttle maps.
+func TestReauthEmptyCallerGuard(t *testing.T) {
+	db := newTestDB(t)
+	srv := NewServer(db, NewProbeWorker(db))
+	rr := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodDelete, "/api/auth/users/admin", nil)
+	if srv.reauthCurrentPassword(rr, req, "", "whatever") {
+		t.Fatal("empty caller must not reauth")
+	}
+	if rr.Code != http.StatusForbidden {
+		t.Fatalf("want 403, got %d", rr.Code)
+	}
+	if _, ok := srv.auth.loginThrottle.userFails[""]; ok {
+		t.Error(`throttle map polluted with a "" username bucket`)
+	}
+	if _, ok := srv.auth.loginThrottle.userLock[""]; ok {
+		t.Error(`userLock polluted with a "" username bucket`)
+	}
+}
+
+// TestLockoutEngagementLogs: all three engage sites must log once when
+// the lockout engages — per-IP (beginAttempt), per-username rolling
+// window, and per-username hourly budget.
+func TestLockoutEngagementLogs(t *testing.T) {
+	db := newTestDB(t)
+	a := NewAuthState(db)
+	var buf bytes.Buffer
+	old := log.Writer()
+	log.SetOutput(&buf)
+	t.Cleanup(func() { log.SetOutput(old) })
+
+	key := throttleKey("192.168.1.55") // private → full-address bucket
+
+	// Per-IP: 7 admitted attempts fill the 60s window; the 8th engages.
+	for i := 0; i < 7; i++ {
+		if ok, _ := a.beginAttempt(key); !ok {
+			t.Fatalf("per-IP attempt %d should be admitted", i)
+		}
+	}
+	if ok, _ := a.beginAttempt(key); ok {
+		t.Fatal("8th per-IP attempt must be refused")
+	}
+	if !strings.Contains(buf.String(), "locked out") || !strings.Contains(buf.String(), "IP bucket") {
+		t.Errorf("per-IP engage not logged; got %q", buf.String())
+	}
+
+	// Per-username rolling: beginUserAttempt appends its own fail on
+	// admission (recordUserFail only touches the known-good counters),
+	// so 7 admissions fill the account window and the 8th engages.
+	buf.Reset()
+	for i := 0; i < 7; i++ {
+		if ok, _, _ := a.beginUserAttempt("victim", key); !ok {
+			t.Fatalf("username attempt %d should be admitted", i)
+		}
+	}
+	if ok, _, _ := a.beginUserAttempt("victim", key); ok {
+		t.Fatal("8th username attempt must be refused")
+	}
+	if !strings.Contains(buf.String(), "locked out") || !strings.Contains(buf.String(), "victim") {
+		t.Errorf("username rolling engage not logged; got %q", buf.String())
+	}
+
+	// Per-username hourly: the rolling window engages first for a fresh
+	// account, so seed the hourly budget directly (the rolling layer
+	// stays empty) — the same map seam the disconnect tests use.
+	buf.Reset()
+	a.ensureThrottleMaps()
+	a.loginThrottle.Lock()
+	a.loginThrottle.userHour["spray"] = &userHourBudget{start: time.Now(), count: loginHourFailMax}
+	a.loginThrottle.Unlock()
+	if ok, _, _ := a.beginUserAttempt("spray", key); ok {
+		t.Fatal("hourly-budget attempt must be refused")
+	}
+	if !strings.Contains(buf.String(), "hourly failure budget") || !strings.Contains(buf.String(), "spray") {
+		t.Errorf("hourly engage not logged; got %q", buf.String())
+	}
+}
+
+// TestValidURLRejectsZonedIPv6: url.Parse decodes %25 to % and netip
+// parses "fe80::1%eth0" with Zone()="eth0" — validURL must refuse a
+// zone'd literal (a probe dial has no link scope). Controls: unzoned
+// literals still pass.
+func TestValidURLRejectsZonedIPv6(t *testing.T) {
+	if validURL("http://[fe80::1%25eth0]") {
+		t.Error("zoned IPv6 (%25-encoded) must be rejected")
+	}
+	if validURL("http://[fe80::1%eth0]") {
+		t.Error("raw-% zone form must be rejected (url.Parse already errors)")
+	}
+	if !validURL("http://[::1]:9443/") {
+		t.Error("control: unzoned loopback literal must pass")
+	}
+	if !validURL("http://[2001:db8::1]") {
+		t.Error("control: unzoned global literal must pass")
+	}
+}
+
+// TestSetUserPasswordWrapsErrUserNotFound: the store's missing-user error
+// must be errors.Is-matchable against ErrUserNotFound while keeping the
+// human-readable shape (the message is byte-identical to the old one).
+func TestSetUserPasswordWrapsErrUserNotFound(t *testing.T) {
+	db := newTestDB(t)
+	err := db.SetUserPassword("ghost", "hash")
+	if !errors.Is(err, store.ErrUserNotFound) {
+		t.Fatalf("SetUserPassword(missing) = %v, want ErrUserNotFound", err)
+	}
+	if err.Error() != "no such user: ghost" {
+		t.Errorf("message shape changed: %q", err.Error())
+	}
+}
+
+// TestActiveSensorIDsScanErrorReturnsNil: a scan error must never hand
+// back a PARTIAL id set — resume restores exactly the snapshot.
+func TestActiveSensorIDsScanErrorReturnsNil(t *testing.T) {
+	src := readSource(t, "internal/store/store.go")
+	body := mustFuncBody(t, src, "func (db *Store) ActiveSensorIDs(")
+	if strings.Contains(body, "return ids, err") {
+		t.Fatal("ActiveSensorIDs must return nil (not a partial set) on a scan error (N3)")
+	}
+}
+
+// ---- consolidated from n3_throttle_nits_test.go ----
+
+// Review n3: three throttle/middleware nits — parseTrustedProxies used
+// net.ParseIP (rejecting bracketed IPv6), recordUserFail tallied fails
+// against EXPIRED knownGood entries, and checkSameOrigin computed
+// requestScheme three times per mutating request.
+// History: docs/DECISIONS.md -> n-batch-20261214-n3-throttle-nits
+
+func TestN3TrustedProxiesBracketedIPv6(t *testing.T) {
+	got := parseTrustedProxies("127.0.0.1, [::1]")
+	if len(got) != 2 {
+		t.Fatalf("parseTrustedProxies: got %d networks, want 2 (bracketed IPv6 is a legal entry): %v", len(got), got)
+	}
+}
+
+func TestN3RecordUserFailRespectsTTL(t *testing.T) {
+	db, err := store.NewStore(filepath.Join(t.TempDir(), "n3.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	a := NewAuthState(db)
+	a.ensureThrottleMaps()
+	k := knownGoodKey("admin", "10.1.1.5")
+
+	// EXPIRED entry: fails must NOT tally against it (the sweep owns it).
+	a.loginThrottle.knownGood[k] = time.Now().Add(-2 * knownGoodTTL)
+	a.recordUserFail("admin", "10.1.1.5")
+	if n := a.loginThrottle.knownGoodFails[k]; n != 0 {
+		t.Errorf("recordUserFail tallied %d fails against an EXPIRED knownGood entry, want 0 (n3)", n)
+	}
+
+	// LIVE entry (positive control): fails tally as before.
+	a.loginThrottle.knownGood[k] = time.Now()
+	a.recordUserFail("admin", "10.1.1.5")
+	if n := a.loginThrottle.knownGoodFails[k]; n != 1 {
+		t.Errorf("recordUserFail tallied %d fails against a LIVE entry, want 1", n)
+	}
+}
+
+func TestN3RequestSchemeBoundOnce(t *testing.T) {
+	src := readSource(t, "api_middleware.go")
+	if !strings.Contains(src, "scheme := s.requestScheme(r)") {
+		t.Fatal("checkSameOrigin no longer binds the scheme once (n3)")
+	}
+	if n := strings.Count(src, "s.requestScheme(r)"); n != 1 {
+		t.Errorf("api_middleware.go calls requestScheme %d times, want exactly 1 (the binding) — the three compares must share one value (n3)", n)
 	}
 }

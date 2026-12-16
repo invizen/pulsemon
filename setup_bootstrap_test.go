@@ -6,11 +6,12 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
-	"pulsemon/internal/store"
 	"strings"
 	"sync"
 	"testing"
 	"time"
+
+	"pulsemon/internal/store"
 )
 
 // TestFix_FirstUserConcurrentSingleAdmin pins the single first-admin
@@ -594,5 +595,31 @@ func TestStartupAuthMigrationsCompletesPendingToken(t *testing.T) {
 	}
 	if n != 1 {
 		t.Fatalf("user count after a second boot = %d, want 1 (no duplicate admin)", n)
+	}
+}
+
+// ---- consolidated from m29_validate_before_workers_test.go ----
+
+func TestM29ValidateBeforeWorkers(t *testing.T) {
+	src := readSource(t, "main.go")
+	iCheck := strings.Index(src, "tlsPairFatalMsg(db)")
+	iSweep := strings.Index(src, "sweepInterruptedDeletes")
+	iRun := strings.Index(src, "pw.Run(ctx)")
+	if iCheck < 0 {
+		t.Fatal("tlsPairFatalMsg pre-check not found in runServer — the hoisted validation is gone (m29)")
+	}
+	if iSweep < 0 || iRun < 0 {
+		t.Fatal("worker anchors not found — update this pin")
+	}
+	if !(iCheck < iSweep && iSweep < iRun) {
+		t.Errorf("ordering broken: tlsPairFatalMsg@%d sweep@%d pw.Run@%d — TLS validation must run before any worker starts (m29)", iCheck, iSweep, iRun)
+	}
+}
+
+func TestM29PairFatalMsgEmptyConfig(t *testing.T) {
+	db := newTestDB(t)
+	// No listener settings: TLS is off — nothing is fatal.
+	if msg := tlsPairFatalMsg(db); msg != "" {
+		t.Errorf("tlsPairFatalMsg on an empty config = %q, want \"\" — the pre-check must not fire when TLS is off (m29)", msg)
 	}
 }

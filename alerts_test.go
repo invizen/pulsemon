@@ -24,7 +24,6 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
-	"pulsemon/internal/store"
 	"strconv"
 	"strings"
 	"sync"
@@ -32,6 +31,8 @@ import (
 	"testing"
 	"time"
 	"unicode/utf8"
+
+	"pulsemon/internal/store"
 )
 
 // M3 (2026-12-10 review): delivery is tri-state. Permanent failures (HTTP
@@ -4869,5 +4870,229 @@ func TestDiscordMentionSafeKeepsAtSign(t *testing.T) {
 	// Non-mention text is untouched.
 	if got := discordMentionSafe("db_primary_01"); got != "db_primary_01" {
 		t.Errorf("discordMentionSafe must not touch non-mention text: %q", got)
+	}
+}
+
+// ---- consolidated from m22_gate_before_stamp_test.go ----
+
+// m22: maybeRealert checks pw.alertGates(c) BEFORE persisting the
+// alert_state stamp — an out-of-scope sensor must not write SQLite
+// every realert_min, and a fresh stamp must not delay its first
+// in-scope re-alert.
+// History: docs/DECISIONS.md -> m-batch-20261214-m22-gate-before-stamp.
+func TestM22GateBeforeStamp(t *testing.T) {
+	src := readSource(t, "alerts_state.go")
+	i := strings.Index(src, "func (pw *ProbeWorker) maybeRealert")
+	if i < 0 {
+		t.Fatal("maybeRealert not found")
+	}
+	rest := src[i:]
+	if j := strings.Index(rest[1:], "\nfunc "); j >= 0 {
+		rest = rest[:j+1]
+	}
+	gi := strings.Index(rest, "if !pw.alertGates(c) {")
+	si := strings.LastIndex(rest, "pw.setAlertState(ctx, c.id, status, now)")
+	if gi < 0 {
+		t.Fatal("alertGates check missing from maybeRealert")
+	}
+	if si < 0 {
+		t.Fatal("setAlertState call missing from maybeRealert")
+	}
+	if gi > si {
+		t.Fatal("alertGates check does not precede the main stamp in maybeRealert")
+	}
+}
+
+// ---- consolidated from n5_alert_nits_test.go ----
+
+// Review n5: six alerting/SMTP edge cleanups — unbounded SMTP port, an
+// unreachable tls_mode default arm, a hardcoded DNS timeout, a double
+// timestamp parse on the re-alert cache miss, an unused arm parameter,
+// and eagerly formatted provider bodies.
+// History: docs/DECISIONS.md -> n-batch-20261214-n5-alert-nits
+
+func TestN5SMTPPortUpperBound(t *testing.T) {
+	get := func(k string) (string, error) {
+		switch k {
+		case "smtp_port":
+			return "70000", nil // above the TCP ceiling: must fall back
+		default:
+			return "", nil
+		}
+	}
+	cfg, err := smtpConfigFromGet(get)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Port != 587 {
+		t.Errorf("smtp port 70000 -> %d, want the 587 fallback (the upper bound must hold)", cfg.Port)
+	}
+	get2 := func(k string) (string, error) {
+		if k == "smtp_port" {
+			return "465", nil
+		}
+		return "", nil
+	}
+	cfg2, err := smtpConfigFromGet(get2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg2.Port != 465 {
+		t.Errorf("smtp port 465 -> %d, want 465 (positive control)", cfg2.Port)
+	}
+}
+
+func TestN5AlertNits(t *testing.T) {
+	smtp := readSource(t, "smtp.go")
+	if strings.Contains(smtp, "errSMTPPermanentConfig, cfg.TLS") {
+		t.Error("smtp.go still carries the unreachable tls_mode default arm in sendSMTPWith (n5)")
+	}
+	if !strings.Contains(smtp, `smtp: unknown tls_mode %q`) {
+		t.Error("smtpDial's fail-closed backstop for an out-of-domain tls_mode is gone (n5)")
+	}
+
+	wh := readSource(t, "webhook.go")
+	if !strings.Contains(wh, "context.WithTimeout(ctx, webhookLookupTimeout)") {
+		t.Error("validateSMTPHost no longer rides webhookLookupTimeout (n5)")
+	}
+
+	as := readSource(t, "alerts_state.go")
+	if strings.Contains(as, "lastTs") {
+		t.Error("maybeRealert still carries the raw last_ts text — the miss path must parse once (n5)")
+	}
+	if n := strings.Count(as, "parseTSForRealert("); n != 2 {
+		t.Errorf("alerts_state.go calls parseTSForRealert %d times, want 2 (definition + the single miss-path parse) (n5)", n)
+	}
+
+	st := readSource(t, "alerts_storm.go")
+	if strings.Contains(st, "armStormFlushLocked(dir stormDir, now time.Time)") {
+		t.Error("armStormFlushLocked still takes the unused now parameter (n5)")
+	}
+	if !strings.Contains(st, "func (pw *ProbeWorker) armStormFlushLocked(dir stormDir)") {
+		t.Error("armStormFlushLocked signature changed unexpectedly (n5)")
+	}
+	// Provider bodies format lazily, inside each provider's goroutine:
+	// each formatter appears exactly once (the positive control for
+	// "not pre-computed before the dests loop").
+	if n := strings.Count(st, "stormSummaryMarkdown(entries, googleChatMax"); n != 1 {
+		t.Errorf("google_chat summary formatted %d times, want 1 (lazy, in-case) (n5)", n)
+	}
+	if n := strings.Count(st, "stormSummaryMarkdown(entries, discordContentMax"); n != 1 {
+		t.Errorf("discord summary formatted %d times, want 1 (lazy, in-case) (n5)", n)
+	}
+	if n := strings.Count(st, "stormSummaryPlain(entries, 0, dir)"); n != 1 {
+		t.Errorf("smtp summary formatted %d times, want 1 (lazy, in-case) (n5)", n)
+	}
+}
+
+// ---- consolidated from w2a_tail_test.go ----
+
+// W2-A tail pins: m11#4 scheduleAlertRetry logging, N2 Google Chat test
+// markdown, parseRetryAfter fractional seconds, SMTP log hygiene.
+
+func captureLogTo(t *testing.T) *bytes.Buffer {
+	t.Helper()
+	var buf bytes.Buffer
+	prev := log.Writer()
+	log.SetOutput(&buf)
+	t.Cleanup(func() { log.SetOutput(prev) })
+	return &buf
+}
+
+// m11#4: a failed backdate write is logged (setAlertState already logs its
+// own failures); a write aborted by shutdown (stopCtx) stays silent.
+func TestScheduleAlertRetryLogsWriteError(t *testing.T) {
+	db := newTestDB(t)
+	_ = db.SetSetting("realert_min", "30")
+	pw := NewProbeWorker(db)
+	if _, err := db.Exec(`DROP TABLE alert_state`); err != nil {
+		t.Fatal(err)
+	}
+	buf := captureLogTo(t)
+	pw.scheduleAlertRetry("s1", "error", time.Time{})
+	if !strings.Contains(buf.String(), "alert: failed to schedule retry for s1") {
+		t.Fatalf("write error not logged; log = %q", buf.String())
+	}
+}
+
+func TestScheduleAlertRetryShutdownAbortIsSilent(t *testing.T) {
+	db := newTestDB(t)
+	_ = db.SetSetting("realert_min", "30")
+	pw := NewProbeWorker(db)
+	if _, err := db.Exec(`DROP TABLE alert_state`); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	pw.stopCtx = ctx
+	cancel()
+	buf := captureLogTo(t)
+	pw.scheduleAlertRetry("s1", "error", time.Time{})
+	if buf.Len() != 0 {
+		t.Fatalf("shutdown abort must not log: %q", buf.String())
+	}
+}
+
+// N2: the Google Chat test alert must use Google Chat markup (*bold*), not
+// Discord's **bold**.
+func TestGoogleChatTestAlertUsesGChatMarkup(t *testing.T) {
+	db := newTestDB(t)
+	var got string
+	withPlainTransport(t, func() {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			b, _ := io.ReadAll(r.Body)
+			var m map[string]any
+			_ = json.Unmarshal(b, &m)
+			got, _ = m["text"].(string)
+			w.WriteHeader(200)
+		}))
+		defer srv.Close()
+		if err := db.SetSetting("google_chat_url", srv.URL); err != nil {
+			t.Fatal(err)
+		}
+		pw := NewProbeWorker(db)
+		if ok, detail := pw.TestWebhook(context.Background(), "google_chat"); !ok {
+			t.Fatalf("TestWebhook: %s", detail)
+		}
+	})
+	if strings.Contains(got, "**") {
+		t.Fatalf("Google Chat test alert carries Discord ** markup: %q", got)
+	}
+	if !strings.Contains(got, "*State*: *test*") {
+		t.Fatalf("want the State line as *test*; got %q", got)
+	}
+}
+
+// N2: Discord documents a FRACTIONAL Retry-After ("1.5") — Atoi missed it
+// and fell back to the fixed schedule.
+func TestParseRetryAfterFractionalSeconds(t *testing.T) {
+	now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+	for _, c := range []struct {
+		in   string
+		want time.Duration
+	}{
+		{"1.5", 1500 * time.Millisecond},
+		{" 0.25 ", 250 * time.Millisecond},
+		{".5", 500 * time.Millisecond},
+		{"999999.5", maxAlertRetryAfter},
+		{"7", 7 * time.Second},
+		// not a plain decimal -> fixed schedule
+		{"NaN", 0}, {"Inf", 0}, {"+Inf", 0}, {"-1.5", 0}, {"1e3", 0},
+		{"0x10", 0}, {"1.5.2", 0}, {".", 0}, {"1.5s", 0},
+	} {
+		if got := parseRetryAfter(c.in, now); got != c.want {
+			t.Errorf("parseRetryAfter(%q) = %v, want %v", c.in, got, c.want)
+		}
+	}
+}
+
+// N2: no log line in alerts_transport.go may carry a bare `url` operand
+// (for SMTP it is the operator's smtp_host) — it goes through logSafe like
+// every other request/operator-supplied value (n9 log-forging guard).
+func TestAlertTransportLogsSanitizeURL(t *testing.T) {
+	src := readSource(t, "alerts_transport.go")
+	for i, line := range strings.Split(src, "\n") {
+		if strings.Contains(line, "log.Printf(") && strings.Contains(line, ", url") {
+			t.Errorf("alerts_transport.go:%d logs a bare url: %s", i+1, strings.TrimSpace(line))
+		}
 	}
 }

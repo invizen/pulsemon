@@ -713,3 +713,33 @@ func TestNoDeadServiceChannelGlobals(t *testing.T) {
 		}
 	}
 }
+
+// ---- consolidated from m32_install_robust_test.go ----
+
+func TestM32InstallRobust(t *testing.T) {
+	src := readSource(t, "install.sh")
+	if !strings.Contains(src, `USER="${USER:-$(id -un)}"`) {
+		t.Error(`install.sh no longer defaults $USER — set -u aborts the install in minimal environments (m32)`)
+	}
+	for i, ln := range strings.Split(src, "\n") {
+		trim := strings.TrimSpace(ln)
+		if !strings.HasPrefix(trim, "curl ") {
+			continue
+		}
+		if !strings.Contains(trim, "--max-time") {
+			t.Errorf("install.sh:%d: curl without --max-time — a hung connection blocks the install: %s", i+1, trim)
+		}
+	}
+}
+
+// ---- consolidated from m34_dockerfile_emptydata_test.go ----
+
+func TestM34DockerfileEmptyDataMode(t *testing.T) {
+	src := readSource(t, "Dockerfile")
+	if !strings.Contains(src, "RUN mkdir -m 0700 -p /app/empty-data") {
+		t.Error("Dockerfile no longer creates /app/empty-data with -m 0700 (m34)")
+	}
+	if strings.Contains(src, "RUN mkdir -p /app/empty-data") {
+		t.Error("the bare (world-writable) mkdir is back (m34)")
+	}
+}

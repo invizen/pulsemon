@@ -8,11 +8,12 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"pulsemon/internal/store"
 	"runtime"
 	"strings"
 	"testing"
 	"time"
+
+	"pulsemon/internal/store"
 )
 
 // C1 regression pins: the update watchdog's systemd spawn must be a
@@ -775,5 +776,136 @@ func TestWatchdogAcquiresLockAfterRelease(t *testing.T) {
 	}
 	if b, _ := os.ReadFile(dst); string(b) != "NEW" {
 		t.Errorf("dst = %q, want NEW untouched", b)
+	}
+}
+
+// ---- consolidated from c1_watchdog_real_spawn_test.go ----
+
+const fakeSystemdRun = `#!/bin/sh
+# Mimic systemd 259: --scope + --no-block => rc=1. Transient service: child sees ONLY --setenv vars.
+scope=0; noblock=0; envs=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --scope) scope=1;;
+    --no-block) noblock=1;;
+    --setenv=*) envs="$envs ${1#--setenv=}";;
+    --) shift; break;;
+    --*) ;;
+  esac
+  shift
+done
+if [ $scope = 1 ] && [ $noblock = 1 ]; then echo "--no-block is not supported in --scope mode." >&2; exit 1; fi
+# run the watchdog "unit" detached with a clean env + only the setenv vars
+( env -i $envs "$@" >/dev/null 2>&1 & )
+exit 0
+`
+
+func TestR1C1RealSpawnThroughFakeSystemdRun(t *testing.T) {
+	dir := t.TempDir()
+	sr := filepath.Join(dir, "systemd-run")
+	os.WriteFile(sr, []byte(fakeSystemdRun), 0o755)
+	out := filepath.Join(dir, "seen.txt")
+	// the "watchdog" binary records its env and args
+	exe := filepath.Join(dir, "pulsemon")
+	script := "#!/bin/sh\n{ echo \"ARGS:$*\"; env; } > " + out + ".tmp && mv " + out + ".tmp " + out + "\n"
+	for _, p := range []string{exe, exe + ".prev"} {
+		os.WriteFile(p, []byte(script), 0o755)
+	}
+	old := systemdRunPath
+	systemdRunPath = func() string { return sr }
+	t.Cleanup(func() { systemdRunPath = old })
+	want := map[string]string{
+		"PULSEMON_DB": "/srv/p.db", "PULSEMON_ADDR": ":9300",
+		"PULSEMON_CERT": "/etc/c.pem", "PULSEMON_KEY": "/etc/k.pem",
+	}
+	for k, v := range want {
+		t.Setenv(k, v)
+	}
+	for _, bus := range []string{"user", "system"} {
+		os.Remove(out)
+		if _, err := spawnUpdateWatchdog(exe, bus); err != nil {
+			t.Fatalf("bus=%s spawn failed against systemd-259 semantics: %v", bus, err)
+		}
+		var got string
+		for i := 0; i < 50; i++ {
+			if b, err := os.ReadFile(out); err == nil {
+				got = string(b)
+				break
+			}
+			time.Sleep(100 * time.Millisecond)
+		}
+		if got == "" {
+			t.Fatalf("bus=%s: watchdog never ran", bus)
+		}
+		for k, v := range want {
+			if !strings.Contains(got, k+"="+v+"\n") {
+				t.Errorf("bus=%s: watchdog env missing %s=%s\n%s", bus, k, v, got)
+			}
+		}
+		if !strings.Contains(got, "--old-pid") {
+			t.Errorf("bus=%s: watchdog args lost: %s", bus, got)
+		}
+	}
+}
+
+// ---- consolidated from m20_watchdog_spawn_bound_test.go ----
+
+func TestSpawnUpdateWatchdogSystemdRunIsBounded(t *testing.T) {
+	dir := t.TempDir()
+	fake := filepath.Join(dir, "systemd-run")
+	if err := os.WriteFile(fake, []byte("#!/bin/sh\nsleep 30\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	oldRun, oldTO := systemdRunPath, watchdogSpawnTimeout
+	systemdRunPath = func() string { return fake }
+	watchdogSpawnTimeout = 300 * time.Millisecond
+	t.Cleanup(func() { systemdRunPath, watchdogSpawnTimeout = oldRun, oldTO })
+
+	done := make(chan error, 1)
+	go func() {
+		_, err := spawnUpdateWatchdog("/bin/true", "user")
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("a wedged systemd-run must surface the timeout error, not nil")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("spawnUpdateWatchdog blocked past its bound — a wedged systemd-run would hang handleUpdate")
+	}
+}
+
+// ---- consolidated from m24_wd_timeout_test.go ----
+
+func TestM24WdOldProcTimeoutCoversShutdown(t *testing.T) {
+	// Read the SHIPPED default without touching the var: tests that
+	// shrink the var restore it; a leaked shrink reds here loudly
+	// instead of passing silently.
+	if wdOldProcTimeout < 45*time.Second {
+		t.Fatalf("wdOldProcTimeout = %s < 45s — the watchdog would abort a slow clean shutdown (~25s of drain timeouts + the WAL checkpoint), drop .preupdate, and leave the new binary unguarded", wdOldProcTimeout)
+	}
+}
+
+// ---- consolidated from m26_watchdog_unit_test.go ----
+
+func TestM26WatchdogUnitStopWiring(t *testing.T) {
+	srcW := readSource(t, "update_watchdog.go")
+	if !strings.Contains(srcW, "func spawnUpdateWatchdog(exe, bus string) (func(), error)") {
+		t.Error("spawnUpdateWatchdog no longer returns a stop func — the restart-failure path cannot reap the watchdog (m26)")
+	}
+	if !strings.Contains(srcW, `"--unit=" + unit`) {
+		t.Error("buildWatchdogCommand no longer emits --unit=<unit> — orphaned units are unnameable and unstoppable (m26)")
+	}
+	srcA := readSource(t, "update_api.go")
+	iStop := strings.Index(srcA, "stopWatchdog()")
+	if iStop < 0 {
+		t.Error("handleUpdate never calls stopWatchdog() — a failed performRestart leaves the watchdog orphaned (m26)")
+	}
+	// The failure branch reaps the orphan BEFORE the stale-backup sweep.
+	// (An earlier removeStalePreUpdateBackup() exists on the success
+	// path — anchor relative to the stop, not the first occurrence.)
+	if iStop >= 0 && strings.Index(srcA[iStop:], "removeStalePreUpdateBackup()") < 0 {
+		t.Error("no stale-backup sweep follows stopWatchdog() — the failure path's ordering contract is gone (m26)")
 	}
 }

@@ -25,7 +25,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"pulsemon/internal/store"
 	"reflect"
 	"regexp"
 	"runtime"
@@ -35,6 +34,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"pulsemon/internal/store"
 )
 
 // tempLeakBefore snapshots the set of pulsemon-update-* files in the temp dir so
@@ -6820,3 +6821,422 @@ func TestFetchReleaseRejectsBadVersion(t *testing.T) {
 // good result is cached, a failing GitHub lookup serves the stale result
 // with cached:true instead of 503, and the failure is suppressed for
 // updateCheckFailTTL (no repeated upstream hits).
+
+// ---- consolidated from batch1_m4_m6_test.go ----
+
+// m4: downgradeGuard must read the version floor via GetSettingErr (which
+// surfaces real Store errors) and fail CLOSED on any non-nil error, rather
+// than GetSetting (which swallows a transient SQLite read error to "" and
+// would let a downgrade slip through on a flaky DB).
+func TestDowngradeGuardFailsClosedOnReadError(t *testing.T) {
+	src := readSource(t, "update_install.go")
+	if !regexp.MustCompile(`db\.GetSettingErr\(maxVersionSeenSetting\)`).MatchString(src) {
+		t.Fatal("downgradeGuard must read the floor via GetSettingErr, not the error-swallowing GetSetting")
+	}
+	// The err path must return an error (fail closed), not fall through to
+	// the "no floor" no-op.
+	if !regexp.MustCompile(`if err != nil \{[\s\S]*?return fmt\.Errorf\("downgrade guard`).MatchString(src) {
+		t.Fatal("downgradeGuard must return an error when GetSettingErr fails (fail closed on the anti-downgrade control)")
+	}
+}
+
+// m6: SharedEngine must (a) NOT cache sharedEngineErr when the caller's ctx
+// was cancelled (a short-timeout PingNow at boot must not brick ICMP for the
+// process lifetime), and (b) start e.run() BEFORE publishing
+// sharedEngineInst (a concurrent reader must never see an engine whose reader
+// has not started).
+func TestSharedEngineCancelAndPublishOrder(t *testing.T) {
+	src := readSource(t, "ping.go")
+	// (a) the error cache is gated on ctx.Err() == nil.
+	if !regexp.MustCompile(`if ctx\.Err\(\) == nil \{[\s\S]*?sharedEngineErr = err`).MatchString(src) {
+		t.Fatal("SharedEngine must not cache sharedEngineErr when the caller ctx was cancelled (ctx.Err() != nil)")
+	}
+	// (b) e.run() is called before sharedEngineInst = e.
+	runIdx := regexp.MustCompile(`e\.run\(\)`).FindStringIndex(src)
+	pubIdx := regexp.MustCompile(`sharedEngineInst = e`).FindStringIndex(src)
+	if runIdx == nil || pubIdx == nil {
+		t.Fatalf("SharedEngine: e.run() (idx=%v) and sharedEngineInst = e (idx=%v) both required", runIdx, pubIdx)
+	}
+	if runIdx[0] > pubIdx[0] {
+		t.Fatal("SharedEngine publishes sharedEngineInst BEFORE e.run() — a concurrent reader can get an engine whose reader has not started")
+	}
+}
+
+// ---- consolidated from batch3_m5_m7_m9_test.go ----
+
+// m5 claim 2: a DIRECT release-assets.githubusercontent.com browser_download_url
+// (not a redirect) must be allowed by releaseURLAllowed. The old code only
+// checked the exact permittedReleaseHosts map and silently dropped such an
+// asset; the githubusercontent.com CDN zone (dotted-suffix) must be accepted,
+// and the lookalike rejected.
+func TestReleaseURLAllowedGitHubusercontent(t *testing.T) {
+	if !releaseURLAllowed("https://release-assets.githubusercontent.com/invizen/pulsemon/releases/download/v1.2.6/pulsemon") {
+		t.Fatal("releaseURLAllowed must accept a direct release-assets.githubusercontent.com URL (the githubusercontent.com CDN zone)")
+	}
+	if releaseURLAllowed("https://evilgithubusercontent.com/asset") {
+		t.Fatal("releaseURLAllowed must reject the lookalike evilgithubusercontent.com")
+	}
+	if releaseURLAllowed("http://release-assets.githubusercontent.com/asset") {
+		t.Fatal("releaseURLAllowed must reject non-https")
+	}
+	// The shared helper is what both releaseURLAllowed and releaseCheckRedirect
+	// use, so the two policies can no longer drift.
+	if !releaseHostAllowed("release-assets.githubusercontent.com") {
+		t.Fatal("releaseHostAllowed must accept release-assets.githubusercontent.com")
+	}
+	if releaseHostAllowed("evilgithubusercontent.com") {
+		t.Fatal("releaseHostAllowed must reject the lookalike")
+	}
+}
+
+// m5 claim 1: downloadAsset must clone http.DefaultTransport (carrying the
+// environment proxy + sane TLS/idle timeouts) and close the idle pool on exit,
+// not build a bare &http.Transport{} (which breaks HTTPS_PROXY and leaks
+// idle conns).
+func TestDownloadAssetTransportShape(t *testing.T) {
+	src := readSource(t, "update_verify.go")
+	if !regexp.MustCompile(`http\.DefaultTransport\.\(\*http\.Transport\)\.Clone\(\)`).MatchString(src) {
+		t.Fatal("downloadAsset must clone http.DefaultTransport (proxy + TLS/idle timeouts), not a bare &http.Transport{}")
+	}
+	if !regexp.MustCompile(`dlTransport\.ResponseHeaderTimeout = 10 \* time\.Second`).MatchString(src) {
+		t.Fatal("downloadAsset must keep the 10s ResponseHeaderTimeout on the cloned transport")
+	}
+	if !regexp.MustCompile(`defer downloadClient\.CloseIdleConnections\(\)`).MatchString(src) {
+		t.Fatal("downloadAsset must defer downloadClient.CloseIdleConnections() (no leaked idle conns)")
+	}
+}
+
+// m7: PingNow's probe INSERT is guarded by the sensor's LIVE state (a DELETE
+// racing the ~30s probe no longer writes a row for a vanished sensor), and
+// recordProbe only runs when a row was actually written.
+func TestPingNowInsertGuardedByDeletingState(t *testing.T) {
+	src := readSource(t, "probe.go")
+	if !regexp.MustCompile(`INSERT INTO probes[\s\S]*?FROM sensors WHERE id = \? AND state <> 'deleting'`).MatchString(src) {
+		t.Fatal("PingNow's probe INSERT must be guarded by `SELECT ... FROM sensors WHERE id = ? AND state <> 'deleting'` (m7)")
+	}
+	if !regexp.MustCompile(`aff, _ := res\.RowsAffected\(\)[\s\S]*?if aff == 0 \{`).MatchString(src) {
+		t.Fatal("PingNow must only recordProbe when RowsAffected() > 0 (a sensor deleted mid-pulse writes no row and no statsCache entry)")
+	}
+}
+
+// m9 sub-claim 1: warmStats carries `old` forward even when the warm snapshot
+// is empty (no `a.series.len() > 0` guard), takes the WRITE lock for the
+// carry-over (mutually exclusive with a concurrent recordProbe append), and
+// uses >= (not >) so a same-second probe is kept.
+func TestWarmStatsCarryOverShape(t *testing.T) {
+	src := readSource(t, "stats.go")
+	if regexp.MustCompile(`old != nil && a\.series\.len\(\) > 0`).MatchString(src) {
+		t.Fatal("warmStats must carry `old` forward even when the warm snapshot is empty (drop the `a.series.len() > 0` guard)")
+	}
+	if !regexp.MustCompile(`old\.mu\.Lock\(\)[\s\S]*?for _, e := range old\.snapshot\(\)`).MatchString(src) {
+		t.Fatal("warmStats must take old.mu.Lock() (write lock) for the carry-over, not RLock")
+	}
+	if !regexp.MustCompile(`e\.ts >= a\.series\.lastTs\(\)`).MatchString(src) {
+		t.Fatal("warmStats must use e.ts >= a.series.lastTs() (keep same-second entries), not >")
+	}
+}
+
+// m9 sub-claim 2: a history clear (ResetStatsFor/All) bumps the per-sensor
+// generation, ProbeState carries the field, and doProbe discards its stale
+// status write if the generation changed mid-probe.
+func TestResetBumpsGeneration(t *testing.T) {
+	src := readSource(t, "stats.go")
+	if !regexp.MustCompile(`ps\.gen\+\+`).MatchString(src) {
+		t.Fatal("ResetStatsFor/ResetStatsAll must bump ps.gen (invalidate in-flight doProbe status writes)")
+	}
+	psrc := readSource(t, "probe.go")
+	if !regexp.MustCompile(`gen uint64`).MatchString(psrc) {
+		t.Fatal("ProbeState must carry a gen uint64 field")
+	}
+	// The gen check now lives inside doProbe's COMPOUND state-identity bail
+	// (m5 merged pointer + liveness + ctx into the same condition): the
+	// status write block must still discard on a gen mismatch.
+	if !regexp.MustCompile(`if !live \|\| ps != origPS \|\| ps\.gen != gen \|\| ctx\.Err\(\) != nil \{`).MatchString(psrc) {
+		t.Fatal("doProbe's status write block must bail on !live || ps != origPS || ps.gen != gen || ctx.Err() != nil — the gen check discards the stale status write when a history clear ran mid-probe (m9)")
+	}
+}
+
+// m9 sub-claim 2 (behavioral): ResetStatsFor bumps the sensor's generation.
+func TestResetStatsForBumpsGen(t *testing.T) {
+	pw := &ProbeWorker{sensors: map[string]*ProbeState{"s1": {id: "s1", gen: 5}}}
+	pw.ResetStatsFor("s1")
+	if pw.sensors["s1"].gen != 6 {
+		t.Fatalf("ResetStatsFor must bump gen (got %d, want 6)", pw.sensors["s1"].gen)
+	}
+	// ResetStatsAll bumps every sensor's generation.
+	pw2 := &ProbeWorker{sensors: map[string]*ProbeState{"a": {id: "a", gen: 1}, "b": {id: "b", gen: 2}}}
+	pw2.ResetStatsAll()
+	if pw2.sensors["a"].gen != 2 || pw2.sensors["b"].gen != 3 {
+		t.Fatalf("ResetStatsAll must bump every sensor's gen (a=%d, b=%d)", pw2.sensors["a"].gen, pw2.sensors["b"].gen)
+	}
+}
+
+// ---- consolidated from m19_start_pending_reissue_test.go ----
+
+func TestWindowsStopLoopReissuesOnRunning(t *testing.T) {
+	src := readSource(t, "update_windows.go")
+	runAt := strings.Index(src, "var stopWindowsServiceFn")
+	if runAt < 0 {
+		t.Fatal("stopWindowsServiceFn not found (pin anchor drifted)")
+	}
+	body := src[runAt:]
+	if end := strings.Index(body, "\nfunc "); end > 0 {
+		body = body[:end]
+	}
+	if !strings.Contains(body, "st.CurrentState == windows.SERVICE_RUNNING") {
+		t.Fatal("the stop loop does not re-issue ControlService(Stop) on SERVICE_RUNNING — a stop requested during START_PENDING is never queued and the loop times out at 60s")
+	}
+	// The re-issue must sit INSIDE the polling loop (after QueryServiceStatus).
+	q := strings.Index(body, "windows.QueryServiceStatus")
+	r := strings.Index(body, "st.CurrentState == windows.SERVICE_RUNNING")
+	if q < 0 || r < 0 || r < q {
+		t.Fatal("the RUNNING re-issue must follow the QueryServiceStatus poll")
+	}
+}
+
+// ---- consolidated from m21_permanent_urlerr_test.go ----
+
+// m21: a malformed webhook URL is a CONFIG error, classified permanent —
+// retrying it burns 3 attempts + the FIFO stall + the outer retry window
+// on a request that can never be built.
+// History: docs/DECISIONS.md -> m-batch-20261214-m21-permanent-urlerr.
+func TestM21PermanentUrlErr(t *testing.T) {
+	pw := &ProbeWorker{}
+	// A space in the URL: http.NewRequestWithContext fails to parse it.
+	_, _, _, err := pw.doWebhookPost(context.Background(), "http://exa mple.invalid", []byte("{}"))
+	if err == nil {
+		t.Fatal("malformed URL accepted")
+	}
+	var pe *permanentDeliveryError
+	if !errors.As(err, &pe) {
+		t.Fatalf("malformed URL not classified permanent: %v", err)
+	}
+}
+
+// ---- consolidated from m21_restore_restart_false_test.go ----
+
+func TestM21VerifierReturnsFalseWhenPostRestoreRestartFails(t *testing.T) {
+	h := &verifyHarness{liveCount: 1, liveOK: true, serviceState: "running"}
+	dir, prevBin, dstBin := setupVerifyFixture(t, 1, 3)
+	withVerifyHarness(t, h)
+	performRestart = func(string, bool) error { return errors.New("restart failed") }
+	st, err := store.NewStore(filepath.Join(dir, "pulsemon.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if verifySensorsIntactWatchdog(st, prevBin, dstBin, "user") {
+		t.Fatal("post-restore restart failure must return false — recovery actions do not fire after a clean stop")
+	}
+}
+
+func TestM21VerifierReturnsFalseWhenNoRestartBus(t *testing.T) {
+	h := &verifyHarness{liveCount: 1, liveOK: true, serviceState: "running"}
+	dir, prevBin, dstBin := setupVerifyFixture(t, 1, 3)
+	withVerifyHarness(t, h)
+	detectRestart = func() string { return "" }
+	st, err := store.NewStore(filepath.Join(dir, "pulsemon.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if verifySensorsIntactWatchdog(st, prevBin, dstBin, "") {
+		t.Fatal("no restart bus must return false — recovery actions do not fire after a clean stop")
+	}
+}
+
+// ---- consolidated from m22_release_tag_head_test.go ----
+
+// TestReleaseTagReuseChecksHEAD (M22): reusing an existing local tag is
+// safe ONLY when it points at HEAD — a fix commit after a failed publish
+// would otherwise ship Linux artifacts from HEAD under a tag that
+// windows-release.yml and the source tarballs resolve to the older commit.
+func TestReleaseTagReuseChecksHEAD(t *testing.T) {
+	sh := readSource(t, "release.sh")
+	if !strings.Contains(sh, "does not point to HEAD") {
+		t.Error("release.sh tag-reuse branch must verify refs/tags/$VERSION points at HEAD")
+	}
+	if !strings.Contains(sh, "refs/tags/$VERSION^{commit}") {
+		t.Error("release.sh must dereference the tag's commit for the HEAD comparison")
+	}
+}
+
+// ---- consolidated from m25_backup_before_202_test.go ----
+
+func TestM25BackupBefore202(t *testing.T) {
+	src := readSource(t, "update_api.go")
+	iBackup := strings.Index(src, "backupPreUpdateForWatchdog(s.db)")
+	iResp := strings.Index(src, `updateResponse{Status: "restarting"`)
+	if iBackup < 0 {
+		t.Fatal("backupPreUpdateForWatchdog(s.db) call not found in update_api.go")
+	}
+	if iResp < 0 {
+		t.Fatal("restarting-response anchor not found — update this pin")
+	}
+	if iBackup > iResp {
+		t.Error("backup runs AFTER the restarting response is built — the VACUUM INTO would hold the 202+Flush response open for the backup's duration (m25)")
+	}
+	if n := strings.Count(src, "backupPreUpdateForWatchdog(s.db)"); n != 1 {
+		t.Errorf("backupPreUpdateForWatchdog(s.db) appears %d times, want exactly 1 (a second call site would re-introduce the post-202 copy)", n)
+	}
+}
+
+// ---- consolidated from m28_update_flags_test.go ----
+
+func TestM28ValidVersionToken(t *testing.T) {
+	if validVersionToken("v--restarts") {
+		t.Error(`validVersionToken("v--restarts") = true — the flag-as-version shape the finding named`)
+	}
+	if validVersionToken("v-rc1") {
+		t.Error(`validVersionToken("v-rc1") = true — a non-digit after the v is not a version`)
+	}
+	if !validVersionToken("v1.2.3") {
+		t.Error("validVersionToken(v1.2.3) = false — plain semver must stay valid")
+	}
+	if !validVersionToken("v1.2.3-rc.1") {
+		t.Error("validVersionToken(v1.2.3-rc.1) = false — pre-release suffixes must stay valid")
+	}
+}
+
+func TestM28RejectsUnknownFlagsAndDoublePins(t *testing.T) {
+	// Both paths return BEFORE any update machinery runs (arg loop only).
+	if rc := runUpdate([]string{"--restarts"}); rc != 1 {
+		t.Errorf("runUpdate(--restarts) = %d, want 1 — an unknown flag must be rejected, not treated as a version pin (m28)", rc)
+	}
+	if rc := runUpdate([]string{"1.2.3", "2.0.0"}); rc != 1 {
+		t.Errorf("runUpdate(1.2.3 2.0.0) = %d, want 1 — two distinct version pins are ambiguous (m28)", rc)
+	}
+}
+
+// ---- consolidated from m31_checkupdate_ctx_test.go ----
+
+func TestM31CheckUpdateUsesShutdownCtx(t *testing.T) {
+	src := readSource(t, "update_check.go")
+	if !strings.Contains(src, "sctx := s.shutdownCtx") {
+		t.Error("the update-check flight no longer derives its context from s.shutdownCtx (m31)")
+	}
+	if strings.Contains(src, "fetchRelease(context.Background()") {
+		t.Error("the update-check flight fetches with context.Background() again — shutdown cannot cancel it (m31)")
+	}
+	if !strings.Contains(src, "fetchRelease(sctx") {
+		t.Error("fetchRelease no longer receives the shutdown-derived context (m31)")
+	}
+}
+
+// ---- consolidated from m33_release_gates_test.go ----
+
+func TestM33ReleaseGates(t *testing.T) {
+	src := readSource(t, "release.sh")
+	iAssert := strings.Index(src, "[[ -s RELEASE_NOTES.md ]]")
+	iTag := strings.Index(src, "git tag -a")
+	iPush := strings.Index(src, `git push origin "$VERSION"`)
+	if iAssert < 0 {
+		t.Error("RELEASE_NOTES.md assert not found — a missing notes file would fail AFTER the tag push (m33)")
+	}
+	if iTag < 0 || iPush < 0 {
+		t.Fatal("tag/push anchors not found — update this pin")
+	}
+	if iAssert > iTag || iAssert > iPush {
+		t.Errorf("assert@%d runs after tag@%d/push@%d — it must gate both (m33)", iAssert, iTag, iPush)
+	}
+	// Per-architecture ELF check: the old either/or accepted the wrong
+	// architecture's magic for either build.
+	if strings.Contains(src, `ARM aarch64\|x86-64`) {
+		t.Error("the either/or ELF check is back — an amd64 artifact passes the arm64 leg (m33)")
+	}
+	if !strings.Contains(src, `'x86-64'`) || !strings.Contains(src, `'ARM aarch64'`) {
+		t.Error("per-architecture ELF expectations not found (m33)")
+	}
+}
+
+// ---- consolidated from n4_backup_stage_test.go ----
+
+// Review n4: BackupTo's staging cleanup used os.Remove(stage) — a failed
+// VACUUM INTO can leave a journal sidecar inside the stage dir, and
+// os.Remove on a non-empty dir fails silently, leaking .pulsemon-backup-*
+// dirs. The fix defers os.RemoveAll. (The finding's BackupToCtx suggestion
+// is a design addition — deferred, see the DECISIONS entry.)
+// History: docs/DECISIONS.md -> n-batch-20261214-n4-backup-stage
+
+func TestN4BackupStageCleanup(t *testing.T) {
+	// Source shape: the stage dir is removed with RemoveAll via defer,
+	// and no bare stage removal remains on the error paths.
+	st := readSource(t, "internal/store/store.go")
+	if !strings.Contains(st, "defer func() { _ = os.RemoveAll(stage) }()") {
+		t.Error("BackupTo no longer defers os.RemoveAll(stage) — a sidecar in the stage dir leaks it (n4)")
+	}
+	if strings.Contains(st, "os.Remove(stage)") {
+		t.Error("BackupTo still carries a bare stage removal (n4)")
+	}
+
+	// Behavior: a successful backup leaves no staging dir behind.
+	dir := t.TempDir()
+	db, err := store.NewStore(filepath.Join(dir, "n4.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if err := db.BackupTo(filepath.Join(dir, "snap.db")); err != nil {
+		t.Fatal(err)
+	}
+	entries, _ := os.ReadDir(dir)
+	for _, e := range entries {
+		if strings.HasPrefix(e.Name(), ".pulsemon-backup-") {
+			t.Errorf("BackupTo leaked staging dir %s (n4)", e.Name())
+		}
+	}
+}
+
+// ---- consolidated from n6_updater_nits_test.go ----
+
+// Review n6: updater/script cleanups — an unused scratch dir and a stale
+// signature comment in release.sh, a double hash and mismatched usage
+// text in the signer, an ignored executable-resolution error in the
+// restart helper, and a .prev restore that could resurrect an unrelated
+// stale copy when dst never existed.
+// History: docs/DECISIONS.md -> n-batch-20261214-n6-updater-nits
+
+func TestN6ReleaseScriptNits(t *testing.T) {
+	sh := readSource(t, "release.sh")
+	// The unused scratch-dir pair is gone (paraphrased: the pin's absence
+	// token must not appear in this file's own comments).
+	if strings.Contains(sh, `mktemp -d`) {
+		t.Error("release.sh still creates an unused scratch dir (n6)")
+	}
+	if !strings.Contains(sh, "MANIFEST message") {
+		t.Error("release.sh's signature comment still describes raw-bytes signing (n6)")
+	}
+}
+
+func TestN6SignerNits(t *testing.T) {
+	src := readSource(t, "update.go")
+	// One hash of the release binary feeds both the manifest and the
+	// printed digest (the verify path keeps its own).
+	if n := strings.Count(src, "sha256.Sum256(binBytes)"); n != 2 {
+		t.Errorf("update.go hashes binBytes %d times, want 2 (release + verify paths) (n6)", n)
+	}
+	// Both usage lines agree with the 4-arg release check.
+	want := "release <file> <keyfile> <tag> <asset-name>|verify <file> [tag asset-name]"
+	if n := strings.Count(src, want); n != 2 {
+		t.Errorf("update.go has %d usage lines in the 4-arg form, want 2 (n6)", n)
+	}
+}
+
+func TestN6RestartHelperReturnsExeError(t *testing.T) {
+	src := readSource(t, "listener_linux.go")
+	if !strings.Contains(src, "exe, err := os.Executable()") ||
+		!strings.Contains(src, "return nil, fmt.Errorf(\"restart helper: resolve own executable: %w\", err)") {
+		t.Error("newRestartHelperCmd still swallows the executable-resolution error (n6)")
+	}
+}
+
+func TestN6InstallBinaryHadDstGuard(t *testing.T) {
+	src := readSource(t, "update_install.go")
+	if !strings.Contains(src, "hadDst := true") || !strings.Contains(src, "hadDst = false") {
+		t.Fatal("installBinary no longer tracks whether dst existed before the swap (n6)")
+	}
+	// The restore must sit behind the hadDst guard.
+	i := strings.Index(src, "if hadDst {")
+	j := strings.Index(src, "os.Rename(prev, dst)")
+	if i < 0 || j < 0 || j < i {
+		t.Error("the .prev restore is not guarded by hadDst — a stale copy can resurrect over a never-installed dst (n6)")
+	}
+}

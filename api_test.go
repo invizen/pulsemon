@@ -4,11 +4,16 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"crypto/x509"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"log"
+	"math"
 	"net"
 	"net/http"
 	"net/http/cookiejar"
@@ -16,12 +21,13 @@ import (
 	neturl "net/url"
 	"os"
 	"path/filepath"
-	"pulsemon/internal/store"
 	"regexp"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"pulsemon/internal/store"
 )
 
 // TestValidSensorName pins the stored-XSS name gate: names that could escape
@@ -2535,5 +2541,324 @@ func TestIndexHasNoInlineHandlers(t *testing.T) {
 	}
 	if m := regexp.MustCompile(`\son[a-z]+\s*=`).Find(b); m != nil {
 		t.Fatalf("inline handler %q is blocked by CSP", m)
+	}
+}
+
+// ---- consolidated from batch3_c1_test.go ----
+
+// m10: reloadAlertSettings serializes the load+store with a dedicated writer
+// mutex so concurrent settings PUTs cannot store snapshots out of commit order
+// (a stale S1 installed over a fresher S2).
+func TestReloadAlertSettingsSerialized(t *testing.T) {
+	src := readSource(t, "alerts.go")
+	if !regexp.MustCompile(`func \(pw \*ProbeWorker\) reloadAlertSettings\(\) \{[\s\S]*?pw\.alertCfgReloadMu\.Lock\(\)[\s\S]*?pw\.alertCfg\.Store\(s\)`).MatchString(src) {
+		t.Fatal("reloadAlertSettings must serialize the load+store with alertCfgReloadMu (a stale snapshot can otherwise be installed last)")
+	}
+	psrc := readSource(t, "probe.go")
+	if !regexp.MustCompile(`alertCfgReloadMu sync\.Mutex`).MatchString(psrc) {
+		t.Fatal("ProbeWorker must carry an alertCfgReloadMu sync.Mutex field")
+	}
+}
+
+// m11: a flush armed for window W1 must NOT reset the budget of a newer window
+// W2 that opened before the flush ran (the old code zeroed W2's count, doubling
+// the burst <1ms later).
+func TestFlushStormPreservesNewWindowBudget(t *testing.T) {
+	pw, _, _, done := newStormTestWorker(t)
+	defer done()
+	T1 := time.Now().Add(-2 * stormWindow) // the window the flush was armed for
+	now := time.Now()                      // the NEW window that opened before the flush
+	pw.stormMu.Lock()
+	pw.storms[stormDirOutage].windowStart = now
+	pw.storms[stormDirOutage].count = 5
+	pw.storms[stormDirOutage].flushArmed = true
+	pw.stormMu.Unlock()
+	pw.flushStorm(stormDirOutage, T1) // armedAt = T1 != now -> must not reset
+	pw.stormMu.Lock()
+	count, ws, armed := pw.storms[stormDirOutage].count, pw.storms[stormDirOutage].windowStart, pw.storms[stormDirOutage].flushArmed
+	pw.stormMu.Unlock()
+	if count != 5 {
+		t.Fatalf("flushStorm must preserve the new window's count (got %d, want 5)", count)
+	}
+	if !ws.Equal(now) {
+		t.Fatalf("flushStorm must preserve the new window's start (got %v, want %v)", ws, now)
+	}
+	if armed {
+		t.Fatal("flushStorm must clear the armed flag (so the surviving window can re-arm)")
+	}
+}
+
+// m11 (control): a flush armed for the CURRENT window resets it (normal case).
+func TestFlushStormResetsOwnWindow(t *testing.T) {
+	pw, _, _, done := newStormTestWorker(t)
+	defer done()
+	now := time.Now()
+	pw.stormMu.Lock()
+	pw.storms[stormDirOutage].windowStart = now
+	pw.storms[stormDirOutage].count = 5
+	pw.storms[stormDirOutage].flushArmed = true
+	pw.stormMu.Unlock()
+	pw.flushStorm(stormDirOutage, now) // armedAt == current window -> reset
+	pw.stormMu.Lock()
+	count, ws := pw.storms[stormDirOutage].count, pw.storms[stormDirOutage].windowStart
+	pw.stormMu.Unlock()
+	if count != 0 {
+		t.Fatalf("flushStorm must reset its own window's count (got %d, want 0)", count)
+	}
+	if !ws.IsZero() {
+		t.Fatalf("flushStorm must reset its own window's start (got %v, want zero)", ws)
+	}
+}
+
+// m12: pemBlockFromUpload accepts a 48-byte PKCS#8 Ed25519 key (raw base64 DER)
+// and a compact P-256 key — both of which the old >100 floor rejected.
+func TestPEMBlockFromUploadRawDERSmallKeys(t *testing.T) {
+	_, edKey, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	der, err := x509.MarshalPKCS8PrivateKey(edKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(der) != 48 {
+		t.Fatalf("precondition: Ed25519 PKCS#8 DER should be 48 bytes, got %d", len(der))
+	}
+	b64 := base64.StdEncoding.EncodeToString(der)
+	if _, err := pemBlockFromUpload(b64, "PRIVATE KEY"); err != nil {
+		t.Fatalf("pemBlockFromUpload must accept a 48-byte raw base64 DER Ed25519 key: %v", err)
+	}
+	if _, err := pemBlockFromUpload(base64.StdEncoding.EncodeToString([]byte("short")), "PRIVATE KEY"); err == nil {
+		t.Fatal("pemBlockFromUpload must reject a sub-32-byte raw DER blob (a typo)")
+	}
+}
+
+// m15: the CSP allows data: images (the dynamic favicon), and updateFavicon
+// rewrites the SVG link (which browsers prefer over the PNG).
+func TestCSPIconAndFaviconSVG(t *testing.T) {
+	src := readSource(t, "api_middleware.go")
+	if !regexp.MustCompile(`img-src 'self' data:`).MatchString(src) {
+		t.Fatal("CSP must include img-src 'self' data: (the dynamic favicon is a data:image/png URI)")
+	}
+	js := readSource(t, "web/app.js")
+	if !regexp.MustCompile(`link\[rel="icon"\]\[type="image/svg\+xml"\]`).MatchString(js) {
+		t.Fatal("updateFavicon must also rewrite the SVG favicon link (browsers prefer it over the PNG)")
+	}
+}
+
+// m16: healthzHostPort maps wildcard bind addresses (0.0.0.0, ::) to localhost
+// (they fail to dial on Windows), and runUpdate detects a container install up
+// front (before download/install).
+func TestHealthzHostPortWildcard(t *testing.T) {
+	cases := map[string]string{
+		"0.0.0.0:9299":   "localhost",
+		"[::]:9299":      "localhost",
+		"127.0.0.1:9299": "127.0.0.1", // a real loopback is kept
+	}
+	for addr, wantHost := range cases {
+		t.Setenv("PULSEMON_ADDR", addr)
+		host, _ := healthzHostPort()
+		if host != wantHost {
+			t.Errorf("healthzHostPort(%q) host = %q, want %q", addr, host, wantHost)
+		}
+	}
+	src := readSource(t, "update.go")
+	if !regexp.MustCompile(`if exe == "/pulsemon" \{[\s\S]*?container detected`).MatchString(src) {
+		t.Fatal("runUpdate must detect a container install (exe == \"/pulsemon\") up front, before download/install")
+	}
+}
+
+// ---- consolidated from n2_ctx_twins_test.go ----
+
+// Review n2: three request-path DB calls still ran on context.Background()
+// despite the Store context rule (store.go: Ctx twins for autocommit
+// helpers, ctx-taking transactional methods): SetSensorTags, ListUsers,
+// and the tlsPayload -> loadListenerCfg -> GetSetting chain. The fix adds
+// the Ctx twins and threads r.Context() through the request path.
+// History: docs/DECISIONS.md -> n-batch-20261214-n2-ctx-twins
+
+func TestN2CtxTwinsFailOnCancelledContext(t *testing.T) {
+	_, db := fixServerWithDB(t) // migrated schema
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	if _, err := db.ListUsersCtx(ctx); err == nil {
+		t.Error("ListUsersCtx on a cancelled context: want an error, got nil (the read must ride the request ctx)")
+	}
+	if err := db.SetSensorTagsCtx(ctx, "no-such-id", []string{"x"}); err == nil {
+		t.Error("SetSensorTagsCtx on a cancelled context: want an error, got nil (the tx must ride the request ctx)")
+	}
+	// Positive control: the live ctx on the same store works.
+	if _, err := db.ListUsersCtx(context.Background()); err != nil {
+		t.Errorf("ListUsersCtx on a live context: %v", err)
+	}
+}
+
+func TestN2RequestPathThreadsCtx(t *testing.T) {
+	// The users roster rides the request ctx.
+	ah := readSource(t, "auth_handlers.go")
+	if !strings.Contains(ah, "ListUsersCtx(r.Context())") {
+		t.Error("auth_handlers.go still calls the Background ListUsers (n2)")
+	}
+	// The TLS payload chain rides the request ctx at BOTH callers.
+	ts := readSource(t, "tls_settings.go")
+	if n := strings.Count(ts, "tlsPayloadCtx(r.Context())"); n != 2 {
+		t.Errorf("tls_settings.go has %d tlsPayloadCtx(r.Context()) callers, want 2 (PUT + DELETE responses)", n)
+	}
+	if strings.Contains(ts, `"tls":        s.tlsPayload(),`) || strings.Contains(ts, `"tls": s.tlsPayload(),`) {
+		t.Error("tls_settings.go still builds a response payload via the Background tlsPayload (n2)")
+	}
+	// The twins exist and the no-ctx forms delegate (the rule's shape).
+	st := readSource(t, "internal/store/store.go")
+	for _, twin := range []string{"func (db *Store) ListUsersCtx(", "func (db *Store) SetSensorTagsCtx(", "func (db *Store) GetSettingCtx("} {
+		if !strings.Contains(st, twin) {
+			t.Errorf("store.go is missing the Ctx twin %q (n2)", twin)
+		}
+	}
+}
+
+// ---- consolidated from n5_minor_polish_test.go ----
+
+// TestGraphPointsRTTRoundedNotFloat32Noise: graphPoints widened float32 RTTs
+// to float64 without roundRTT, emitting 12.340000152587891-style noise into
+// /graph JSON. stats.go already rounds RTT to 1µs; the graph must too.
+func TestGraphPointsRTTRoundedNotFloat32Noise(t *testing.T) {
+	pw := NewProbeWorker(nil)
+	pw.mu.Lock()
+	pw.sensors["g"] = &ProbeState{id: "g"}
+	pw.mu.Unlock()
+	now := time.Now().Unix()
+	pw.recordProbe("g", probeEntry{ts: now, rtt: 12.34})
+	pw.statsMu.RLock()
+	ser := pw.statsCache["g"]
+	pw.statsMu.RUnlock()
+	if ser == nil {
+		t.Fatal("no series for 'g' after recordProbe")
+	}
+	pts := ser.graphPoints(60, 3600, now)
+	if len(pts) != 1 {
+		t.Fatalf("want 1 point, got %d", len(pts))
+	}
+	p := pts[0]
+	if p.Avg == nil || p.Max == nil {
+		t.Fatalf("want Avg and Max set, got %+v", p)
+	}
+	// float32(12.34) widens to 12.339999675750732; roundRTT collapses it to
+	// 12.34. Without the fix the diff is ~3.2e-7, far above 1e-9.
+	if math.Abs(*p.Avg-12.34) > 1e-9 {
+		t.Errorf("Avg=%v, want 12.34 (roundRTT) — float32 widening noise", *p.Avg)
+	}
+	if math.Abs(*p.Max-12.34) > 1e-9 {
+		t.Errorf("Max=%v, want 12.34 (roundRTT) — float32 widening noise", *p.Max)
+	}
+}
+
+// TestAcceptsGzipMultipleHeadersAndQCase: acceptsGzip read only the FIRST
+// Accept-Encoding header (Header.Get) and matched q= case-sensitively, so
+// "br" + "gzip" on separate lines was missed and "gzip;Q=0" was accepted.
+func TestAcceptsGzipMultipleHeadersAndQCase(t *testing.T) {
+	multi := func(vals ...string) bool {
+		r, _ := http.NewRequest(http.MethodGet, "/api/sensors", nil)
+		for _, v := range vals {
+			r.Header.Add("Accept-Encoding", v)
+		}
+		return acceptsGzip(r)
+	}
+	if !multi("br", "gzip") {
+		t.Error("gzip on a SECOND Accept-Encoding line must qualify (RFC 9110 joins field lines)")
+	}
+	if !multi("gzip", "br") {
+		// control: gzip on the FIRST line qualifies too (second is irrelevant)
+		t.Error("sanity: gzip first should still qualify")
+	}
+	one := func(ae string) bool {
+		r, _ := http.NewRequest(http.MethodGet, "/api/sensors", nil)
+		r.Header.Set("Accept-Encoding", ae)
+		return acceptsGzip(r)
+	}
+	if one("gzip;Q=0") {
+		t.Error("gzip;Q=0 must decline (q parameter names are case-insensitive)")
+	}
+	if !one("gzip;Q=0.5") {
+		t.Error("gzip;Q=0.5 must qualify")
+	}
+	if !one("gzip") {
+		t.Error("bare gzip must qualify")
+	}
+}
+
+// TestChatCardAndStormBoldMarkers: Google Chat bolds with a single *; Discord
+// with a double **. The Chat card emitted ** for State (not Chat syntax), and
+// the shared storm summary wrapped lines in single * — italics on Discord.
+func TestChatCardAndStormBoldMarkers(t *testing.T) {
+	card := cardFor("up", "error", "s1", "http://x", 0)
+	if strings.Contains(card, "**") {
+		t.Errorf("Google Chat card must use single-asterisk bold, got: %s", card)
+	}
+	if !strings.Contains(card, "*State*: *error*") {
+		t.Errorf("Chat card State not single-asterisk bold: %s", card)
+	}
+	// Positive control: the Discord card DOES use ** bold.
+	dcard := discordCard("up", "error", "s1", "http://x", 0)
+	if !strings.Contains(dcard, "**") {
+		t.Errorf("Discord card must use ** bold, got: %s", dcard)
+	}
+
+	entries := []stormEntry{{id: "a", name: "s1", target: "http://x", oldState: "up", state: "error"}}
+	chat := stormSummaryMarkdown(entries, 0, stormDirOutage, false)
+	disc := stormSummaryMarkdown(entries, 0, stormDirOutage, true)
+	if strings.Contains(chat, "**") || !strings.Contains(chat, "*pulsemon:") {
+		t.Errorf("chat storm summary must be single-asterisk bold: %s", chat)
+	}
+	if !strings.Contains(disc, "**pulsemon:") {
+		t.Errorf("discord storm summary must be ** bold, got: %s", disc)
+	}
+}
+
+// TestFetchSensorsTagsEmptyArrayNot: GET /api/sensors emitted "tags": null
+// for tagless sensors (a map miss) while POST emitted "tags": [] (cleanTags
+// returns a non-nil empty slice). The two paths must agree.
+func TestFetchSensorsTagsEmptyArrayNot(t *testing.T) {
+	db := newTestDB(t)
+	fcSensor(t, db, "s1", "tagless", "active")
+	srv := NewServer(db, NewProbeWorker(db))
+	got := srv.fetchSensors(context.Background())
+	if len(got) != 1 {
+		t.Fatalf("want 1 sensor, got %d", len(got))
+	}
+	if got[0].Tags == nil {
+		t.Fatal("tagless sensor has nil Tags (serialises as null); want [] to match the POST path")
+	}
+	if len(got[0].Tags) != 0 {
+		t.Errorf("tagless sensor has tags %v; want empty", got[0].Tags)
+	}
+}
+
+// TestHealthzReadsBootstrappedBeforeEnabled: handleHealthz revealed Version
+// for one request after a CLI first-user add — it read Enabled() (stale-false
+// cache) before Bootstrapped() (live '1'), the torn pair. Reading Bootstrapped
+// first triggers the latch's cache heal before Enabled() is read.
+func TestHealthzReadsBootstrappedBeforeEnabled(t *testing.T) {
+	src := readSource(t, "api.go")
+	if strings.Contains(src, "!s.auth.Enabled() && s.auth.Bootstrapped()") {
+		t.Fatal("handleHealthz reads Enabled() before Bootstrapped() — the torn-read shape that reveals Version mid-enablement")
+	}
+	i := strings.Index(src, "bootstrapped := s.auth.Bootstrapped()")
+	j := strings.Index(src, "!s.auth.Enabled() && bootstrapped")
+	if i < 0 || j < 0 || i > j {
+		t.Fatal("handleHealthz must read Bootstrapped() (latch-heal) before Enabled() in the version-reveal")
+	}
+}
+
+// TestWebhookTransportIdleConnsMatchActive: webhookTransport capped ACTIVE
+// conns at 8 but inherited MaxIdleConnsPerHost 2, so a mass-recovery fan-out
+// discarded 6 conns and re-handshaked on the next burst.
+func TestWebhookTransportIdleConnsMatchActive(t *testing.T) {
+	if webhookTransport.MaxIdleConnsPerHost != webhookTransport.MaxConnsPerHost {
+		t.Fatalf("MaxIdleConnsPerHost=%d != MaxConnsPerHost=%d — burst conns get discarded and re-handshaked",
+			webhookTransport.MaxIdleConnsPerHost, webhookTransport.MaxConnsPerHost)
+	}
+	if webhookTransport.MaxIdleConnsPerHost != 8 {
+		t.Fatalf("MaxIdleConnsPerHost=%d, want 8", webhookTransport.MaxIdleConnsPerHost)
 	}
 }

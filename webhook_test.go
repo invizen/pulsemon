@@ -11,13 +11,14 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"path/filepath"
-	"pulsemon/internal/store"
 	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"pulsemon/internal/store"
 )
 
 // TestWebhookMasked locks the credential-masking contract. Google Chat keeps
@@ -1853,5 +1854,52 @@ func TestEmbeddedIPv4ZeroPrefixRequired(t *testing.T) {
 	}
 	if err := checkWebhookIP(net.ParseIP("::ffff:0:127.0.0.1"), "lb.example"); err == nil {
 		t.Error("::ffff:0:127.0.0.1 accepted, want blocked (embedded loopback)")
+	}
+}
+
+// ---- consolidated from m13_imds_v4_test.go ----
+
+// m13: the AWS/GCP/Azure IPv4 metadata address is PUBLIC before the
+// link-local check — otherwise 169.254.169.254 classifies private and a
+// self-signed cert from the metadata endpoint is accepted.
+// History: docs/DECISIONS.md -> m-batch-20261214-m13-imds-v4-public.
+func TestM13ImdsV4Public(t *testing.T) {
+	if !isPublicProbeIP("169.254.169.254") {
+		t.Fatal("IPv4 IMDS classified private — self-signed cert would be accepted")
+	}
+	// A non-IMDS link-local address stays private (exact entry, not the range).
+	if isPublicProbeIP("169.254.99.99") {
+		t.Fatal("non-IMDS link-local wrongly classified public")
+	}
+	// Regression: the pre-existing IMDS entries still public.
+	if !isPublicProbeIP("100.100.100.200") || !isPublicProbeIP("fd00:ec2::254") {
+		t.Fatal("regression: existing IMDS entries no longer public")
+	}
+}
+
+// ---- consolidated from m19_testwebhook_snapshot_test.go ----
+
+// m19: TestWebhook reads ONE context-carrying settings snapshot — no
+// per-key context-less reads (torn pairs against a concurrent
+// PUT /api/settings), no discarded smtp_host query.
+// History: docs/DECISIONS.md -> m-batch-20261214-m19-testwebhook-snapshot.
+func TestM19TestWebhookSnapshot(t *testing.T) {
+	src := readSource(t, "alerts_transport.go")
+	i := strings.Index(src, "func (pw *ProbeWorker) TestWebhook")
+	if i < 0 {
+		t.Fatal("TestWebhook not found")
+	}
+	rest := src[i:]
+	if j := strings.Index(rest[1:], "\nfunc "); j >= 0 {
+		rest = rest[:j+1]
+	}
+	if !strings.Contains(rest, "getAllSettingsCtx(pw.db, ctx)") {
+		t.Fatal("TestWebhook does not read a ctx-carrying snapshot")
+	}
+	if strings.Contains(rest, "getSettingErr(pw.db") {
+		t.Fatal("per-key context-less read still present in TestWebhook")
+	}
+	if strings.Contains(rest, "getAllSettings(pw.db)") {
+		t.Fatal("redundant context-less bulk read still present in TestWebhook")
 	}
 }
