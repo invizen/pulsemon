@@ -9234,3 +9234,18 @@ dismissal expires; the next day's occurrence is newer → re-entry).
 Sabotage: reverting to the midnight+elapsed construction reds the pin on the
 exact one-hour skew.
 **Gate:** gofmt/vet clean; full -race package suite green (Commit (backfilled)).
+## dockerfile-toolchain-pin (2026-12-16)
+
+**Decision:** the Dockerfile builder FROM bumps to golang:1.27.5-alpine
+(digest refreshed from the registry manifest list), and the four-place Go
+pin (go.mod toolchain, Dockerfile FROM, ci.yml, windows-release.yml) is
+pinned together by TestDockerfileGoMatchesToolchain — every go-version
+line in both workflows must match the toolchain, not merely contain it.
+**Why:** the 1.27.5 bump reached go.mod/CI/Windows release but not the
+container; GOTOOLCHAIN=local does NOT catch the drift (the toolchain line
+is advisory — the image's Go builds the module without complaint), so the
+"fails loudly" comment described a safety net that did not exist.
+Container users were getting a 1.27.4-built binary.
+**Pinned by:** pins_test.go — TestDockerfileGoMatchesToolchain (sabotage:
+a lagging FROM reds; one of ci.yml's two go-version lines lagging reds).
+**Gate:** gofmt/vet clean; full -race suite green (Commit (backfilled)).

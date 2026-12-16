@@ -624,6 +624,40 @@ func TestAuthSplitFilesStaySplit(t *testing.T) {
 	}
 }
 
+// TestDockerfileGoMatchesToolchain pins the four-place Go version pin:
+// go.mod's `toolchain` line, the Dockerfile builder FROM (tag AND digest
+// prefix), and the go-version in both workflow files must agree.
+// GOTOOLCHAIN=local does NOT catch a drift — the toolchain line is advisory,
+// so the image's Go builds the module without complaint even when the FROM
+// lags (the 1.27.4/1.27.5 drift shipped exactly this way); this pin is the
+// only guard. History: docs/DECISIONS.md -> dockerfile-toolchain-pin.
+func TestDockerfileGoMatchesToolchain(t *testing.T) {
+	mod := readSource(t, "go.mod")
+	m := regexp.MustCompile(`(?m)^toolchain go(\S+)`).FindStringSubmatch(mod)
+	if m == nil {
+		t.Fatal("go.mod has no `toolchain` line")
+	}
+	wantFrom := "FROM golang:" + m[1] + "-alpine@sha256:"
+	if df := readSource(t, "Dockerfile"); !strings.Contains(df, wantFrom) {
+		t.Errorf("Dockerfile builder FROM does not match go.mod toolchain go%s (want prefix %q)", m[1], wantFrom)
+	}
+	for _, wf := range []string{".github/workflows/ci.yml", ".github/workflows/windows-release.yml"} {
+		src := readSource(t, wf)
+		got := regexp.MustCompile(`go-version: '([^']+)'`).FindAllStringSubmatch(src, -1)
+		if len(got) == 0 {
+			t.Errorf("%s: no go-version pin found", wf)
+			continue
+		}
+		// EVERY go-version line must match: ci.yml pins the version in two
+		// jobs, and a Contains check would pass while one job lags.
+		for _, g := range got {
+			if g[1] != m[1] {
+				t.Errorf("%s: go-version '%s' does not match go.mod toolchain go%s", wf, g[1], m[1])
+			}
+		}
+	}
+}
+
 var nitsFileRe = regexp.MustCompile(`^nits_\d{8}_test\.go$`)
 
 func TestNoDateNamedNitTestFiles(t *testing.T) {

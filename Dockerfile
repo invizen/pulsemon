@@ -3,7 +3,7 @@
 # Plain `docker compose up -d --build` on an amd64 box builds an amd64 image;
 # on a Jetson/Pi it builds an arm64 image — no cross-tooling needed because
 # pulsemon is pure Go (CGO_ENABLED=0).
-# Go pin MUST track go.mod's `toolchain` line (today go1.27.4) EXACTLY, and
+# Go pin MUST track go.mod's `toolchain` line (today go1.27.5) EXACTLY, and
 # CI pins the same version: a family pin here is a fourth place the toolchain
 # can drift behind a Go security release, and GOTOOLCHAIN=auto inside the
 # builder silently downloads a second toolchain per image build. Bump all four
@@ -13,11 +13,15 @@
 # tag re-push (a compromised registry) cannot silently change what we build
 # from. On a Go bump, refresh the digest with:
 #   docker buildx imagetools inspect golang:<ver>-alpine | grep -m1 'name:'
-FROM golang:1.27.4-alpine@sha256:70bd7ddea8b6cbe5d6943cde279d6b67feb10cc924fb9100d1d8757c1575b280 AS builder
-# Pin the toolchain to the base image's Go (go.mod: toolchain go1.27.4). With
+FROM golang:1.27.5-alpine@sha256:5f45016684b61f62471a0fb44e9f5db16a4583df2cd2897c8e601123415c124d AS builder
+# Pin the toolchain to the base image's Go (go.mod: toolchain go1.27.5). With
 # GOTOOLCHAIN=auto a go.mod bump silently downloads a second toolchain per image
-# build (the cost the note above warns about); =local fails loudly instead, so a
-# drift between go.mod and this FROM is caught at build time, not by surprise.
+# build (the cost the note above warns about); =local keeps the build on the
+# image's Go. NOTE: =local does NOT fail on a go.mod/toolchain drift — the
+# toolchain line is advisory, so the image's Go builds the module without
+# complaint even when the FROM lags. The drift is caught by
+# TestDockerfileGoMatchesToolchain (pins_test.go), which pins all four places
+# (go.mod toolchain, this FROM, ci.yml, windows-release.yml) together.
 ENV GOTOOLCHAIN=local
 # WITHOUT this ARG declaration, BuildKit leaves
 # ${TARGETARCH} EMPTY even for `docker buildx build --platform linux/arm64`,
@@ -52,7 +56,7 @@ FROM scratch
 # no dynamic loader or libc is needed, and the web UI is compiled in via
 # go:embed, so there is nothing else to ship.
 COPY --from=builder /app/pulsemon /pulsemon
-# CA bundle comes from the BUILDER stage (golang:1.27.4-alpine), not from a
+# CA bundle comes from the BUILDER stage (golang:1.27.5-alpine), not from a
 # separate alpine:3.20 pull: the pinned 3.20 tag is EOL (no more security
 # updates to its ca-certificates), and a second image pull is an extra
 # supply-chain surface that can drift / be tampered with. The builder is
