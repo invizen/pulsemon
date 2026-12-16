@@ -9233,7 +9233,7 @@ directly; a 05:10 CDT dismissal covers 06:00/06:30/07:59; a pre-start 04:00
 dismissal expires; the next day's occurrence is newer → re-entry).
 Sabotage: reverting to the midnight+elapsed construction reds the pin on the
 exact one-hour skew.
-**Gate:** gofmt/vet clean; full -race package suite green (Commit (backfilled)).
+**Gate:** gofmt/vet clean; full -race package suite green (Commit 8848e10).
 ## dockerfile-toolchain-pin (2026-12-16)
 
 **Decision:** the Dockerfile builder FROM bumps to golang:1.27.5-alpine
@@ -9248,7 +9248,7 @@ is advisory — the image's Go builds the module without complaint), so the
 Container users were getting a 1.27.4-built binary.
 **Pinned by:** pins_test.go — TestDockerfileGoMatchesToolchain (sabotage:
 a lagging FROM reds; one of ci.yml's two go-version lines lagging reds).
-**Gate:** gofmt/vet clean; full -race suite green (Commit (backfilled)).
+**Gate:** gofmt/vet clean; full -race suite green (Commit 6a06525).
 ## sensor-count-cap (2026-12-16)
 
 **Decision:** the sensor fleet is capped at the documented scale ceiling:
@@ -9270,7 +9270,7 @@ not a strict invariant (same trade as maxMaintWindows).
 TestSensorCapEnvOverrideWidens (positive control), TestSensorCapDefault
 (default 1000; garbage/zero env falls back). Sabotage: removing either
 gate or the invalidation each reds the pin.
-**Gate:** gofmt/vet/diet clean; full -race suite green (Commit (backfilled)).
+**Gate:** gofmt/vet/diet clean; full -race suite green (Commit 7ceade9).
 ## readme-maintenance-dnd (2026-12-16)
 
 **Decision:** the README's maintenance-mode line is corrected (it pauses
@@ -9285,4 +9285,4 @@ features' behavior backwards from the README; neither scheduled window
 **Pinned by:** nothing (docs; claims quoted from EnterMaintenanceInTx,
 silent_active semantics, maintSchedTick, and the
 dst-occurrence-single-source / sensor-count-cap entries).
-**Gate:** docs-only; no compiled change (Commit (backfilled)).
+**Gate:** docs-only; no compiled change (Commit a122438).
