@@ -9214,3 +9214,23 @@ silently; the UI label makes the zone visible either way.
 **Pinned by:** silent_replay_test.go — TestMaintWindowsServerTz (windows
 feed carries server_tz with the (UTC±hh:mm) suffix); tzdata membership in
 the binary verified via `go list -deps` at the gate.
+
+## dst-occurrence-single-source (2026-12-16)
+
+**Decision:** `activeOccurrence` is the single source of truth for "when did
+this occurrence start": `windowActiveAt` and the manual-dismissal check
+(`dismissedCoversActive`) both derive from it. The former `occurrenceStart`
+built the start as midnight plus StartMin ELAPSED minutes while
+`windowActiveAt` built it with `time.Date` wall-clock — on a spring-forward
+day the two disagree by an hour for any window starting after 02:00, so the
+reconciler read a manual resume as a "newer occurrence" and re-entered
+maintenance over it.
+**Why:** dismissal is "manual always wins"; once a year a spring-forward day
+would silently re-pause monitoring right after the operator resumed it.
+**Pinned by:** maint_sched_test.go — TestDismissedCoversActiveSpringForward
+(America/Chicago 2026-03-08: the 05:00 CDT occurrence start asserted
+directly; a 05:10 CDT dismissal covers 06:00/06:30/07:59; a pre-start 04:00
+dismissal expires; the next day's occurrence is newer → re-entry).
+Sabotage: reverting to the midnight+elapsed construction reds the pin on the
+exact one-hour skew.
+**Gate:** gofmt/vet clean; full -race package suite green (Commit (backfilled)).

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -61,6 +62,65 @@ func TestWindowActiveAt(t *testing.T) {
 			t.Errorf("%s: windowActiveAt = %v, want %v", c.name, got, c.want)
 		}
 	}
+}
+
+// TestDismissedCoversActiveSpringForward pins the DST dismissal case
+// (America/Chicago, 2026-03-08 spring-forward): a daily 05:00-08:00 window
+// with a manual resume at 05:10 CDT must stay dismissed at 06:00/06:30
+// CDT. The occurrence start is the wall-clock 05:00 CDT (time.Date), not
+// midnight + 300 ELAPSED minutes — which on this day is 06:00 CDT, an hour
+// later — because the latter reads as a newer occurrence and re-enters
+// maintenance over the operator's manual resume.
+func TestDismissedCoversActiveSpringForward(t *testing.T) {
+	loc, err := time.LoadLocation("America/Chicago")
+	if err != nil {
+		t.Fatalf("LoadLocation: %v", err)
+	}
+	w := store.MaintWindow{Repeat: "daily", StartMin: 5 * 60, DurMin: 180}
+
+	// The occurrence covering 06:30 CDT began at 05:00 CDT.
+	at := time.Date(2026, 3, 8, 6, 30, 0, 0, loc)
+	start, ok := activeOccurrence(w, at)
+	if !ok || !start.Equal(time.Date(2026, 3, 8, 5, 0, 0, 0, loc)) {
+		t.Fatalf("activeOccurrence(%v) = %v, %v; want Mar 8 05:00 CDT, true", at, start, ok)
+	}
+
+	db := fcDB(t)
+	srv := &Server{db: db}
+	dismissed := time.Date(2026, 3, 8, 5, 10, 0, 0, loc) // 05:10 CDT
+	if err := db.SetSetting(maintDismissedAtSetting, strconv.FormatInt(dismissed.Unix(), 10)); err != nil {
+		t.Fatalf("SetSetting: %v", err)
+	}
+
+	t.Run("resume after start stays dismissed", func(t *testing.T) {
+		for _, at := range []time.Time{
+			time.Date(2026, 3, 8, 6, 0, 0, 0, loc),
+			time.Date(2026, 3, 8, 6, 30, 0, 0, loc),
+			time.Date(2026, 3, 8, 7, 59, 0, 0, loc),
+		} {
+			if !srv.dismissedCoversActive([]store.MaintWindow{w}, at) {
+				t.Errorf("%v: manual resume at 05:10 CDT no longer covers the 05:00 CDT occurrence", at)
+			}
+		}
+	})
+	t.Run("pre-start dismissal expires at the occurrence", func(t *testing.T) {
+		earlier := time.Date(2026, 3, 8, 4, 0, 0, 0, loc) // 04:00 CDT, before the 05:00 start
+		if err := db.SetSetting(maintDismissedAtSetting, strconv.FormatInt(earlier.Unix(), 10)); err != nil {
+			t.Fatalf("SetSetting: %v", err)
+		}
+		if srv.dismissedCoversActive([]store.MaintWindow{w}, time.Date(2026, 3, 8, 6, 0, 0, 0, loc)) {
+			t.Error("a 04:00 CDT dismissal must not cover the 05:00 CDT occurrence")
+		}
+	})
+	t.Run("next-day occurrence is newer than the dismissal", func(t *testing.T) {
+		if err := db.SetSetting(maintDismissedAtSetting, strconv.FormatInt(dismissed.Unix(), 10)); err != nil {
+			t.Fatalf("SetSetting: %v", err)
+		}
+		next := time.Date(2026, 3, 9, 6, 0, 0, 0, loc) // Mar 9: the 05:00 CDT start is a NEW occurrence
+		if srv.dismissedCoversActive([]store.MaintWindow{w}, next) {
+			t.Error("the Mar 9 05:00 CDT occurrence began after the Mar 8 05:10 dismissal; it must re-enter")
+		}
+	})
 }
 
 // ---------- reconciler ----------

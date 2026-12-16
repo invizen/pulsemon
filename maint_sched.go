@@ -19,6 +19,7 @@ import (
 	"database/sql"
 	"errors"
 	"log"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -58,55 +59,49 @@ const (
 	silentActiveSetting = "silent_active"
 )
 
-// windowActiveAt reports whether window w covers local time t. A window
-// spans [StartMin, StartMin+DurMin) minutes from midnight ON ITS DAY,
-// measured in ELAPSED time: candidate start instants are built with
-// time.Date in t.Location() for today and yesterday (a span ≤ 1440 min
-// cannot reach further back), and coverage is start <= t < start +
-// DurMin minutes elapsed. Wall-clock minute arithmetic skipped a window
-// whose minutes do not exist on a spring-forward night and double-fires
-// or splits one across a fall-back night; elapsed arithmetic fires each
-// window exactly once (a non-existent start normalizes forward —
+// activeOccurrence returns the start instant of the window occurrence
+// covering local time t, if any. A window spans [StartMin, StartMin+DurMin)
+// minutes from midnight ON ITS DAY, measured in ELAPSED time: candidate
+// start instants are built with time.Date in t.Location() for today and
+// yesterday (a span ≤ 1440 min cannot reach further back), and coverage is
+// start <= t < start + DurMin minutes elapsed. Wall-clock minute arithmetic
+// skipped a window whose minutes do not exist on a spring-forward night and
+// double-fires or splits one across a fall-back night; elapsed arithmetic
+// fires each window exactly once (a non-existent start normalizes forward —
 // time.Date's documented behavior — and a midnight-spanning end simply
 // lands in the next real hour). Weekly windows only consider their
 // configured days; a DurMin of 1440 is active at every instant of a
 // configured day — daily: every day; weekly: NOT "always".
-// History: docs/DECISIONS.md -> m-batch-20261214-m10-dst-elapsed.
-func windowActiveAt(w store.MaintWindow, t time.Time) bool {
+//
+// This is the single source of truth for "when did this occurrence start":
+// windowActiveAt and the dismissal check both derive from it, so the
+// wall-clock construction can never drift from the elapsed-time arithmetic
+// again. The former occurrenceStart built the start as midnight plus
+// StartMin ELAPSED minutes — on a spring-forward day that is an hour off
+// time.Date's wall-clock start for any window starting after 02:00, so the
+// dismissal check saw a "newer" occurrence and re-entered maintenance over
+// the operator's manual resume. AddDate (not Add(-24h)) keeps the calendar
+// arithmetic DST-safe.
+// History: docs/DECISIONS.md -> m-batch-20261214-m10-dst-elapsed, dst-occurrence-single-source.
+func activeOccurrence(w store.MaintWindow, t time.Time) (time.Time, bool) {
 	dur := time.Duration(w.DurMin) * time.Minute
 	for _, off := range [2]int{0, -1} {
 		day := t.AddDate(0, 0, off)
-		if w.Repeat == "weekly" {
-			match := false
-			for _, d := range w.Days {
-				if d == int(day.Weekday()) {
-					match = true
-					break
-				}
-			}
-			if !match {
-				continue
-			}
+		if w.Repeat == "weekly" && !slices.Contains(w.Days, int(day.Weekday())) {
+			continue
 		}
 		start := time.Date(day.Year(), day.Month(), day.Day(), w.StartMin/60, w.StartMin%60, 0, 0, t.Location())
 		if !t.Before(start) && t.Before(start.Add(dur)) {
-			return true
+			return start, true
 		}
 	}
-	return false
+	return time.Time{}, false
 }
 
-// occurrenceStart returns the latest window-start instant ≤ t that began
-// the currently-active occurrence: today's StartMin for a start-day
-// occurrence, yesterday's StartMin for a midnight-spanning one. Only
-// meaningful for windows active at t (windowActiveAt). AddDate (not
-// Add(-24h)) keeps the calendar arithmetic DST-safe.
-func occurrenceStart(w store.MaintWindow, t time.Time) time.Time {
-	start := time.Date(t.Year(), t.Month(), t.Day(), 0, 0, 0, 0, t.Location()).Add(time.Duration(w.StartMin) * time.Minute)
-	if t.Before(start) {
-		start = start.AddDate(0, 0, -1) // active only via yesterday's midnight-spanning occurrence
-	}
-	return start
+// windowActiveAt reports whether window w covers local time t.
+func windowActiveAt(w store.MaintWindow, t time.Time) bool {
+	_, ok := activeOccurrence(w, t)
+	return ok
 }
 
 // StartMaintScheduler runs the reconcile loop on ctx: one immediate pass
@@ -261,7 +256,8 @@ func (s *Server) dismissedCoversActive(active []store.MaintWindow, now time.Time
 	}
 	dismissed := time.Unix(d, 0)
 	for _, w := range active {
-		if occurrenceStart(w, now).After(dismissed) {
+		start, _ := activeOccurrence(w, now)
+		if start.After(dismissed) {
 			return false // a newer occurrence began after the dismissal
 		}
 	}
