@@ -643,6 +643,16 @@ type ProbeWorker struct {
 	canaryRetryGapOverride    time.Duration
 	canaryKeepEveryOverride   time.Duration
 	canaryDigestGraceOverride time.Duration
+
+	// silentSuppressed records the error transitions the DND (silent)
+	// gate swallowed while delivery was muted (MAJOR-1): probes keep
+	// running through a silent window, so a swallowed up→error has no
+	// transition to fall back on after the window ends, and realert_min=0
+	// has no cadence either — the window-exit edge replays them. Guarded
+	// by alertMemMu. In-memory by design: a restart inside a silent
+	// window loses the marks (narrow: windows are nightly, and the
+	// alert_state rows stay correct regardless).
+	silentSuppressed map[string]bool
 }
 
 // retentionSeconds is how long of a probe history the in-memory series keeps.
@@ -1932,6 +1942,14 @@ func (pw *ProbeWorker) doProbe(ctx context.Context, c sensorConfig) {
 	canaryBlind := false
 	if pw.canaryCheckOnTransition(newStatus) {
 		canaryBlind = !pw.canaryClassify(ctx)
+	}
+	// MAJOR-1: the silent (DND) gate mutes delivery while probes keep
+	// running — a swallowed error transition has no transition to fall
+	// back on after the window ends, and realert_min=0 has no cadence
+	// either. Mark it; the window-exit edge replays. Path-down (canary)
+	// swallows into its own digest instead, so it is excluded here.
+	if newStatus == "error" && !canaryBlind && alertableTransition(oldStatus, newStatus) && pw.alertSettings().silent {
+		pw.markSilentSuppressed(c.id)
 	}
 	if !canaryBlind && pw.alertGates(c) && (alertableTransition(oldStatus, newStatus) || pw.finalRecoveryFromWarning(ctx, c.id, oldStatus, newStatus)) {
 		pw.launchAlert(func() {

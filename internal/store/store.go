@@ -1255,6 +1255,19 @@ func (db *Store) SensorStatusesFor(ctx context.Context, ids []string) (map[strin
 	return db.sensorColumnFor(ctx, ids, "status")
 }
 
+// SensorNamesFor returns id→name for the given sensors (one batched read;
+// same contract as SensorStatusesFor). Used by the DND-suppressed replay
+// to rebuild storm entries without per-sensor queries.
+func (db *Store) SensorNamesFor(ctx context.Context, ids []string) (map[string]string, error) {
+	return db.sensorColumnFor(ctx, ids, "name")
+}
+
+// SensorTargetsFor returns id→target for the given sensors (one batched
+// read; same contract as SensorStatusesFor).
+func (db *Store) SensorTargetsFor(ctx context.Context, ids []string) (map[string]string, error) {
+	return db.sensorColumnFor(ctx, ids, "target")
+}
+
 // SetSensorTags atomically replaces a sensor's tags: DELETE then INSERTs in
 // ONE transaction, so a mid-loop error (or a crash) rolls back cleanly and
 // the sensor is never left with a partial/empty tag set. A torn tag set is

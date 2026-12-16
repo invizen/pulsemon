@@ -237,6 +237,9 @@ func (s *Server) schedReconcileSilent(ctx context.Context, active []store.MaintW
 	if want == "1" {
 		log.Printf("silent-sched: silent time started (%d window(s)) — alerts muted, probes running", len(active))
 	} else {
+		// MAJOR-1: replay the DND-suppressed outage alerts — after the
+		// reload so the replayed alerts see delivery enabled.
+		s.probeWorker.replaySilentSuppressed(ctx)
 		log.Printf("silent-sched: silent time ended — alerts resumed at normal cadence")
 	}
 }

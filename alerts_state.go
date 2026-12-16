@@ -52,6 +52,73 @@ var alertStateSelect = func(ctx context.Context, db *store.Store, id string) (st
 	return status, ts, err
 }
 
+// markSilentSuppressed records an error transition the silent (DND) gate
+// swallowed (MAJOR-1). Guarded by alertMemMu, same map family as alertMem.
+func (pw *ProbeWorker) markSilentSuppressed(id string) {
+	pw.alertMemMu.Lock()
+	defer pw.alertMemMu.Unlock()
+	if pw.silentSuppressed == nil {
+		pw.silentSuppressed = map[string]bool{}
+	}
+	pw.silentSuppressed[id] = true
+}
+
+// replaySilentSuppressed replays the error transitions the silent gate
+// swallowed when a DND window ends (MAJOR-1): with realert_min=0 there is
+// no cadence to fall back on, and the transition already happened, so the
+// window-exit edge (schedReconcileSilent) is the only honest place left.
+// Sensors still in error are re-offered through the normal sendAlert path
+// (stormAdmit inside sendWebhook coalesces overflow into a summary);
+// sensors that recovered during the window get nothing — a lone "recovered"
+// card for an outage nobody was told about is the exact confusion this
+// fixes in reverse. Marks drain on replay: a second exit edge (window
+// flapping) must not re-offer the same outage.
+func (pw *ProbeWorker) replaySilentSuppressed(ctx context.Context) {
+	if pw.db == nil {
+		return
+	}
+	pw.alertMemMu.Lock()
+	ids := make([]string, 0, len(pw.silentSuppressed))
+	for id := range pw.silentSuppressed {
+		ids = append(ids, id)
+	}
+	pw.silentSuppressed = nil
+	pw.alertMemMu.Unlock()
+	if len(ids) == 0 {
+		return
+	}
+	statuses, err := pw.db.SensorStatusesFor(ctx, ids)
+	if err != nil {
+		log.Printf("silent-replay: status read failed: %v", err)
+		return
+	}
+	names, errN := pw.db.SensorNamesFor(ctx, ids)
+	targets, errT := pw.db.SensorTargetsFor(ctx, ids)
+	if errN != nil || errT != nil {
+		log.Printf("silent-replay: name/target read failed: %v %v", errN, errT)
+		return
+	}
+	n := 0
+	for _, id := range ids {
+		st, ok := statuses[id]
+		if !ok || st != "error" {
+			continue // recovered (or deleted) during the window: nothing owed
+		}
+		name, target := names[id], targets[id]
+		// oldState "up": the card reads as a fresh outage alert, which is
+		// what the operator never got. The real pre-outage status is not
+		// recoverable from the marks, and the direction (error) is what
+		// the card renders.
+		pw.launchAlert(func() {
+			pw.sendAlert(id, name, target, "up", "error", 0)
+		})
+		n++
+	}
+	if n > 0 {
+		log.Printf("silent-replay: replayed %d DND-suppressed outage alert(s)", n)
+	}
+}
+
 // maybeRealert re-notifies while a sensor stays in the same non-up state,
 // at most once per re-alert interval (default 30 min). The state read goes
 // through the in-memory alert-state copy first: a steady non-up sensor hits
