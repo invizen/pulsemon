@@ -531,7 +531,7 @@ func (s *Server) applySettingsTx(w http.ResponseWriter, r *http.Request, req *se
 			// realizes it's already unpaused). The marker suppresses
 			// entry for occurrences that began before it; a later
 			// occurrence enters normally. Same tx as the transition.
-			if err := store.SetSettingInTx(r.Context(), tx, maintDismissedAtSetting, strconv.FormatInt(time.Now().Unix(), 10)); err != nil {
+			if err := store.SetSettingInTx(r.Context(), tx, maintDismissedAtSetting, strconv.FormatInt(s.clock().Unix(), 10)); err != nil {
 				respondInternal(w, "stamp maintenance dismissal", err)
 				return maintenanceOutcome{}, false
 			}

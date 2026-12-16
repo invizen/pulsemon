@@ -157,8 +157,13 @@ func TestSchedManualLeaveMidWindowNotReEntered(t *testing.T) {
 	insertTestWindow(t, db, store.MaintWindow{Repeat: "daily", StartMin: 5 * 60, DurMin: 45, Enabled: true})
 	ctx := context.Background()
 
-	srv.schedReconcile(ctx, now)                     // 05:00 enter
-	putMaint(t, srv, false)                          // 05:30 the operator resumes manually
+	srv.schedReconcile(ctx, now) // 05:00 enter
+	// Pin the wall clock so the dismissal marker is stamped at the faked
+	// 05:30, not the test runner's real time — otherwise the marker is
+	// "newer" than the faked next-day occurrence and over-suppresses
+	// whenever the suite happens to run after the window's start time.
+	srv.clock = func() time.Time { return now.Add(30 * time.Minute) }
+	putMaint(t, srv, false) // 05:30 the operator resumes manually
 	srv.schedReconcile(ctx, now.Add(31*time.Minute)) // 05:31 — must NOT re-enter
 	srv.schedReconcile(ctx, now.Add(44*time.Minute)) // 05:44 still in window — must NOT re-enter
 

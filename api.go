@@ -57,6 +57,11 @@ type Server struct {
 	// ticks, so log it once per streak (reset on a successful enter)
 	// instead of every 30s. Single-goroutine writer (StartMaintScheduler).
 	schedNoSensorsLogged bool
+	// clock is the wall-clock source for settings-tx timestamps the
+	// maintenance scheduler reads back (the manual-leave dismissal
+	// marker). NewServer defaults it to time.Now; tests pin it so the
+	// stamp and the faked reconcile times stay on one timeline.
+	clock func() time.Time
 }
 
 func NewServer(db *store.Store, pw *ProbeWorker) *Server {
@@ -67,6 +72,7 @@ func NewServer(db *store.Store, pw *ProbeWorker) *Server {
 		auth:         NewAuthState(db),
 		allowedHosts: parseAllowedHosts(os.Getenv("PULSEMON_ALLOWED_HOSTS")),
 		shutdownCtx:  context.Background(),
+		clock:        time.Now,
 	}
 	s.routes()
 	return s

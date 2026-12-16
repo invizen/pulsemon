@@ -9129,3 +9129,18 @@ modal carries the Do Not Disturb section" (label present + old label
 absent) and "silent: the Settings scheduled-windows list excludes silent
 windows" (filter needle). Sabotage-verified: reverting the filter or the
 header label reds the matching pin.
+
+## sched-dismissal-clock-seam (api.go, api_settings.go, maint_sched_test.go, 2026-12-15)
+
+**What:** TestSchedManualLeaveMidWindowNotReEntered failed deterministically
+whenever the suite ran after the window's start time (05:05 local): the test
+fakes reconcile time (Dec 14 05:00 → next day Dec 15 05:05) but the
+manual-leave dismissal marker was stamped with the real wall clock
+(api_settings.go), so an 18:xx run made the marker "newer" than the faked
+next-day occurrence and dismissedCoversActive over-suppressed entry. CI was
+green only because it ran pre-dawn. Fix: Server.clock seam (NewServer
+defaults time.Now — production unchanged), marker stamped via s.clock(),
+test pins the clock to the faked 05:30.
+
+**Pinned by:** the test itself, now time-of-day independent (verified at
+18:3x local — the previously-red window — with -count=3).
