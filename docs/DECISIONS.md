@@ -9305,7 +9305,7 @@ build tags preserved (tls_linux_test.go, icmp_reader_restart_test.go),
 and no top-level identifier collisions (the merge script asserted per
 merge).
 **Gate:** gofmt/vet/GOOS=windows vet+build clean; full -race suite on
-both packages green (Commit (backfilled)).## sched-settings-ctx-twins (2026-12-16)
+both packages green (Commit 9570333).## sched-settings-ctx-twins (2026-12-16)
 
 **Decision:** The scheduler's reconcile pass reads settings exactly once
 via getAllSettingsCtx — the ctx-carrying twin the alert snapshot uses —
@@ -9323,7 +9323,7 @@ TestSilentReconcileFlagOnly, TestMaintenance*,
 TestDismissedCoversActiveSpringForward); no new pin — behavior
 preserved.
 **Gate:** gofmt/vet clean; full -race suite on both packages green
-(Commit (backfilled)).## purgeold-bounded-tailguard (2026-12-16)
+(Commit 3b6d962).## purgeold-bounded-tailguard (2026-12-16)
 
 **Decision:** hasProbesOlderThan's tail guard is now a bounded
 existence probe: SELECT 1 ... ORDER BY ts_ms DESC LIMIT 1 OFFSET
@@ -9340,7 +9340,7 @@ the 61st -> true) and TestPurgeOldNoEarlyDeletion ride unchanged, plus
 the bench_test.go sweep. Sabotage: OFFSET 60->1000 flips the 61-row
 verdict to false.
 **Gate:** gofmt/vet clean; full -race suite on both packages green
-(Commit (backfilled)).## purgeold-doc-index-drift (2026-12-16)
+(Commit 25502e7).## purgeold-doc-index-drift (2026-12-16)
 
 **Decision:** purgeOld's doc comment rewritten against the current
 schema: idx_probes_cov(sk, ts_ms, rtt_ms, manual) from migration 14,
