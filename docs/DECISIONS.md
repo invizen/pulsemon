@@ -9249,3 +9249,25 @@ Container users were getting a 1.27.4-built binary.
 **Pinned by:** pins_test.go — TestDockerfileGoMatchesToolchain (sabotage:
 a lagging FROM reds; one of ci.yml's two go-version lines lagging reds).
 **Gate:** gofmt/vet clean; full -race suite green (Commit (backfilled)).
+## sensor-count-cap (2026-12-16)
+
+**Decision:** the sensor fleet is capped at the documented scale ceiling:
+default 1000 (defaultMaxSensors), overridable with PULSEMON_MAX_SENSORS
+(positive integer; garbage/zero falls back to the default). Both write
+paths (POST /api/sensors, POST /api/sensors/{id}/clone) check the
+non-deleting count before inserting and answer 409 "sensor limit reached
+(N)" at the cap; the count read fails closed (500, never open). The
+existing 2s count cache is invalidated after each successful
+fleet-changing write so back-to-back creates cannot ride a stale count.
+**Why:** each sensor costs a goroutine, one INSERT per interval on the
+single probe-write connection, and a share of every sync pass and
+dashboard poll (DECISIONS scale-ceiling). The maintenance-window table is
+capped for exactly this reason; sensors — the far bigger per-tick cost —
+were not. COUNT-then-INSERT is not atomic: the cap is a DoS guardrail,
+not a strict invariant (same trade as maxMaintWindows).
+**Pinned by:** sensor_cap_test.go — TestSensorCapAtLimit (create + clone
+409 at the env cap; back-to-back creates pin the cache invalidation),
+TestSensorCapEnvOverrideWidens (positive control), TestSensorCapDefault
+(default 1000; garbage/zero env falls back). Sabotage: removing either
+gate or the invalidation each reds the pin.
+**Gate:** gofmt/vet/diet clean; full -race suite green (Commit (backfilled)).

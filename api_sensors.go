@@ -9,6 +9,7 @@ import (
 	"log"
 	"math"
 	"net/http"
+	"os"
 	"pulsemon/internal/store"
 	"strconv"
 	"strings"
@@ -195,6 +196,49 @@ func (s *Server) cachedSensorCount(ctx context.Context) (int, error) {
 	s.sensorCountAt = time.Now()
 	s.sensorCountMu.Unlock()
 	return n, nil
+}
+
+// invalidateSensorCount drops the cached count after a fleet-changing write
+// so the next cap check reads the new count — the 2s cache exists for
+// dashboard polls, and a write-path decision must not ride a stale count.
+func (s *Server) invalidateSensorCount() {
+	s.sensorCountMu.Lock()
+	s.sensorCountAt = time.Time{}
+	s.sensorCountMu.Unlock()
+}
+
+// defaultMaxSensors caps the fleet at the documented scale ceiling: every
+// sensor costs a goroutine, one INSERT per interval on the single
+// probe-write connection, and a share of every sync pass and dashboard
+// poll (DECISIONS scale-ceiling — beyond it the per-tick costs need
+// batched writes). PULSEMON_MAX_SENSORS raises the cap for operators who
+// measured their setup. COUNT-then-INSERT is not atomic: the cap is a DoS
+// guardrail, not a strict invariant (same trade as maxMaintWindows).
+// History: docs/DECISIONS.md -> sensor-count-cap.
+const defaultMaxSensors = 1000
+
+func maxSensorsCap() int {
+	if v := os.Getenv("PULSEMON_MAX_SENSORS"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 {
+			return n
+		}
+	}
+	return defaultMaxSensors
+}
+
+// checkSensorCap answers 409 at the cap and reports whether the caller may
+// proceed; a count-read failure is a 500 — the cap fails closed, never open.
+func (s *Server) checkSensorCap(ctx context.Context, w http.ResponseWriter) bool {
+	n, err := s.cachedSensorCount(ctx)
+	if err != nil {
+		respondInternal(w, "sensor count for cap check", err)
+		return false
+	}
+	if limit := maxSensorsCap(); n >= limit {
+		respondWithError(w, http.StatusConflict, fmt.Sprintf("sensor limit reached (%d)", limit))
+		return false
+	}
+	return true
 }
 
 func (s *Server) fetchSensors(ctx context.Context) []Sensor {
@@ -416,6 +460,9 @@ func (s *Server) handleSensors(w http.ResponseWriter, r *http.Request) {
 			respondWithError(w, http.StatusBadRequest, err.Error())
 			return
 		}
+		if !s.checkSensorCap(r.Context(), w) {
+			return
+		}
 
 		id := store.NewID()
 		now := store.Now()
@@ -448,6 +495,7 @@ func (s *Server) handleSensors(w http.ResponseWriter, r *http.Request) {
 			respondInternal(w, "create sensor", err)
 			return
 		}
+		s.invalidateSensorCount()
 		log.Printf("API: created sensor %s (%s) [%s] [paused]", logSafe(spec.Name), logSafe(id), spec.Type)
 		respondWithJSON(w, http.StatusCreated, Sensor{
 			ID: id, Name: spec.Name, Target: spec.Target, Type: spec.Type, Tags: spec.Tags,
@@ -1415,6 +1463,9 @@ func (s *Server) handleSensorClone(w http.ResponseWriter, r *http.Request) {
 		SpikeMult: src.SpikeMult,
 	}
 	spec.clamp()
+	if !s.checkSensorCap(r.Context(), w) {
+		return
+	}
 
 	// Pick the first free name and insert it. The existing clone names are
 	// fetched in ONE query and the first free suffix is picked in memory
@@ -1515,6 +1566,7 @@ func (s *Server) handleSensorClone(w http.ResponseWriter, r *http.Request) {
 		})
 		if err == nil {
 			created = true
+			s.invalidateSensorCount()
 			break
 		}
 		// Only a name collision (UNIQUE-constraint violation, by result
