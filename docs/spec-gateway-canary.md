@@ -1,8 +1,11 @@
-# v1.6.0 proposal — Gateway canary + auto path-down (silent semantics)
+# v1.5.2 proposal — Gateway canary + auto path-down (silent semantics)
 
 Status: IMPLEMENTED on main (commit a024bca), UNRELEASED — previewed on
 zentest:9299 2026-12-16 (dormant there: manual maintenance is on by
-design; goes live on zenweb with the next release roll). Design agreed
+design; goes live on zenweb with the next release roll). Version: ships
+as v1.5.2 (operator decision 2026-12-16 — the alerting fixes are
+patch-grade; v1.6.0 stays reserved for external monitoring / dead-man's
+switch). Design agreed
 with operator 2026-12-15; trigger model REVISED 2026-12-16 (on-error,
 not always-on); entry retries, warning overlay, and digest all confirmed.
 Origin: the zenpve BMC/BIOS-update outage — NIC rename, fleet dark, nobody
@@ -87,7 +90,7 @@ then sends ONE "pulsemon recovered / path restored" notification.
   If every sensor was ALREADY in error when the path went down (a genuine
   outage followed by a path failure), nothing transitions → no check fires →
   the blind window goes unclassified and recovery cards fire normally when
-  the path returns. Rare; accepted for v1.6.0.
+  the path returns. Rare; accepted for v1.5.2.
 
 ## Implementation sketch
 

@@ -157,7 +157,7 @@ type settingsPutReq struct {
 	MaintMode   *bool                 `json:"maintenance_mode"`
 	AllowUnauth *bool                 `json:"allow_unauth_update"`
 	// CanaryTarget overrides the gateway canary's auto-derived default
-	// route (v1.6.0): nil = keep, "" = clear (back to auto-derive),
+	// route (v1.5.2): nil = keep, "" = clear (back to auto-derive),
 	// else a valid IPv4.
 	CanaryTarget *string `json:"canary_target"`
 }

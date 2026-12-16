@@ -193,7 +193,7 @@ func (s *Server) handleHealthz(w http.ResponseWriter, r *http.Request) {
 		"status":  "ok",
 		"sensors": n,
 		"probing": s.probeWorker.ActiveCount(),
-		// Gateway canary (v1.6.0): the dashboard banner keys off this —
+		// Gateway canary (v1.5.2): the dashboard banner keys off this —
 		// "path down — gateway unreachable" is the truthful label for the
 		// all-warning fleet.
 		"canary_path_down": s.probeWorker.canaryDown(),

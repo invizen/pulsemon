@@ -9147,7 +9147,7 @@ test pins the clock to the faked 05:30.
 
 ## gateway-canary (canary.go, canary_linux.go, canary_windows.go, alerts.go, probe.go, api_sensors.go, api.go, web/app.js, 2026-12-16)
 
-**Decision:** v1.6.0 gateway canary + auto path-down. A sensor error transition
+**Decision:** v1.5.2 gateway canary + auto path-down. A sensor error transition
 triggers a ping of the default gateway (single-flight; 3 quick retries ~2s
 apart). Gateway reachable → the error is the sensor's (normal alerting).
 Unreachable → path-down: fleet-wide delivery mute via the derived

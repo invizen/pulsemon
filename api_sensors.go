@@ -368,7 +368,7 @@ func (s *Server) handleSensors(w http.ResponseWriter, r *http.Request) {
 		// sensor via fillHTTPView).
 		// History: docs/DECISIONS.md -> m-batch-20261214-m35-pollscalability.
 		s.fillHTTPViews(views)
-		// Gateway canary overlay (v1.6.0, spec §3): while pulsemon's own path
+		// Gateway canary overlay (v1.5.2, spec §3): while pulsemon's own path
 		// is down, sensors cannot be judged up/down — every ACTIVE sensor
 		// displays warning. Stored status is untouched; the overlay lifts when
 		// the path returns.

@@ -1,4 +1,4 @@
-// canary.go — gateway canary + auto path-down (v1.6.0).
+// canary.go — gateway canary + auto path-down (v1.5.2).
 //
 // pulsemon pings its OWN default gateway whenever a sensor transitions to
 // error. Gateway reachable → the error is the sensor's: normal per-sensor

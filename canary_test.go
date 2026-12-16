@@ -1,4 +1,4 @@
-// canary_test.go — pins for the v1.6.0 gateway canary + auto path-down.
+// canary_test.go — pins for the v1.5.2 gateway canary + auto path-down.
 // Spec: docs/spec-gateway-canary.md. The tests stub the two seams
 // (pw.canaryPing, pw.canaryGw) and shrink the timing overrides, so the
 // state machine runs without a real gateway or ICMP socket.

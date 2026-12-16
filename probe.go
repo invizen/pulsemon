@@ -632,7 +632,7 @@ type ProbeWorker struct {
 	storms  [stormDirCount]stormBucket
 	stormMu sync.Mutex
 
-	// Gateway canary (v1.6.0): path-down state machine + test seams.
+	// Gateway canary (v1.5.2): path-down state machine + test seams.
 	// canaryPing/canaryGw nil = real (shared ICMP engine / platform
 	// default-route derivation). The timing overrides are zero in
 	// production (the accessors fall back to the package defaults) and
@@ -1933,7 +1933,7 @@ func (pw *ProbeWorker) doProbe(ctx context.Context, c sensorConfig) {
 	// from error (error -> warning -> up): without it the silent
 	// warning -> up gate leaves the chat's last word at "partial
 	// recovery" on a sensor that is fully up.
-	// Gateway canary (v1.6.0): an error transition triggers the gateway
+	// Gateway canary (v1.5.2): an error transition triggers the gateway
 	// check before the card fires. Gateway unreachable = pulsemon's own
 	// path is down: path-down engages and this card is swallowed into the
 	// blind-window digest. Manual maintenance keeps the canary dormant
