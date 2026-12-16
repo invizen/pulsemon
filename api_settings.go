@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -155,6 +156,10 @@ type settingsPutReq struct {
 	RealertMin  *int                  `json:"realert_min"`  // nil = keep; 0 = alert once only
 	MaintMode   *bool                 `json:"maintenance_mode"`
 	AllowUnauth *bool                 `json:"allow_unauth_update"`
+	// CanaryTarget overrides the gateway canary's auto-derived default
+	// route (v1.6.0): nil = keep, "" = clear (back to auto-derive),
+	// else a valid IPv4.
+	CanaryTarget *string `json:"canary_target"`
 }
 
 // validateSettingsPut checks the ENTIRE request before any write and returns
@@ -191,6 +196,12 @@ func (s *Server) validateSettingsPut(w http.ResponseWriter, r *http.Request, req
 	if req.RealertMin != nil && (*req.RealertMin < 0 || *req.RealertMin > 1440) {
 		respondWithError(w, http.StatusBadRequest, "realert_min must be 0-1440 (0 = alert once only)")
 		return nil, nil, false
+	}
+	if req.CanaryTarget != nil && *req.CanaryTarget != "" {
+		if ip := net.ParseIP(*req.CanaryTarget); ip == nil || ip.To4() == nil {
+			respondWithError(w, http.StatusBadRequest, "canary_target must be an IPv4 address (empty = auto-derive)")
+			return nil, nil, false
+		}
 	}
 	// alert_filter items are tag names (scope=tags) or sensor ids
 	// (scope=sensors): bound and validate them like every other field in
@@ -396,6 +407,15 @@ func (s *Server) applySettingsTx(w http.ResponseWriter, r *http.Request, req *se
 	if req.RealertMin != nil {
 		if err := store.SetSettingInTx(r.Context(), tx, "realert_min", strconv.Itoa(*req.RealertMin)); err != nil {
 			respondInternal(w, "save setting realert_min", err)
+			return maintenanceOutcome{}, false
+		}
+	}
+	if req.CanaryTarget != nil {
+		// "" clears the override (the canary reads an empty value as
+		// "auto-derive"); the canary reads this key straight from the DB
+		// on each derivation, so no snapshot wiring is needed.
+		if err := store.SetSettingInTx(r.Context(), tx, "canary_target", *req.CanaryTarget); err != nil {
+			respondInternal(w, "save setting canary_target", err)
 			return maintenanceOutcome{}, false
 		}
 	}

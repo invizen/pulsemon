@@ -374,7 +374,10 @@ async function refresh() {
     if (authBlocking()) await checkAuth();
     if (hz && hz.version) { const v = $('app-ver'); if (v) v.textContent = hz.version; }
     const banner = $('probe-banner');
-    if (hz && hz.icmp_hint) {
+    if (hz && hz.canary_path_down) {
+      $('probe-banner-text').textContent = 'path down — gateway unreachable: sensors cannot be judged; alerts muted until the path returns';
+      banner.classList.remove('hidden');
+    } else if (hz && hz.icmp_hint) {
       $('probe-banner-text').textContent = 'ICMP unavailable — no pings are happening: ' + hz.icmp_hint;
       banner.classList.remove('hidden');
     } else if (hz && hz.probe_error) {

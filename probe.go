@@ -631,6 +631,18 @@ type ProbeWorker struct {
 	// storm-bucket-refactor
 	storms  [stormDirCount]stormBucket
 	stormMu sync.Mutex
+
+	// Gateway canary (v1.6.0): path-down state machine + test seams.
+	// canaryPing/canaryGw nil = real (shared ICMP engine / platform
+	// default-route derivation). The timing overrides are zero in
+	// production (the accessors fall back to the package defaults) and
+	// small in tests.
+	canary                    canaryState
+	canaryPing                canaryPingFunc
+	canaryGw                  canaryGatewayFunc
+	canaryRetryGapOverride    time.Duration
+	canaryKeepEveryOverride   time.Duration
+	canaryDigestGraceOverride time.Duration
 }
 
 // retentionSeconds is how long of a probe history the in-memory series keeps.
@@ -735,6 +747,10 @@ func (pw *ProbeWorker) Run(ctx context.Context) {
 	// wiped any probe recorded during the warm window.
 	pw.warmStats(ctx)
 	pw.syncSensors(ctx) // immediate first pass
+	// Boot reconciliation (spec §6): a canary_silent flag left by a
+	// shutdown mid-outage must never orphan the mute — resolve it against
+	// the live gateway before the first sensor errors arrive.
+	pw.canaryBootReconcile(ctx)
 	for {
 		select {
 		case <-ctx.Done():
@@ -1907,7 +1923,17 @@ func (pw *ProbeWorker) doProbe(ctx context.Context, c sensorConfig) {
 	// from error (error -> warning -> up): without it the silent
 	// warning -> up gate leaves the chat's last word at "partial
 	// recovery" on a sensor that is fully up.
-	if pw.alertGates(c) && (alertableTransition(oldStatus, newStatus) || pw.finalRecoveryFromWarning(ctx, c.id, oldStatus, newStatus)) {
+	// Gateway canary (v1.6.0): an error transition triggers the gateway
+	// check before the card fires. Gateway unreachable = pulsemon's own
+	// path is down: path-down engages and this card is swallowed into the
+	// blind-window digest. Manual maintenance keeps the canary dormant
+	// (manual always wins). An already-down check is skipped: the
+	// keepalive owns the ping cadence then.
+	canaryBlind := false
+	if pw.canaryCheckOnTransition(newStatus) {
+		canaryBlind = !pw.canaryClassify(ctx)
+	}
+	if !canaryBlind && pw.alertGates(c) && (alertableTransition(oldStatus, newStatus) || pw.finalRecoveryFromWarning(ctx, c.id, oldStatus, newStatus)) {
 		pw.launchAlert(func() {
 			out := pw.sendAlert(c.id, c.name, c.target, oldStatus, newStatus, rttMs)
 			if out == deliveryPermanent {

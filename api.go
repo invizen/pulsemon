@@ -193,7 +193,11 @@ func (s *Server) handleHealthz(w http.ResponseWriter, r *http.Request) {
 		"status":  "ok",
 		"sensors": n,
 		"probing": s.probeWorker.ActiveCount(),
-		"time":    time.Now().UTC().Format(time.RFC3339),
+		// Gateway canary (v1.6.0): the dashboard banner keys off this —
+		// "path down — gateway unreachable" is the truthful label for the
+		// all-warning fleet.
+		"canary_path_down": s.probeWorker.canaryDown(),
+		"time":             time.Now().UTC().Format(time.RFC3339),
 	}
 	// The exact version is a targeting signal for known bugs: reveal it only to
 	// an authenticated session, not to any unauthenticated LAN host polling

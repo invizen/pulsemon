@@ -153,12 +153,13 @@ func (pw *ProbeWorker) alertGateConsumer(id string, ch chan func(), idleDur time
 // memory: a hiccup between reloads never touches it, so maintenance stays
 // on, routing stays put, and the hot path is lock-free.
 type alertSettings struct {
-	maintenance bool            // maintenance_mode == "1"
-	silent      bool            // silent_active == "1" (scheduled silent time)
-	scope       string          // alert_scope, normalized to "all" when empty
-	filter      map[string]bool // alert_filter items (tag names, or sensor ids)
-	realertMin  int             // realert_min (0 = alert once only)
-	dests       []dest          // resolved active providers (url + chat_id)
+	maintenance  bool            // maintenance_mode == "1"
+	silent       bool            // silent_active == "1" (scheduled silent time)
+	canarySilent bool            // canary_silent == "1" (gateway canary path-down)
+	scope        string          // alert_scope, normalized to "all" when empty
+	filter       map[string]bool // alert_filter items (tag names, or sensor ids)
+	realertMin   int             // realert_min (0 = alert once only)
+	dests        []dest          // resolved active providers (url + chat_id)
 }
 
 // defaultAlertSettings is the safe fallback: alerts enabled, every sensor in
@@ -198,6 +199,10 @@ func loadAlertSettings(db *store.Store) (*alertSettings, error) {
 	// same last-good guarantee: a settings hiccup mid-window never
 	// re-arms delivery.
 	s.silent = m["silent_active"] == "1"
+	// canary_silent is the gateway canary's derived mute (path-down): the
+	// canary writes it on entry/exit and reloads the snapshot — same
+	// last-good guarantee as silent_active.
+	s.canarySilent = m["canary_silent"] == "1"
 
 	scope := m["alert_scope"]
 	if scope == "" {
@@ -274,15 +279,16 @@ func (pw *ProbeWorker) alertSettings() *alertSettings {
 	return defaultAlertSettings()
 }
 
-// alertsEnabled reports whether any alert may fire: maintenance mode and
-// scheduled silent time both silence everything (silent time keeps probes
-// and event logging running — it mutes DELIVERY only). It reads the
-// SNAPSHOT, not the DB: a transient DB lock between reloads must never
-// read maintenance_mode or silent_active as "0" and fire alerts during
-// either.
+// alertsEnabled reports whether any alert may fire: maintenance mode,
+// scheduled silent time, and gateway-canary path-down all silence
+// everything (silent time and path-down keep probes and event logging
+// running — they mute DELIVERY only). It reads the SNAPSHOT, not the DB:
+// a transient DB lock between reloads must never read maintenance_mode,
+// silent_active, or canary_silent as "0" and fire alerts during any of
+// them.
 func (pw *ProbeWorker) alertsEnabled() bool {
 	s := pw.alertSettings()
-	return !s.maintenance && !s.silent
+	return !s.maintenance && !s.silent && !s.canarySilent
 }
 
 // alertableTransition reports whether a status CHANGE sends an alert.

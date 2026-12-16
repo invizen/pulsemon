@@ -1,0 +1,440 @@
+// canary_test.go — pins for the v1.6.0 gateway canary + auto path-down.
+// Spec: docs/spec-gateway-canary.md. The tests stub the two seams
+// (pw.canaryPing, pw.canaryGw) and shrink the timing overrides, so the
+// state machine runs without a real gateway or ICMP socket.
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"pulsemon/internal/store"
+)
+
+// canaryFixture wires a worker with stubbed gateway seams and test-sized
+// timings. gwUp flips the stub verdict; pings counts every stub call.
+type canaryFixture struct {
+	db    *store.Store
+	pw    *ProbeWorker
+	gwUp  atomic.Bool
+	pings atomic.Int32
+}
+
+func newCanaryFixture(t *testing.T, up bool) *canaryFixture {
+	t.Helper()
+	db := fcDB(t)
+	pw := NewProbeWorker(db)
+	// path-down engages a keepalive goroutine on pw.stopCtx; cancel it at
+	// test end (LIFO: registered AFTER fcDB's cleanup, so it runs BEFORE
+	// the DB closes) — a leaked 20ms-tick goroutine pollutes the
+	// process-wide allocation pins for the whole suite.
+	t.Cleanup(pw.stopCancel)
+	f := &canaryFixture{db: db, pw: pw}
+	f.gwUp.Store(up)
+	pw.canaryGw = func() (net.IP, error) { return net.ParseIP("192.168.1.1"), nil }
+	pw.canaryPing = func(ctx context.Context, ip net.IP) bool {
+		f.pings.Add(1)
+		return f.gwUp.Load()
+	}
+	pw.canaryRetryGapOverride = time.Millisecond
+	pw.canaryKeepEveryOverride = 20 * time.Millisecond
+	pw.canaryDigestGraceOverride = 20 * time.Millisecond
+	return f
+}
+
+func (f *canaryFixture) setting(t *testing.T) string {
+	t.Helper()
+	return f.db.GetSetting(canarySilentSetting)
+}
+
+func TestCanaryReachableGatewayNoPathDown(t *testing.T) {
+	f := newCanaryFixture(t, true)
+	ctx := context.Background()
+	if !f.pw.canaryClassify(ctx) {
+		t.Fatal("reachable gateway: classify must report reachable")
+	}
+	if f.pw.canaryDown() {
+		t.Fatal("reachable gateway: path-down must not engage")
+	}
+	if got := f.setting(t); got == "1" {
+		t.Fatal("reachable gateway: canary_silent must not be set")
+	}
+	if !f.pw.alertsEnabled() {
+		t.Fatal("reachable gateway: alerts must stay enabled")
+	}
+}
+
+func TestCanaryUnreachableEngagesPathDown(t *testing.T) {
+	f := newCanaryFixture(t, false)
+	fcSensor(t, f.db, "c1", "sensor-one", "active")
+	fcSensor(t, f.db, "c2", "sensor-two", "active")
+	fcSensor(t, f.db, "c3", "sensor-three", "paused") // paused: out of the baseline
+	f.db.Exec(`UPDATE sensors SET status = 'error' WHERE id = 'c2'`)
+	ctx := context.Background()
+
+	if f.pw.canaryClassify(ctx) {
+		t.Fatal("unreachable gateway: classify must report unreachable")
+	}
+	if !f.pw.canaryDown() {
+		t.Fatal("unreachable gateway: path-down must engage")
+	}
+	if got := f.setting(t); got != "1" {
+		t.Fatalf("canary_silent = %q, want 1", got)
+	}
+	if f.pw.alertsEnabled() {
+		t.Fatal("path-down: alertsEnabled must be false (delivery muted)")
+	}
+	// The entry baseline is the ACTIVE sensors at entry: c1+c2, not paused c3.
+	f.pw.canary.mu.Lock()
+	entry := f.pw.canary.entry
+	f.pw.canary.mu.Unlock()
+	if len(entry) != 2 {
+		t.Fatalf("entry snapshot = %d sensors, want 2 (paused excluded)", len(entry))
+	}
+}
+
+func TestCanaryEntryRetriesThreePings(t *testing.T) {
+	f := newCanaryFixture(t, false)
+	f.pw.canaryClassify(context.Background())
+	if got := f.pings.Load(); got != canaryRetries {
+		t.Fatalf("entry pings = %d, want %d (one lost ping must not reclassify)", got, canaryRetries)
+	}
+}
+
+func TestCanarySingleFlight(t *testing.T) {
+	f := newCanaryFixture(t, false)
+	ctx := context.Background()
+	var wg sync.WaitGroup
+	results := make([]bool, 2)
+	for i := 0; i < 2; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			results[i] = f.pw.canaryClassify(ctx)
+		}(i)
+	}
+	wg.Wait()
+	if got := f.pings.Load(); got != canaryRetries {
+		t.Fatalf("concurrent errors: pings = %d, want %d (one shared check)", got, canaryRetries)
+	}
+	for i, r := range results {
+		if r {
+			t.Fatalf("goroutine %d: unreachable verdict expected", i)
+		}
+	}
+}
+
+func TestCanaryCheckOnTransitionGuard(t *testing.T) {
+	f := newCanaryFixture(t, true)
+	pw := f.pw
+	if !pw.canaryCheckOnTransition("error") {
+		t.Fatal("error transition, canary idle, maintenance off: check must run")
+	}
+	if pw.canaryCheckOnTransition("up") || pw.canaryCheckOnTransition("warning") {
+		t.Fatal("non-error transitions must not trigger the check")
+	}
+	// Manual maintenance keeps the canary dormant (manual always wins).
+	if err := f.db.SetSetting("maintenance_mode", "1"); err != nil {
+		t.Fatal(err)
+	}
+	pw.reloadAlertSettings()
+	if pw.canaryCheckOnTransition("error") {
+		t.Fatal("manual maintenance ON: canary must stay dormant")
+	}
+	if err := f.db.SetSetting("maintenance_mode", "0"); err != nil {
+		t.Fatal(err)
+	}
+	pw.reloadAlertSettings()
+	// Already down: the keepalive owns the cadence, checks are skipped.
+	f.gwUp.Store(false)
+	pw.canaryClassify(context.Background()) // engages path-down
+	if !pw.canaryDown() {
+		t.Fatal("setup: path-down must be engaged")
+	}
+	if pw.canaryCheckOnTransition("error") {
+		t.Fatal("already-down: error transitions must not re-trigger the check")
+	}
+}
+
+func TestCanaryExitSendsOneDigestCard(t *testing.T) {
+	withPlainTransport(t, func() {
+		f := newCanaryFixture(t, false)
+		fcSensor(t, f.db, "d1", "alpha", "active")
+		fcSensor(t, f.db, "d2", "beta", "active")
+		fcSensor(t, f.db, "d3", "gamma", "active")
+		var hits atomic.Int32
+		var body atomic.Value
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			hits.Add(1)
+			var p map[string]any
+			json.NewDecoder(r.Body).Decode(&p)
+			body.Store(p["content"])
+			w.WriteHeader(200)
+		}))
+		defer srv.Close()
+		fcProviders(t, f.db, map[string]string{"discord": srv.URL})
+		f.pw.reloadAlertSettings()
+
+		ctx := context.Background()
+		f.pw.canaryClassify(ctx) // gateway down -> path-down ON, baseline d1..d3
+		if !f.pw.canaryDown() {
+			t.Fatal("setup: path-down must be engaged")
+		}
+		// During the blind window: d1,d2 recover; d3 stays error.
+		f.db.Exec(`UPDATE sensors SET status = 'up' WHERE id IN ('d1','d2')`)
+		f.db.Exec(`UPDATE sensors SET status = 'error' WHERE id = 'd3'`)
+		f.gwUp.Store(true)
+
+		f.pw.canaryExit(ctx)
+		f.pw.DrainAlerts(3 * time.Second)
+
+		if f.pw.canaryDown() {
+			t.Fatal("exit: path-down must be off")
+		}
+		if got := f.setting(t); got != "0" {
+			t.Fatalf("canary_silent = %q, want 0", got)
+		}
+		if got := hits.Load(); got != 1 {
+			t.Fatalf("provider hits = %d, want exactly 1 digest card", got)
+		}
+		content, _ := body.Load().(string)
+		for _, want := range []string{"path restored", "2 sensors back to normal", "Still down (1)", "gamma"} {
+			if !strings.Contains(content, want) {
+				t.Fatalf("digest card missing %q:\n%s", want, content)
+			}
+		}
+	})
+}
+
+func TestCanaryKeepaliveExitsOnFirstSuccess(t *testing.T) {
+	f := newCanaryFixture(t, false)
+	fcSensor(t, f.db, "k1", "keepalive-one", "active")
+	ctx := context.Background()
+	f.pw.canaryClassify(ctx) // engage; keepalive goroutine starts
+	if !f.pw.canaryDown() {
+		t.Fatal("setup: path-down must be engaged")
+	}
+	f.gwUp.Store(true)
+	deadline := time.Now().Add(3 * time.Second)
+	for f.pw.canaryDown() && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if f.pw.canaryDown() {
+		t.Fatal("keepalive: first successful ping must exit path-down")
+	}
+	// canaryExit clears the flag AFTER the digest grace — wait for the
+	// exit to finish before asserting (and before the test DB closes
+	// under the keepalive goroutine).
+	deadline = time.Now().Add(3 * time.Second)
+	for f.setting(t) != "0" && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	f.pw.DrainAlerts(3 * time.Second)
+	if got := f.setting(t); got != "0" {
+		t.Fatalf("canary_silent = %q after keepalive exit, want 0", got)
+	}
+}
+
+func TestCanaryBootReconcile(t *testing.T) {
+	// Stale flag + gateway reachable: clear the mute.
+	f := newCanaryFixture(t, true)
+	if err := f.db.SetSetting(canarySilentSetting, "1"); err != nil {
+		t.Fatal(err)
+	}
+	f.pw.reloadAlertSettings()
+	if f.pw.alertsEnabled() {
+		t.Fatal("setup: stale flag must mute before reconcile")
+	}
+	f.pw.canaryBootReconcile(context.Background())
+	if got := f.setting(t); got != "0" {
+		t.Fatalf("boot reconcile: canary_silent = %q, want 0", got)
+	}
+	if f.pw.canaryDown() {
+		t.Fatal("boot reconcile: reachable gateway must not engage path-down")
+	}
+	if !f.pw.alertsEnabled() {
+		t.Fatal("boot reconcile: alerts must be enabled after clearing")
+	}
+
+	// Stale flag + gateway unreachable: re-engage path-down.
+	f2 := newCanaryFixture(t, false)
+	fcSensor(t, f2.db, "b1", "boot-one", "active")
+	if err := f2.db.SetSetting(canarySilentSetting, "1"); err != nil {
+		t.Fatal(err)
+	}
+	f2.pw.reloadAlertSettings()
+	f2.pw.canaryBootReconcile(context.Background())
+	if !f2.pw.canaryDown() {
+		t.Fatal("boot reconcile: unreachable gateway must re-engage path-down")
+	}
+	f2.gwUp.Store(true) // let the re-engaged keepalive exit instead of leaking
+}
+
+func TestCanaryManualUnmuteKeepsCanaryEngaged(t *testing.T) {
+	f := newCanaryFixture(t, false)
+	fcSensor(t, f.db, "m1", "manual-one", "active")
+	ctx := context.Background()
+	f.pw.canaryClassify(ctx) // path-down ON
+	// Operator clears the mute manually while the gateway is still down:
+	// delivery resumes, the canary stays engaged (overlay truthful), and
+	// re-entry needs a NEW error-triggered check — which the already-down
+	// guard skips (the keepalive owns the cadence).
+	if err := f.db.SetSetting(canarySilentSetting, "0"); err != nil {
+		t.Fatal(err)
+	}
+	f.pw.reloadAlertSettings()
+	if !f.pw.alertsEnabled() {
+		t.Fatal("manual unmute: alertsEnabled must follow the snapshot")
+	}
+	if !f.pw.canaryDown() {
+		t.Fatal("manual unmute: canary stays engaged while the gateway is down")
+	}
+	if f.pw.canaryCheckOnTransition("error") {
+		t.Fatal("already-down: error transitions must not re-trigger the check")
+	}
+}
+
+func TestCanaryOverlayInSensorsAPI(t *testing.T) {
+	db := fcDB(t)
+	if err := db.SetSetting("auth_bootstrapped", "1"); err != nil {
+		t.Fatal(err)
+	}
+	fcSensor(t, db, "o1", "overlay-active", "active")
+	fcSensor(t, db, "o2", "overlay-paused", "paused")
+	pw := NewProbeWorker(db)
+	t.Cleanup(pw.stopCancel) // no leaked keepalive goroutine into the suite's allocation pins
+	pw.canaryGw = func() (net.IP, error) { return net.ParseIP("192.168.1.1"), nil }
+	pw.canaryPing = func(ctx context.Context, ip net.IP) bool { return false }
+	pw.canaryRetryGapOverride = time.Millisecond
+	pw.canaryKeepEveryOverride = 20 * time.Millisecond
+	srv := NewServer(db, pw)
+	httpSrv := httptest.NewServer(srv.authGate())
+	defer httpSrv.Close()
+
+	pw.canaryClassify(context.Background()) // unreachable -> path-down ON
+	if !pw.canaryDown() {
+		t.Fatal("setup: path-down must be engaged")
+	}
+
+	resp, err := http.Get(httpSrv.URL + "/api/sensors")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	var views []struct {
+		ID     string `json:"id"`
+		State  string `json:"state"`
+		Status string `json:"status"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&views); err != nil {
+		t.Fatal(err)
+	}
+	for _, v := range views {
+		switch v.ID {
+		case "o1":
+			if v.Status != "warning" {
+				t.Fatalf("active sensor during path-down: status = %q, want warning", v.Status)
+			}
+		case "o2":
+			if v.Status != "up" {
+				t.Fatalf("paused sensor during path-down: status = %q, want untouched up", v.Status)
+			}
+		}
+	}
+
+	// healthz carries the banner flag.
+	hzResp, err := http.Get(httpSrv.URL + "/api/healthz")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer hzResp.Body.Close()
+	var hz map[string]any
+	json.NewDecoder(hzResp.Body).Decode(&hz)
+	if hz["canary_path_down"] != true {
+		t.Fatalf("healthz canary_path_down = %v, want true", hz["canary_path_down"])
+	}
+}
+
+func TestCanaryTargetSettingPut(t *testing.T) {
+	db := fcDB(t)
+	if err := db.SetSetting("auth_bootstrapped", "1"); err != nil {
+		t.Fatal(err)
+	}
+	srv := NewServer(db, NewProbeWorker(db))
+	httpSrv := httptest.NewServer(srv.authGate())
+	defer httpSrv.Close()
+
+	// Invalid target: 400, store untouched.
+	req, _ := http.NewRequest(http.MethodPut, httpSrv.URL+"/api/settings",
+		strings.NewReader(`{"canary_target":"not-an-ip"}`))
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("invalid canary_target: status = %d, want 400", resp.StatusCode)
+	}
+	if got := db.GetSetting("canary_target"); got != "" {
+		t.Fatalf("rejected PUT still wrote canary_target = %q", got)
+	}
+
+	// Valid IPv4: stored.
+	req, _ = http.NewRequest(http.MethodPut, httpSrv.URL+"/api/settings",
+		strings.NewReader(`{"canary_target":"10.0.0.1"}`))
+	req.Header.Set("Content-Type", "application/json")
+	resp, err = http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("valid canary_target: status = %d, want 200", resp.StatusCode)
+	}
+	if got := db.GetSetting("canary_target"); got != "10.0.0.1" {
+		t.Fatalf("canary_target = %q, want 10.0.0.1", got)
+	}
+}
+
+func TestCanaryDigestRender(t *testing.T) {
+	since := time.Now().Add(-45 * time.Minute)
+	names := make([]canarySensorRef, 10)
+	for i := range names {
+		names[i] = canarySensorRef{id: string(rune('a' + i)), name: "sensor-" + string(rune('a'+i))}
+	}
+	dg := canaryDigest{since: since, entryN: 23, recovered: 13, stillDown: names}
+
+	md := canaryDigestMarkdown(dg, false)
+	for _, want := range []string{"path restored", "blind 45m", "13 sensors back to normal", "Still down (10)", "sensor-h", "+2 more"} {
+		if !strings.Contains(md, want) {
+			t.Fatalf("markdown digest missing %q:\n%s", want, md)
+		}
+	}
+	dd := canaryDigestMarkdown(dg, true)
+	if !strings.Contains(dd, "**pulsemon: path restored**") {
+		t.Fatalf("discord digest must use ** bold:\n%s", dd)
+	}
+	html := canaryDigestHTML(dg)
+	if !strings.Contains(html, "<b>pulsemon: path restored</b>") || !strings.Contains(html, "+2 more") {
+		t.Fatalf("telegram digest malformed:\n%s", html)
+	}
+	plain := canaryDigestPlain(dg)
+	if !strings.Contains(plain, "Still down (10)") {
+		t.Fatalf("smtp digest malformed:\n%s", plain)
+	}
+
+	// Booted into the outage: no known start.
+	dg0 := canaryDigest{entryN: 1, recovered: 1}
+	if b := canaryDigestBlurb(dg0); b != "blind since last boot" {
+		t.Fatalf("zero-since blurb = %q", b)
+	}
+}

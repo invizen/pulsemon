@@ -9144,3 +9144,33 @@ test pins the clock to the faked 05:30.
 
 **Pinned by:** the test itself, now time-of-day independent (verified at
 18:3x local — the previously-red window — with -count=3).
+
+## gateway-canary (canary.go, canary_linux.go, canary_windows.go, alerts.go, probe.go, api_sensors.go, api.go, web/app.js, 2026-12-16)
+
+**Decision:** v1.6.0 gateway canary + auto path-down. A sensor error transition
+triggers a ping of the default gateway (single-flight; 3 quick retries ~2s
+apart). Gateway reachable → the error is the sensor's (normal alerting).
+Unreachable → path-down: fleet-wide delivery mute via the derived
+`canary_silent` setting (silent_active precedent, read through the same
+snapshot seam), every active sensor DISPLAYS warning via the /api/sensors
+overlay (stored status untouched), and recovery sends ONE digest card
+("path restored — N sensors back to normal, M still down") instead of the
+per-sensor wave. Boot reconciliation resolves a stale `canary_silent` flag
+(clear if reachable, re-engage if not). Manual maintenance keeps the canary
+dormant (manual always wins). Gateway re-derived on a failed ping (NIC-rename
+self-heal) and overridable via the `canary_target` setting.
+**Why:** the 2026-12-15 zenpve NIC-rename outage: fleet dark, nobody outside
+noticed, recovery fired 23 individual "recovered" cards. The canary
+reclassifies pulsemon-side path failure as pulsemon's error, not 23 sensor
+errors. Warning overlay is the honest label while blind (up/down undeterminable);
+warning→up is dashboard-only under alert policy v2, so the recovery wave is
+structurally silent. Digest wording is provisional — operator sees it live,
+tweaks later.
+**Pinned by:** canary_test.go — TestCanaryReachableGatewayNoPathDown,
+TestCanaryUnreachableEngagesPathDown (paused excluded from baseline),
+TestCanaryEntryRetriesThreePings, TestCanarySingleFlight,
+TestCanaryCheckOnTransitionGuard (manual wins; already-down skips),
+TestCanaryExitSendsOneDigestCard (exactly one card + wording),
+TestCanaryKeepaliveExitsOnFirstSuccess, TestCanaryBootReconcile,
+TestCanaryManualUnmuteKeepsCanaryEngaged, TestCanaryOverlayInSensorsAPI,
+TestCanaryDigestRender. Spec: docs/spec-gateway-canary.md.
