@@ -142,6 +142,15 @@ func (s *Server) schedReconcile(ctx context.Context, now time.Time) {
 		log.Printf("maint-sched: list windows: %v", err)
 		return
 	}
+	// One ctx-carrying settings read for the whole pass — the Ctx twin of
+	// the alert snapshot's read. Five separate context-free point reads
+	// could interleave with commits, and at shutdown a read parked on a
+	// busy lock would hold the schedDone join up to the 15s busy_timeout.
+	settings, err := getAllSettingsCtx(s.db, ctx)
+	if err != nil {
+		log.Printf("maint-sched: read settings: %v", err)
+		return
+	}
 	var active, silentActive []store.MaintWindow
 	for _, w := range wins {
 		if !w.Enabled || !windowActiveAt(w, now) {
@@ -153,22 +162,14 @@ func (s *Server) schedReconcile(ctx context.Context, now time.Time) {
 			active = append(active, w)
 		}
 	}
-	s.schedReconcileSilent(ctx, silentActive)
-	mode, err := s.db.GetSettingErr("maintenance_mode")
-	if err != nil {
-		log.Printf("maint-sched: read mode: %v", err)
-		return
-	}
-	source, err := s.db.GetSettingErr(maintSourceSetting)
-	if err != nil {
-		log.Printf("maint-sched: read source: %v", err)
-		return
-	}
+	s.schedReconcileSilent(ctx, silentActive, settings)
+	mode := settings["maintenance_mode"]
+	source := settings[maintSourceSetting]
 	if len(active) > 0 {
 		if mode == "1" {
 			return // manual or scheduler already owns the mode — hands off
 		}
-		if s.dismissedCoversActive(active, now) {
+		if s.dismissedCoversActive(active, now, settings[maintDismissedAtSetting]) {
 			return // the operator manually left mid-window — manual wins (the dismissal marker)
 		}
 		s.schedEnter(ctx, active[0])
@@ -183,7 +184,7 @@ func (s *Server) schedReconcile(ctx context.Context, now time.Time) {
 	// how stale the marker is).
 	// History: docs/DECISIONS.md -> m-batch-20261214-m11-latch-reset.
 	s.schedNoSensorsLogged = false
-	if v, err := s.db.GetSettingErr(maintDismissedAtSetting); err == nil && v != "" {
+	if settings[maintDismissedAtSetting] != "" {
 		if err := s.db.SetSettingCtx(ctx, maintDismissedAtSetting, ""); err != nil {
 			log.Printf("maint-sched: clear dismissal: %v", err)
 		}
@@ -211,16 +212,12 @@ func (s *Server) schedReconcile(ctx context.Context, now time.Time) {
 // silent time mutes DELIVERY only. No ownership concept — the flag is
 // purely derived from the window table, so the boot pass self-heals a
 // stale value after a crash.
-func (s *Server) schedReconcileSilent(ctx context.Context, active []store.MaintWindow) {
+func (s *Server) schedReconcileSilent(ctx context.Context, active []store.MaintWindow, settings map[string]string) {
 	want := ""
 	if len(active) > 0 {
 		want = "1"
 	}
-	cur, err := s.db.GetSettingErr(silentActiveSetting)
-	if err != nil {
-		log.Printf("silent-sched: read state: %v", err)
-		return
-	}
+	cur := settings[silentActiveSetting]
 	if cur == want {
 		return // no transition — the common case
 	}
@@ -243,14 +240,14 @@ func (s *Server) schedReconcileSilent(ctx context.Context, active []store.MaintW
 // (maintDismissedAtSetting) covers every active window — i.e. no active
 // window's current occurrence began after the dismissal. A manual leave
 // mid-window must not be re-entered ("manual always wins"); a LATER
-// occurrence (next day, new window) enters normally. A missing/garbage
-// marker fails open to the old behaviour (entry).
-func (s *Server) dismissedCoversActive(active []store.MaintWindow, now time.Time) bool {
-	v, err := s.db.GetSettingErr(maintDismissedAtSetting)
-	if err != nil || v == "" {
+// occurrence (next day, new window) enters normally. The marker comes from
+// the pass's single settings read; a missing/garbage marker fails open to
+// the old behaviour (entry).
+func (s *Server) dismissedCoversActive(active []store.MaintWindow, now time.Time, marker string) bool {
+	if marker == "" {
 		return false
 	}
-	d, err := strconv.ParseInt(v, 10, 64)
+	d, err := strconv.ParseInt(marker, 10, 64)
 	if err != nil {
 		return false // garbage marker: fail open to the old behaviour
 	}

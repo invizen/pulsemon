@@ -88,9 +88,7 @@ func TestDismissedCoversActiveSpringForward(t *testing.T) {
 	db := fcDB(t)
 	srv := &Server{db: db}
 	dismissed := time.Date(2026, 3, 8, 5, 10, 0, 0, loc) // 05:10 CDT
-	if err := db.SetSetting(maintDismissedAtSetting, strconv.FormatInt(dismissed.Unix(), 10)); err != nil {
-		t.Fatalf("SetSetting: %v", err)
-	}
+	marker := strconv.FormatInt(dismissed.Unix(), 10)
 
 	t.Run("resume after start stays dismissed", func(t *testing.T) {
 		for _, at := range []time.Time{
@@ -98,26 +96,21 @@ func TestDismissedCoversActiveSpringForward(t *testing.T) {
 			time.Date(2026, 3, 8, 6, 30, 0, 0, loc),
 			time.Date(2026, 3, 8, 7, 59, 0, 0, loc),
 		} {
-			if !srv.dismissedCoversActive([]store.MaintWindow{w}, at) {
+			if !srv.dismissedCoversActive([]store.MaintWindow{w}, at, marker) {
 				t.Errorf("%v: manual resume at 05:10 CDT no longer covers the 05:00 CDT occurrence", at)
 			}
 		}
 	})
 	t.Run("pre-start dismissal expires at the occurrence", func(t *testing.T) {
 		earlier := time.Date(2026, 3, 8, 4, 0, 0, 0, loc) // 04:00 CDT, before the 05:00 start
-		if err := db.SetSetting(maintDismissedAtSetting, strconv.FormatInt(earlier.Unix(), 10)); err != nil {
-			t.Fatalf("SetSetting: %v", err)
-		}
-		if srv.dismissedCoversActive([]store.MaintWindow{w}, time.Date(2026, 3, 8, 6, 0, 0, 0, loc)) {
+		earlyMarker := strconv.FormatInt(earlier.Unix(), 10)
+		if srv.dismissedCoversActive([]store.MaintWindow{w}, time.Date(2026, 3, 8, 6, 0, 0, 0, loc), earlyMarker) {
 			t.Error("a 04:00 CDT dismissal must not cover the 05:00 CDT occurrence")
 		}
 	})
 	t.Run("next-day occurrence is newer than the dismissal", func(t *testing.T) {
-		if err := db.SetSetting(maintDismissedAtSetting, strconv.FormatInt(dismissed.Unix(), 10)); err != nil {
-			t.Fatalf("SetSetting: %v", err)
-		}
 		next := time.Date(2026, 3, 9, 6, 0, 0, 0, loc) // Mar 9: the 05:00 CDT start is a NEW occurrence
-		if srv.dismissedCoversActive([]store.MaintWindow{w}, next) {
+		if srv.dismissedCoversActive([]store.MaintWindow{w}, next, marker) {
 			t.Error("the Mar 9 05:00 CDT occurrence began after the Mar 8 05:10 dismissal; it must re-enter")
 		}
 	})
@@ -457,5 +450,45 @@ func TestMaintWindowValidation(t *testing.T) {
 		`{"repeat":"daily","start_min":0,"dur_min":1440}`)
 	if rr.Code != http.StatusCreated {
 		t.Fatalf("midnight fullday = %d, want 201: %s", rr.Code, rr.Body.String())
+	}
+}
+
+// ---- consolidated from m10_window_dst_test.go ----
+
+// m10: DST correctness — a window whose wall-clock minutes are skipped on
+// a spring-forward night still fires (time.Date normalizes forward), and
+// a window straddling the fall-back night fires exactly ONCE (elapsed
+// arithmetic; the old wall-clock mod re-fired it).
+// History: docs/DECISIONS.md -> m-batch-20261214-m10-dst-elapsed.
+func TestM10WindowDst(t *testing.T) {
+	chi, err := time.LoadLocation("America/Chicago")
+	if err != nil {
+		t.Skipf("no tzdata: %v", err)
+	}
+
+	// Spring-forward 2026-03-08 (US): 02:00 -> 03:00, so local 02:30 does
+	// not exist. Go's time.Date normalizes it (empirically to 01:30 CST —
+	// whatever the direction, the window must FIRE somewhere that day,
+	// not be skipped as the old wall-clock arithmetic did).
+	daily230 := store.MaintWindow{Repeat: "daily", StartMin: 150, DurMin: 15}
+	start := time.Date(2026, 3, 8, 2, 30, 0, 0, chi) // same call windowActiveAt makes
+	if !windowActiveAt(daily230, start.Add(5*time.Minute)) {
+		t.Fatalf("spring-forward window skipped: normalized start %v not covered", start)
+	}
+	if windowActiveAt(daily230, start.Add(20*time.Minute)) {
+		t.Fatal("spring-forward window covers beyond its duration")
+	}
+
+	// Fall-back 2026-11-01 (US): 02:00 CDT -> 01:00 CST, so local 01:30
+	// occurs twice. Window 01:30 + 60min elapsed covers the FIRST
+	// occurrence only; the second 01:30 (CST) is outside. The old
+	// wall-clock mod re-fired there.
+	daily130 := store.MaintWindow{Repeat: "daily", StartMin: 90, DurMin: 60}
+	first := time.Date(2026, 11, 1, 1, 30, 0, 0, chi)
+	if !windowActiveAt(daily130, first.Add(30*time.Minute)) {
+		t.Fatal("first fall-back occurrence not covered")
+	}
+	if windowActiveAt(daily130, first.Add(time.Hour)) {
+		t.Fatal("fall-back window fired twice (second 01:30 covered)")
 	}
 }
