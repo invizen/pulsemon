@@ -277,6 +277,38 @@ var (
 	smtpSem         = make(chan struct{}, smtpConcurrency)
 )
 
+// smtpReadBudget caps the TOTAL bytes one SMTP session may read from the
+// relay. net/smtp reads responses through textproto.Reader, which grows its
+// buffer unboundedly on a long line without a newline or continuous 220-/250-
+// continuation lines — a malicious or compromised relay (or a plaintext MITM)
+// can stream hundreds of MB within the deadline, and smtpSem runs 8 sessions
+// in parallel. A legitimate session reads well under 1 KiB (greeting + a few
+// short replies), so the cap is pure headroom. The conn-level deadline bounds
+// TIME; this bounds VOLUME. History: docs/DECISIONS.md → m6-smtp-read-budget.
+var smtpReadBudget int64 = 64 << 10
+
+// limitReadConn is a net.Conn whose Read side is capped at rem bytes total;
+// once the budget is spent every further Read fails, so a hostile relay
+// cannot grow the response buffer past the cap. Writes are untouched (the
+// embedded net.Conn serves them): SMTP commands are bounded by the message
+// body, not by this budget.
+type limitReadConn struct {
+	net.Conn
+	rem int64
+}
+
+func (c *limitReadConn) Read(p []byte) (int, error) {
+	if c.rem <= 0 {
+		return 0, errors.New("smtp response exceeded read limit")
+	}
+	if int64(len(p)) > c.rem {
+		p = p[:c.rem]
+	}
+	n, err := c.Conn.Read(p)
+	c.rem -= int64(n)
+	return n, err
+}
+
 // sendSMTPWith delivers with an already-resolved config (zero settings
 // reads on the delivery hot path).
 func (pw *ProbeWorker) sendSMTPWith(ctx context.Context, cfg smtpConfig, subject, body string) error {
@@ -365,7 +397,10 @@ func (pw *ProbeWorker) sendSMTPWith(ctx context.Context, cfg smtpConfig, subject
 		conn = tc
 	}
 
-	c, err := smtp.NewClient(conn, cfg.Host)
+	// The read side is capped (limitReadConn): a hostile relay streaming a
+	// newline-less response would otherwise grow net/smtp's buffer without
+	// bound inside the deadline (see smtpReadBudget).
+	c, err := smtp.NewClient(&limitReadConn{Conn: conn, rem: smtpReadBudget}, cfg.Host)
 	if err != nil {
 		conn.Close()
 		return fmt.Errorf("smtp hello %s: %w", cfg.Host, err)

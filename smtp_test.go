@@ -2426,3 +2426,50 @@ func TestSendSMTPAutoPlaintextNoStartTLS(t *testing.T) {
 		t.Fatal("timed out waiting for the SMTP server to receive the message")
 	}
 }
+
+// ---- m6: SMTP read budget ----
+
+// TestSMTPReadBudgetCapsHostileRelay pins the M6 read cap: a relay streaming
+// a huge newline-less response (net/smtp's textproto.Reader grows its buffer
+// without bound on such a line) must be cut off at smtpReadBudget instead of
+// running the deadline. The needle is the refusal text: the old shape fails
+// with a transport error (EOF/timeout) only after the stream ends or the
+// deadline fires — never with the budget refusal.
+func TestSMTPReadBudgetCapsHostileRelay(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	t.Cleanup(func() { ln.Close() })
+	go func() {
+		conn, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		// One 4 MiB line, no newline: textproto keeps growing its
+		// buffer — the deadline is the only bound in the old shape.
+		chunk := make([]byte, 64<<10)
+		for i := 0; i < 64; i++ {
+			if _, werr := conn.Write(chunk); werr != nil {
+				return
+			}
+		}
+	}()
+	host, portStr, _ := net.SplitHostPort(ln.Addr().String())
+	loopbackDial(t)
+
+	origBudget := smtpReadBudget
+	smtpReadBudget = 64 << 10
+	t.Cleanup(func() { smtpReadBudget = origBudget })
+
+	pw := &ProbeWorker{}
+	start := time.Now()
+	err = pw.sendSMTPWith(t.Context(), smtpConfig{
+		Host: host, Port: mustPort(t, portStr), From: "a@b.c", To: "x@y.z", TLS: "none",
+	}, "pulsemon: m6", "body")
+	elapsed := time.Since(start)
+	if err == nil || !strings.Contains(err.Error(), "read limit") {
+		t.Fatalf("sendSMTPWith = %v (after %v), want the read-budget refusal — a hostile relay streamed past the cap", err, elapsed)
+	}
+}

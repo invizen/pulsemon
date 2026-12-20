@@ -9704,4 +9704,12 @@ tick stays a no-op). Sabotage-verified: the DB-only early return
 restored -> the pin reds on its own assertion; tree MD5-verified
 restored.
 
-**Gate:** gofmt/vet clean; full-package -race green.
+**Gate:** gofmt/vet clean; full-package -race green.## m6-smtp-read-budget
+
+**Decision:** sendSMTPWith wraps the raw/TLS conn in a limitReadConn (64 KiB total read budget per session, `smtpReadBudget` a var so pins can shrink it) before handing it to smtp.NewClient; writes ride the embedded net.Conn untouched.
+
+**Why:** net/smtp reads responses through textproto.Reader, which grows its buffer without bound on a newline-less line — a malicious/compromised relay (or plaintext MITM) can stream hundreds of MB inside the 15s conn deadline, ×8 smtpSem slots = OOM. The deadline bounds TIME; this bounds VOLUME. A legitimate session reads well under 1 KiB, so the cap is pure headroom. (Webhook responses already carry the same class of cap via io.LimitReader — alerts_transport.go.)
+
+**Pinned by:** TestSMTPReadBudgetCapsHostileRelay — a 4 MiB newline-less stream must fail with the read-limit refusal, not a transport error after the stream ends.
+
+**Gate:** gofmt/vet clean; full -race suite green; sabotage (raw conn to NewClient) turns the pin red.
