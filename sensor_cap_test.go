@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -38,6 +39,114 @@ func TestSensorCapAtLimit(t *testing.T) {
 	mux.ServeHTTP(rr, httptest.NewRequest("POST", "/api/sensors/"+first.ID+"/clone", nil))
 	if rr.Code != http.StatusConflict || !strings.Contains(rr.Body.String(), "sensor limit reached (1)") {
 		t.Fatalf("clone at cap: %d %s, want 409 naming the limit", rr.Code, rr.Body.String())
+	}
+}
+
+// TestSensorCapDeleteThenCreateWithinCacheTTL pins M16.1: DELETE
+// /api/sensors/{id} must invalidate the sensor-count cache. Without it, at
+// the cap a delete followed by a create/clone within the 2s TTL reads the
+// stale cached count (== cap) and answers a false 409 "sensor limit
+// reached" — and /api/healthz over-reports the count for the TTL. The
+// healthz read between the create and the delete primes the cache at the
+// cap, so the replacement create below rides the stale entry exactly like
+// the real-world sequence.
+func TestSensorCapDeleteThenCreateWithinCacheTTL(t *testing.T) {
+	t.Setenv("PULSEMON_MAX_SENSORS", "1")
+	d := newTestDB(t)
+	mux := NewServer(d, NewProbeWorker(d)).Mux()
+
+	rr := httptest.NewRecorder()
+	mux.ServeHTTP(rr, httptest.NewRequest("POST", "/api/sensors", strings.NewReader(`{"name":"cap-1","target":"10.0.0.1"}`)))
+	if rr.Code != http.StatusCreated {
+		t.Fatalf("create: %d %s, want 201", rr.Code, rr.Body.String())
+	}
+	var first Sensor
+	if err := json.Unmarshal(rr.Body.Bytes(), &first); err != nil {
+		t.Fatalf("decode create response: %v", err)
+	}
+
+	// Prime the count cache at the cap (healthz reads the cached count).
+	rr = httptest.NewRecorder()
+	mux.ServeHTTP(rr, httptest.NewRequest("GET", "/api/healthz", nil))
+	if rr.Code != http.StatusOK {
+		t.Fatalf("healthz: %d", rr.Code)
+	}
+
+	// Delete, then immediately create a replacement — inside the 2s TTL.
+	rr = httptest.NewRecorder()
+	mux.ServeHTTP(rr, httptest.NewRequest("DELETE", "/api/sensors/"+first.ID, nil))
+	if rr.Code != http.StatusNoContent {
+		t.Fatalf("delete: %d %s, want 204", rr.Code, rr.Body.String())
+	}
+	rr = httptest.NewRecorder()
+	mux.ServeHTTP(rr, httptest.NewRequest("POST", "/api/sensors", strings.NewReader(`{"name":"cap-2","target":"10.0.0.2"}`)))
+	if rr.Code != http.StatusCreated {
+		t.Fatalf("create after delete at cap: %d %s, want 201 (DELETE must invalidate the count cache — a false 409 at the cap locks the operator out of replacing a sensor)", rr.Code, rr.Body.String())
+	}
+}
+
+// TestSensorByIDCanaryOverlayMatchesList pins M16.2: while the gateway
+// canary is down, GET /api/sensors/{id} (the inspector modal's 5s poll)
+// must overlay Status = "warning" on an active sensor exactly like the
+// list path — otherwise the card shows WARN while the modal shows the raw
+// up/error for the same sensor.
+func TestSensorByIDCanaryOverlayMatchesList(t *testing.T) {
+	f := newCanaryFixture(t, false) // gateway unreachable → canaryClassify marks it down
+	ctx := context.Background()
+	// classify returns true only for a REACHABLE gateway; the down case
+	// returns false and engages canaryDown() (the TestCanaryUnreachable
+	// shape).
+	if f.pw.canaryClassify(ctx) || !f.pw.canaryDown() {
+		t.Fatalf("fixture: gateway must be unreachable with canaryDown engaged (canaryDown=%v)", f.pw.canaryDown())
+	}
+	mux := NewServer(f.db, f.pw).Mux()
+
+	rr := httptest.NewRecorder()
+	mux.ServeHTTP(rr, httptest.NewRequest("POST", "/api/sensors", strings.NewReader(`{"name":"canary-1","target":"10.0.0.1"}`)))
+	if rr.Code != http.StatusCreated {
+		t.Fatalf("create: %d %s, want 201", rr.Code, rr.Body.String())
+	}
+	var first Sensor
+	if err := json.Unmarshal(rr.Body.Bytes(), &first); err != nil {
+		t.Fatalf("decode create response: %v", err)
+	}
+
+	// Sensors are created PAUSED (the operator activates them) — the
+	// overlay is active-only (as on the list path), so engage the sensor
+	// first, exactly as a monitored sensor would be.
+	rr = httptest.NewRecorder()
+	mux.ServeHTTP(rr, httptest.NewRequest("PATCH", "/api/sensors/"+first.ID, strings.NewReader(`{"state":"active"}`)))
+	if rr.Code != http.StatusOK {
+		t.Fatalf("activate: %d %s, want 200", rr.Code, rr.Body.String())
+	}
+
+	// The inspector's by-id poll and the fleet list must agree.
+	rr = httptest.NewRecorder()
+	mux.ServeHTTP(rr, httptest.NewRequest("GET", "/api/sensors/"+first.ID, nil))
+	if rr.Code != http.StatusOK {
+		t.Fatalf("get by id: %d %s", rr.Code, rr.Body.String())
+	}
+	var byID SensorView
+	if err := json.Unmarshal(rr.Body.Bytes(), &byID); err != nil {
+		t.Fatalf("decode by-id response: %v", err)
+	}
+	if byID.Status != "warning" {
+		t.Fatalf("by-id status = %q, want %q (canary down + active sensor must overlay warning like the list path)", byID.Status, "warning")
+	}
+
+	rr = httptest.NewRecorder()
+	mux.ServeHTTP(rr, httptest.NewRequest("GET", "/api/sensors", nil))
+	if rr.Code != http.StatusOK {
+		t.Fatalf("list: %d %s", rr.Code, rr.Body.String())
+	}
+	var list []SensorView
+	if err := json.Unmarshal(rr.Body.Bytes(), &list); err != nil {
+		t.Fatalf("decode list response: %v", err)
+	}
+	for _, sv := range list {
+		if sv.ID == first.ID && sv.Status != "warning" {
+			t.Fatalf("list status = %q, want %q — the two paths must not disagree", sv.Status, "warning")
+		}
 	}
 }
 

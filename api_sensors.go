@@ -613,6 +613,13 @@ func (s *Server) handleSensorByID(w http.ResponseWriter, r *http.Request) {
 			v.Stats = s.probeWorker.GetStats(id)
 		}
 		s.fillHTTPView(&v)
+		// M16-delete-invalidate: the gateway-canary overlay the LIST path applies (an active sensor
+		// reads "warning" while the canary is down) must apply here too — the
+		// inspector modal polls this endpoint every 5s, and without the overlay the
+		// card shows WARN while the modal shows the raw up/error.
+		if sn.State == "active" && s.probeWorker.canaryDown() {
+			v.Status = "warning"
+		}
 		respondWithJSON(w, http.StatusOK, v)
 
 	case http.MethodPatch:
@@ -951,6 +958,12 @@ func (s *Server) handleSensorByID(w http.ResponseWriter, r *http.Request) {
 			respondWithError(w, http.StatusConflict, "sensor is being deleted")
 			return
 		}
+		// M16-delete-invalidate: the claim takes this row out of the count query (state <> 'deleting'),
+		// so at the fleet cap a delete + create/clone within the 2s cache TTL must not
+		// hit a false 409 "sensor limit reached" (and /api/healthz must not over-report
+		// the count) — POST /api/sensors and the clone path invalidate for exactly
+		// this reason; DELETE has to do the same.
+		s.invalidateSensorCount()
 		// restoreState puts the sensor back to its pre-delete state if any cascade
 		// step below fails, so a surviving sensor is never stranded in 'deleting'
 		// (no loop, invisible to syncSensors, pulses rejected) with no path back.
@@ -966,6 +979,10 @@ func (s *Server) handleSensorByID(w http.ResponseWriter, r *http.Request) {
 			defer cancel()
 			if _, err := s.db.ExecContext(rctx, "UPDATE sensors SET state = ? WHERE id = ? AND state = 'deleting'", curState, id); err != nil {
 				log.Printf("delete sensor %s: restore state failed: %v", logSafe(id), err)
+			} else {
+				// M16-delete-invalidate: the restored row counts again — the claim above dropped it
+				// from the cached count; a failed cascade must not under-count.
+				s.invalidateSensorCount()
 			}
 		}
 		// Stop the probe loop FIRST so no new probe/event/alert rows land
@@ -997,6 +1014,10 @@ func (s *Server) handleSensorByID(w http.ResponseWriter, r *http.Request) {
 			respondInternal(w, "delete sensor "+id, err)
 			return
 		}
+		// M16-delete-invalidate: the row is gone — refresh the cached count so healthz and the next
+		// create/clone never read a stale fleet size (the claim above already
+		// invalidated once; a cache refreshed in between would still be stale).
+		s.invalidateSensorCount()
 		w.WriteHeader(http.StatusNoContent)
 
 	default:
