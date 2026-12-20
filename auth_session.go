@@ -157,6 +157,13 @@ func (a *AuthState) CreateSession(ctx context.Context, username, password string
 		}
 	}
 	a.sessions[tok] = authSession{user: user, expiry: now.Add(authSessionTTL), created: now, cookieIssued: now, cookieSecure: cookieSecure, passwordHash: matchedHash}
+	// A fresh login must not inherit a cached admin verdict: an
+	// out-of-band delete+recreate as non-admin within userOKTTL of the
+	// old admin's last request would ride the stale true for the whole
+	// TTL. The gen bump drops any in-flight IsAdmin write-back too.
+	// History: docs/DECISIONS.md -> m9-rotation-hash-binding.
+	delete(a.adminCache, user)
+	a.adminCacheGen++
 	a.mu.Unlock()
 	return tok, true, true
 }
@@ -273,7 +280,23 @@ func (a *AuthState) SessionUserAndRenewal(ctx context.Context, tok string, renew
 		a.mu.Lock()
 		queried = true
 		if reject {
-			delete(a.sessions, tok)
+			// Definitive proof the account is gone or replaced: drop
+			// EVERY session of the user — the presented token plus the
+			// siblings minted under the dead identity (they carry the
+			// same stale hash and would ride until their own TTL) —
+			// and the caches that would keep validating the dead
+			// account. dropUserSessions semantics, inline (the lock is
+			// held; the method would re-lock).
+			for t, ss := range a.sessions {
+				if ss.user == s.user {
+					delete(a.sessions, t)
+				}
+			}
+			a.removeGen++
+			delete(a.userOKCache, s.user)
+			delete(a.credGen, s.user)
+			delete(a.adminCache, s.user)
+			a.adminCacheGen++
 			a.mu.Unlock()
 			return "", false, false, false, 0
 		}
@@ -384,17 +407,25 @@ func (a *AuthState) dropUserSessionsExcept(username, keepTok string) {
 }
 
 // RotateUserSessions drops ALL of username's sessions — including the
-// caller's own (the old keep-session contract let a stolen copy of
-// the change-password cookie ride for authSessionMaxAge) — and mints one
+// caller's own (the old keep-session contract let a stolen copy of the
+// change-password cookie ride for authSessionMaxAge) — and mints one
 // fresh session in the SAME lock pass, returning its token. Generation
 // semantics match the password-change drop: removeGen++ aborts in-flight
 // existence re-verifies, credGen++ aborts logins that verified the OLD
 // hash, and the cache eviction stops a zombie riding it. A token-mint
 // failure fails CLOSED: when the hash already changed, no session of the
 // user may survive.
+//
+// expectedHash is the hash SetUserPassword COMMITTED: the mint binds to
+// it, not to whatever the row happens to carry at rotation time. An
+// out-of-band delete+recreate (separate process — invisible to removeGen)
+// landing between the commit and the rotation changes the row's hash;
+// the mismatch fails the mint closed instead of minting a 30-day session
+// bound to the replacement account's identity.
 // History: docs/DECISIONS.md → m11-password-change-session-rotation,
-// m-batch-20261214-m4-rotation-generation-gate
-func (a *AuthState) RotateUserSessions(username string, cookieSecure bool, genBefore uint64) (string, error) {
+// m-batch-20261214-m4-rotation-generation-gate,
+// m9-rotation-hash-binding
+func (a *AuthState) RotateUserSessions(username string, cookieSecure bool, genBefore uint64, expectedHash string) (string, error) {
 	// The minted session carries the hash the row carries NOW — the
 	// renewal binding (docs/DECISIONS.md ->
 	// m-batch-20261214-m3-session-hash-binding) compares against it.
@@ -411,10 +442,12 @@ func (a *AuthState) RotateUserSessions(username string, cookieSecure bool, genBe
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	// Rotation gate: a removal-generation change (delete/disable after
-	// the handler's capture) OR a failed hash re-read drops the user's
-	// sessions WITHOUT minting. The abort deletes credGen (dropUserSessions
+	// the handler's capture), a failed hash re-read, OR a hash that no
+	// longer matches what SetUserPassword committed (out-of-band
+	// recreate between commit and rotation) drops the user's sessions
+	// WITHOUT minting. The abort deletes credGen (dropUserSessions
 	// semantics, NOT ++) so it cannot resurrect what RemoveUser cleaned.
-	if hashErr != nil || a.removeGen != genBefore {
+	if hashErr != nil || newHash != expectedHash || a.removeGen != genBefore {
 		for t, s := range a.sessions {
 			if s.user == username {
 				delete(a.sessions, t)

@@ -259,7 +259,7 @@ type userHourBudget struct {
 // ensureThrottleMaps lazily initializes the throttle maps (cheap, idempotent).
 func (a *AuthState) ensureThrottleMaps() {
 	if a.loginThrottle.fails == nil {
-		a.loginThrottle.fails = map[string][]time.Time{}
+		a.loginThrottle.fails = map[string][]ipFail{}
 	}
 	if a.loginThrottle.lockout == nil {
 		a.loginThrottle.lockout = map[string]time.Time{}
@@ -289,19 +289,33 @@ var (
 	throttleHardCap        = 1 << 17
 )
 
+// ipFail is one counted per-IP admission: when it happened and which
+// username it targeted. The username tag lets loginSuccess clear only the
+// SUCCESSFUL account's failures — the old whole-bucket wipe let a bucket-
+// sharer (NAT/bridge/VPN collapse) interleave guesses against one account
+// with a valid low-trust login and reset the per-IP lockout counter every
+// cycle.
+type ipFail struct {
+	at   time.Time
+	user string
+}
+
 // beginAttempt atomically decides whether ip may run a credential check NOW
 // and, if so, records the attempt in the SAME critical section — before the
 // caller runs bcrypt. Counting first is what closes the concurrency bypass:
 // a check-then-KDF-then-record shape let N parallel requests all pass
-// before any of them recorded a failure, so a burst ran the KDF N times.
+// before any of them recorded, so a burst ran the KDF N times.
 // With the count inside the lock, at most loginFailMax concurrent attempts
 // pass; the rest get a fast 429 without touching the KDF.
+//
+// username tags the admission (see ipFail): the per-IP budget stays
+// cross-account, but a success clears only its own account's entries.
 //
 // Returns (false, how-long-until-the-lockout-lifts) when locked out; the
 // caller answers 429 + Retry-After. A failed attempt is NOT recorded again
 // by the caller — it is already counted here, for success OR failure alike
 // (a success clears the counter via loginSuccess).
-func (a *AuthState) beginAttempt(ip string) (bool, time.Duration) {
+func (a *AuthState) beginAttempt(ip, username string) (bool, time.Duration) {
 	a.loginThrottle.Lock()
 	defer a.loginThrottle.Unlock()
 	a.ensureThrottleMaps()
@@ -345,7 +359,7 @@ func (a *AuthState) beginAttempt(ip string) (bool, time.Duration) {
 	// Chosen bound: 131072 entries ≈ tens of MB worst case per
 	// map.
 	if len(a.loginThrottle.fails) > throttleHardCap {
-		a.loginThrottle.fails = map[string][]time.Time{}
+		a.loginThrottle.fails = map[string][]ipFail{}
 		a.loginThrottle.lockout = map[string]time.Time{}
 	}
 	if len(a.loginThrottle.userFails) > throttleHardCap {
@@ -353,10 +367,18 @@ func (a *AuthState) beginAttempt(ip string) (bool, time.Duration) {
 		a.loginThrottle.userLock = map[string]time.Time{}
 		a.loginThrottle.userHour = map[string]*userHourBudget{}
 	}
-	// userHour is ALSO capped on its own: its entries survive up to
-	// a full hour (the sweep's window rule), so a name-spray
-	// outlives the userFails layer — capping it through userFails
-	// alone left the map unbounded.
+	// userHour is ALSO capped on its own (entries survive a full hour).
+	// The cap pass prunes the 1-hit spray shape FIRST (a name-rotation
+	// spray gives every bogus name count==1; a real account spends
+	// count>1) — the full wipe below is the last resort; wiping
+	// unconditionally reset every real account's hourly budget.
+	if len(a.loginThrottle.userHour) > throttleHardCap {
+		for u, b := range a.loginThrottle.userHour {
+			if b.count <= 1 {
+				delete(a.loginThrottle.userHour, u)
+			}
+		}
+	}
 	if len(a.loginThrottle.userHour) > throttleHardCap {
 		a.loginThrottle.userHour = map[string]*userHourBudget{}
 	}
@@ -375,9 +397,9 @@ func (a *AuthState) beginAttempt(ip string) (bool, time.Duration) {
 	cutoff := now.Add(-loginFailWindow)
 	fails := a.loginThrottle.fails[ip]
 	kept := fails[:0]
-	for _, t := range fails {
-		if t.After(cutoff) {
-			kept = append(kept, t)
+	for _, f := range fails {
+		if f.at.After(cutoff) {
+			kept = append(kept, f)
 		}
 	}
 	if len(kept) >= loginFailMax {
@@ -387,7 +409,7 @@ func (a *AuthState) beginAttempt(ip string) (bool, time.Duration) {
 		return false, loginLockout
 	}
 	// Counted NOW, before the KDF: this timestamp is the attempt itself.
-	a.loginThrottle.fails[ip] = append(kept, now)
+	a.loginThrottle.fails[ip] = append(kept, ipFail{at: now, user: username})
 	return true, 0
 }
 
@@ -399,13 +421,31 @@ func knownGoodKey(username, ip string) string {
 	return username + "\x00" + ip
 }
 
-// loginSuccess clears all failure accounting for ip and marks
-// (username, ip) as known-good.
+// loginSuccess clears the SUCCESSFUL username's failure accounting for ip
+// and marks (username, ip) as known-good. Scoped, not whole-bucket: a
+// success by one account on a shared bucket (NAT / bridge / VPN collapse)
+// must not clear ANOTHER account's failure debt — the old whole-bucket
+// wipe let a bucket-sharer interleave guesses against a high-value account
+// with a valid low-trust login and reset the per-IP lockout counter every
+// cycle. The bucket's lockout itself still clears (a valid credential from
+// the bucket is the operator signal the penalty was for a typo burst).
 func (a *AuthState) loginSuccess(username, ip string) {
 	a.loginThrottle.Lock()
 	defer a.loginThrottle.Unlock()
 	a.ensureThrottleMaps()
-	delete(a.loginThrottle.fails, ip)
+	if fs := a.loginThrottle.fails[ip]; len(fs) > 0 {
+		kept := fs[:0]
+		for _, f := range fs {
+			if f.user != username {
+				kept = append(kept, f)
+			}
+		}
+		if len(kept) == 0 {
+			delete(a.loginThrottle.fails, ip)
+		} else {
+			a.loginThrottle.fails[ip] = kept
+		}
+	}
 	delete(a.loginThrottle.lockout, ip)
 	// Mark this (username, IP bucket) pair known-good: a successful
 	// login is the signal that this is the operator (or a trusted
@@ -683,8 +723,8 @@ func (a *AuthState) sweepThrottle(now time.Time) {
 	cutoff := now.Add(-loginFailWindow)
 	for ip, ts := range a.loginThrottle.fails {
 		recent := false
-		for _, t := range ts {
-			if t.After(cutoff) {
+		for _, f := range ts {
+			if f.at.After(cutoff) {
 				recent = true
 				break
 			}

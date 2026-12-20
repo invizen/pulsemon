@@ -69,7 +69,7 @@ func TestRotateAbortsWhenUserRemovedMidRotation(t *testing.T) {
 	if err := a.RemoveUser(ctx, "bob"); err != nil {
 		t.Fatal(err)
 	}
-	tok, err := a.RotateUserSessions("bob", false, genBefore)
+	tok, err := a.RotateUserSessions("bob", false, genBefore, "")
 	if err == nil || tok != "" {
 		t.Fatal("rotation minted a session for a user removed mid-rotation")
 	}

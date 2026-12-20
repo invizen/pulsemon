@@ -297,7 +297,11 @@ type AuthState struct {
 	// lockUntil holds the time at which the IP is released from lockout.
 	loginThrottle struct {
 		sync.Mutex
-		fails   map[string][]time.Time
+		// fails entries carry the ATTEMPTED username: a success clears
+		// only that username's failures (loginSuccess), so one account's
+		// valid login on a shared bucket cannot reset another account's
+		// failure debt (the bucket-sharer per-IP lockout bypass).
+		fails   map[string][]ipFail
 		lockout map[string]time.Time
 		// userFails / userLock are a PER-USERNAME layer on top of the per-IP
 		// maps: the per-IP throttle is keyed by source address,
@@ -869,47 +873,51 @@ func (a *AuthState) RemoveUser(ctx context.Context, username string) error {
 // caller's own included (the old keep-session contract let a
 // stolen copy of the change-password cookie ride for
 // authSessionMaxAge) — and mints the replacement in one lock pass.
-// History: docs/DECISIONS.md → m11-password-change-session-rotation
-func (a *AuthState) SetUserPassword(ctx context.Context, username, password string) error {
+// The second return is the COMMITTED hash: the rotation binds its mint
+// to it, so an out-of-band delete+recreate landing between the commit
+// and the rotation fails the mint closed instead of minting against the
+// replacement account's row (History: docs/DECISIONS.md →
+// m11-password-change-session-rotation, m9-rotation-hash-binding).
+func (a *AuthState) SetUserPassword(ctx context.Context, username, password string) (string, error) {
 	username = strings.ToLower(username)
 	// rune count, not bytes — a multi-byte password with <8 runes must
 	// still be rejected as weak (len() counts UTF-8 bytes).
 	if utf8.RuneCountInString(password) < minPasswordLen {
-		return errPasswordWeak
+		return "", errPasswordWeak
 	}
 	if strings.TrimSpace(password) == "" {
-		return errPasswordWeak
+		return "", errPasswordWeak
 	}
 	// the O(1) length cap runs BEFORE isCommonPassword (which allocates
 	// via strings.ToLower) — a 1 MiB password must not allocate before the
 	// bcrypt 72-byte limit rejects it.
 	if len(password) > 72 { // bcrypt input limit
-		return errPasswordTooLong
+		return "", errPasswordTooLong
 	}
 	// Same blocklist as AddUser: a password created under the
 	// hardening rule must not be changeable back onto the list —
 	// otherwise the creation-time check is a formality (create with a
 	// strong password, change to "password" in the next request).
 	if isCommonPassword(password) {
-		return errPasswordCommon
+		return "", errPasswordCommon
 	}
 	// Same bcrypt semaphore as VerifyUser: this is
 	// a KDF too — a session holder (or a throttled spray) must not drive
 	// GenerateFromPassword calls in parallel beyond the CPU budget on top
 	// of the login-path KDFs.
 	if !a.acquireBcryptSem(ctx) {
-		return ctx.Err()
+		return "", ctx.Err()
 	}
 	hash, err := bcrypt.GenerateFromPassword([]byte(password), bcryptCost)
 	a.releaseBcryptSem()
 	if err != nil {
-		return err
+		return "", err
 	}
 	if err := a.db.SetUserPasswordCtx(ctx, username, string(hash)); err != nil {
-		return err
+		return "", err
 	}
 	log.Println("Dashboard password changed: " + username)
-	return nil
+	return string(hash), nil
 }
 
 // verifyUserHash is VerifyUser's core plus the password_hash the password

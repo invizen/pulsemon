@@ -1147,11 +1147,11 @@ func TestSweepThrottleDropsStaleEntries(t *testing.T) {
 	now := time.Now()
 
 	// stale: failures older than the window, no lockout → dropped.
-	a.loginThrottle.fails["stale"] = []time.Time{now.Add(-2 * loginFailWindow)}
+	a.loginThrottle.fails["stale"] = []ipFail{{at: now.Add(-2 * loginFailWindow)}}
 	// recent: a failure within the window → kept.
-	a.loginThrottle.fails["recent"] = []time.Time{now.Add(-time.Second)}
+	a.loginThrottle.fails["recent"] = []ipFail{{at: now.Add(-time.Second)}}
 	// locked: stale failures but an active (unexpired) lockout → kept.
-	a.loginThrottle.fails["locked"] = []time.Time{now.Add(-2 * loginFailWindow)}
+	a.loginThrottle.fails["locked"] = []ipFail{{at: now.Add(-2 * loginFailWindow)}}
 	a.loginThrottle.lockout["locked"] = now.Add(loginLockout)
 
 	a.sweepThrottle(now)
@@ -1247,7 +1247,7 @@ func TestLoginThrottleHardCapWipePreservesUserMaps(t *testing.T) {
 	now := time.Now()
 	// Seed the per-IP map past the hard cap (5 > 3).
 	for i := 0; i < 5; i++ {
-		a.loginThrottle.fails[fmt.Sprintf("ip%d", i)] = []time.Time{now.Add(-time.Second)}
+		a.loginThrottle.fails[fmt.Sprintf("ip%d", i)] = []ipFail{{at: now.Add(-time.Second)}}
 	}
 	// Seed the per-username maps with ACTIVE state (an in-flight attack).
 	a.loginThrottle.userFails["admin"] = []time.Time{now.Add(-time.Second)}
@@ -1259,7 +1259,7 @@ func TestLoginThrottleHardCapWipePreservesUserMaps(t *testing.T) {
 	a.loginThrottle.nextSweep = time.Time{}
 
 	// beginAttempt triggers the sweep + hard-cap wipe, then counts the new IP.
-	ok, _ := a.beginAttempt("newip")
+	ok, _ := a.beginAttempt("newip", "")
 	if !ok {
 		t.Fatal("beginAttempt rejected a fresh IP after the hard-cap wipe")
 	}
@@ -1553,7 +1553,7 @@ func TestLoginThrottleSweepTriggerWatchesUserFails(t *testing.T) {
 
 	now := time.Now()
 	// Tiny per-IP map (below the threshold on its own)…
-	a.loginThrottle.fails["ip1"] = []time.Time{now.Add(-time.Second)}
+	a.loginThrottle.fails["ip1"] = []ipFail{{at: now.Add(-time.Second)}}
 	// …and a userFails map past it, holding STALE entries (outside the
 	// 60s window, no lockout) that only a sweep can prune.
 	for i := 0; i < 4; i++ {
@@ -1561,7 +1561,7 @@ func TestLoginThrottleSweepTriggerWatchesUserFails(t *testing.T) {
 	}
 	a.loginThrottle.nextSweep = time.Time{}
 
-	if ok, _ := a.beginAttempt("ip2"); !ok {
+	if ok, _ := a.beginAttempt("ip2", ""); !ok {
 		t.Fatal("beginAttempt rejected a fresh IP")
 	}
 	for i := 0; i < 4; i++ {
@@ -1594,7 +1594,7 @@ func TestLoginThrottleUserFailsHardCapWipe(t *testing.T) {
 
 	now := time.Now()
 	// 1 per-IP entry: below both thresholds on its own.
-	a.loginThrottle.fails["ip1"] = []time.Time{now.Add(-time.Second)}
+	a.loginThrottle.fails["ip1"] = []ipFail{{at: now.Add(-time.Second)}}
 	// 5 userFails entries past the cap (3), all IN-WINDOW: a sweep prunes
 	// nothing, only the wipe can bound this.
 	for i := 0; i < 5; i++ {
@@ -1602,7 +1602,7 @@ func TestLoginThrottleUserFailsHardCapWipe(t *testing.T) {
 	}
 	a.loginThrottle.nextSweep = time.Time{}
 
-	if ok, _ := a.beginAttempt("ip2"); !ok {
+	if ok, _ := a.beginAttempt("ip2", ""); !ok {
 		t.Fatal("beginAttempt rejected a fresh IP after the hard-cap wipe")
 	}
 	// The per-username layer is reset (the overflow it tripped on).
@@ -1719,7 +1719,7 @@ func TestBcryptSemCoversGenerate(t *testing.T) {
 	if n := len(a.bcryptSem); n != 0 {
 		t.Fatalf("sem occupied after AddUser = %d, want 0 (slot leaked)", n)
 	}
-	if err := a.SetUserPassword(context.Background(), "semuser", "newpassword-1"); err != nil {
+	if _, err := a.SetUserPassword(context.Background(), "semuser", "newpassword-1"); err != nil {
 		t.Fatalf("SetUserPassword (live ctx, free sem): %v", err)
 	}
 	if u, ok, _ := a.VerifyUser(context.Background(), "semuser", "newpassword-1"); !ok || u != "semuser" {
@@ -1746,7 +1746,7 @@ func TestBcryptSemCoversGenerate(t *testing.T) {
 	if n != 0 {
 		t.Fatalf("users rows from canceled calls = %d, want 0", n)
 	}
-	if err := a.SetUserPassword(ctx, "semuser", "newpassword-2"); !errors.Is(err, context.Canceled) {
+	if _, err := a.SetUserPassword(ctx, "semuser", "newpassword-2"); !errors.Is(err, context.Canceled) {
 		t.Fatalf("SetUserPassword(canceled ctx, full sem) = %v, want context.Canceled", err)
 	}
 	// Release BEFORE the live VerifyUser below: it needs a slot, and a
@@ -2207,7 +2207,7 @@ func TestPasswordOver72Bytes(t *testing.T) {
 	if err := srv.auth.AddUser(context.Background(), "admin", strings.Repeat("a", 72)); err != nil {
 		t.Fatalf("72-byte password must be accepted: %v", err)
 	}
-	if err := srv.auth.SetUserPassword(context.Background(), "admin", long); !errors.Is(err, errPasswordTooLong) {
+	if _, err := srv.auth.SetUserPassword(context.Background(), "admin", long); !errors.Is(err, errPasswordTooLong) {
 		t.Fatalf("SetUserPassword 73 bytes: err %v, want errPasswordTooLong", err)
 	}
 }
@@ -2907,7 +2907,7 @@ func TestLoginThrottleSweepTriggerWatchesKnownGood(t *testing.T) {
 
 	now := time.Now()
 	// Tiny per-IP map (below the threshold on its own)…
-	a.loginThrottle.fails["ip1"] = []time.Time{now.Add(-time.Second)}
+	a.loginThrottle.fails["ip1"] = []ipFail{{at: now.Add(-time.Second)}}
 	// …and a knownGood map past it, holding EXPIRED entries (older than
 	// knownGoodTTL, no lockout) that only a sweep can prune.
 	for i := 0; i < 4; i++ {
@@ -2915,7 +2915,7 @@ func TestLoginThrottleSweepTriggerWatchesKnownGood(t *testing.T) {
 	}
 	a.loginThrottle.nextSweep = time.Time{}
 
-	if ok, _ := a.beginAttempt("ip2"); !ok {
+	if ok, _ := a.beginAttempt("ip2", ""); !ok {
 		t.Fatal("beginAttempt rejected a fresh IP")
 	}
 	for i := 0; i < 4; i++ {
@@ -2947,7 +2947,7 @@ func TestLoginThrottleKnownGoodHardCapWipe(t *testing.T) {
 
 	now := time.Now()
 	// 1 per-IP entry: below both thresholds on its own.
-	a.loginThrottle.fails["ip1"] = []time.Time{now.Add(-time.Second)}
+	a.loginThrottle.fails["ip1"] = []ipFail{{at: now.Add(-time.Second)}}
 	// 5 knownGood entries past the cap (3), all FRESH: a sweep prunes
 	// nothing, only the wipe can bound this.
 	for i := 0; i < 5; i++ {
@@ -2955,7 +2955,7 @@ func TestLoginThrottleKnownGoodHardCapWipe(t *testing.T) {
 	}
 	a.loginThrottle.nextSweep = time.Time{}
 
-	if ok, _ := a.beginAttempt("ip2"); !ok {
+	if ok, _ := a.beginAttempt("ip2", ""); !ok {
 		t.Fatal("beginAttempt rejected a fresh IP after the hard-cap wipe")
 	}
 	if len(a.loginThrottle.knownGood) != 0 {
@@ -4445,7 +4445,7 @@ func TestSetUserPasswordRejectsCommonPassword(t *testing.T) {
 	// "password" clears the 8-char floor and is on the list; "password123"
 	// likewise. Both must be refused with errPasswordCommon.
 	for _, pw := range []string{"password", "password123"} {
-		if err := a.SetUserPassword(context.Background(), "admin", pw); !errors.Is(err, errPasswordCommon) {
+		if _, err := a.SetUserPassword(context.Background(), "admin", pw); !errors.Is(err, errPasswordCommon) {
 			t.Fatalf("SetUserPassword(%q) = %v, want errPasswordCommon", pw, err)
 		}
 	}
@@ -4534,7 +4534,7 @@ func TestSweepThrottleHourlyWindow(t *testing.T) {
 		for i := 0; i < 1025; i++ {
 			a.loginThrottle.userFails[fmt.Sprintf("bogus-%04d", i)] = []time.Time{now}
 		}
-		if ok, _ := a.beginAttempt("203.0.113.50"); !ok {
+		if ok, _ := a.beginAttempt("203.0.113.50", ""); !ok {
 			t.Fatal("beginAttempt refused the spray IP")
 		}
 		a.loginThrottle.Lock()
@@ -4604,7 +4604,7 @@ func TestSweepThrottleHourlyWindow(t *testing.T) {
 			a.loginThrottle.userHour[fmt.Sprintf("fresh-%d", i)] = &userHourBudget{start: now, count: 1}
 		}
 		a.loginThrottle.userHour["stale"] = &userHourBudget{start: now.Add(-70 * time.Minute), count: 30}
-		if ok, _ := a.beginAttempt("203.0.113.51"); !ok {
+		if ok, _ := a.beginAttempt("203.0.113.51", ""); !ok {
 			t.Fatal("beginAttempt refused")
 		}
 		a.loginThrottle.Lock()
@@ -4642,7 +4642,7 @@ func TestSweepThrottleHourlyWindow(t *testing.T) {
 			a.loginThrottle.userHour[u] = &userHourBudget{start: now, count: 1}
 			a.loginThrottle.userLock[u] = now.Add(time.Hour)
 		}
-		if ok, _ := a.beginAttempt("203.0.113.52"); !ok {
+		if ok, _ := a.beginAttempt("203.0.113.52", ""); !ok {
 			t.Fatal("beginAttempt refused")
 		}
 		a.loginThrottle.Lock()
@@ -4667,7 +4667,7 @@ func TestSweepThrottleHourlyWindow(t *testing.T) {
 			a.loginThrottle.userHour[u] = &userHourBudget{start: now, count: 1}
 			a.loginThrottle.userFails[u] = []time.Time{now}
 		}
-		if ok, _ := a.beginAttempt("203.0.113.53"); !ok {
+		if ok, _ := a.beginAttempt("203.0.113.53", ""); !ok {
 			t.Fatal("beginAttempt refused")
 		}
 		a.loginThrottle.Lock()
@@ -5143,7 +5143,7 @@ func TestLoginMidKDFDisconnectRevokesKnownGoodExemption(t *testing.T) {
 
 	for i := 0; i < knownGoodRevokeFails; i++ {
 		// Reset the per-IP layer so iteration i+1 is not a 429.
-		srv.auth.loginThrottle.fails = map[string][]time.Time{}
+		srv.auth.loginThrottle.fails = map[string][]ipFail{}
 		srv.auth.loginThrottle.lockout = map[string]time.Time{}
 
 		ctx, cancel := context.WithCancel(context.Background())
@@ -6921,7 +6921,7 @@ func TestThrottleHardCapWipesUserHour(t *testing.T) {
 	a.loginThrottle.userHour["n2"] = &userHourBudget{start: now, count: 1}
 	a.loginThrottle.Unlock()
 
-	if ok, _ := a.beginAttempt("10.0.0.1"); !ok {
+	if ok, _ := a.beginAttempt("10.0.0.1", ""); !ok {
 		t.Fatal("beginAttempt refused on a fresh bucket")
 	}
 
@@ -7066,14 +7066,14 @@ func TestRefundAttemptClearsStaleLockout(t *testing.T) {
 	key := "setup|10.9.9.9"
 	// Admit loginFailMax no-KDF-cost attempts (all refunded below).
 	for i := 0; i < loginFailMax; i++ {
-		if ok, _ := a.beginAttempt(key); !ok {
+		if ok, _ := a.beginAttempt(key, ""); !ok {
 			t.Fatalf("admission %d: beginAttempt = false, want true (under the limit)", i)
 		}
 	}
 	// An over-budget (loginFailMax+1)th admission sets the lockout — the race
 	// window: it arrives while the first loginFailMax are between
 	// beginAttempt and refundAttempt.
-	if ok, _ := a.beginAttempt(key); ok {
+	if ok, _ := a.beginAttempt(key, ""); ok {
 		t.Fatalf("over-budget admission: beginAttempt = true, want false (>= %d in-window -> lockout)", loginFailMax)
 	}
 	a.loginThrottle.Lock()
@@ -7098,7 +7098,7 @@ func TestRefundAttemptClearsStaleLockout(t *testing.T) {
 		t.Errorf("after %d refunds, fails[%s] = %d entries, want 0", loginFailMax, key, n)
 	}
 	// A fresh sequential attempt is admitted again (no 429).
-	if ok, _ := a.beginAttempt(key); !ok {
+	if ok, _ := a.beginAttempt(key, ""); !ok {
 		t.Error("post-refund admission: beginAttempt = false, want true (the lockout should be cleared)")
 	}
 }
@@ -7277,9 +7277,9 @@ func TestThrottleSweepRateLimited(t *testing.T) {
 		a.loginThrottle.Lock()
 		a.ensureThrottleMaps()
 		for i := 0; i < throttleSweepThreshold+50; i++ {
-			a.loginThrottle.fails[fmt.Sprintf("10.%d.%d.%d", (i/65536)%256, (i/256)%256, i%256)] = []time.Time{now}
+			a.loginThrottle.fails[fmt.Sprintf("10.%d.%d.%d", (i/65536)%256, (i/256)%256, i%256)] = []ipFail{{at: now}}
 		}
-		a.loginThrottle.fails["9.9.9.9"] = []time.Time{stale}
+		a.loginThrottle.fails["9.9.9.9"] = []ipFail{{at: stale}}
 		a.loginThrottle.Unlock()
 	}
 	hasStale := func() bool {
@@ -7290,16 +7290,16 @@ func TestThrottleSweepRateLimited(t *testing.T) {
 	}
 
 	seed()
-	a.beginAttempt("1.1.1.1") // first past-threshold call: sweeps
+	a.beginAttempt("1.1.1.1", "") // first past-threshold call: sweeps
 	if hasStale() {
 		t.Fatal("first past-threshold attempt should sweep stale entries")
 	}
 	// Re-seed the stale entry; the next attempt is inside the sweep
 	// interval, so the sweep must NOT run (this is the O(n^2) fix).
 	a.loginThrottle.Lock()
-	a.loginThrottle.fails["9.9.9.9"] = []time.Time{stale}
+	a.loginThrottle.fails["9.9.9.9"] = []ipFail{{at: stale}}
 	a.loginThrottle.Unlock()
-	a.beginAttempt("1.1.1.2")
+	a.beginAttempt("1.1.1.2", "")
 	if !hasStale() {
 		t.Fatal("sweep ran again inside the rate-limit window")
 	}
@@ -7307,7 +7307,7 @@ func TestThrottleSweepRateLimited(t *testing.T) {
 	a.loginThrottle.Lock()
 	a.loginThrottle.nextSweep = time.Time{}
 	a.loginThrottle.Unlock()
-	a.beginAttempt("1.1.1.3")
+	a.beginAttempt("1.1.1.3", "")
 	if hasStale() {
 		t.Fatal("sweep did not run once the interval elapsed")
 	}
@@ -7323,12 +7323,12 @@ func TestThrottleHardCapResets(t *testing.T) {
 	a.loginThrottle.Lock()
 	a.ensureThrottleMaps()
 	for i := 0; i < 20; i++ { // all in-window: the sweep cannot prune
-		a.loginThrottle.fails[fmt.Sprintf("10.0.0.%d", i)] = []time.Time{now}
+		a.loginThrottle.fails[fmt.Sprintf("10.0.0.%d", i)] = []ipFail{{at: now}}
 	}
 	a.loginThrottle.lockout["10.0.0.3"] = now.Add(loginLockout)
 	a.loginThrottle.Unlock()
 
-	if ok, _ := a.beginAttempt("1.2.3.4"); !ok {
+	if ok, _ := a.beginAttempt("1.2.3.4", ""); !ok {
 		t.Fatal("fresh IP must be allowed")
 	}
 	a.loginThrottle.Lock()
@@ -7417,11 +7417,11 @@ func TestBeginAttemptHardCapWipesOutsideSweepGate(t *testing.T) {
 	a.loginThrottle.Lock()
 	a.loginThrottle.nextSweep = time.Now().Add(time.Hour)
 	for i := 0; i < 5; i++ {
-		a.loginThrottle.fails[fmt.Sprintf("ip%d", i)] = []time.Time{time.Now()}
+		a.loginThrottle.fails[fmt.Sprintf("ip%d", i)] = []ipFail{{at: time.Now()}}
 	}
 	a.loginThrottle.Unlock()
 
-	a.beginAttempt("newip")
+	a.beginAttempt("newip", "")
 	a.loginThrottle.Lock()
 	n := len(a.loginThrottle.fails)
 	a.loginThrottle.Unlock()
@@ -7436,7 +7436,7 @@ func TestRefundAttemptDeletesDrainedKey(t *testing.T) {
 	a := NewAuthState(newTestDB(t))
 	a.ensureThrottleMaps()
 	a.loginThrottle.Lock()
-	a.loginThrottle.fails["ip1"] = []time.Time{time.Now()}
+	a.loginThrottle.fails["ip1"] = []ipFail{{at: time.Now()}}
 	a.loginThrottle.Unlock()
 	a.refundAttempt("ip1")
 	a.loginThrottle.Lock()
@@ -7980,7 +7980,7 @@ func TestWhitespacePasswordsRejected(t *testing.T) {
 	if err := a.AddUserMode(t.Context(), "pad.user", " Xk9#mQ2vL$7p ", false); err != nil {
 		t.Fatalf("control padded AddUserMode: %v", err)
 	}
-	if err := a.SetUserPassword(t.Context(), "real.user", "         "); !errors.Is(err, errPasswordWeak) {
+	if _, err := a.SetUserPassword(t.Context(), "real.user", "         "); !errors.Is(err, errPasswordWeak) {
 		t.Errorf("SetUserPassword(whitespace) = %v, want errPasswordWeak", err)
 	}
 }
@@ -8022,11 +8022,11 @@ func TestLockoutEngagementLogs(t *testing.T) {
 
 	// Per-IP: 7 admitted attempts fill the 60s window; the 8th engages.
 	for i := 0; i < 7; i++ {
-		if ok, _ := a.beginAttempt(key); !ok {
+		if ok, _ := a.beginAttempt(key, ""); !ok {
 			t.Fatalf("per-IP attempt %d should be admitted", i)
 		}
 	}
-	if ok, _ := a.beginAttempt(key); ok {
+	if ok, _ := a.beginAttempt(key, ""); ok {
 		t.Fatal("8th per-IP attempt must be refused")
 	}
 	if !strings.Contains(buf.String(), "locked out") || !strings.Contains(buf.String(), "IP bucket") {

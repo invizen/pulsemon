@@ -1065,7 +1065,7 @@ func TestSetupPOSTThrottledAndBucketIsolated(t *testing.T) {
 	// computes it (setup|<throttleKey>), WITHOUT touching the login bucket.
 	setupKey := "setup|" + throttleKey("127.0.0.1")
 	for i := 0; i < loginFailMax; i++ {
-		if ok, _ := srv.auth.beginAttempt(setupKey); !ok {
+		if ok, _ := srv.auth.beginAttempt(setupKey, ""); !ok {
 			t.Fatalf("bucket filled in %d attempts (loginFailMax=%d)", i, loginFailMax)
 		}
 	}
@@ -1088,7 +1088,7 @@ func TestSetupPOSTThrottledAndBucketIsolated(t *testing.T) {
 	// The LOGIN bucket is separate: the operator can still claim the
 	// install through a different path once the window allows — prove
 	// non-interference directly on the login key.
-	if ok, _ := srv.auth.beginAttempt(throttleKey("127.0.0.1")); !ok {
+	if ok, _ := srv.auth.beginAttempt(throttleKey("127.0.0.1"), ""); !ok {
 		t.Error("setup throttle leaked into the login bucket")
 	}
 }

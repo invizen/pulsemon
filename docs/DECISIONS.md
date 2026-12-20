@@ -9720,4 +9720,20 @@ restored.
 
 **Pinned by:** TestM7ProbeTransportDisablesCompression, TestM7DrainAbortUsesRequestCancel (source needles: the cancel form present, the Close form absent), TestM7GzipSlowDripProbeNoRace (e2e gzip slow-drip probe returns 200 cleanly under -race).
 
-**Gate:** gofmt/vet clean; full -race suite green; sabotage of either half turns its pin red.
+**Gate:** gofmt/vet clean; full -race suite green; sabotage of either half turns its pin red.## m8-throttle-scope
+
+**Decision:** Per-IP failure entries carry the attempted username (ipFail{at, user}); beginAttempt takes the username and tags the admission; loginSuccess clears only the SUCCESSFUL username's entries (the bucket's lockout still clears); the userHour hard-cap prunes 1-hit spray entries before falling back to the full wipe.
+
+**Why:** The old whole-bucket wipe let a bucket-sharer (NAT/bridge/VPN collapse — viewer accounts are explicitly lower-trust) interleave guesses against a high-value account with a valid low-trust login, resetting fails[ip] to 0 every cycle so the per-IP lockout never fired. The unconditional userHour wipe reset EVERY real account's hourly budget mid-hour once a name-spray crossed the cap — the cap password_blocklist relies on as the binding runtime limit; a spray gives every bogus name exactly one attempt (count==1), a real account accumulates count>1, so the prune saves the budgets and the wipe stays the last resort.
+
+**Pinned by:** TestM8LoginSuccessClearsOnlySuccessUserFails (6 admin fails + viewer success + 2 more admin fails: the 8th must be refused), TestM8UserHourCapPrunesSprayBeforeWipe (a count-5 victim survives the cap pass; 1-hit sprays are pruned).
+
+**Gate:** gofmt/vet clean; full -race suite green; sabotage of either half turns its pin red.## m9-rotation-hash-binding
+
+**Decision:** SetUserPassword returns the COMMITTED bcrypt hash; RotateUserSessions takes expectedHash and fails closed when the row no longer carries it; SessionUserAndRenewal's definitive-reject branch purges ALL of the user's sessions plus userOKCache, credGen, adminCache (removeGen/adminCacheGen bumps, inline under the held lock); CreateSession evicts adminCache[user] and bumps adminCacheGen at mint.
+
+**Why:** Rotation bound to whatever password_hash the row carried at rotation time — an out-of-band delete+recreate (pulsemon auth-user CLI; invisible to removeGen) landing between the commit and the rotation minted a 30-day session against the replacement account's identity. The reject branch deleted only the presented token, leaving siblings of the dead identity (and the caches that validate them) alive. And CreateSession never evicted the admin verdict: an admin recreated out-of-band as non-admin rode the cached true for the whole userOKTTL window.
+
+**Pinned by:** TestM9RotationBindsToCommittedHash (out-of-band hash change -> fail closed, no session), TestM9RejectPurgesCachesAndSiblings (sibling sessions + both caches gone after the reject), TestM9CreateSessionEvictsAdminCache (recreated non-admin does not inherit the verdict).
+
+**Gate:** gofmt/vet clean; full -race suite green; sabotage of any of the three clauses turns its pin red.

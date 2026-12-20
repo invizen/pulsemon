@@ -195,7 +195,8 @@ func (s *Server) handleAuthLogin(w http.ResponseWriter, r *http.Request) {
 	// bucket key (the full address for private/loopback sources).
 	ip := s.auth.ClientIP(r)
 	key := throttleKey(ip)
-	if ok, wait := s.auth.beginAttempt(key); !ok {
+	userKey := strings.ToLower(req.Username)
+	if ok, wait := s.auth.beginAttempt(key, userKey); !ok {
 		respondThrottled(w, wait, "too many failed login attempts — try again in a few minutes")
 		return
 	}
@@ -207,7 +208,6 @@ func (s *Server) handleAuthLogin(w http.ResponseWriter, r *http.Request) {
 	// read-only check let N concurrent requests all pass before any of
 	// them recorded); a refused admission skips the KDF. reserved=false
 	// for a known-good exempt pair — its budget is the per-IP layer's.
-	userKey := strings.ToLower(req.Username)
 	admitted, wait, userReserved := s.auth.beginUserAttempt(userKey, key)
 	if !admitted {
 		// Refund the per-IP admission beginAttempt appended: the account
@@ -439,7 +439,7 @@ func (s *Server) handleAuthUsers(w http.ResponseWriter, r *http.Request) {
 		if setup {
 			ipKey = throttleKey(s.auth.ClientIP(r))
 			setupKey = "setup|" + ipKey
-			if ok, wait := s.auth.beginAttempt(setupKey); !ok {
+			if ok, wait := s.auth.beginAttempt(setupKey, strings.ToLower(req.Username)); !ok {
 				respondThrottled(w, wait, "too many setup attempts — try again in a few minutes")
 				return
 			}
@@ -542,7 +542,7 @@ func (s *Server) reauthCurrentPassword(w http.ResponseWriter, r *http.Request, c
 	// 5-minute lockout (beginAttempt counts in the same locked section).
 	ip := s.auth.ClientIP(r)
 	key := throttleKey(ip)
-	if ok, wait := s.auth.beginAttempt(key); !ok {
+	if ok, wait := s.auth.beginAttempt(key, caller); !ok {
 		respondThrottled(w, wait, "too many failed attempts — try again in a few minutes")
 		return false
 	}
@@ -705,7 +705,8 @@ func (s *Server) handleAuthUserPassword(w http.ResponseWriter, r *http.Request) 
 	// delete/disable landing during the rotation aborts the mint.
 	// History: docs/DECISIONS.md -> m-batch-20261214-m4-rotation-generation-gate
 	genBefore := s.auth.removeGenSnapshot()
-	if err := s.auth.SetUserPassword(r.Context(), user, req.Password); err != nil {
+	newHash, err := s.auth.SetUserPassword(r.Context(), user, req.Password)
+	if err != nil {
 		// Client gone while queued on bcryptSem:
 		// nothing left to tell.
 		if r.Context().Err() != nil {
@@ -723,7 +724,11 @@ func (s *Server) handleAuthUserPassword(w http.ResponseWriter, r *http.Request) 
 		respondInternal(w, "change password", err)
 		return
 	}
-	newTok, err := s.auth.RotateUserSessions(user, pin, genBefore)
+	// The rotation binds its mint to the COMMITTED hash: an out-of-band
+	// recreate landing between the commit and the rotation fails the
+	// mint closed instead of minting against the replacement row.
+	// History: docs/DECISIONS.md -> m9-rotation-hash-binding.
+	newTok, err := s.auth.RotateUserSessions(user, pin, genBefore, newHash)
 	if err != nil {
 		// RotateUserSessions failed CLOSED (every session of the user is
 		// gone): log it and clear the client's now-dead cookie so the UI

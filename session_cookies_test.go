@@ -285,7 +285,13 @@ func TestM11RotateUserSessionsDropsAllAndMints(t *testing.T) {
 	genBefore, credBefore := a.removeGen, a.credGen["admin"]
 	a.mu.Unlock()
 
-	newTok, err := a.RotateUserSessions("admin", true, genBefore)
+	// The rotation binds its mint to the COMMITTED hash (m9): pass the
+	// hash the row carries now — the happy path of the new gate.
+	adminHash, err := a.db.UserHashCtx(context.Background(), "admin")
+	if err != nil {
+		t.Fatalf("UserHashCtx: %v", err)
+	}
+	newTok, err := a.RotateUserSessions("admin", true, genBefore, adminHash)
 	if err != nil {
 		t.Fatalf("RotateUserSessions: %v", err)
 	}
