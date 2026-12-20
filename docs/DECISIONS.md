@@ -9799,6 +9799,8 @@ restored.
 
 ## o-m14-warm-reset-guard-and-carryover-snapshot (stats.go, probe.go, 2026-12-19)
 
+**Superseded:** by `warm-reset-generation-split` (2026-12-20); the carry-over snapshot half remains, but the reset-generation and per-ID lifetime shape is defined by the new entry.
+
 **Decision:** ResetStatsFor/ResetStatsAll bump a statsMu-guarded clear-sequence (statsResetSeq; per-id statsResetPerID); warmStats captures the seq before its read and skips publishing any sensor cleared after that. The carry-over loop snapshots lastTs/lastTsMS ONCE before the loop instead of re-evaluating them per appended entry.
 
 **Why:** go pw.Run starts concurrently with the HTTP listener: a history clear landing mid-warm had its cache entry re-installed from the pre-clear series — GetStats/deriveStatus then read rows SQLite no longer has (resurrected history, spurious alerts). And the dynamic per-iteration threshold dropped the second of two same-ms live probes (the first append moves it past its twin; Windows timer ticks / PingNow+tick collisions make same-ms common) and let a mixed tsMS==0 entry reset the ms threshold, re-carrying warmed rows.
@@ -10340,5 +10342,15 @@ restored.
 **Why:** `net/smtp.NewClient` detects implicit TLS with a direct `conn.(*tls.Conn)` assertion. The old order passed `*limitReadConn`, so `c.tls` stayed false and `smtp.PlainAuth` rejected every authenticated non-localhost SMTPS session with `unencrypted connection`; the retry path then treated that transport error as retryable. The 64 KiB cap could also trip on large certificate chains once the limiter was moved underneath TLS.
 
 **Pinned by:** `TestSMTPImplicitTLSAuthenticatedNonLocalhost` — explicit `tls`, `auto`+465, and a >64 KiB/<120 KiB certificate-chain arm all authenticate and deliver through a non-localhost configured host; `TestC1ImplicitTLSAbortNoInterfaceRace`, `TestC1ImplicitTLSHappyPathStillDelivers`, `TestSMTPStartTLSUsesConfigSeam`, and `TestSMTPReadBudgetCapsHostileRelay` remain green. Sabotage-verified in separate scratch trees: restoring the pre-fix `smtp.go` makes the new pin fail with `smtp auth: unencrypted connection`; restoring 64 KiB makes only the large-chain arm fail with `smtp response exceeded read limit`.
+
+**Gate:** gofmt/vet clean; full-package -race green.
+
+## warm-reset-generation-split (stats.go, probe.go, stats_reset_isolation_test.go, 2026-12-20)
+
+**Decision:** `warmStats` now captures a per-ID sequence and a separate fleet-wide `statsResetAllSeq`. `ResetStatsFor` advances only the per-ID sequence and records it only while a warm pass is active; `ResetStatsAll` advances the fleet generation and clears per-ID state. The publish guard checks `statsResetAllSeq` for fleet invalidation and `statsResetPerID[sid]` for single-sensor invalidation. The per-ID map is cleared at normal publish completion and by deferred cleanup on every early return, so runtime clears do not allocate process-lifetime tombstones. The existing carry-over snapshot behavior is unchanged.
+
+**Why:** the old publish guard treated every `ResetStatsFor` sequence bump as a fleet invalidation, blanking every sensor's warmed series during startup. The old map also allocated on every runtime clear and was never cleared, causing unbounded growth. The new split preserves fleet-clear invalidation without giving per-ID clears fleet scope, and bounds reset state to the warm pass that actually needs it.
+
+**Pinned by:** `TestWarmStatsSingleClearPreservesOtherSensors` — a two-sensor warm with one mid-warm clear preserves the other sensor and leaves no map after warm or a later runtime clear; `TestWarmStatsFleetClearStillSkipsEverySensor` — a fleet clear still invalidates both sensors. Existing `TestM14WarmPublishSkipsClearedSensor` and `TestM14CarryOverKeepsSameMsTwins` remain green. Sabotage-verified in separate scratch trees: restoring the old sequence guard blanks the other sensor; restoring runtime map allocation trips the leak assertion.
 
 **Gate:** gofmt/vet clean; full-package -race green.

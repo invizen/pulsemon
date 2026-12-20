@@ -539,13 +539,16 @@ type ProbeWorker struct {
 	// instead of running 4 SQLite queries per sensor per poll.
 	statsMu    sync.RWMutex
 	statsCache map[string]*probeSeries
-	// statsResetSeq / statsResetPerID track history clears under statsMu:
-	// warmStats captures the seq before its read and skips publishing any
-	// sensor cleared after that — a clear landing mid-warm owns the cache,
-	// and the pre-clear series must not resurrect wiped history. Guarded
-	// by statsMu (the map is lazily created).
-	statsResetSeq   uint64
-	statsResetPerID map[string]uint64
+	// History clears use two generations under statsMu: statsResetSeq advances
+	// for either clear kind, while statsResetAllSeq records only fleet-wide
+	// clears. warmStats captures resetSeqAtWarm before reading; per-ID entries
+	// invalidate just that sensor, and the all-generation invalidates the fleet.
+	// statsResetPerID is non-nil ONLY while warmStats is active, so runtime
+	// clears do not accumulate tombstones for the process lifetime.
+	// History: docs/DECISIONS.md → warm-reset-generation-split.
+	statsResetSeq    uint64
+	statsResetAllSeq uint64
+	statsResetPerID  map[string]uint64
 
 	// lastPulse records when each sensor last had a manual "Pulse Now",
 	// enforcing a per-sensor cooldown so an unthrottled stream of pulses

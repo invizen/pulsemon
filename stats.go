@@ -225,10 +225,19 @@ var warmPrePublishSeam func(pw *ProbeWorker)
 // sensors are memory-safe. Runs once, before probing starts.
 func (pw *ProbeWorker) warmStats(ctx context.Context) {
 	// Capture the clear-sequence BEFORE any read: a ResetStatsFor/All
-	// landing mid-warm owns the cache — the publish below skips it.
+	// landing mid-warm owns the cache — the publish below skips it. The
+	// per-ID map is non-nil only for this warm pass; the deferred cleanup
+	// also covers query-error and shutdown returns.
+	// History: docs/DECISIONS.md → warm-reset-generation-split.
 	pw.statsMu.Lock()
 	resetSeqAtWarm := pw.statsResetSeq
+	pw.statsResetPerID = make(map[string]uint64)
 	pw.statsMu.Unlock()
+	defer func() {
+		pw.statsMu.Lock()
+		pw.statsResetPerID = nil
+		pw.statsMu.Unlock()
+	}()
 	// ctx: the warm UNION query on a large DB is
 	// the first thing Run does; a shutdown landing during it must be able
 	// to abort the load instead of serving from a half-warmed process.
@@ -565,10 +574,11 @@ func (pw *ProbeWorker) warmStats(ctx context.Context) {
 		if !aliveAll && !alive[sid] {
 			continue // deleted since the list query — never publish a ghost series
 		}
-		// A history clear that landed after warm began owns the cache:
-		// publishing the pre-clear series would resurrect wiped history
-		// (GetStats/deriveStatus would read rows SQLite no longer has).
-		if pw.statsResetSeq > resetSeqAtWarm || pw.statsResetPerID[sid] > resetSeqAtWarm {
+		// A fleet clear invalidates every publish; a per-ID clear invalidates
+		// only that sensor. The sequence counter itself is NOT a fleet flag:
+		// ResetStatsFor advances it without changing statsResetAllSeq.
+		// History: docs/DECISIONS.md → warm-reset-generation-split.
+		if pw.statsResetAllSeq > resetSeqAtWarm || pw.statsResetPerID[sid] > resetSeqAtWarm {
 			continue
 		}
 		// Don't clobber a live write that landed DURING the warm read:
@@ -632,6 +642,9 @@ func (pw *ProbeWorker) warmStats(ctx context.Context) {
 			built += a.series.len()
 		}
 	}
+	// The warm pass is complete: later runtime clears must not allocate
+	// per-ID tombstones. The deferred cleanup covers earlier returns too.
+	pw.statsResetPerID = nil
 	pw.statsMu.Unlock()
 	log.Printf("stats warm: loaded %d probes for %d sensors", built, len(byID))
 }
@@ -840,13 +853,14 @@ func (pw *ProbeWorker) ResetStatsFor(id string) {
 	}
 	pw.mu.Unlock()
 	pw.statsMu.Lock()
-	// The clear-sequence bump invalidates any in-flight warm publish for
-	// this sensor (warmStats compares against its captured seq).
+	// Advance the per-ID generation, but record it only while a warm pass
+	// is active. Outside that window there is no publish to invalidate and
+	// no reason to allocate a process-lifetime tombstone.
+	// History: docs/DECISIONS.md → warm-reset-generation-split.
 	pw.statsResetSeq++
-	if pw.statsResetPerID == nil {
-		pw.statsResetPerID = make(map[string]uint64)
+	if pw.statsResetPerID != nil {
+		pw.statsResetPerID[id] = pw.statsResetSeq
 	}
-	pw.statsResetPerID[id] = pw.statsResetSeq
 	delete(pw.statsCache, id)
 	pw.statsMu.Unlock()
 	pw.alertMemMu.Lock()
@@ -867,7 +881,12 @@ func (pw *ProbeWorker) ResetStatsAll() {
 	}
 	pw.mu.Unlock()
 	pw.statsMu.Lock()
-	pw.statsResetSeq++ // fleet clear: invalidates every in-flight warm publish
+	// Fleet clears invalidate every in-flight warm publish through their
+	// own generation; per-ID state is no longer needed after this clear.
+	// History: docs/DECISIONS.md → warm-reset-generation-split.
+	pw.statsResetSeq++
+	pw.statsResetAllSeq = pw.statsResetSeq
+	pw.statsResetPerID = nil
 	pw.statsCache = make(map[string]*probeSeries)
 	pw.statsMu.Unlock()
 	pw.alertMemMu.Lock()
