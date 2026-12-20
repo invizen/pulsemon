@@ -42,6 +42,7 @@ test('M23d: alert drafts do not survive openAlerts or the auth gate', () => {
   assert.match(openBody, /scopeDraft = null;/, 'openAlerts must re-seed scopeDraft from the server');
   const gate = app.slice(app.indexOf('function showAuthGate('));
   const gateBody = gate.slice(0, gate.indexOf('\n}\n'));
-  assert.match(gateBody, /scopeDraft = null; schedWindows = \[\]; UPDATE_LATEST = null;/,
-    'showAuthGate must clear scopeDraft/schedWindows/UPDATE_LATEST');
+  // M20.1: silentWindows joined the reset — the pin follows the line.
+  assert.match(gateBody, /scopeDraft = null; schedWindows = \[\]; silentWindows = \[\]; UPDATE_LATEST = null;/,
+    'showAuthGate must clear scopeDraft/schedWindows/silentWindows/UPDATE_LATEST');
 });
