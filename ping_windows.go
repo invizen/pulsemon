@@ -165,6 +165,13 @@ func (t *winDgram) readDgram(e *Engine) {
 			// give-up streak. History: docs/DECISIONS.md ->
 			// m-batch-20261214-m9-transient-recv-errors.
 			if errors.Is(err, windows.WSAECONNRESET) || errors.Is(err, windows.WSAEMSGSIZE) || errors.Is(err, windows.WSAENOBUFS) {
+				// m-3: brief backoff — a SUSTAINED WSAENOBUFS must not
+				// tight-spin a core; the select keeps shutdown immediate.
+				select {
+				case <-e.done:
+					return
+				case <-time.After(transientReadBackoff):
+				}
 				continue
 			}
 			// WSAENOTSOCK (the handle was closed by stop) is the normal

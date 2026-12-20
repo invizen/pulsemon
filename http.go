@@ -51,13 +51,30 @@ const probeHTTPTimeout = 60 * time.Second
 // the terminal status (a loss), which is the honest outcome for a loop.
 const maxHTTPRedirects = 5
 
+// effectivePort normalizes a URL's port: the explicit port when present,
+// else the scheme default (443 https / 80 http). The redirect same-host
+// bypass compares this, not the raw Host: "h" and "h:443" are the same
+// endpoint, and "h:8443" -> "h:443" is a cross-port move that must be
+// judged, not trusted.
+func effectivePort(u *url.URL) string {
+	if p := u.Port(); p != "" {
+		return p
+	}
+	if u.Scheme == "https" {
+		return "443"
+	}
+	return "80"
+}
+
 // redirectTargetAllowed judges a redirect hop for the probe client. A
 // monitored public host can 302 the probe anywhere — cloud metadata
 // (169.254.169.254), loopback services — the same pivot the webhook
 // client refuses outright, so hops are judged against the same
-// never-reachable ranges. Same-host hops pass untouched: router.local/ →
-// router.local/login is the shape of most real web UIs, and the operator
-// configured that host anyway. A cross-host hop is resolved and refused
+// never-reachable ranges. Same-host-AND-same-port hops pass untouched:
+// router.local/ → router.local/login is the shape of most real web UIs, and
+// the operator configured that host anyway (a cross-port move on the same
+// hostname is judged — see the bypass's comment below). A cross-host hop is
+// resolved and refused
 // if ANY resolved address is loopback, link-local (incl. cloud metadata),
 // unspecified, multicast, or a webhook blockedSubnets range — the CGNAT
 // 100.64/10 entry skipped under the PULSEMON_ALLOW_CGNAT opt-out (a
@@ -80,12 +97,24 @@ const maxHTTPRedirects = 5
 // blocking private ranges would regress split-horizon DNS and
 // external→internal 302s while shrinking the real attack surface by zero.
 // redirect-ssrf-dns-rebinding.
-func redirectTargetAllowed(ctx context.Context, host, origHost string) ([]net.IP, error) {
+func redirectTargetAllowed(ctx context.Context, reqURL, origURL *url.URL) ([]net.IP, error) {
+	host := reqURL.Hostname()
 	if host == "" {
 		return nil, errors.New("redirect with empty host")
 	}
-	if strings.EqualFold(host, origHost) {
-		return nil, nil // same-host hop: the operator's own target, no rewrite
+	// The same-host bypass applies ONLY when the effective port also
+	// matches the original target: a hostname-only bypass let a
+	// compromised monitored target redirect across ports (`:8443` ->
+	// `:80`/`:8080`) while DNS-rebinding the name to loopback or
+	// cloud-metadata, because every IP check below was skipped with it.
+	// Cross-port hops fall through to the literal/resolution judgement
+	// like any other hop (LAN RFC1918 cross-port redirects still pass
+	// checkWebhookIP — see the entry above). A nil origURL (no via —
+	// the first request) never bypasses.
+	if origURL != nil &&
+		strings.EqualFold(host, origURL.Hostname()) &&
+		effectivePort(reqURL) == effectivePort(origURL) {
+		return nil, nil // same-host same-port hop: the operator's own target, no rewrite
 	}
 	// Address judging delegates to checkWebhookIP — the single canonical
 	// implementation: a hand-copied judge would drift from it, and the
@@ -508,6 +537,10 @@ var probeTransport = &http.Transport{
 	MaxConnsPerHost:       32,
 	IdleConnTimeout:       10 * time.Minute,
 	ExpectContinueTimeout: 1 * time.Second,
+	// Cap response-header accumulation at 64 KiB (the dashboard server's
+	// own cap): Go's 10 MiB default let a hostile or broken target force
+	// that much header allocation per probe tick.
+	MaxResponseHeaderBytes: 64 << 10,
 	// TLS is owned by probeDialTLS (dial + handshake + verify
 	// before any request bytes): TLSClientConfig is deliberately
 	// nil — the transport's own TLS path, and its InsecureSkipVerify,
@@ -613,11 +646,11 @@ var httpClient = &http.Client{
 			}
 			return http.ErrUseLastResponse
 		}
-		origHost := ""
+		var origURL *url.URL
 		if len(via) > 0 {
-			origHost = via[0].URL.Hostname()
+			origURL = via[0].URL
 		}
-		checkedIPs, err := redirectTargetAllowed(req.Context(), req.URL.Hostname(), origHost)
+		checkedIPs, err := redirectTargetAllowed(req.Context(), req.URL, origURL)
 		if err != nil {
 			return err
 		}

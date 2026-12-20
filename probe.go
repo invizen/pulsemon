@@ -438,6 +438,11 @@ type ProbeWorker struct {
 	// Atomic so tests and diagnostics read it lock-free.
 	lastRespawnCap atomic.Int64
 
+	// purgeRunning gates the async hourly retention purge (m-4): a slow
+	// purge must not stack a second one, and the flag makes the overlap
+	// observable to tests without a lock.
+	purgeRunning atomic.Bool
+
 	// wasPaused records ids the sync passes SAW with state='paused', so
 	// their FIRST spawn is also treated as a respawn (first tick capped at
 	// respawnFirstTickCap). Without it the cap missed one resume path: a
@@ -800,7 +805,13 @@ func (pw *ProbeWorker) Run(ctx context.Context) {
 			// in-flight pass can never leave the install on old config.
 			pw.syncSensors(ctx)
 		case <-retention.C:
-			pw.purgeOld(ctx)
+			// m-4: async — at 500-1,000 sensors purgeOld runs 2N read
+			// queries plus up to N batched delete transactions; doing
+			// that on Run()'s single loop goroutine delays config-edit
+			// Restart and bulk-resume syncReq signals. Non-overlapping
+			// via pw.purgeRunning; tracked by pw.wg so the ctx.Done
+			// wait covers it.
+			pw.purgeOldAsync(ctx)
 		}
 	}
 }
@@ -2144,6 +2155,29 @@ func setErrorRetryInterval(d time.Duration) { atomic.StoreInt64(&errorRetryInter
 // lock BETWEEN batches instead of waiting behind the entire purge
 // (see the plan note in purgeOld).
 const purgeBatchSize = 5000
+
+// purgeOldFn is the test seam for purgeOldAsync (the pattern: newEngineSeam):
+// pins block it to observe the non-overlap guard without a real DB sweep.
+var purgeOldFn = func(pw *ProbeWorker, ctx context.Context) { pw.purgeOld(ctx) }
+
+// purgeOldAsync runs the hourly retention purge on its own goroutine so a
+// slow purge (2N reads + N delete transactions at fleet scale) cannot stall
+// Run()'s config-sync loop (m-4). The atomic guard keeps purges
+// non-overlapping — a tick landing during an in-flight purge is dropped (the
+// purge is idempotent and the next tick is at most an hour away). The
+// goroutine is tracked by pw.wg, so Run's ctx.Done wait covers it. The
+// synchronous startup call in Run stays as-is (warmStats ordering).
+func (pw *ProbeWorker) purgeOldAsync(ctx context.Context) {
+	if !pw.purgeRunning.CompareAndSwap(false, true) {
+		return
+	}
+	pw.wg.Add(1)
+	go func() {
+		defer pw.wg.Done()
+		defer pw.purgeRunning.Store(false)
+		purgeOldFn(pw, ctx)
+	}()
+}
 
 // purgeOld enforces 24-hour retention on probes/events (SPEC §3) and
 // stops between batches when ctx is cancelled.

@@ -9854,3 +9854,123 @@ restored.
 
 **Gate:** node --test green (m35 + m20); sabotage turns the pins red.
 
+
+## q-redirect-port-bypass — redirect same-host trust requires host AND port
+
+**Decision:** `redirectTargetAllowed` bypasses IP validation + pinning only when the redirect target's hostname AND effective port (explicit, else the scheme default) both match the original request; a cross-port same-host hop is resolved and judged through `checkWebhookIP` like any other.
+
+**Why:** the old `strings.EqualFold(host, origHost)` skip let a compromised monitored hostname on one port redirect to another port (or a rebinding answer on it) while skipping every SSRF check — review m1. A LAN RFC1918 cross-port redirect still passes `checkWebhookIP` (judged, not trusted).
+
+**Pinned by:** TestRedirectSameHostCrossPortIsJudged (same-port positive control + cross-port judged path).
+
+**Gate:** sabotage restores the host-only bypass → pin red; full -race green.
+
+## q-probe-header-cap — probeTransport caps response headers at 64 KiB
+
+**Decision:** `probeTransport` sets `MaxResponseHeaderBytes: 64 << 10`, mirroring the dashboard server's own cap; the fresh transport clones the template so it inherits the cap.
+
+**Why:** Go's 10 MiB default let a hostile/broken target force large header allocations per probe tick (review m2).
+
+**Pinned by:** TestProbeTransportHeaderCap.
+
+**Gate:** sabotage removes the cap → pin red; full -race green.
+
+## q-reader-backoff — ICMP readers back off on transient recv errors
+
+**Decision:** `readRaw`, `linuxDgram.readDgram`, and `winDgram.readDgram` sleep `transientReadBackoff` (5ms, selectable with the reader's done channel) before retrying ENOBUFS/EAGAIN-class errors.
+
+**Why:** all three loops retried instantly, pegging a core under sustained kernel buffer exhaustion (review m3).
+
+**Pinned by:** TestTransientReadBackoffInAllReaders (asserts the backoff in all three readers).
+
+**Gate:** sabotage removes the readRaw backoff → pin red; full -race green.
+
+## q-async-retention-purge — hourly purgeOld runs off the Run loop
+
+**Decision:** the retention sweep runs via `purgeOldAsync`: a CAS-guarded (`purgeRunning`) goroutine tracked by `pw.wg`, with a `purgeOldFn` test seam.
+
+**Why:** at 500-1,000 sensors the synchronous sweep (2N reads + N delete txns) delayed `Restart`/`syncReq` on `Run()`'s single loop goroutine (review m4).
+
+**Pinned by:** TestPurgeOldAsyncNonOverlapping (seam-blocked purge: second tick never starts while one runs; flag clears after).
+
+**Gate:** sabotage removes the CAS guard → pin red; full -race green.
+
+## q-engine-ctx-acquire — SharedEngine init is cancellable
+
+**Decision:** the shared-engine init slot is a 1-buffered channel acquired via `select` with `<-ctx.Done()`; the open still runs under the held slot, the re-check-after-acquire ordering is unchanged.
+
+**Why:** `initMu.Lock()` blocked `PingNow` unconditionally through the Windows boot-retry sleep, ignoring 1s timeouts (review m5).
+
+**Pinned by:** TestSharedEngineCancelledCtxLeavesInit (cancelled caller returns `context.Canceled` immediately, init slot intact for the next caller).
+
+**Gate:** sabotage reverts to the blocking acquire → pin red; full -race green.
+
+## q-batched-stats — one lock + one nowUnix per fleet poll
+
+**Decision:** `GetStatsFor(ids)` batches stats computation (one `nowUnix`, one `statsMu.RLock`); `handleSensors` uses it; `computeSensorStats` accumulates past-hour loss/jitter in a single pass over the 1h window. The review's flushStorm half was already delivered by the m35/m18 storm-batching work — no change (stale).
+
+**Why:** per-sensor `GetStats` took the stats lock and stamped `time.Now()` up to 1,000x per 5s poll (review m6).
+
+**Pinned by:** TestGetStatsForBatchMatchesSingle (batched output equals the per-sensor values, loss stats included).
+
+**Gate:** sabotage drops the merged past-hour accumulation → pin red; full -race green.
+
+## q-knowngood-pre-kdf — known-good revocation is charged at admission
+
+**Decision:** `beginUserAttempt` returns `(admitted, wait, kind)`; kind 2 (known-good exempt) charges `knownGoodFails` BEFORE the KDF runs, and `refundUserAttempt(username, ipBucket, kind)` decrements it when the KDF never ran.
+
+**Why:** the old post-KDF charge let a concurrent burst overshoot `knownGoodRevokeFails` by the burst width (review m7).
+
+**Pinned by:** TestKnownGoodChargeAtAdmission; TestN3RecordUserFailRespectsTTL updated to admission-charge semantics.
+
+**Gate:** sabotage moves the charge post-KDF → pin red; full -race green.
+
+## q-auth-body-cap — credential endpoints cap bodies at 4 KiB pre-parse
+
+**Decision:** `handleAuthLogin` and the users endpoint wrap `r.Body` in a 4 KiB `MaxBytesReader`; the 413 message quotes the endpoint's own limit.
+
+**Why:** unauthenticated callers inherited the global 1 MiB cap and forced full JSON parses before the throttle ran (review m7).
+
+**Pinned by:** TestAuthLoginBodyCap4KiB.
+
+**Gate:** sabotage removes the login cap → pin red; full -race green.
+
+## q-bootstrap-loser-401 — the unauthenticated bootstrap-race loser gets 401
+
+**Decision:** an empty caller on the users endpoint answers 401 `authentication required` — but only when auth is ENABLED (the race-loser surface); an intentionally-disabled (bootstrapped) install keeps its 403 admin-only contract.
+
+**Why:** the race loser is unauthenticated, not non-admin (review m8); the Enabled() guard preserves the disabled-install surface pinned by TestSetupBootstrapGate.
+
+**Pinned by:** TestAuthUsersUnauthenticatedLoserGets401; TestSetupBootstrapGate (disabled install stays 403).
+
+**Gate:** sabotage restores the fall-through → pin red; full -race green.
+
+## q-rotation-independence — session rotation does not bump removeGen
+
+**Decision:** `RotateUserSessions` bumps only the per-user `credGen`; `removeGen` stays the removal generation (delete/disable/auth-off). In-flight logins of the rotating user are still invalidated (credGen + expectedHash arms); a delete landing mid-rotation is caught by the gate's hash arms.
+
+**Why:** the rotation's `removeGen` bump made concurrent UNRELATED rotations cross-abort — each saw the changed generation and deleted its own sessions + credGen entry (review m8).
+
+**Pinned by:** TestRotateUserSessionsIndependentUsers (concurrent rotations of different users both succeed).
+
+**Gate:** sabotage re-adds the bump → pin red; full -race green.
+
+## q-user-not-found-404 — vanished user maps to 404, not 500
+
+**Decision:** `handleAuthUserPassword` maps `store.ErrUserNotFound` to 404 `user not found`.
+
+**Why:** a user deleted between the handler's capture and the commit is a client-side state, not a db fault (review m8).
+
+**Pinned by:** TestSetUserPasswordGoneMaps404.
+
+**Gate:** sabotage removes the arm → pin red; full -race green.
+
+## q-canary-pin-determinism — the canary overlay pin drives state, not classify
+
+**Decision:** `TestSensorByIDCanaryOverlayMatchesList` engages `canaryDown` by setting the canary state under its lock instead of calling `canaryClassify`.
+
+**Why:** classify routes through the engine-dependent `canaryProbe` (`EngineDead()` short-circuit), and a prior test's global-engine mutation made the fixture runner-dependent — the pin flaked red on CI while green on the box. The classify machinery itself stays pinned by TestCanaryUnreachableEngagesPathDown.
+
+**Pinned by:** the overlay pin itself (state-driven, deterministic).
+
+**Gate:** re-run green on the box; the tip CI run closes it.

@@ -154,6 +154,10 @@ func (s *Server) handleAuthLogin(w http.ResponseWriter, r *http.Request) {
 		respondWithError(w, http.StatusMethodNotAllowed, "method not allowed")
 		return
 	}
+	// m-7: credential JSON is < 1 KiB — cap the body at 4 KiB BEFORE
+	// decoding. The global authGate cap (1 MiB) let an unauthenticated
+	// caller force full JSON parses (heap churn) before the throttle ran.
+	r.Body = http.MaxBytesReader(w, r.Body, 4<<10)
 	var req struct {
 		Username string `json:"username"`
 		Password string `json:"password"`
@@ -208,7 +212,7 @@ func (s *Server) handleAuthLogin(w http.ResponseWriter, r *http.Request) {
 	// read-only check let N concurrent requests all pass before any of
 	// them recorded); a refused admission skips the KDF. reserved=false
 	// for a known-good exempt pair — its budget is the per-IP layer's.
-	admitted, wait, userReserved := s.auth.beginUserAttempt(userKey, key)
+	admitted, wait, userKind := s.auth.beginUserAttempt(userKey, key)
 	if !admitted {
 		// Refund the per-IP admission beginAttempt appended: the account
 		// gate rejects BEFORE the KDF, so no cost was paid — the same
@@ -242,8 +246,8 @@ func (s *Server) handleAuthLogin(w http.ResponseWriter, r *http.Request) {
 			// forever without revoking the 30-day exemption.
 			if !kdfRan {
 				s.auth.refundAttempt(key)
-				if userReserved {
-					s.auth.refundUserAttempt(userKey)
+				if userKind != 0 {
+					s.auth.refundUserAttempt(userKey, key, userKind)
 				}
 			} else {
 				s.auth.recordUserFail(userKey, key)
@@ -340,6 +344,9 @@ func (s *Server) requireAdmin(h http.HandlerFunc) http.HandlerFunc {
 }
 
 func (s *Server) handleAuthUsers(w http.ResponseWriter, r *http.Request) {
+	// m-7: credential JSON is < 1 KiB — cap the body at 4 KiB BEFORE
+	// decoding (the unauthenticated bootstrap/setup surface included).
+	r.Body = http.MaxBytesReader(w, r.Body, 4<<10)
 	switch r.Method {
 	case http.MethodGet:
 		// requireAuth wraps this route (see routes()). The FULL roster
@@ -402,9 +409,23 @@ func (s *Server) handleAuthUsers(w http.ResponseWriter, r *http.Request) {
 		// authenticated NON-admin session cannot mint accounts —
 		// otherwise a shared/compromised helper account grows its own
 		// persistence (admin-flag fix).
-		if !setup && !s.auth.IsAdmin(r.Context(), caller) {
-			respondWithError(w, http.StatusForbidden, "admin only")
-			return
+		if !setup {
+			if caller == "" && s.auth.Enabled() {
+				// m-8: the unauthenticated loser of a bootstrap race
+				// (auth became enabled mid-request) is UNAUTHENTICATED,
+				// not non-admin — the old fall-through queried
+				// IsAdmin("") and answered 403. The Enabled() guard
+				// keeps the intentionally-DISABLED (bootstrapped)
+				// install on its 403 admin-only contract: there is no
+				// race to lose, and the pin (TestSetupBootstrapGate)
+				// pins that surface.
+				respondWithError(w, http.StatusUnauthorized, "authentication required")
+				return
+			}
+			if !s.auth.IsAdmin(r.Context(), caller) {
+				respondWithError(w, http.StatusForbidden, "admin only")
+				return
+			}
 		}
 		// Structural validation BEFORE the reauth KDF: an admin-add
 		// whose NEW username/password are structurally invalid (>72
@@ -551,7 +572,7 @@ func (s *Server) reauthCurrentPassword(w http.ResponseWriter, r *http.Request, c
 	// spraying current_password, so the shared failure budget applies —
 	// AFTER the per-IP gate. beginUserAttempt reserves BEFORE the KDF
 	// the KDF is skipped on the 429.
-	admitted, wait, userReserved := s.auth.beginUserAttempt(caller, key)
+	admitted, wait, userKind := s.auth.beginUserAttempt(caller, key)
 	if !admitted {
 		// Refund the per-IP admission: no KDF ran (mirror of the login
 		// path) — 429-only requests must not burn the per-IP budget.
@@ -572,8 +593,8 @@ func (s *Server) reauthCurrentPassword(w http.ResponseWriter, r *http.Request, c
 			// when it did, charge the known-good revocation counter.
 			if !kdfRan {
 				s.auth.refundAttempt(key)
-				if userReserved {
-					s.auth.refundUserAttempt(caller)
+				if userKind != 0 {
+					s.auth.refundUserAttempt(caller, key, userKind)
 				}
 			} else {
 				s.auth.recordUserFail(caller, key)
@@ -719,6 +740,13 @@ func (s *Server) handleAuthUserPassword(w http.ResponseWriter, r *http.Request) 
 		if errors.Is(err, errPasswordWeak) || errors.Is(err, errPasswordTooLong) ||
 			errors.Is(err, errPasswordCommon) {
 			respondWithError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		if errors.Is(err, store.ErrUserNotFound) {
+			// m-8: the user vanished between the handler's capture and
+			// the commit — a client-side state, not a db fault: 404, not
+			// the old 500 fall-through.
+			respondWithError(w, http.StatusNotFound, "user not found")
 			return
 		}
 		respondInternal(w, "change password", err)

@@ -140,6 +140,13 @@ func (t *linuxDgram) readDgram(e *Engine) {
 			// History: docs/DECISIONS.md ->
 			// m-batch-20261214-m9-transient-recv-errors.
 			if errors.Is(err, syscall.EINTR) || errors.Is(err, syscall.EAGAIN) || errors.Is(err, syscall.ENOBUFS) {
+				// m-3: brief backoff — a SUSTAINED ENOBUFS/EAGAIN must not
+				// tight-spin a core; the select keeps shutdown immediate.
+				select {
+				case <-e.done:
+					return
+				case <-time.After(transientReadBackoff):
+				}
 				continue
 			}
 			// errors.Is, not ==: ReadFrom wraps it in a *net.OpError.

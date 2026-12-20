@@ -499,6 +499,13 @@ func runReaderSupervisor(e *Engine, name string, read func()) {
 // restarted (both transports). A var so tests can shrink it.
 var readerRestartDelay = time.Second
 
+// transientReadBackoff is the pause a reader takes before retrying a
+// transient receive error (EAGAIN/ENOBUFS class): all three readers
+// continue immediately on those, so a SUSTAINED kernel buffer exhaustion
+// (ENOBUFS under a flood) tight-spun a core at 100%. The pause rides a
+// select on the reader's done channel, so shutdown stays immediate.
+var transientReadBackoff = 5 * time.Millisecond
+
 // readRaw is the reader for the raw socket: parse IP/ICMP, filter by our
 // constant ID, dispatch by seq (source-IP verified in deliver).
 //
@@ -525,6 +532,13 @@ func (e *Engine) readRaw() {
 			// History: docs/DECISIONS.md ->
 			// m-batch-20261214-m9-transient-recv-errors.
 			if errors.Is(err, syscall.EINTR) || errors.Is(err, syscall.EAGAIN) || errors.Is(err, syscall.ENOBUFS) {
+				// m-3: brief backoff — a SUSTAINED ENOBUFS/EAGAIN must not
+				// tight-spin a core; the select keeps shutdown immediate.
+				select {
+				case <-e.done:
+					return
+				case <-time.After(transientReadBackoff):
+				}
 				continue
 			}
 			// errors.Is, not ==: ReadFrom wraps it in a *net.OpError, so the
@@ -697,7 +711,12 @@ var (
 	sharedEngineMu   sync.RWMutex
 	sharedEngineInst *Engine
 	sharedEngineErr  error
-	initMu           sync.Mutex
+	// initSem is the 1-buffered semaphore serializing the one-shot engine
+	// open (m-5): acquired via select with ctx.Done, so a caller whose
+	// ctx expires (a 1s-timeout PingNow racing the 22.5s Windows boot
+	// retry) leaves instead of blocking unconditionally. The open itself
+	// still runs under the held slot — serialization is unchanged.
+	initSem = make(chan struct{}, 1)
 )
 
 // newEngineSeam is the test seam for SharedEngine's one-shot engine open
@@ -707,8 +726,9 @@ var (
 var newEngineSeam = NewEngine
 
 // SharedEngine returns the process-wide ICMP engine, opening it on first use.
-// The open is memoized under the write lock: concurrent callers block until
-// it settles, and a failed open (both transports down) is cached for the
+// The open is memoized under the write lock: concurrent callers wait for it
+// (honoring their ctx — a cancelled probe leaves instead of blocking on the
+// one-shot open), and a failed open (both transports down) is cached for the
 // process lifetime. Readers (EngineMode/EngineDead) take only the read lock —
 // they must never participate in the one-shot init, because a read that wins
 // the race would leave (nil engine, nil error) behind.
@@ -719,16 +739,20 @@ func SharedEngine(ctx context.Context) (*Engine, error) {
 	if inst != nil || err != nil {
 		return inst, err
 	}
-	initMu.Lock()
-	defer initMu.Unlock()
+	select {
+	case initSem <- struct{}{}:
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+	defer func() { <-initSem }()
 	sharedEngineMu.RLock()
 	inst, err = sharedEngineInst, sharedEngineErr
 	sharedEngineMu.RUnlock()
 	if inst != nil || err != nil {
 		return inst, err
 	}
-	// NewEngine runs WITH initMu held (taken above, released by defer):
-	// the lock serializes the one-shot open, and the RLock re-check above
+	// NewEngine runs WITH the initSem slot held (taken above, released by
+	// defer): the slot serializes the one-shot open, and the RLock re-check above
 	// catches the instance the first opener published. The Windows
 	// boot-retry inside NewEngine can sleep up to 22.5s — healthz never
 	// waits on it, because EngineMode/EngineDead take only

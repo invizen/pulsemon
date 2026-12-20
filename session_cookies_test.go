@@ -311,8 +311,15 @@ func TestM11RotateUserSessionsDropsAllAndMints(t *testing.T) {
 	genAfter, credAfter := a.removeGen, a.credGen["admin"]
 	_, cacheStill := a.userOKCache["admin"]
 	a.mu.Unlock()
-	if genAfter == genBefore || credAfter == credBefore {
-		t.Errorf("generations did not move (removeGen %d→%d, credGen[admin] %d→%d) — an in-flight login on the OLD hash could slip through", genBefore, genAfter, credBefore, credAfter)
+	if credAfter == credBefore {
+		t.Errorf("credGen[admin] did not move (%d→%d) — an in-flight login on the OLD hash could slip through", credBefore, credAfter)
+	}
+	// m-8: a rotation is NOT a removal — removeGen must stay put, or
+	// concurrent unrelated rotations cross-abort (each sees the changed
+	// generation and deletes its own sessions). The per-user credGen
+	// bump above is what invalidates in-flight logins of THIS user.
+	if genAfter != genBefore {
+		t.Errorf("removeGen moved (%d→%d) on a rotation — m-8: removeGen is the REMOVAL generation", genBefore, genAfter)
 	}
 	if cacheStill {
 		t.Error("userOKCache[admin] survived the rotation — a zombie session could ride it")

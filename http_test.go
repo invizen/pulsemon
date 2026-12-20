@@ -17,6 +17,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"path/filepath"
 	"regexp"
 	"runtime"
@@ -1170,21 +1171,26 @@ func TestProbeHTTPRedirectHopsCarryUA(t *testing.T) {
 	ct := newCertTracker()
 	var mu sync.Mutex
 	seen := map[string]string{} // role -> UA
-	dest := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	// ONE server, two paths: m-1 judges same-host hops across PORTS, so
+	// the redirect must stay on the same host:port (the bypass path) —
+	// two httptest servers would make the hop cross-port and loopback
+	// fails the judged path.
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		mu.Lock()
-		seen["dest"] = r.Header.Get("User-Agent")
+		if r.URL.Path == "/origin" {
+			seen["origin"] = r.Header.Get("User-Agent")
+		} else {
+			seen["dest"] = r.Header.Get("User-Agent")
+		}
 		mu.Unlock()
+		if r.URL.Path == "/origin" {
+			http.Redirect(w, r, "/dest", http.StatusFound)
+			return
+		}
 		w.WriteHeader(http.StatusOK)
 	}))
-	defer dest.Close()
-	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		mu.Lock()
-		seen["origin"] = r.Header.Get("User-Agent")
-		mu.Unlock()
-		http.Redirect(w, r, dest.URL+"/", http.StatusFound)
-	}))
-	defer origin.Close()
-	if res := probeHTTP(context.Background(), origin.URL, 5*time.Second, ct); res.Lost {
+	defer srv.Close()
+	if res := probeHTTP(context.Background(), srv.URL+"/origin", 5*time.Second, ct); res.Lost {
 		t.Fatalf("probe lost: %+v", res)
 	}
 	mu.Lock()
@@ -1647,6 +1653,15 @@ func TestCheckRedirectDowngradeClassification(t *testing.T) {
 		{"cross-host https->https", "https://192.0.2.1:443/x", "https://192.0.2.2:443/y", false},
 		{"same-host http->https upgrade", "http://h.example:80/x", "https://h.example:443/x", false},
 		{"same-host http->http", "http://h.example:80/x", "http://h.example:80/y", false},
+	}
+	// m-1: a same-host SCHEME FLIP is no longer short-circuited (the
+	// port changed), so the judged path resolves the host — stub the
+	// lookup to a public address so the case tests the classification,
+	// not DNS.
+	origLookup := redirectLookup
+	t.Cleanup(func() { redirectLookup = origLookup })
+	redirectLookup = func(ctx context.Context, host string) ([]net.IPAddr, error) {
+		return []net.IPAddr{{IP: net.ParseIP("203.0.113.7")}}, nil
 	}
 	for _, tc := range cases {
 		pins := &redirectPins{m: make(map[string][]net.IP)}
@@ -2232,6 +2247,13 @@ func TestRedirectPolicyClosesEveryHTTPSHop(t *testing.T) {
 		{"same-host http hop keeps pooling", "http", "h.example:80", "http", "h.example:80", false, false},
 		{"https->http flip is refused (downgrade, never dialed)", "http", "h.example:80", "https", "h.example:443", false, true},
 	}
+	// m-1: the scheme-flip hop is judged now (port changed) — stub the
+	// lookup so the case tests the policy, not DNS.
+	origLookup := redirectLookup
+	t.Cleanup(func() { redirectLookup = origLookup })
+	redirectLookup = func(ctx context.Context, host string) ([]net.IPAddr, error) {
+		return []net.IPAddr{{IP: net.ParseIP("203.0.113.7")}}, nil
+	}
 	for _, tc := range cases {
 		req := mk(tc.scheme, tc.host)
 		req.Close = false
@@ -2419,14 +2441,14 @@ func TestRedirectTargetAllowedReturnsEveryCheckedIP(t *testing.T) {
 		}
 		return nil, errors.New("nxdomain")
 	}
-	ips, err := redirectTargetAllowed(context.Background(), "dual.example", "orig.example")
+	ips, err := redirectTargetAllowed(context.Background(), &url.URL{Scheme: "https", Host: "dual.example"}, &url.URL{Scheme: "https", Host: "orig.example"})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if len(ips) != 2 || !ips[0].Equal(net.ParseIP("2001:db8::7")) || !ips[1].Equal(net.ParseIP("203.0.113.9")) {
 		t.Fatalf("want both vetted IPs in resolver order, got %v", ips)
 	}
-	if _, err := redirectTargetAllowed(context.Background(), "poisoned.example", "orig.example"); err == nil {
+	if _, err := redirectTargetAllowed(context.Background(), &url.URL{Scheme: "https", Host: "poisoned.example"}, &url.URL{Scheme: "https", Host: "orig.example"}); err == nil {
 		t.Fatal("a loopback address among the answers must still refuse the hop")
 	}
 }
@@ -2543,7 +2565,15 @@ func TestRedirectTargetAllowed(t *testing.T) {
 		{"", "example.com", true, "empty host"},
 	}
 	for _, c := range cases {
-		_, err := redirectTargetAllowed(context.Background(), c.host, c.orig)
+		// url.URL.Hostname() requires BRACKETED IPv6 — a bare literal
+		// gets mangled by the port split ("2001:db8::1" -> "2001:db8:").
+		// Real redirect URLs always carry brackets; the test constructs
+		// them here.
+		host := c.host
+		if strings.Contains(host, ":") && !strings.HasPrefix(host, "[") {
+			host = "[" + host + "]"
+		}
+		_, err := redirectTargetAllowed(context.Background(), &url.URL{Scheme: "https", Host: host}, &url.URL{Scheme: "https", Host: c.orig})
 		if c.wantErr && err == nil {
 			t.Errorf("redirectTargetAllowed(%q, %q) = nil, want refusal (%s)", c.host, c.orig, c.why)
 		}
@@ -2837,7 +2867,7 @@ func TestRedirectGuardRefusesEmptyAnswer(t *testing.T) {
 	orig := redirectLookup
 	t.Cleanup(func() { redirectLookup = orig })
 	redirectLookup = func(ctx context.Context, host string) ([]net.IPAddr, error) { return nil, nil }
-	ips, err := redirectTargetAllowed(context.Background(), "empty.example", "orig.example")
+	ips, err := redirectTargetAllowed(context.Background(), &url.URL{Scheme: "https", Host: "empty.example"}, &url.URL{Scheme: "https", Host: "orig.example"})
 	if err == nil || len(ips) != 0 {
 		t.Fatalf("empty DNS answer: got ips=%v err=%v, want refusal", ips, err)
 	}

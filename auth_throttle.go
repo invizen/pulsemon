@@ -502,39 +502,33 @@ func (a *AuthState) checkUserLock(username, ipBucket string) (bool, time.Duratio
 // failure, so a multi-IP burst ran the KDF N times against one account in
 // one wave instead of the intended 7/60s + 30/hr cadence.
 //
-// Returns (admitted, wait, reserved):
-//   - (false, until-the-lockout-lifts, false) when locked out, or when the
-//     rolling window is full (a 5-min lockout is set, the attempt is NOT
-//     counted — mirrors beginAttempt's per-IP crossing).
-//   - (false, loginHourLockout, false) when the hourly budget is already
-//     spent: a 1-hour lockout is set and the attempt is refused WITHOUT
-//     counting (the check never ran — m1-hourly-admission-boundary: exactly
-//     loginHourFailMax KDFs per hour; the counted attempt is the last
-//     ADMITTED one, not the refusal).
-//   - (true, 0, false) for a known-good (username, bucket) pair: the
-//     exemption skips the reservation (the operator's own device
-//     double-clicking is not an attack; its failures charge the
-//     exemption's revocation counter via recordUserFail, and the per-IP
-//     layer still bounds it to 7/60s per bucket).
-//   - (true, 0, true) when admitted: the timestamp IS the attempt.
-//
-// A reserved attempt that never reaches the KDF (client disconnected while
-// queued on bcryptSem, !kdfRan) is released by refundUserAttempt; a
-// success clears the account's budget via clearUserFail. A FAILED attempt
-// is not re-counted — the reservation IS the count; recordUserFail now
-// only charges the known-good exemption.
-func (a *AuthState) beginUserAttempt(username, ipBucket string) (bool, time.Duration, bool) {
+// Returns (admitted, wait, kind): kind names the counter the admission
+// reserved (0 = none, 1 = the hourly/rolling budget, 2 = the known-good
+// exemption's revocation counter — m-7 moved that charge pre-KDF so a
+// concurrent burst cannot overshoot knownGoodRevokeFails by the burst
+// width); a member whose KDF never ran releases it via
+// refundUserAttempt. Refusals (kind 0) set the lockout WITHOUT counting;
+// admitted attempts (kind 1/2) ARE the count — recordUserFail only
+// enforces revocation. History: docs/DECISIONS.md -> q-knowngood-pre-kdf.
+func (a *AuthState) beginUserAttempt(username, ipBucket string) (bool, time.Duration, int) {
 	a.loginThrottle.Lock()
 	defer a.loginThrottle.Unlock()
 	a.ensureThrottleMaps()
 	now := time.Now()
 	// Known-good (username, IP bucket) pair: exempt (see knownGoodKey).
-	if t, ok := a.loginThrottle.knownGood[knownGoodKey(username, ipBucket)]; ok && now.Sub(t) < knownGoodTTL {
-		return true, 0, false
+	// m-7: the exemption's revocation counter is charged HERE (pre-KDF):
+	// the old post-KDF increment let a concurrent burst overshoot
+	// knownGoodRevokeFails by the burst width (every admitted member ran
+	// its KDF before any fail was recorded). A member whose KDF never ran
+	// refunds via refundUserAttempt(kind=2).
+	k := knownGoodKey(username, ipBucket)
+	if t, ok := a.loginThrottle.knownGood[k]; ok && now.Sub(t) < knownGoodTTL {
+		a.loginThrottle.knownGoodFails[k]++
+		return true, 0, 2
 	}
 	if until, ok := a.loginThrottle.userLock[username]; ok {
 		if now.Before(until) {
-			return false, until.Sub(now), false
+			return false, until.Sub(now), 0
 		}
 		// Lockout elapsed: clear it and the stale failures.
 		delete(a.loginThrottle.userLock, username)
@@ -557,7 +551,7 @@ func (a *AuthState) beginUserAttempt(username, ipBucket string) (bool, time.Dura
 		log.Printf("auth: account %q locked out for %s — %d failures within %s", username, loginLockout, loginFailMax, loginFailWindow)
 		a.loginThrottle.userLock[username] = now.Add(loginLockout)
 		a.loginThrottle.userFails[username] = kept
-		return false, loginLockout, false
+		return false, loginLockout, 0
 	}
 	// Hourly budget: re-anchor by wall clock (>=: reset the instant a 1h
 	// lockout lifts). PERSISTS across rolling lockouts, so paced bursts
@@ -576,13 +570,13 @@ func (a *AuthState) beginUserAttempt(username, ipBucket string) (bool, time.Dura
 		log.Printf("auth: account %q locked out for %s — hourly failure budget (%d) spent", username, loginHourLockout, loginHourFailMax)
 		a.loginThrottle.userLock[username] = now.Add(loginHourLockout)
 		a.loginThrottle.userFails[username] = kept
-		return false, loginHourLockout, false
+		return false, loginHourLockout, 0
 	}
 	// Admitted: increment AFTER the cap check (exactly loginHourFailMax
 	// KDFs/hr). History: docs/DECISIONS.md → m1-hourly-admission-boundary.
 	b.count++
 	a.loginThrottle.userFails[username] = append(kept, now)
-	return true, 0, true
+	return true, 0, 1
 }
 
 // clearIPThrottle drops one bucket's per-IP failure accounting (fails +
@@ -620,8 +614,9 @@ func (a *AuthState) recordUserFail(username, ipBucket string) {
 	// Count fails only while the exemption is still LIVE (the same TTL the
 	// allow check enforces): an expired entry is already destined for the
 	// sweep, and tallying fails against it would "revoke" a dead exemption.
+	// m-7: the counter itself is charged at ADMISSION (beginUserAttempt,
+	// pre-KDF) — this only enforces revocation now.
 	if t, ok := a.loginThrottle.knownGood[k]; ok && time.Since(t) < knownGoodTTL {
-		a.loginThrottle.knownGoodFails[k]++
 		if a.loginThrottle.knownGoodFails[k] >= knownGoodRevokeFails {
 			delete(a.loginThrottle.knownGood, k)
 			delete(a.loginThrottle.knownGoodFails, k)
@@ -686,10 +681,24 @@ func (a *AuthState) refundAttempt(ip string) {
 // timestamp, decrements the hourly budget, and releases the lockout only
 // when BOTH budgets are back under threshold (a refund that left the
 // account over budget must not open the gate). Call it only when
-// beginUserAttempt returned reserved=true.
-func (a *AuthState) refundUserAttempt(username string) {
+// beginUserAttempt returned kind != 0 (a reserved counter).
+func (a *AuthState) refundUserAttempt(username, ipBucket string, kind int) {
 	a.loginThrottle.Lock()
 	defer a.loginThrottle.Unlock()
+	if kind == 2 {
+		// m-7: the known-good reservation (charged at admission) refunds
+		// here — the KDF never ran, so the exemption's revocation counter
+		// must not move.
+		k := knownGoodKey(username, ipBucket)
+		if n := a.loginThrottle.knownGoodFails[k]; n > 0 {
+			if n <= 1 {
+				delete(a.loginThrottle.knownGoodFails, k)
+			} else {
+				a.loginThrottle.knownGoodFails[k] = n - 1
+			}
+		}
+		return
+	}
 	f := a.loginThrottle.userFails[username]
 	if len(f) > 0 {
 		f = f[:len(f)-1]

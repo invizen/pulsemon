@@ -426,12 +426,9 @@ func (a *AuthState) dropUserSessionsExcept(username, keepTok string) {
 // m-batch-20261214-m4-rotation-generation-gate,
 // m9-rotation-hash-binding
 func (a *AuthState) RotateUserSessions(username string, cookieSecure bool, genBefore uint64, expectedHash string) (string, error) {
-	// The minted session carries the hash the row carries NOW — the
-	// renewal binding (docs/DECISIONS.md ->
-	// m-batch-20261214-m3-session-hash-binding) compares against it.
-	// The query runs BEFORE a.mu (IsPattern — no lock across I/O); it
-	// doubles as the rotation's existence gate (a vanished user fails
-	// it — fail-closed, the same direction as the mint-error path).
+	// The minted session carries the row's CURRENT hash (the renewal
+	// binding compares against it). The query runs BEFORE a.mu (no lock
+	// across I/O) and doubles as the existence gate (fail-closed).
 	newHash, hashErr := userHashQuery(a, context.Background(), username)
 	tok, err := newSessionTokenFn()
 	if err != nil {
@@ -441,12 +438,10 @@ func (a *AuthState) RotateUserSessions(username string, cookieSecure bool, genBe
 	now := time.Now()
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	// Rotation gate: a removal-generation change (delete/disable after
-	// the handler's capture), a failed hash re-read, OR a hash that no
-	// longer matches what SetUserPassword committed (out-of-band
-	// recreate between commit and rotation) drops the user's sessions
-	// WITHOUT minting. The abort deletes credGen (dropUserSessions
-	// semantics, NOT ++) so it cannot resurrect what RemoveUser cleaned.
+	// Rotation gate (m-8): a removal-generation change (delete/disable —
+	// rotations no longer bump it), a failed hash re-read, or a mismatched
+	// committed hash drops sessions WITHOUT minting; the abort deletes
+	// credGen (NOT ++) so it cannot resurrect what RemoveUser cleaned.
 	if hashErr != nil || newHash != expectedHash || a.removeGen != genBefore {
 		for t, s := range a.sessions {
 			if s.user == username {
@@ -464,7 +459,9 @@ func (a *AuthState) RotateUserSessions(username string, cookieSecure bool, genBe
 		}
 	}
 	a.sessions[tok] = authSession{user: username, expiry: now.Add(authSessionTTL), created: now, cookieIssued: now, cookieSecure: cookieSecure, passwordHash: newHash}
-	a.removeGen++
+	// m-8: removeGen is the REMOVAL generation — a rotation must not bump
+	// it (unrelated rotations cross-abort); the credGen bump below guards
+	// this user. History: docs/DECISIONS.md -> q-rotation-independence.
 	a.credGen[username]++
 	delete(a.userOKCache, username)
 	return tok, nil

@@ -73,7 +73,9 @@ func logSafe(s string) string {
 func requestBodyErr(err error) (int, string) {
 	var mbe *http.MaxBytesError
 	if errors.As(err, &mbe) {
-		return http.StatusRequestEntityTooLarge, "request body too large (limit 1 MiB)"
+		// m-7: the limit is per-endpoint (the 1 MiB authGate default or a
+		// handler's tighter credential cap) — quote the one that fired.
+		return http.StatusRequestEntityTooLarge, fmt.Sprintf("request body too large (limit %d)", mbe.Limit)
 	}
 	return http.StatusBadRequest, "invalid request body: " + err.Error()
 }

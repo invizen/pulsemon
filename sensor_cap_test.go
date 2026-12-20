@@ -1,7 +1,6 @@
 package main
 
 import (
-	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -91,13 +90,19 @@ func TestSensorCapDeleteThenCreateWithinCacheTTL(t *testing.T) {
 // list path — otherwise the card shows WARN while the modal shows the raw
 // up/error for the same sensor.
 func TestSensorByIDCanaryOverlayMatchesList(t *testing.T) {
-	f := newCanaryFixture(t, false) // gateway unreachable → canaryClassify marks it down
-	ctx := context.Background()
-	// classify returns true only for a REACHABLE gateway; the down case
-	// returns false and engages canaryDown() (the TestCanaryUnreachable
-	// shape).
-	if f.pw.canaryClassify(ctx) || !f.pw.canaryDown() {
-		t.Fatalf("fixture: gateway must be unreachable with canaryDown engaged (canaryDown=%v)", f.pw.canaryDown())
+	f := newCanaryFixture(t, false)
+	// Engage path-down DIRECTLY: the overlay contract is about the detail
+	// route mirroring the list route, and canaryDown() is the only state
+	// it reads. Driving the state (instead of canaryClassify) keeps the
+	// pin off the engine-dependent classify path — a prior test's engine
+	// mutation made EngineDead() runner-dependent and flaked this pin on
+	// CI (the classify machinery itself is pinned by
+	// TestCanaryUnreachableEngagesPathDown).
+	f.pw.canary.mu.Lock()
+	f.pw.canary.down = true
+	f.pw.canary.mu.Unlock()
+	if !f.pw.canaryDown() {
+		t.Fatal("fixture: canaryDown must be engaged")
 	}
 	mux := NewServer(f.db, f.pw).Mux()
 

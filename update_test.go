@@ -1170,8 +1170,12 @@ func TestKnownGoodRevokedAfterBucketFails(t *testing.T) {
 		t.Fatal("non-exempt bucket must be locked by the account budget")
 	}
 	// knownGoodRevokeFails failed checks from the exempt bucket itself →
-	// the exemption is revoked.
+	// the exemption is revoked. m-7: the charge rides ADMISSION
+	// (beginUserAttempt kind 2, pre-KDF); recordUserFail only enforces.
 	for i := 0; i < knownGoodRevokeFails; i++ {
+		if ok, _, kind := a.beginUserAttempt("admin", "10.1.1.5"); !ok || kind != 2 {
+			t.Fatalf("exempt-bucket admission failed (ok=%v kind=%d)", ok, kind)
+		}
 		a.recordUserFail("admin", "10.1.1.5")
 	}
 	if ok, _ := a.checkUserLock("admin", "10.1.1.5"); ok {
@@ -1187,12 +1191,19 @@ func TestKnownGoodReMintResetsFailCount(t *testing.T) {
 	a.ensureThrottleMaps()
 
 	a.loginSuccess("admin", "10.1.1.5")
+	// m-7: charge rides admission (kind 2), not recordUserFail.
 	for i := 0; i < knownGoodRevokeFails-1; i++ {
+		if ok, _, kind := a.beginUserAttempt("admin", "10.1.1.5"); !ok || kind != 2 {
+			t.Fatalf("exempt-bucket admission failed (ok=%v kind=%d)", ok, kind)
+		}
 		a.recordUserFail("admin", "10.1.1.5")
 	}
 	// Operator logs in again: the exemption re-mints, the count resets.
 	a.loginSuccess("admin", "10.1.1.5")
 	for i := 0; i < knownGoodRevokeFails-1; i++ {
+		if ok, _, kind := a.beginUserAttempt("admin", "10.1.1.5"); !ok || kind != 2 {
+			t.Fatalf("exempt-bucket admission failed (ok=%v kind=%d)", ok, kind)
+		}
 		a.recordUserFail("admin", "10.1.1.5")
 	}
 	a.loginThrottle.Lock()
@@ -1219,7 +1230,11 @@ func TestKnownGoodRevocationScopedToPair(t *testing.T) {
 	a.loginSuccess("admin", "10.1.2.5")
 	a.loginThrottle.userLock["admin"] = time.Now().Add(time.Hour)
 
+	// m-7: charge rides admission (kind 2), not recordUserFail.
 	for i := 0; i < knownGoodRevokeFails; i++ {
+		if ok, _, kind := a.beginUserAttempt("admin", "10.1.1.5"); !ok || kind != 2 {
+			t.Fatalf("exempt-bucket admission failed (ok=%v kind=%d)", ok, kind)
+		}
 		a.recordUserFail("admin", "10.1.1.5")
 	}
 	a.loginThrottle.Lock()

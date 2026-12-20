@@ -720,6 +720,14 @@ func (pw *ProbeWorker) statsFor(id string, nowUnix int64) *SensorStats {
 	if !ok {
 		return nil
 	}
+	return pw.statsForSeries(s, nowUnix)
+}
+
+// statsForSeries computes one cached series' stats under its per-series
+// read lock (the re-anchoring walk + computeSensorStats). statsFor and the
+// batched GetStatsFor share it (m-6) — the batch does ONE global-lock
+// acquisition for the lookups, then this per series.
+func (pw *ProbeWorker) statsForSeries(s *probeSeries, nowUnix int64) *SensorStats {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	if s.len() == 0 {
@@ -768,6 +776,34 @@ func (pw *ProbeWorker) statsFor(id string, nowUnix int64) *SensorStats {
 // Pure read — no DB.
 func (pw *ProbeWorker) GetStats(id string) *SensorStats {
 	return pw.statsFor(id, time.Now().Unix())
+}
+
+// GetStatsFor computes a batch under ONE statsMu acquisition + ONE
+// timestamp (m-6): handleSensors called GetStats per sensor — up to
+// 1,000 global-lock cycles + time.Now() calls per 5s poll. The per-series
+// scan locks stay per-series (distinct mutexes, same as statsFor).
+func (pw *ProbeWorker) GetStatsFor(ids []string) map[string]*SensorStats {
+	out := make(map[string]*SensorStats, len(ids))
+	if len(ids) == 0 {
+		return out
+	}
+	nowUnix := time.Now().Unix()
+	type cached struct {
+		id string
+		s  *probeSeries
+	}
+	pairs := make([]cached, 0, len(ids))
+	pw.statsMu.RLock()
+	for _, id := range ids {
+		if s, ok := pw.statsCache[id]; ok {
+			pairs = append(pairs, cached{id, s})
+		}
+	}
+	pw.statsMu.RUnlock()
+	for _, p := range pairs {
+		out[p.id] = pw.statsForSeries(p.s, nowUnix)
+	}
+	return out
 }
 
 // ResetStatsFor empties one sensor's cached series AND its in-memory
@@ -912,27 +948,11 @@ func computeSensorStats(entries []probeEntry, nowUnix int64, total24, lost24 int
 
 	// Past-hour loss % + avg RTT. The series is ts-sorted, so binary-search
 	// the first entry inside the hour and skip the older tail (before, this scanned all 24h on every poll).
+	// m-6: the accumulation rides the sparkline pass below — ONE scan of
+	// the 1h window per sensor per poll instead of two.
 	h1, l1 := 0, 0
 	var h1sum float64
 	i1 := sort.Search(len(entries), func(i int) bool { return entries[i].ts >= nowUnix-3600 })
-	for _, e := range entries[i1:] {
-		if e.manual {
-			continue
-		}
-		h1++
-		if isLost(e.rtt) {
-			l1++
-		} else {
-			h1sum += float64(e.rtt)
-		}
-	}
-	if h1 > 0 {
-		st.HourLossPct = float64(l1) / float64(h1) * 100
-		if h1-l1 > 0 {
-			avg := roundRTT(h1sum / float64(h1-l1))
-			st.HourRTTAvg = &avg
-		}
-	}
 
 	// Status-window loss: the SAME window deriveStatus uses, so the inspector
 	// can show the number the badge actually came from. Fewer than
@@ -991,6 +1011,13 @@ func computeSensorStats(entries []probeEntry, nowUnix int64, total24, lost24 int
 		if e.manual {
 			continue
 		}
+		// m-6: past-hour loss accumulation (the merged first pass).
+		h1++
+		if isLost(e.rtt) {
+			l1++
+		} else {
+			h1sum += float64(e.rtt)
+		}
 		if e.ts > nowUnix {
 			continue
 		}
@@ -1011,6 +1038,13 @@ func computeSensorStats(entries []probeEntry, nowUnix int64, total24, lost24 int
 				b.minRTT = v
 				b.hasRTT = true
 			}
+		}
+	}
+	if h1 > 0 {
+		st.HourLossPct = float64(l1) / float64(h1) * 100
+		if h1-l1 > 0 {
+			avg := roundRTT(h1sum / float64(h1-l1))
+			st.HourRTTAvg = &avg
 		}
 	}
 	for i := range buckets {

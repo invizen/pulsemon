@@ -2990,8 +2990,8 @@ func TestLoginThrottleKnownGoodHardCapWipe(t *testing.T) {
 //  3. Boundaries stay credential attempts: 32-byte name + 72-byte pw
 //     reach the KDF path (401, charged).
 //  4. No DB touch on the oversized path: with the users table DROPPED,
-//     oversized → 400 (guard runs before the store) while a normal login
-//     → 401 (proves the normal path reaches the store; the asymmetry is
+//     oversized → 413 (the m-7 4 KiB cap runs before the store) while a normal
+//     login → 401 (proves the normal path reaches the store; the asymmetry is
 //     the pin — a post-store guard would let the oversized request hit the same
 //     missing table and answer the 401).
 func TestLoginOversizedCredentialsRejectedPreDB(t *testing.T) {
@@ -3011,14 +3011,23 @@ func TestLoginOversizedCredentialsRejectedPreDB(t *testing.T) {
 	resp := post(`{"username":"`+big+`","password":"pw"}`, "203.0.113.50")
 	body, _ := io.ReadAll(resp.Body)
 	resp.Body.Close()
-	if resp.StatusCode != http.StatusBadRequest || !strings.Contains(string(body), "username exceeds") {
-		t.Fatalf("1 MiB username: %d %s, want 400 username-exceeds (rejected before DB/KDF)", resp.StatusCode, body)
+	// m-7: the 4 KiB credential cap fires BEFORE decode — oversized
+	// bodies are 413 now (earlier than the old post-decode 400).
+	if resp.StatusCode != http.StatusRequestEntityTooLarge || !strings.Contains(string(body), "limit 4096") {
+		t.Fatalf("900 KiB body: %d %s, want 413 limit-4096 (cap before decode)", resp.StatusCode, body)
 	}
-	resp = post(`{"username":"admin","password":"`+big+`"}`, "203.0.113.50")
+	// Validation layer (small body, oversized field): still 400.
+	resp = post(`{"username":"`+strings.Repeat("u", 40)+`","password":"pw"}`, "203.0.113.50")
+	body, _ = io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusBadRequest || !strings.Contains(string(body), "username exceeds") {
+		t.Fatalf("40-char username: %d %s, want 400 username-exceeds (rejected before DB/KDF)", resp.StatusCode, body)
+	}
+	resp = post(`{"username":"admin","password":"`+strings.Repeat("p", 100)+`"}`, "203.0.113.50")
 	body, _ = io.ReadAll(resp.Body)
 	resp.Body.Close()
 	if resp.StatusCode != http.StatusBadRequest || !strings.Contains(string(body), "password exceeds 72 bytes") {
-		t.Fatalf("1 MiB password: %d %s, want 400 password-exceeds", resp.StatusCode, body)
+		t.Fatalf("100-char password: %d %s, want 400 password-exceeds", resp.StatusCode, body)
 	}
 
 	// Uncharged: more oversized attempts than the whole IP budget must
@@ -3026,8 +3035,8 @@ func TestLoginOversizedCredentialsRejectedPreDB(t *testing.T) {
 	for i := 0; i < loginFailMax+2; i++ {
 		resp = post(`{"username":"`+big+`","password":"pw"}`, "203.0.113.50")
 		resp.Body.Close()
-		if resp.StatusCode != http.StatusBadRequest {
-			t.Fatalf("oversized attempt %d: %d, want 400 (oversized rejects must not charge the throttle)", i, resp.StatusCode)
+		if resp.StatusCode != http.StatusRequestEntityTooLarge {
+			t.Fatalf("oversized attempt %d: %d, want 413 (oversized rejects must not charge the throttle)", i, resp.StatusCode)
 		}
 	}
 
@@ -3043,17 +3052,17 @@ func TestLoginOversizedCredentialsRejectedPreDB(t *testing.T) {
 		t.Fatalf("72-byte password: %d, want 401 (boundary is a credential attempt)", resp.StatusCode)
 	}
 
-	// No DB touch: drop the users table; oversized stays 400 (guard runs
-	// before the store), the normal path answers 401 via the store-failure
-	// swallow — a post-store guard would let the oversized request hit the same
-	// table and also answer 401, failing this pin.
+	// No DB touch: drop the users table; oversized stays rejected
+	// pre-store (the 4 KiB cap), the normal path answers 401 via the
+	// store-failure swallow — a post-store guard would let the oversized
+	// request hit the same table and also answer 401, failing this pin.
 	if _, err := db.Exec(`DROP TABLE users`); err != nil {
 		t.Fatal(err)
 	}
 	resp = post(`{"username":"`+big+`","password":"pw"}`, "203.0.113.52")
 	resp.Body.Close()
-	if resp.StatusCode != http.StatusBadRequest {
-		t.Fatalf("oversized login with users table dropped: %d, want 400 (the guard must run before ANY DB work)", resp.StatusCode)
+	if resp.StatusCode != http.StatusRequestEntityTooLarge {
+		t.Fatalf("oversized login with users table dropped: %d, want 413 (the cap must run before ANY DB work)", resp.StatusCode)
 	}
 	resp = post(`{"username":"admin","password":"secretpw"}`, "203.0.113.52")
 	resp.Body.Close()
@@ -4243,8 +4252,8 @@ func TestRecordUserFailHourlyBudgetLocks(t *testing.T) {
 	}
 
 	// Attempt 30: ADMITTED — 29 < 30, so it still gets its KDF.
-	ok, _, reserved := a.beginUserAttempt("admin", "")
-	if !ok || !reserved {
+	ok, _, kind := a.beginUserAttempt("admin", "")
+	if !ok || kind != 1 {
 		t.Fatal("the 30th attempt in the hour must be admitted (budget 29 < 30)")
 	}
 	a.loginThrottle.Lock()
@@ -4260,8 +4269,8 @@ func TestRecordUserFailHourlyBudgetLocks(t *testing.T) {
 
 	// Attempt 31: REFUSED with the 1-hour lockout. The count stays at the
 	// cap and no phantom failure timestamp is appended.
-	ok, _, reserved = a.beginUserAttempt("admin", "")
-	if ok || reserved {
+	ok, _, kind = a.beginUserAttempt("admin", "")
+	if ok || kind != 0 {
 		t.Fatal("the 31st attempt in the hour must be refused with no reservation")
 	}
 	a.loginThrottle.Lock()
@@ -6439,14 +6448,14 @@ func TestRefundUserAttemptReleasesReservation(t *testing.T) {
 	}
 
 	// A disconnect refunds ONE reservation: the window has room again.
-	a.refundUserAttempt("admin")
+	a.refundUserAttempt("admin", "", 1)
 	if ok, _, _ := a.beginUserAttempt("admin", "10.1.1.3"); !ok {
 		t.Fatal("after the refund the window must have room for one more admission")
 	}
 
 	// Refunding back to zero also releases the lockout.
 	for i := 0; i < loginFailMax; i++ {
-		a.refundUserAttempt("admin")
+		a.refundUserAttempt("admin", "", 1)
 	}
 	a.loginThrottle.Lock()
 	_, locked := a.loginThrottle.userLock["admin"]
@@ -8133,18 +8142,25 @@ func TestN3RecordUserFailRespectsTTL(t *testing.T) {
 	a.ensureThrottleMaps()
 	k := knownGoodKey("admin", "10.1.1.5")
 
-	// EXPIRED entry: fails must NOT tally against it (the sweep owns it).
+	// EXPIRED entry: admission must NOT charge the exemption counter (the
+	// pair is no longer exempt; the sweep owns the dead entry). m-7 moved
+	// the charge from recordUserFail (post-KDF) to beginUserAttempt.
 	a.loginThrottle.knownGood[k] = time.Now().Add(-2 * knownGoodTTL)
-	a.recordUserFail("admin", "10.1.1.5")
+	if ok, _, kind := a.beginUserAttempt("admin", "10.1.1.5"); !ok || kind != 1 {
+		t.Fatalf("expired known-good pair: admitted=%v kind=%d, want admitted kind=1 (normal reservation)", ok, kind)
+	}
 	if n := a.loginThrottle.knownGoodFails[k]; n != 0 {
-		t.Errorf("recordUserFail tallied %d fails against an EXPIRED knownGood entry, want 0 (n3)", n)
+		t.Errorf("admission charged %d against an EXPIRED knownGood entry, want 0 (n3)", n)
 	}
 
-	// LIVE entry (positive control): fails tally as before.
+	// LIVE entry (positive control): admission charges the exemption's
+	// revocation counter pre-KDF (m-7).
 	a.loginThrottle.knownGood[k] = time.Now()
-	a.recordUserFail("admin", "10.1.1.5")
+	if ok, _, kind := a.beginUserAttempt("admin", "10.1.1.5"); !ok || kind != 2 {
+		t.Fatalf("live known-good pair: admitted=%v kind=%d, want admitted kind=2", ok, kind)
+	}
 	if n := a.loginThrottle.knownGoodFails[k]; n != 1 {
-		t.Errorf("recordUserFail tallied %d fails against a LIVE entry, want 1", n)
+		t.Errorf("admission charged %d against a LIVE entry, want 1", n)
 	}
 }
 

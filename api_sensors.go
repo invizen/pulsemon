@@ -394,6 +394,15 @@ func (s *Server) handleSensors(w http.ResponseWriter, r *http.Request) {
 		// invariant across the loop, so compute it once instead of once
 		// per sensor.
 		redact := s.auth.Enabled() && !s.auth.IsAdmin(r.Context(), s.sessionFrom(r))
+		// m-6: ONE batched stats pass for the fleet (was one GetStats per
+		// sensor: up to 1,000 statsMu locks + time.Now() per 5s poll).
+		activeIDs := make([]string, 0, len(sensors))
+		for _, sn := range sensors {
+			if sn.State == "active" {
+				activeIDs = append(activeIDs, sn.ID)
+			}
+		}
+		statsBatch := s.probeWorker.GetStatsFor(activeIDs)
 		views := make([]SensorView, 0, len(sensors))
 		for _, sn := range sensors {
 			v := SensorView{Sensor: sn}
@@ -404,7 +413,7 @@ func (s *Server) handleSensors(w http.ResponseWriter, r *http.Request) {
 				// In-memory stats (v0.1.18): one map lookup, no per-sensor
 				// SQLite queries. This was 4 queries per sensor per poll —
 				// the N+1 load this release eliminates.
-				v.Stats = s.probeWorker.GetStats(sn.ID)
+				v.Stats = statsBatch[sn.ID]
 			}
 			views = append(views, v)
 		}
