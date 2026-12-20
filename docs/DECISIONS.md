@@ -9651,3 +9651,35 @@ sensor reported, process alive). Sabotage-verified: each vector restored
 -> the named pin reds on its own assertion; tree MD5-verified restored.
 
 **Gate:** gofmt/vet clean; full-package -race green.
+## m4-silent-replay-gating (alerts_state.go, probe.go, 2026-12-19)
+
+**Decision:** The DND-exit replay of swallowed outage alerts is gated
+end to end. The mark fires only when the silent window was the ONLY gate
+that swallowed the transition (shouldMarkSilentSuppressed: in routing
+scope, not a maintenance-era error — replaying those would deliver alerts
+the operator's own gates excluded). Replay reads run FIRST and the marks
+drain only after the reads succeed (a failed read no longer loses them);
+each send passes the unified fire-time gate (alertRetryMayFire), stamps
+alert_state BEFORE sending (an unstamped replay leaves the row stale and
+the next tick's interval check double-alerts), and honors the delivery
+outcome (transient -> one scheduleErrorRetry re-offer, permanent ->
+logged and dropped).
+
+**Why:** Four defects on the replay path: (1) the mark fired on any
+silent-swallowed error transition — out-of-scope sensors and maintenance-
+era errors got marked and replayed at window exit; (2) replay called
+sendAlert with no fire-time gate — a sensor paused, deleted, or routed
+out of scope between window and replay still received the card; (3) the
+marks were nil'd before the status read, so a failed read lost them and
+the outage alerts never replayed; (4) the delivery outcome was discarded —
+a transient provider failure dropped the replayed alert silently, and the
+missing setAlertState stamp double-alerted on the next tick.
+
+**Pinned by:** TestSilentMarkGating (scope/maintenance/shape matrix),
+TestSilentReplayPausedSensorSuppressed (paused at replay: zero hits),
+TestSilentReplayStampsAlertState (fresh error stamp in alertMem + durable
+row, no pre-stamp), TestSilentReplayRetriesTransientFailure (500 ->
+replay + one retry, hits = 2). Sabotage-verified: each vector restored
+-> the named pin reds on its own assertion; tree MD5-verified restored.
+
+**Gate:** gofmt/vet clean; full-package -race green.

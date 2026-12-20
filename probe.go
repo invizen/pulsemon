@@ -2012,7 +2012,9 @@ func (pw *ProbeWorker) doProbe(ctx context.Context, c sensorConfig) {
 	// back on after the window ends, and realert_min=0 has no cadence
 	// either. Mark it; the window-exit edge replays. Path-down (canary)
 	// swallows into its own digest instead, so it is excluded here.
-	if newStatus == "error" && !canaryBlind && alertableTransition(oldStatus, newStatus) && pw.alertSettings().silent {
+	// Only a transition the gates WOULD have delivered but for the
+	// silent window is owed a replay (shouldMarkSilentSuppressed).
+	if pw.shouldMarkSilentSuppressed(c, oldStatus, newStatus, canaryBlind) {
 		pw.markSilentSuppressed(c.id)
 	}
 	if !canaryBlind && pw.alertGates(c) && (alertableTransition(oldStatus, newStatus) || pw.finalRecoveryFromWarning(ctx, c.id, oldStatus, newStatus)) {

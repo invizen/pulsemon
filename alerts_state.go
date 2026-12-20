@@ -54,6 +54,8 @@ var alertStateSelect = func(ctx context.Context, db *store.Store, id string) (st
 
 // markSilentSuppressed records an error transition the silent (DND) gate
 // swallowed (MAJOR-1). Guarded by alertMemMu, same map family as alertMem.
+// Only transitions the gates WOULD have delivered but for the silent
+// window are marked — see shouldMarkSilentSuppressed.
 func (pw *ProbeWorker) markSilentSuppressed(id string) {
 	pw.alertMemMu.Lock()
 	defer pw.alertMemMu.Unlock()
@@ -61,6 +63,23 @@ func (pw *ProbeWorker) markSilentSuppressed(id string) {
 		pw.silentSuppressed = map[string]bool{}
 	}
 	pw.silentSuppressed[id] = true
+}
+
+// shouldMarkSilentSuppressed reports whether a swallowed error transition
+// owes a DND-exit replay: an alertable transition, not path-down-blind,
+// and the silent window the ONLY gate that swallowed it. Out-of-scope
+// sensors and maintenance-era errors were never promised a card —
+// replaying them would deliver alerts the operator's own gates excluded.
+// History: docs/DECISIONS.md -> m4-silent-replay-gating
+func (pw *ProbeWorker) shouldMarkSilentSuppressed(c sensorConfig, oldStatus, newStatus string, canaryBlind bool) bool {
+	if newStatus != "error" || canaryBlind || !alertableTransition(oldStatus, newStatus) {
+		return false
+	}
+	s := pw.alertSettings()
+	if !s.silent || s.maintenance {
+		return false
+	}
+	return pw.shouldAlert(c.id, c.tags)
 }
 
 // replaySilentSuppressed replays the error transitions the silent gate
@@ -73,6 +92,17 @@ func (pw *ProbeWorker) markSilentSuppressed(id string) {
 // card for an outage nobody was told about is the exact confusion this
 // fixes in reverse. Marks drain on replay: a second exit edge (window
 // flapping) must not re-offer the same outage.
+//
+// The reads run FIRST and the marks drain only after they succeed: a
+// failed read must not lose the marks (the outage alerts would never
+// replay). Each send passes the unified fire-time gate
+// (alertRetryMayFire: active, still error, alerts enabled, routing scope)
+// and stamps alert_state BEFORE sending — an unstamped replay leaves the
+// row at the pre-outage stamp and the next tick's interval check reads
+// "elapsed" (a double alert one tick after the replay card). The delivery
+// outcome is honored: transient failures get one delayed re-offer (the
+// live error path's scheduleErrorRetry), permanent refusals are logged.
+// History: docs/DECISIONS.md -> m4-silent-replay-gating
 func (pw *ProbeWorker) replaySilentSuppressed(ctx context.Context) {
 	if pw.db == nil {
 		return
@@ -82,7 +112,6 @@ func (pw *ProbeWorker) replaySilentSuppressed(ctx context.Context) {
 	for id := range pw.silentSuppressed {
 		ids = append(ids, id)
 	}
-	pw.silentSuppressed = nil
 	pw.alertMemMu.Unlock()
 	if len(ids) == 0 {
 		return
@@ -90,27 +119,51 @@ func (pw *ProbeWorker) replaySilentSuppressed(ctx context.Context) {
 	statuses, err := pw.db.SensorStatusesFor(ctx, ids)
 	if err != nil {
 		log.Printf("silent-replay: status read failed: %v", err)
-		return
+		return // marks stay: the next exit edge retries
 	}
 	names, errN := pw.db.SensorNamesFor(ctx, ids)
 	targets, errT := pw.db.SensorTargetsFor(ctx, ids)
 	if errN != nil || errT != nil {
 		log.Printf("silent-replay: name/target read failed: %v %v", errN, errT)
-		return
+		return // marks stay
 	}
+	// Reads succeeded: drain the marks now — only the ids read (a mark
+	// added concurrently during the reads survives).
+	pw.alertMemMu.Lock()
+	for _, id := range ids {
+		delete(pw.silentSuppressed, id)
+	}
+	pw.alertMemMu.Unlock()
 	n := 0
 	for _, id := range ids {
 		st, ok := statuses[id]
 		if !ok || st != "error" {
 			continue // recovered (or deleted) during the window: nothing owed
 		}
+		// Fire-time gate (same as the retry paths): paused / mid-delete /
+		// maintenance / out-of-scope sensors get nothing.
+		if !pw.alertRetryMayFire(id, "error") {
+			continue
+		}
 		name, target := names[id], targets[id]
 		// oldState "up": the card reads as a fresh outage alert, which is
 		// what the operator never got. The real pre-outage status is not
 		// recoverable from the marks, and the direction (error) is what
-		// the card renders.
+		// the card renders. Stamp BEFORE sending (m4-realert-persist-
+		// before-send): a failed write leaves last_ts stale, so sending
+		// anyway double-alerts on the next tick.
+		if !pw.setAlertState(ctx, id, "error", time.Now().UTC()) {
+			continue // deleted or write failed: no stamp, no send
+		}
 		pw.launchAlert(func() {
-			pw.sendAlert(id, name, target, "up", "error", 0)
+			out := pw.sendAlert(id, name, target, "up", "error", 0)
+			if out == deliveryPermanent {
+				log.Printf("silent-replay: sensor %s alert failed permanently on every provider; not retrying", logSafe(id))
+			}
+			if !pw.shouldRetryDelivery(out) {
+				return
+			}
+			pw.scheduleErrorRetry(id, name, target, "up", "error", 0)
 		})
 		n++
 	}

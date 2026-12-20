@@ -192,3 +192,190 @@ func TestMaintWindowsServerTz(t *testing.T) {
 		t.Fatalf("server_tz = %q, want a (UTC±hh:mm) suffix", r.ServerTz)
 	}
 }
+
+// TestSilentMarkGating: the mark fires only when the silent window was
+// the ONLY gate that swallowed the transition — maintenance-era errors
+// and out-of-scope sensors owe no replay (replaying them would deliver
+// alerts the operator's own gates excluded).
+func TestSilentMarkGating(t *testing.T) {
+	db := fcDB(t)
+	pw := NewProbeWorker(db)
+	c := sensorConfig{id: "sg1", name: "gate-one", target: "10.0.0.1", tags: []string{"web"}}
+	// Silent window on, in scope (default "all"), maintenance off: owed.
+	if err := db.SetSetting("silent_active", "1"); err != nil {
+		t.Fatal(err)
+	}
+	pw.reloadAlertSettings()
+	if !pw.shouldMarkSilentSuppressed(c, "up", "error", false) {
+		t.Fatal("silent-swallowed in-scope error must be marked for replay")
+	}
+	// Maintenance era: not owed.
+	if err := db.SetSetting("maintenance_mode", "1"); err != nil {
+		t.Fatal(err)
+	}
+	pw.reloadAlertSettings()
+	if pw.shouldMarkSilentSuppressed(c, "up", "error", false) {
+		t.Fatal("maintenance-era error must not be marked")
+	}
+	if err := db.SetSetting("maintenance_mode", "0"); err != nil {
+		t.Fatal(err)
+	}
+	pw.reloadAlertSettings()
+	// Out of routing scope: not owed.
+	if err := db.SetSetting("alert_scope", "sensors"); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.SetSetting("alert_filter", `["other"]`); err != nil {
+		t.Fatal(err)
+	}
+	pw.reloadAlertSettings()
+	if pw.shouldMarkSilentSuppressed(c, "up", "error", false) {
+		t.Fatal("out-of-scope error must not be marked")
+	}
+	// Positive control: in scope again.
+	if err := db.SetSetting("alert_filter", `["sg1"]`); err != nil {
+		t.Fatal(err)
+	}
+	pw.reloadAlertSettings()
+	if !pw.shouldMarkSilentSuppressed(c, "up", "error", false) {
+		t.Fatal("in-scope filter must mark again")
+	}
+	// Non-owed shapes: never marked.
+	if pw.shouldMarkSilentSuppressed(c, "up", "warning", false) ||
+		pw.shouldMarkSilentSuppressed(c, "up", "error", true) ||
+		pw.shouldMarkSilentSuppressed(c, "error", "error", false) {
+		t.Fatal("non-error / blind / non-alertable shapes must not mark")
+	}
+}
+
+// TestSilentReplayPausedSensorSuppressed: a sensor paused between window
+// and replay gets nothing — the unified fire-time gate owns this, same
+// as the retry paths.
+func TestSilentReplayPausedSensorSuppressed(t *testing.T) {
+	withPlainTransport(t, func() {
+		noRetrySleep(t)
+		db := fcDB(t)
+		pw := NewProbeWorker(db)
+		setRealertMin(t, db, pw, 0)
+		fcSensor(t, db, "srp", "paused-at-replay", "active")
+		var hits atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			hits.Add(1)
+			w.WriteHeader(200)
+		}))
+		defer srv.Close()
+		fcProviders(t, db, map[string]string{"discord": srv.URL})
+		pw.reloadAlertSettings()
+		ctx := context.Background()
+		if err := db.SetSetting("silent_active", "1"); err != nil {
+			t.Fatal(err)
+		}
+		pw.reloadAlertSettings()
+		if _, err := db.Exec(`UPDATE sensors SET status = 'error' WHERE id = 'srp'`); err != nil {
+			t.Fatal(err)
+		}
+		pw.markSilentSuppressed("srp")
+		if err := db.SetSetting("silent_active", ""); err != nil {
+			t.Fatal(err)
+		}
+		pw.reloadAlertSettings()
+		if _, err := db.Exec(`UPDATE sensors SET state = 'paused' WHERE id = 'srp'`); err != nil {
+			t.Fatal(err)
+		}
+		pw.replaySilentSuppressed(ctx)
+		pw.DrainAlerts(3 * time.Second)
+		if got := hits.Load(); got != 0 {
+			t.Fatalf("provider hits = %d, want 0 (paused sensor replayed an alert)", got)
+		}
+	})
+}
+
+// TestSilentReplayStampsAlertState: the replay stamps alert_state BEFORE
+// sending — an unstamped replay leaves the row at the pre-outage stamp,
+// and the next tick's interval check reads "elapsed" and double-alerts
+// one tick after the replay card.
+func TestSilentReplayStampsAlertState(t *testing.T) {
+	withPlainTransport(t, func() {
+		noRetrySleep(t)
+		db := fcDB(t)
+		pw := NewProbeWorker(db)
+		setRealertMin(t, db, pw, 0)
+		fcSensor(t, db, "srs", "stamp-one", "active")
+		srv, _ := statusServer(t, 200)
+		fcProviders(t, db, map[string]string{"discord": srv.URL})
+		pw.reloadAlertSettings()
+		ctx := context.Background()
+		if err := db.SetSetting("silent_active", "1"); err != nil {
+			t.Fatal(err)
+		}
+		pw.reloadAlertSettings()
+		if _, err := db.Exec(`UPDATE sensors SET status = 'error' WHERE id = 'srs'`); err != nil {
+			t.Fatal(err)
+		}
+		pw.markSilentSuppressed("srs")
+		if err := db.SetSetting("silent_active", ""); err != nil {
+			t.Fatal(err)
+		}
+		pw.reloadAlertSettings()
+		// No pre-stamp: the mark is the only trace of the swallowed error.
+		pw.replaySilentSuppressed(ctx)
+		pw.DrainAlerts(3 * time.Second)
+		pw.alertMemMu.Lock()
+		e, ok := pw.alertMem["srs"]
+		pw.alertMemMu.Unlock()
+		if !ok || e.status != "error" || time.Since(e.ts) > time.Minute {
+			t.Fatalf("alertMem after replay = (%+v, %v), want a fresh error stamp", e, ok)
+		}
+		var status string
+		if err := db.QueryRow(`SELECT status FROM alert_state WHERE sensor_id = 'srs'`).Scan(&status); err != nil {
+			t.Fatalf("durable alert_state row: %v", err)
+		}
+		if status != "error" {
+			t.Fatalf("durable status = %q, want error", status)
+		}
+	})
+}
+
+// TestSilentReplayRetriesTransientFailure: a transient provider failure
+// during replay gets one delayed re-offer (the live error path's
+// scheduleErrorRetry) — the outcome is no longer discarded.
+func TestSilentReplayRetriesTransientFailure(t *testing.T) {
+	withPlainTransport(t, func() {
+		// noRetrySleep kills the IN-BAND postJSON retries: the second
+		// hit can then ONLY come from the outer scheduleErrorRetry, so
+		// the pin discriminates the outcome handling (a withRecovery-
+		// RetryDelay-only setup lets the 2s/10s in-band retries fake
+		// the second hit on the unpatched code too).
+		noRetrySleep(t)
+		db := fcDB(t)
+		pw := NewProbeWorker(db)
+		setRealertMin(t, db, pw, 0)
+		fcSensor(t, db, "srr", "retry-one", "active")
+		srv, hits := statusServer(t, 500) // transient: retryable
+		fcProviders(t, db, map[string]string{"discord": srv.URL})
+		pw.reloadAlertSettings()
+		ctx := context.Background()
+		if err := db.SetSetting("silent_active", "1"); err != nil {
+			t.Fatal(err)
+		}
+		pw.reloadAlertSettings()
+		if _, err := db.Exec(`UPDATE sensors SET status = 'error' WHERE id = 'srr'`); err != nil {
+			t.Fatal(err)
+		}
+		pw.markSilentSuppressed("srr")
+		if err := db.SetSetting("silent_active", ""); err != nil {
+			t.Fatal(err)
+		}
+		pw.reloadAlertSettings()
+		pw.replaySilentSuppressed(ctx)
+		// Poll past the outer retry delay.
+		deadline := time.Now().Add(2 * time.Second)
+		for hits.Load() < 2 && time.Now().Before(deadline) {
+			time.Sleep(10 * time.Millisecond)
+		}
+		pw.DrainAlerts(3 * time.Second)
+		if got := hits.Load(); got != 2 {
+			t.Fatalf("provider hits = %d, want 2 (replay + one transient retry)", got)
+		}
+	})
+}
