@@ -71,7 +71,19 @@ type canaryState struct {
 	since    time.Time         // path-down start; zero = booted into the outage
 	entry    []canarySensorRef // active sensors at entry (digest baseline)
 	checking bool
-	resultCh chan bool // single-flight verdict for concurrent error transitions
+	active   *canaryCall // in-flight check; waiters block on call.done, not a value channel
+}
+
+// canaryCall is one in-flight single-flight check. Waiters close over the
+// pointer and block on done; the leader sets ok and closes done ONCE, so
+// EVERY waiter wakes with the verdict. A buffered value channel cannot do
+// this: one send satisfies one waiter and callers #3..N block on the
+// channel forever — a deadlock exactly during the multi-sensor outage the
+// canary exists for.
+// History: docs/DECISIONS.md -> c1-canary-singleflight-broadcast
+type canaryCall struct {
+	done chan struct{}
+	ok   bool
 }
 
 // canaryPingFunc is the test seam for one gateway ping.
@@ -125,28 +137,32 @@ func (pw *ProbeWorker) canaryClassify(ctx context.Context) bool {
 	cw := &pw.canary
 	cw.mu.Lock()
 	if cw.checking {
-		ch := cw.resultCh
+		call := cw.active
 		cw.mu.Unlock()
 		select {
-		case ok := <-ch:
-			return ok
+		case <-call.done:
+			return call.ok
 		case <-ctx.Done():
 			return false
 		}
 	}
 	cw.checking = true
-	cw.resultCh = make(chan bool, 1)
+	call := &canaryCall{done: make(chan struct{})}
+	cw.active = call
 	cw.mu.Unlock()
 
 	ok := pw.canaryProbe(ctx)
 
 	cw.mu.Lock()
 	cw.checking = false
-	ch := cw.resultCh
-	cw.resultCh = nil
+	cw.active = nil
 	wasDown := cw.down
 	cw.mu.Unlock()
-	ch <- ok
+	// ok is set BEFORE close: waiters read it only after <-done, and the
+	// close/receive pair is the happens-before edge. Closing wakes all
+	// waiters; a single channel send would wake only one.
+	call.ok = ok
+	close(call.done)
 
 	switch {
 	case !ok && !wasDown:

@@ -9409,3 +9409,31 @@ wrong index mentally.
 comments were the source of truth for the rewrite).
 **Gate:** gofmt/vet/build clean (the comment is the only compiled
 change).
+
+## c1-canary-singleflight-broadcast (canary.go, 2026-12-19)
+
+**Decision:** canaryClassify's single-flight verdict is now a broadcast
+call: canaryState.active is a *canaryCall{done chan struct{}, ok bool};
+the leader allocates it under the lock, runs the probe, then sets ok and
+closes done ONCE — waking EVERY waiter. Waiters select on call.done /
+ctx.Done and read call.ok after the close (happens-before via the
+close/receive pair). The old shape (buffered-1 chan bool, single send,
+never closed) satisfied exactly one waiter.
+
+**Why:** The canary exists for the multi-sensor outage — the exact moment
+3+ sensors transition to error inside the check window. Pre-fix, callers
+#3..N blocked on <-ch forever inside doProbe: those sensors permanently
+stopped probing, recording history, recovering, and alerting until
+process shutdown. TestCanarySingleFlight only spawned 2 goroutines
+(1 leader + 1 waiter), masking it.
+
+**Pinned by:** TestCanarySingleFlightBroadcast — 4 concurrent callers on
+the unreachable fixture; discriminator is elapsed time (fixed shape:
+every caller returns in ms, the probe spanning canaryRetries pings at
+the 1ms test gap; a pre-fix straggler parks until the 2s ctx deadline).
+Every caller's verdict is asserted (unreachable => false).
+TestCanarySingleFlight keeps pinning the shared ping count (one check,
+canaryRetries pings). Sabotage-verified: buffered-1 shape restored ->
+the broadcast pin reds; tree MD5-verified restored.
+
+**Gate:** gofmt/vet clean; full-package -race green (Commit (backfilled)).

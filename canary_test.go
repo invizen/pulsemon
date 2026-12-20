@@ -138,6 +138,43 @@ func TestCanarySingleFlight(t *testing.T) {
 	}
 }
 
+// TestCanarySingleFlightBroadcast: >=3 concurrent error transitions must
+// ALL wake with the shared verdict. The pre-fix shape (buffered-1
+// resultCh, one send, no close) satisfied the first waiter and left
+// callers #3..N blocked on the channel until ctx death — TestCanarySingleFlight
+// only spawns 2 goroutines, which cannot see it. Discriminator: elapsed
+// time. The unreachable fixture's probe spans canaryRetries pings (ms with
+// the 1ms test gap), so on the fixed shape every caller returns in ms; a
+// pre-fix straggler parks until the 2s ctx deadline. The verdict is false
+// for both shapes (unreachable), so elapsed is the only observable.
+func TestCanarySingleFlightBroadcast(t *testing.T) {
+	f := newCanaryFixture(t, false)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	const n = 4
+	var wg sync.WaitGroup
+	results := make([]bool, n)
+	elapsed := make([]time.Duration, n)
+	for i := 0; i < n; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			start := time.Now()
+			results[i] = f.pw.canaryClassify(ctx)
+			elapsed[i] = time.Since(start)
+		}(i)
+	}
+	wg.Wait()
+	for i := 0; i < n; i++ {
+		if elapsed[i] >= time.Second {
+			t.Fatalf("caller %d took %v — blocked on the single-flight verdict until the ctx deadline; the buffered-1 shape wakes only ONE waiter", i, elapsed[i])
+		}
+		if results[i] {
+			t.Fatalf("caller %d: unreachable verdict expected, got reachable", i)
+		}
+	}
+}
+
 func TestCanaryCheckOnTransitionGuard(t *testing.T) {
 	f := newCanaryFixture(t, true)
 	pw := f.pw
