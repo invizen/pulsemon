@@ -10354,3 +10354,13 @@ restored.
 **Pinned by:** `TestWarmStatsSingleClearPreservesOtherSensors` — a two-sensor warm with one mid-warm clear preserves the other sensor and leaves no map after warm or a later runtime clear; `TestWarmStatsFleetClearStillSkipsEverySensor` — a fleet clear still invalidates both sensors. Existing `TestM14WarmPublishSkipsClearedSensor` and `TestM14CarryOverKeepsSameMsTwins` remain green. Sabotage-verified in separate scratch trees: restoring the old sequence guard blanks the other sensor; restoring runtime map allocation trips the leak assertion.
 
 **Gate:** gofmt/vet clean; full-package -race green.
+
+## knowngood-admission-cap (auth_throttle.go, 2026-12-20)
+
+**Decision:** `beginUserAttempt` reserves the known-good exemption only while `knownGoodFails[k] < knownGoodRevokeFails`. Once that atomic admission budget is spent, later burst members fall through to the per-username lockout, rolling-window, and hourly gates instead of receiving another KDF exemption. The known-good entry remains intact until `recordUserFail` enforces revocation, preserving refunds and successful-request behavior.
+
+**Why:** the pre-KDF charge prevented post-KDF counter races but did not cap how many concurrent requests could be admitted before the first failure revoked the exemption. Under an active account lockout, the old branch returned kind 2 for every burst member and bypassed the lockout entirely.
+
+**Pinned by:** `TestKnownGoodBurstStopsAtRevocationCap` — eight concurrent admissions with cap three and an active user lock produce exactly three kind-2 admissions and five kind-0 refusals, leave `knownGoodFails` at three, and still revoke on `recordUserFail`. Existing `TestKnownGoodChargeAtAdmission`, `TestN3RecordUserFailRespectsTTL`, and `TestDietedFilesStayBelowCommentRatioOne` remain green. Sabotage-verified in a separate scratch tree: removing the cap makes the burst pin fail with eight admissions instead of three.
+
+**Gate:** gofmt/vet clean; full-package -race green (625.679s).

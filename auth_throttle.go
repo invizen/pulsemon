@@ -523,8 +523,13 @@ func (a *AuthState) beginUserAttempt(username, ipBucket string) (bool, time.Dura
 	// refunds via refundUserAttempt(kind=2).
 	k := knownGoodKey(username, ipBucket)
 	if t, ok := a.loginThrottle.knownGood[k]; ok && now.Sub(t) < knownGoodTTL {
-		a.loginThrottle.knownGoodFails[k]++
-		return true, 0, 2
+		if a.loginThrottle.knownGoodFails[k] < knownGoodRevokeFails {
+			a.loginThrottle.knownGoodFails[k]++
+			return true, 0, 2
+		}
+		// Budget spent: fall through to the account gates; recordUserFail
+		// revokes the exemption after the KDF result.
+		// History: docs/DECISIONS.md → knowngood-admission-cap.
 	}
 	if until, ok := a.loginThrottle.userLock[username]; ok {
 		if now.Before(until) {
