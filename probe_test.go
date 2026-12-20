@@ -3104,6 +3104,52 @@ func TestSyncSensorsSpawnsSensorCreatedInGap(t *testing.T) {
 	}
 }
 
+// TestSyncSensorsGapCreatedResumedKeepsMarker pins M13: a sensor created
+// AND resumed inside the read→apply gap (SetPaused(id,false) marks
+// wasPaused + bumps gens) must keep its resume marker through the gap
+// pass's vanished sweep — the unguarded sweep wiped it (gens 1 vs
+// genAtRead 0 => created in the gap), and the next pass then spawned the
+// sensor with resumed==false: an hourly sensor dark for up to an hour
+// instead of the 1s respawn cap.
+// History: docs/DECISIONS.md -> m13-gap-sweep-gen-guard.
+func TestSyncSensorsGapCreatedResumedKeepsMarker(t *testing.T) {
+	db := fcDB(t)
+	pw := NewProbeWorker(db)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	old := syncSensorsGapHook
+	syncSensorsGapHook = func(p *ProbeWorker) {
+		// A brand-new sensor row lands in the gap (created after the
+		// read) and is resumed in the same window.
+		if _, err := db.Exec(`INSERT OR IGNORE INTO sensors (id, name, target, interval_s, timeout_ms, loss_warn, down_after, spike_mult, state, status, created_at)
+			VALUES ('m13new', 'm13new', '10.0.0.2', 5, 1000, 25, 1, 5, 'active', 'up', '2026-01-01T00:00:00Z')`); err != nil {
+			t.Errorf("insert gap sensor: %v", err)
+		}
+		p.SetPaused("m13new", false) // resume: wasPaused marker + gen bump
+	}
+	pw.syncSensors(ctx) // pass 1: the row was created after the read
+	syncSensorsGapHook = old
+
+	if !hasWasPaused(pw, "m13new") {
+		t.Fatal("the gap pass's sweep wiped a sensor created+resumed in the gap (resume marker lost)")
+	}
+	pw.mu.Lock()
+	_, hasGen := pw.gens["m13new"]
+	pw.mu.Unlock()
+	if !hasGen {
+		t.Fatal("the gap pass's sweep wiped the gens entry of a sensor created in the gap")
+	}
+
+	pw.syncSensors(ctx) // pass 2: spawns it — the marker must be consumed
+	if !hasLoop(pw, "m13new") {
+		t.Fatal("gap-created sensor did not spawn on the next pass")
+	}
+	if hasWasPaused(pw, "m13new") {
+		t.Fatal("resume marker not consumed by the spawn")
+	}
+}
+
 // ---- consolidated from probe_tls_budget_test.go ----
 
 // M2 (2026-12-10 review): the TLS handshake draws from the probe's ABSOLUTE

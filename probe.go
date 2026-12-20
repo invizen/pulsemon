@@ -534,6 +534,13 @@ type ProbeWorker struct {
 	// instead of running 4 SQLite queries per sensor per poll.
 	statsMu    sync.RWMutex
 	statsCache map[string]*probeSeries
+	// statsResetSeq / statsResetPerID track history clears under statsMu:
+	// warmStats captures the seq before its read and skips publishing any
+	// sensor cleared after that — a clear landing mid-warm owns the cache,
+	// and the pre-clear series must not resurrect wiped history. Guarded
+	// by statsMu (the map is lazily created).
+	statsResetSeq   uint64
+	statsResetPerID map[string]uint64
 
 	// lastPulse records when each sensor last had a manual "Pulse Now",
 	// enforcing a per-sensor cooldown so an unthrottled stream of pulses
@@ -1032,14 +1039,18 @@ func (pw *ProbeWorker) syncSensors(ctx context.Context) {
 	// leaked forever when the row vanished (deleted while paused, or in
 	// the gap), and defeated recordProbe's ghost-series guard for the id.
 	// Same for a gens entry SetPaused created for an id that never
-	// reached the sync pass. Sweep both on a COMPLETE read.
+	// reached the sync pass. Sweep both on a COMPLETE read. The gen
+	// guard: an id whose gen was CREATED or BUMPED in the read→apply
+	// gap belongs to the op that touched it — wiping it here would
+	// delete a brand-new sensor's resume marker (its next spawn would
+	// then read resumed==false and sit dark for a full interval).
 	for id := range pw.wasPaused {
-		if !seen[id] {
+		if !seen[id] && pw.gens[id] == genAtRead[id] {
 			pw.removeSensorState(id)
 		}
 	}
-	for id := range pw.gens {
-		if !seen[id] {
+	for id, g := range pw.gens {
+		if !seen[id] && g == genAtRead[id] {
 			pw.removeSensorState(id)
 		}
 	}

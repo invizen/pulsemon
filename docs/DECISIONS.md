@@ -9767,3 +9767,13 @@ restored.
 **Pinned by:** TestTLSUploadCertOnlyReprobesEffectivePort — a concurrent port move in the pre-lock→lock window (tlsPreLockSeam) yields 409 with nothing written; a no-move control installs with exactly one probe.
 
 **Gate:** gofmt/vet clean; full -race suite green; sabotage (req.Port-only condition restored) turns the pin red.
+## o-m13-gap-sweep-gen-guard (probe.go, 2026-12-19)
+
+**Decision:** syncSensors' vanished-sensor sweeps (wasPaused and gens) only remove ids whose generation is UNCHANGED since the pass's genAtRead capture — an id created or bumped in the read→apply gap belongs to the op that touched it.
+
+**Why:** The unconditional sweep wiped a brand-new sensor's resume marker (SetPaused(id,false) in the gap: wasPaused + gen bump) — the next pass then spawned it with resumed==false, leaving an hourly sensor dark up to a full interval instead of the 1s respawn cap. Map-zero semantics keep the ghost-marker sweep intact (a marker with no gens entry compares 0==0 and is still wiped).
+
+**Pinned by:** TestSyncSensorsGapCreatedResumedKeepsMarker — a sensor created AND resumed in the gap keeps its marker/gens through the gap pass and spawns cleanly on the next.
+
+**Gate:** gofmt/vet clean; full -race suite green; sabotage (guards removed) turns the pin red.
+
