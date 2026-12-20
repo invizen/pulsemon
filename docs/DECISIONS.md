@@ -9782,7 +9782,7 @@ restored.
 
 **Decision:** postJSON's retry closure stops on a *permanentDeliveryError (errors.As) and returns immediately — the same classification doWebhookPost already applies internally.
 
-**Why:** doWebhookPost wraps an unbuildable request (corrupt webhook URL from env/legacy DB) in permanentDeliveryError precisely so callers stop retrying; the old closure ignored the wrap and burned 3 attempts + the 2s/10s schedule (~12s) inside the per-sensor alert FIFO on EVERY alert. TestM21 drove doWebhookPost directly and missed the caller.
+**Why:** doWebhookPost wraps an unbuildable request (corrupt webhook URL from env/legacy DB) in permanentDeliveryError precisely so callers stop retrying; the old closure ignored the wrap and burned 3 attempts + the 2s/10s schedule (~12s) inside the per-sensor alert FIFO on EVERY alert. TestM21PermanentUrlErr drove doWebhookPost directly and missed the caller.
 
 **Pinned by:** TestM12PostJSONNoRetryPermanentURL — postJSON on a malformed URL surfaces the permanent error in well under the retry schedule's first sleep.
 
