@@ -9,6 +9,8 @@ package store
 // on a confirmed outcome; failures keep it and retry next boot.
 
 import (
+	"context"
+	"database/sql"
 	"errors"
 	"path/filepath"
 	"testing"
@@ -123,7 +125,7 @@ func TestDeferredLegacyTokenMigrationRetriesNextBoot(t *testing.T) {
 
 	// Boot 1: the migration defers on a transient UserCount failure.
 	orig := legacyTokenUserCount
-	legacyTokenUserCount = func(*Store) (int, error) { return 0, errors.New("transient db failure") }
+	legacyTokenUserCount = func(*sql.Conn) (int, error) { return 0, errors.New("transient db failure") }
 	if err := db.InitSchema(); err != nil {
 		t.Fatalf("boot 1 InitSchema: %v", err)
 	}
@@ -146,6 +148,48 @@ func TestDeferredLegacyTokenMigrationRetriesNextBoot(t *testing.T) {
 	}
 	if admin != 1 {
 		t.Fatalf("migrated admin (is_admin=1) missing after the retry: count=%d", admin)
+	}
+}
+
+// TestLegacyTokenMigrationSingleTxInterleaving pins M19.2: the token read,
+// the user-count check, and the admin INSERT run in ONE transaction, so a
+// concurrent pass that clears the token between the count check and the
+// INSERT cannot make the INSERT commit an 'admin' with an EMPTY
+// password_hash (an unusable admin + a destroyed token = a locked-out
+// dashboard). The seam stub replays the old interleaving INSIDE the tx: it
+// clears the token on the pinned conn while the migration is mid-flight.
+// The old shape read the token OUTSIDE the tx and the INSERT's subquery
+// re-read the CURRENT value, so the clear landed before the INSERT and
+// committed hash = ” (this pin goes red there); the new shape read tok
+// under the write lock BEFORE the seam runs, so the INSERT carries the
+// real hash.
+func TestLegacyTokenMigrationSingleTxInterleaving(t *testing.T) {
+	db := legacyTokenFixture(t)
+	const tok = "$2a$10$dummybchashvalue"
+	if err := db.SetSetting("auth_token", tok); err != nil {
+		t.Fatalf("set token: %v", err)
+	}
+	orig := legacyTokenUserCount
+	legacyTokenUserCount = func(c *sql.Conn) (int, error) {
+		// The interleaved concurrent pass: clear the token mid-migration
+		// (on the tx's own conn — a second connection would deadlock on
+		// the write lock the tx holds), report 0 users.
+		if _, err := c.ExecContext(context.Background(), `UPDATE settings SET value = '' WHERE setting_key = 'auth_token'`); err != nil {
+			t.Errorf("interleaved clear: %v", err)
+		}
+		return 0, nil
+	}
+	err := MigrateLegacyAuthToken(db)
+	legacyTokenUserCount = orig
+	if err != nil {
+		t.Fatalf("migration: %v", err)
+	}
+	var hash string
+	if err := db.QueryRow("SELECT password_hash FROM users WHERE username = 'admin'").Scan(&hash); err != nil {
+		t.Fatalf("admin user not migrated: %v", err)
+	}
+	if hash != tok {
+		t.Fatalf("admin password_hash = %q, want the original token — the old out-of-tx read let a concurrent clear land between the count check and the INSERT, committing an empty hash", hash)
 	}
 }
 

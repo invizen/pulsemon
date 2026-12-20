@@ -11,6 +11,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"path/filepath"
 	"pulsemon/internal/store"
 	"strings"
 	"sync"
@@ -722,7 +723,20 @@ func runAuthUser(args []string) dispatchKind {
 		fmt.Fprintln(os.Stderr, authUserUsage)
 		return dExit2
 	}
-	dbPath := dbPathFromEnv()
+	// M19-auth-dbpath: install.sh puts PULSEMON_DB in the systemd unit, not in the
+	// operator's shell — dbPathFromEnv (shell env only, default
+	// /data/pulsemon.db) opened the WRONG store on standard Linux
+	// installs: `pulsemon auth-user add` either failed or wrote to the
+	// wrong DB while the live service stayed in open setup mode.
+	// healthzDBPath adds the unit-env fallback the updater's CLI already
+	// uses; the absolute-path guard mirrors ensureDataDir's server-side
+	// rejection (a relative path would put the secret-holding store in
+	// the CLI's working directory).
+	dbPath := healthzDBPath()
+	if !filepath.IsAbs(dbPath) {
+		fmt.Fprintf(os.Stderr, "auth-user: PULSEMON_DB must be an absolute path (got %q) — refusing to create the secret-holding store in the working directory\n", dbPath)
+		return dExit1
+	}
 	// The same data-dir hardening the server applies in ensureDataDir:
 	// this CLI path opens (and may CREATE) the secret-holding store before
 	// any server boot, so without the umask + file-tightening pass,

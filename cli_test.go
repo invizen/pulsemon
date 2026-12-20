@@ -182,6 +182,45 @@ func TestAuthUserAdd(t *testing.T) {
 	}
 }
 
+// TestAuthUserUnitEnvFallback pins M19.1's first half: install.sh puts
+// PULSEMON_DB in the systemd unit (not the operator's shell), so
+// `pulsemon auth-user add` on a standard Linux install must resolve the
+// unit's PULSEMON_DB — the old shell-only dbPathFromEnv defaulted to
+// /data/pulsemon.db and wrote to the wrong store while the live service
+// stayed in open setup mode.
+func TestAuthUserUnitEnvFallback(t *testing.T) {
+	unitDB := filepath.Join(t.TempDir(), "unit.db")
+	writeTestUnit(t, "[Service]\nEnvironment=PULSEMON_DB="+unitDB+"\n")
+	t.Setenv("PULSEMON_DB", "")
+	if k := dispatch([]string{"pulsemon", "auth-user", "add", "alice", "argv-secret"}); k != dExit0 {
+		t.Fatalf("auth-user add with unit-env DB = %v, want dExit0", k)
+	}
+	if _, err := os.Stat(unitDB); err != nil {
+		t.Fatalf("unit-env DB path not used (stat err = %v) — the CLI wrote the wrong store while the live service stayed in open setup mode", err)
+	}
+}
+
+// TestAuthUserRejectsRelativeDBPath pins M19.1's second half: a relative
+// PULSEMON_DB must be refused (ensureDataDir's server-side guard) — a
+// relative path would put the secret-holding store in the CLI's working
+// directory.
+func TestAuthUserRejectsRelativeDBPath(t *testing.T) {
+	dir := t.TempDir()
+	orig, _ := os.Getwd()
+	if err := os.Chdir(dir); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chdir(orig) })
+	t.Setenv("PULSEMON_DB", "relative-pulsemon.db")
+	stubUnitEnvBus(t, "") // no unit fallback: the shell value is the resolution
+	if k := dispatch([]string{"pulsemon", "auth-user", "list"}); k != dExit1 {
+		t.Fatalf("auth-user list with relative PULSEMON_DB = %v, want dExit1", k)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "relative-pulsemon.db")); !os.IsNotExist(err) {
+		t.Fatal("relative DB path was accepted — store created in the working directory")
+	}
+}
+
 // TestReadPasswordLine pins the stdin reader: strips the trailing newline
 // (and CR), and rejects empty input with a clear error.
 func TestReadPasswordLine(t *testing.T) {

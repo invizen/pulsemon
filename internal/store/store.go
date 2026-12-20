@@ -1683,10 +1683,16 @@ func immediateTx(ctx context.Context, gdb *sql.DB, fn func(c *sql.Conn) error) e
 	return nil
 }
 
-// legacyTokenUserCount is MigrateLegacyAuthToken's UserCount read,
+// legacyTokenUserCount is MigrateLegacyAuthToken's in-tx UserCount read,
 // swappable for tests (seam pattern): a failure here is exactly the
-// transient DB error the deferral semantics exist for.
-var legacyTokenUserCount = func(db *Store) (int, error) { return db.UserCount() }
+// transient DB error the deferral semantics exist for. It runs on the
+// migration's PINNED TX CONN (M19-legacy-tx): the count decision must observe the
+// same write-locked snapshot as the INSERT below it.
+var legacyTokenUserCount = func(c *sql.Conn) (int, error) {
+	var n int
+	err := c.QueryRowContext(context.Background(), "SELECT COUNT(*) FROM users").Scan(&n)
+	return n, err
+}
 
 // MigrateLegacyAuthToken converts a pre-accounts auth_token setting into
 // the "admin" user (the stored hash is already bcrypt, so it verifies
@@ -1698,76 +1704,82 @@ var legacyTokenUserCount = func(db *Store) (int, error) { return db.UserCount() 
 // must stay retryable, and a version stamp would commit on deferral and
 // skip the retry forever — stamping a deferred pass left a token-protected
 // install with 0 users and a dead token, i.e. a fully open dashboard. The
-// token is destroyed ONLY on a confirmed outcome (users already exist, or
-// the INSERT committed): on a UserCount error or an INSERT failure the
-// token stays in place and the next boot retries.
+// token is destroyed ONLY on a confirmed outcome: every failure defers
+// (token kept, retried next start).
 //
-// The write phase is ONE transaction: the admin INSERT (or the zero-admin
-// promotion guarantee) and the bootstrapped flag commit as a unit; the
-// token clear follows as a separate step. A failure mid-phase rolls back
-// WHOLE — a half-migrated state (a user without the flag, a zero-admin
-// install with no credential) is the open-dashboard downgrade this
-// migration exists to prevent. A token-clear failure keeps the token
-// live — the gate stays on token auth, the safe direction — and retries
-// next start. The token READ is also checked: a settings read failure
-// must defer (an unreadable table with a live token is an open
-// dashboard), not read as "no token".
+// The WHOLE migration is ONE transaction (M19-legacy-tx): the token read, the
+// user-count check, the admin INSERT (or the zero-admin promotion
+// guarantee), the bootstrapped flag and the token clear commit as a unit.
+// The old shape read the token and the count OUTSIDE the tx, so a
+// concurrent pass that cleared the token in the window between the count
+// check and the INSERT made the INSERT's subquery commit an 'admin' with
+// password_hash = ” — an unusable admin plus a destroyed token is a
+// locked-out dashboard. Inside the BEGIN IMMEDIATE tx the write lock makes
+// the sequence atomic against concurrent migrators (the same convergent
+// shape as applyMigration). A failure at any step rolls back WHOLE — a
+// half-migrated state (a user without the flag, a zero-admin install with
+// no credential) is the open-dashboard downgrade this migration exists to
+// prevent; the token stays in place and the next boot retries.
 //
 // The migrated 'admin' is inserted with is_admin = 1 directly: this step
 // runs AFTER InitSchema's migration list, so slot 12's oldest-user
 // promotion has already passed.
 func MigrateLegacyAuthToken(db *Store) error {
-	tok, err := db.GetSettingErr("auth_token")
-	if err != nil {
-		log.Printf("WARNING: legacy auth_token migration deferred (token read failed: %v); token kept, retried next start", err)
-		return nil
-	}
-	if tok == "" {
-		return nil
-	}
-	n, err := legacyTokenUserCount(db)
-	if err != nil {
-		log.Printf("WARNING: legacy auth_token migration deferred (user count failed: %v); token kept, retried next start", err)
-		return nil
-	}
 	migratedNewAdmin := false
-	err = db.ImmediateTx(context.Background(), func(c *sql.Conn) error {
+	err := db.ImmediateTx(context.Background(), func(c *sql.Conn) error {
+		ctx := context.Background()
+		// Token read IN the tx: an unreadable settings table must defer
+		// (not read as "no token" — that would destroy the operator's
+		// only credential with zero users migrated).
+		var tok string
+		if err := c.QueryRowContext(ctx, `SELECT value FROM settings WHERE setting_key = 'auth_token'`).Scan(&tok); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				tok = ""
+			} else {
+				return err
+			}
+		}
+		if tok == "" {
+			return nil // nothing to migrate
+		}
+		n, err := legacyTokenUserCount(c)
+		if err != nil {
+			return err
+		}
 		if n == 0 {
 			migratedNewAdmin = true
 			// Seed the admin with the legacy token as its hash so the
 			// install stays authenticated (the user is told to set a new
-			// password in Settings).
-			if _, err := c.ExecContext(context.Background(), `INSERT INTO users (username, password_hash, is_admin, created_at)
-				VALUES ('admin', (SELECT value FROM settings WHERE setting_key = 'auth_token'), 1, ?)`,
-				Now()); err != nil {
+			// password in Settings). The hash comes from the tx-local
+			// tok, not a re-read: under the write lock no concurrent
+			// clear can land between the read and the INSERT (M19-legacy-tx).
+			if _, err := c.ExecContext(ctx, `INSERT INTO users (username, password_hash, is_admin, created_at)
+				VALUES ('admin', ?, 1, ?)`, tok, Now()); err != nil {
 				return err
 			}
 			// This install has been set up — mark it so the gate doesn't
 			// treat a later auth-off state as a fresh install.
-			return setSettingConn(c, "auth_bootstrapped", "1")
+			if err := setSettingConn(c, "auth_bootstrapped", "1"); err != nil {
+				return err
+			}
 		}
 		// The token's owner may already exist as a plain (non-admin)
 		// user — e.g. created via the CLI before any server boot, when
 		// slot 12's promotion pass had no rows to promote. An existing
 		// install must never end up with zero admins, so guarantee one.
-		_, err := c.ExecContext(context.Background(), userAdminPromoteSQL)
-		return err
+		if _, err := c.ExecContext(ctx, userAdminPromoteSQL); err != nil {
+			return err
+		}
+		// Clear the token IN the same tx: insert and clear commit as a
+		// unit, so no window exists between them (M19-legacy-tx).
+		return setSettingConn(c, "auth_token", "")
 	})
 	if err != nil {
-		// The whole write phase rolled back — the token is untouched and
+		// The whole migration rolled back — the token is untouched and
 		// this boot keeps serving with it (no open setup mode). Retry on
 		// the next start.
 		log.Printf("WARNING: legacy auth_token migration deferred (%v); token kept, retried next start", err)
 		return nil
-	}
-	// Clear the token from settings so the gate sees auth off. A
-	// separate step after the tx: a failure here keeps the user row +
-	// flag committed AND the token live — the gate stays on token auth
-	// (the safe direction, never an open dashboard) and retries next start.
-	if err := db.SetSetting("auth_token", ""); err != nil {
-		// The user row + flag committed but the token is still live. The
-		// gate stays on (token auth) and this retries on the next start.
-		return err
 	}
 	if migratedNewAdmin {
 		log.Println("Migrated legacy auth token to the 'admin' user; set a new password in Settings")
