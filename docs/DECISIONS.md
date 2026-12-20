@@ -9737,3 +9737,13 @@ restored.
 **Pinned by:** TestM9RotationBindsToCommittedHash (out-of-band hash change -> fail closed, no session), TestM9RejectPurgesCachesAndSiblings (sibling sessions + both caches gone after the reject), TestM9CreateSessionEvictsAdminCache (recreated non-admin does not inherit the verdict).
 
 **Gate:** gofmt/vet clean; full -race suite green; sabotage of any of the three clauses turns its pin red.
+
+## m10-gzip-flush-guard
+
+**Decision:** gzipResponseWriter.Flush returns immediately when !g.forwarded (guard: `if g.bypass || !g.forwarded`); only an already-started gzip stream flushes.
+
+**Why:** net/http's Flush() before WriteHeader implicitly sends 200 OK — WITHOUT Content-Encoding: gzip — and discards any deferred g.status (201/202/...); because g.forwarded stayed false the next Write then streamed raw gzip bytes into an uncompressed response. The old guard skipped the gz flush but still reached the underlying writer's Flush. The pre-body Flush must be a total no-op.
+
+**Pinned by:** TestM10FlushBeforeBodyKeepsDeferredStatus — through a REAL net/http server (the recorder's Flush is a no-op, so the existing TestM3FlushBeforeBodyCommitsNothing cannot see the defect): a pre-body Flush must leave the deferred 201 + CE + gzip body intact.
+
+**Gate:** gofmt/vet clean; full -race suite green; sabotage (bypass-only guard) turns the pin red.

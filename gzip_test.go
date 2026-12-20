@@ -741,3 +741,46 @@ func TestM3FlushBeforeBodyCommitsNothing(t *testing.T) {
 		t.Fatal("Flush before any body write created the gzip writer")
 	}
 }
+
+// TestM10FlushBeforeBodyKeepsDeferredStatus pins the M10 guard through a
+// REAL net/http server (the recorder's Flush is a no-op, so
+// TestM3FlushBeforeBodyCommitsNothing cannot see the defect): the old
+// Flush reached the underlying writer even before any body byte, and
+// net/http's Flush-before-WriteHeader implicitly sends 200 WITHOUT
+// Content-Encoding: gzip and discards the deferred status — the first
+// Write then streamed raw gzip bytes into an uncompressed response. The
+// pre-body Flush must be a total no-op: the deferred 201 + CE + gzip body
+// survive.
+func TestM10FlushBeforeBodyKeepsDeferredStatus(t *testing.T) {
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gzw := &gzipResponseWriter{ResponseWriter: w}
+		defer gzw.Close()
+		gzw.Flush() // before any body write — must be a no-op
+		gzw.WriteHeader(http.StatusCreated)
+		gzw.Write([]byte(`{"ok":true}`))
+	}))
+	defer ts.Close()
+
+	client := &http.Client{Transport: &http.Transport{DisableCompression: true}}
+	req, _ := http.NewRequest(http.MethodGet, ts.URL, nil)
+	req.Header.Set("Accept-Encoding", "gzip")
+	res, err := client.Do(req)
+	if err != nil {
+		t.Fatalf("GET: %v", err)
+	}
+	defer res.Body.Close()
+	if res.StatusCode != http.StatusCreated {
+		t.Fatalf("status = %d, want 201 — the pre-body Flush committed the headers (implicit 200) and the deferred status was discarded", res.StatusCode)
+	}
+	if ce := res.Header.Get("Content-Encoding"); ce != "gzip" {
+		t.Fatalf("Content-Encoding = %q, want gzip — raw gzip bytes would ride an uncompressed response", ce)
+	}
+	gr, err := gzip.NewReader(res.Body)
+	if err != nil {
+		t.Fatalf("gzip.NewReader: %v", err)
+	}
+	out, _ := io.ReadAll(gr)
+	if string(out) != `{"ok":true}` {
+		t.Fatalf("decoded = %q, want %q", out, `{"ok":true}`)
+	}
+}

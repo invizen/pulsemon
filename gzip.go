@@ -204,13 +204,17 @@ func (g *gzipResponseWriter) Write(b []byte) (int, error) {
 // endpoints (update progress, TLS settings) deliver progress as it is
 // produced, not only at the end.
 func (g *gzipResponseWriter) Flush() {
-	if g.bypass {
+	if g.bypass || !g.forwarded {
 		return
 	}
 	// Do NOT beginBody/ensureGz here: a Flush before any body write
-	// must not commit Content-Encoding: gzip or borrow the writer —
-	// only an already-started gzip stream gets flushed.
-	// History: docs/DECISIONS.md -> m-batch-20261214-minor-m3-gzip-contract.
+	// must not commit headers at all — net/http's Flush() before
+	// WriteHeader implicitly sends 200 OK WITHOUT Content-Encoding:
+	// gzip and discards the deferred g.status, after which the first
+	// Write streams raw gzip bytes into an uncompressed response.
+	// Only an already-started gzip stream gets flushed.
+	// History: docs/DECISIONS.md -> m-batch-20261214-minor-m3-gzip-contract,
+	// m10-gzip-flush-guard.
 	if g.gz != nil {
 		g.gz.Flush()
 	}
