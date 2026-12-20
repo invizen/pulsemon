@@ -655,6 +655,12 @@ var httpClient = &http.Client{
 			return err
 		}
 		if len(checkedIPs) > 0 {
+			// A judged hop is not the operator's exact same-(host, port)
+			// target: do not forward credentials copied by net/http's
+			// redirect header copier. History: docs/DECISIONS.md →
+			// redirect-sensitive-headers.
+			req.Header.Del("Authorization")
+			req.Header.Del("Cookie")
 			// Pin the dial to the checked IP WITHOUT rewriting the URL:
 			// record host → checkedIPs in the per-probe pin map, and the
 			// dial hooks (probeDial / probeDialTLS) dial that IP directly,

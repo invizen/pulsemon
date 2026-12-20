@@ -10374,3 +10374,13 @@ restored.
 **Pinned by:** `TestSessionHashMismatchPreservesCurrentSessions` — a stale token is rejected while a current-hash token remains live and validates, with `removeGen`/`credGen` unchanged and stale caches invalidated; `TestSessionAccountGoneStillWipesUserSessions` — a missing account still deletes all of that user's sessions, preserves another user's session, and performs the generation/cache cleanup. Existing `TestSessionRevokedOnOutBandRecreate`, `TestRotateAbortsWhenUserRemovedMidRotation`, `TestSessionUserDeletedUserRejected`, and `TestDietedFilesStayBelowCommentRatioOne` remain green. Sabotage-verified in separate scratch trees: removing mismatch rejection lets the stale token validate; restoring blanket deletion fails the current-session assertion.
 
 **Gate:** gofmt/vet clean; full-package -race green (628.745s).
+
+## redirect-sensitive-headers (http.go, 2026-12-20)
+
+**Decision:** when `redirectTargetAllowed` takes a judged path (anything other than the exact same-host/same-effective-port fast path), `httpClient.CheckRedirect` deletes `Authorization` and `Cookie` from the next request before recording the checked-IP dial pin. The trusted same-(host, port) path retains those headers. This complements, rather than relaxes, the existing SSRF and DNS-rebinding checks.
+
+**Why:** Go's redirect header copier forwards explicitly set `Authorization` and `Cookie` headers on same-domain and subdomain hops regardless of effective port. Gate-box probes confirmed that behavior for both cross-port and subdomain redirects. The review was overstated for automatically derived URL-userinfo Basic auth: Go already strips that credential on redirects. The current `probeHTTP` request sets `User-Agent` but no explicit Authorization or Cookie, so this is class hardening for the shared client rather than a claim that the present request path already sends those headers. The pin therefore uses explicitly set headers as the discriminator.
+
+**Pinned by:** `TestRedirectStripsSensitiveHeadersOnUntrustedHops` — cross-port and subdomain hops lose both sensitive headers, while the exact same-host/same-port control preserves them; `TestRedirectSameHostCrossPortIsJudged`, `TestProbeHTTPRedirectHopsCarryUA`, and `TestCheckRedirectDowngradeClassification` remain green. Sabotage-verified in a separate scratch tree: removing the two header deletions makes both untrusted-hop assertions fail.
+
+**Gate:** gofmt/vet clean; full-package -race green (626.652s).
