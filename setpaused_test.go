@@ -113,3 +113,61 @@ func TestBulkResumeDropsLoopsForCappedRespawn(t *testing.T) {
 		t.Fatalf("respawned loops = %d, want %d", respawned, len(ids))
 	}
 }
+
+// TestBulkResumeDropsStateForFreshRespawn (C4): SetPausedMany's resume must
+// delete the pw.sensors entry alongside the loop, mirroring Restart and the
+// sync-paused drop. A lingering ProbeState keeps its buffered kick, which
+// SetPaused fills and the respawned loop consumes on its first select —
+// probing immediately and re-creating the phase-lock the loop-drop exists to
+// prevent. Dropping the state forces a fresh ProbeState (empty kick) so the
+// respawn-cap stagger holds. TestBulkResumeDropsLoopsForCappedRespawn only
+// counts loops, so it stays green while the state lingers — this pin is the
+// discriminator.
+// History: docs/DECISIONS.md -> c4-bulkresume-state-lingering
+func TestBulkResumeDropsStateForFreshRespawn(t *testing.T) {
+	db := newTestDB(t)
+	ids := []string{"c4-bulk-a", "c4-bulk-b", "c4-bulk-c"}
+	for _, id := range ids {
+		if _, err := db.Exec(`INSERT INTO sensors (id, name, target, type, interval_s, timeout_ms, loss_warn, down_after, spike_mult, state, status, created_at)
+			VALUES (?, ?, '127.0.0.1', 'icmp', 60, 200, 25, 2, 3, 'active', 'up', ?)`,
+			id, id, time.Now().UTC().Format(time.RFC3339Nano)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	pw := NewProbeWorker(db)
+	pw.probe = func(ctx context.Context, probeType, target string, timeout time.Duration) probeOutcome {
+		return probeOutcome{lost: true}
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	pw.syncSensors(ctx) // live loops + states
+
+	pw.mu.Lock()
+	if len(pw.sensors) != len(ids) {
+		pw.mu.Unlock()
+		t.Fatalf("seeded states = %d, want %d", len(pw.sensors), len(ids))
+	}
+	pw.mu.Unlock()
+
+	pw.SetPausedMany(ids, false)
+
+	pw.mu.Lock()
+	statesAfter := 0
+	for _, id := range ids {
+		if _, ok := pw.sensors[id]; ok {
+			statesAfter++
+		}
+	}
+	pw.mu.Unlock()
+	if statesAfter != 0 {
+		t.Fatalf("states after bulk resume = %d, want 0 — the state lingered and its stale kick would phase-lock the respawn", statesAfter)
+	}
+
+	pw.syncSensors(ctx) // the immediate pass the drop requested
+	pw.mu.Lock()
+	respawned := len(pw.loops)
+	pw.mu.Unlock()
+	if respawned != len(ids) {
+		t.Fatalf("respawned loops = %d, want %d", respawned, len(ids))
+	}
+}

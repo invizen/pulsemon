@@ -9488,3 +9488,30 @@ round it out (no over-reach). Sabotage-verified: ParseRequestURI + no
 '#' refusal restored -> the discriminator reds; tree MD5-verified restored.
 
 **Gate:** gofmt/vet clean; full-package -race green.
+
+## c4-bulkresume-state-lingering (probe.go, 2026-12-19)
+
+**Decision:** SetPausedMany's resume deletes the pw.sensors entry alongside
+each loop it drops (cancel+delete the loop AND delete(pw.sensors, id)),
+mirroring Restart and the sync-paused drop, instead of dropping only the loop.
+Scoped to the dropped-loop branch: a sensor with no live loop already had its
+state deleted by the sync-paused pass, so there is no lingering kick to poison.
+
+**Why:** the m7 resume fix dropped live loops so syncSensors would respawn them
+through the capped path, but it left the ProbeState behind. A lingering state
+keeps its buffered kick channel; SetPaused (called right after the drop) fills
+it, and the respawned loop reuses the state and consumes that stale kick on its
+first select — probing immediately instead of inside the respawn-cap window,
+re-creating the phase-lock the loop-drop exists to prevent. Deleting the state
+forces syncSensors to build a fresh ProbeState (empty kick), so the stagger
+holds. Restart and the sync-paused drop already delete loop+state together;
+SetPausedMany was the odd one out.
+
+**Pinned by:** TestBulkResumeDropsStateForFreshRespawn — after SetPausedMany
+resume, no pw.sensors entry remains for the batch and the respawn still rebuilds
+N loops. TestBulkResumeDropsLoopsForCappedRespawn only counts loops and stays
+green while the state lingers, so it cannot catch this. Sabotage-verified: the
+state delete removed -> the state-lingering assertion reds; tree MD5-verified
+restored.
+
+**Gate:** gofmt/vet clean; full-package -race green.

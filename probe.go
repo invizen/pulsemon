@@ -1137,6 +1137,17 @@ func (pw *ProbeWorker) SetPausedMany(ids []string, paused bool) {
 			if cancel, ok := pw.loops[id]; ok {
 				cancel()
 				delete(pw.loops, id)
+				// Mirror Restart / the sync-paused drop: delete the state
+				// alongside the loop. A lingering ProbeState keeps its
+				// buffered kick, which SetPaused (below) would fill and the
+				// respawned loop would consume on its first select — probing
+				// immediately and re-creating the phase-lock the loop-drop
+				// exists to prevent. A deleted state forces syncSensors to
+				// build a fresh ProbeState (empty kick), so the respawn-cap
+				// stagger holds. Scoped to the dropped-loop branch: a sensor
+				// with no live loop already had its state deleted by the
+				// sync-paused pass, so there is no lingering kick to poison.
+				delete(pw.sensors, id)
 				dropped = true
 			}
 		}
