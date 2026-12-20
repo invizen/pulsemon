@@ -285,8 +285,19 @@ func validateWebhookURLNoDNS(raw string) (string, string, error) {
 	if len(raw) > maxWebhookURLLen {
 		return "", "", fmt.Errorf("URL too long (max %d bytes)", maxWebhookURLLen)
 	}
-	u, err := url.ParseRequestURI(raw)
-	if err != nil {
+	// A fragment (#…) is never delivered to a webhook server, and the two
+	// parsers disagree about it: delivery (http.NewRequestWithContext) uses
+	// url.Parse, which splits '#' off BEFORE reading the authority, while
+	// url.ParseRequestURI does not — so one string can parse as different
+	// hosts at save time vs delivery time (an SSRF differential). Refuse
+	// fragments outright and parse with url.Parse so save-time and
+	// delivery-time agree on the host. History: docs/DECISIONS.md ->
+	// c3-webhook-parser-differential.
+	if strings.Contains(raw, "#") {
+		return "", "", errors.New("webhook URL must not contain a fragment (#)")
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u.Opaque != "" {
 		return "", "", errors.New("not a valid URL")
 	}
 	// strictPort — url.Parse accepts any digit run, so:0 and:99999

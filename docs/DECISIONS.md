@@ -9463,3 +9463,28 @@ and the sensor/state lines survive. Sabotage-verified: raw-target search
 restored -> the password assertion reds; tree MD5-verified restored.
 
 **Gate:** gofmt/vet clean; full-package -race green.
+
+## c3-webhook-parser-differential (webhook.go, 2026-12-19)
+
+**Decision:** validateWebhookURLNoDNS refuses any '#' in the raw URL and
+parses with url.Parse (rejecting Opaque), instead of url.ParseRequestURI.
+
+**Why:** delivery (http.NewRequestWithContext) parses the stored webhook URL
+with url.Parse, which splits a '#' fragment off BEFORE reading the
+authority; url.ParseRequestURI does not split it. The two parsers can read
+different hosts from one string, so a target could pass the save-time SSRF
+checks (blocklist / .local / port / zone) on the host ParseRequestURI saw
+and then be delivered to the host url.Parse saw. Overstated in the review:
+the cited payload (a userinfo host#fragment URL) is already refused by
+ParseRequestURI (probe-verified Go 1.27.4), so the exact exploit does not
+reproduce — but the parser differential is a latent SSRF class, and a
+fragment is never delivered to a webhook server anyway. Refusing '#' and
+matching the delivery parser closes the class.
+
+**Pinned by:** TestWebhookURLRejectsFragment — "http://example.com/#x" is
+accepted by ParseRequestURI (host example.com) and refused here (the
+discriminator), a second fragment-bearing case and a fragment-free control
+round it out (no over-reach). Sabotage-verified: ParseRequestURI + no
+'#' refusal restored -> the discriminator reds; tree MD5-verified restored.
+
+**Gate:** gofmt/vet clean; full-package -race green.

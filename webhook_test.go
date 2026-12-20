@@ -1224,6 +1224,27 @@ func TestValidateWebhookURLCapsLengthAndPort(t *testing.T) {
 	}
 }
 
+// C3 pin: save-time validation must not disagree with the delivery-time
+// parser about the host. validateWebhookURLNoDNS once used url.ParseRequestURI
+// (no fragment split) while delivery (http.NewRequestWithContext) uses url.Parse
+// (splits '#'), so one string could read as different hosts at save vs delivery
+// — an SSRF differential. The fix refuses fragments and parses with url.Parse.
+// "http://example.com/#x" is ACCEPTED by ParseRequestURI (host example.com) and
+// refused here, so it is the discriminator. The finding's userinfo+fragment
+// shape is one instance of the same rule: ANY '#' is refused.
+// History: docs/DECISIONS.md -> c3-webhook-parser-differential
+func TestWebhookURLRejectsFragment(t *testing.T) {
+	if _, _, err := validateWebhookURLNoDNS("http://example.com/#x"); err == nil {
+		t.Error(`validateWebhookURLNoDNS("http://example.com/#x") = nil, want the fragment refusal`)
+	}
+	if _, _, err := validateWebhookURLNoDNS("https://relay.example.com/hook#frag"); err == nil {
+		t.Error(`validateWebhookURLNoDNS("https://relay.example.com/hook#frag") = nil, want the fragment refusal`)
+	}
+	if _, _, err := validateWebhookURLNoDNS("https://example.com/hook"); err != nil {
+		t.Errorf("validateWebhookURLNoDNS(https://example.com/hook) = %v, want nil (no over-reach)", err)
+	}
+}
+
 func TestProviderExtraFieldCaps(t *testing.T) {
 	long := strings.Repeat("x", 257)
 	fine := strings.Repeat("x", 256)
