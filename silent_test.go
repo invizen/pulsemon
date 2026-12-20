@@ -199,3 +199,38 @@ func TestSilentAPIPurpose(t *testing.T) {
 		t.Fatal("bogus-purpose window was stored despite the 400")
 	}
 }
+
+// TestSchedReconcileSilentSnapshotWedge: the reconcile early-return
+// compares BOTH the DB state and the live snapshot. A transient reload
+// failure after the write leaves the snapshot wrong while the DB says
+// "done" — the DB-only comparison wedges: every later tick sees
+// cur == want and never retries, and alerts stay muted for the rest of
+// the window.
+func TestSchedReconcileSilentSnapshotWedge(t *testing.T) {
+	db := newMaintTestDB(t, nil)
+	srv := NewServer(db, NewProbeWorker(db))
+	ctx := context.Background()
+	// The wedge shape: the DB says the window is closed, the snapshot
+	// still says silent — a failed reload after the write is exactly
+	// this, and no reload happens in between.
+	if err := db.SetSetting("silent_active", "1"); err != nil {
+		t.Fatal(err)
+	}
+	srv.probeWorker.reloadAlertSettings()
+	if !srv.probeWorker.alertSettings().silent {
+		t.Fatal("fixture: snapshot must start silent")
+	}
+	if err := db.SetSetting("silent_active", ""); err != nil {
+		t.Fatal(err)
+	}
+	// No reload: the snapshot stays silent.
+	srv.schedReconcileSilent(ctx, nil, map[string]string{silentActiveSetting: ""})
+	if srv.probeWorker.alertSettings().silent {
+		t.Fatal("snapshot still silent after reconcile — the early return trusted the DB alone and wedged")
+	}
+	// Second tick: DB and snapshot agree — the common path, no-op.
+	srv.schedReconcileSilent(ctx, nil, map[string]string{silentActiveSetting: ""})
+	if srv.probeWorker.alertSettings().silent {
+		t.Fatal("snapshot flipped on the agreement tick")
+	}
+}

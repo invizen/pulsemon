@@ -217,9 +217,16 @@ func (s *Server) schedReconcileSilent(ctx context.Context, active []store.MaintW
 	if len(active) > 0 {
 		want = "1"
 	}
+	wantBool := len(active) > 0
 	cur := settings[silentActiveSetting]
-	if cur == want {
-		return // no transition — the common case
+	// Compare BOTH the DB state and the live snapshot before the early
+	// return: a transient reload failure after the write leaves the
+	// snapshot wrong while the DB says "done" — the DB-only comparison
+	// wedges (every later tick sees cur == want and never retries), and
+	// alerts stay muted for the rest of the window. A mismatch retries on
+	// the next tick (the write is idempotent).
+	if cur == want && (s.probeWorker == nil || s.probeWorker.alertSettings().silent == wantBool) {
+		return // no transition and the snapshot agrees — the common case
 	}
 	if err := s.db.SetSettingCtx(ctx, silentActiveSetting, want); err != nil {
 		log.Printf("silent-sched: write state: %v", err)

@@ -9683,3 +9683,25 @@ replay + one retry, hits = 2). Sabotage-verified: each vector restored
 -> the named pin reds on its own assertion; tree MD5-verified restored.
 
 **Gate:** gofmt/vet clean; full-package -race green.
+## m5-silent-reconcile-wedge (maint_sched.go, 2026-12-19)
+
+**Decision:** schedReconcileSilent's early return compares BOTH the DB
+state and the live alert-settings snapshot before skipping the tick. A
+mismatch retries on the next tick (the write is idempotent), so a
+transient reload failure self-heals instead of wedging.
+
+**Why:** The early return compared only the DB setting. When the
+scheduler's own write succeeded but the immediately following
+reloadAlertSettings() failed transiently, the DB said "done" while the
+live snapshot stayed stale — every later tick saw cur == want, returned
+early, and never reloaded. Alerts stayed muted (or, in the mirror case,
+unmuted) for the rest of the window with no recovery path short of
+another settings write or a restart.
+
+**Pinned by:** TestSchedReconcileSilentSnapshotWedge (divergent
+DB/snapshot shape: the reconcile must resync the snapshot; the agreement
+tick stays a no-op). Sabotage-verified: the DB-only early return
+restored -> the pin reds on its own assertion; tree MD5-verified
+restored.
+
+**Gate:** gofmt/vet clean; full-package -race green.
