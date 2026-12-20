@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os/exec"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -224,22 +225,26 @@ func TestInstallAddrUnderscore(t *testing.T) {
 	}
 	// bash -c here is deliberate: the test runs install.sh's OWN grep
 	// against hardcoded fixtures (no external input) — the shell regex is
-	// the artifact under test.
-	for _, tc := range []struct {
-		addr   string
-		wantOK bool
-	}{
-		{"my_host:9299", true},
-		{"host-1.example:9299", true},
-		{":9299", true},
-		{"a\"b", false},
-		{"a\nb", false},
-		{"a b", false},
-	} {
-		cmd := exec.Command("bash", "-c", `printf '%s' "$1" | grep -qzE '^[]0-9A-Za-z._:[-]+$'`, "bash", tc.addr)
-		ok := cmd.Run() == nil
-		if ok != tc.wantOK {
-			t.Errorf("addr %q: gate ok=%v, want %v", tc.addr, ok, tc.wantOK)
+	// the artifact under test. Linux-only: the fixture loop needs a POSIX
+	// shell + GNU grep; the windows-release runner has no bash on PATH
+	// (M17's source-needle check above still pins the fix everywhere).
+	if runtime.GOOS == "linux" {
+		for _, tc := range []struct {
+			addr   string
+			wantOK bool
+		}{
+			{"my_host:9299", true},
+			{"host-1.example:9299", true},
+			{":9299", true},
+			{"a\"b", false},
+			{"a\nb", false},
+			{"a b", false},
+		} {
+			cmd := exec.Command("bash", "-c", `printf '%s' "$1" | grep -qzE '^[]0-9A-Za-z._:[-]+$'`, "bash", tc.addr)
+			ok := cmd.Run() == nil
+			if ok != tc.wantOK {
+				t.Errorf("addr %q: gate ok=%v, want %v", tc.addr, ok, tc.wantOK)
+			}
 		}
 	}
 }
