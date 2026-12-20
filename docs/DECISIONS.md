@@ -9515,3 +9515,31 @@ state delete removed -> the state-lingering assertion reds; tree MD5-verified
 restored.
 
 **Gate:** gofmt/vet clean; full-package -race green.
+
+## c5-installer-path-hijack-and-elevation-dialog (installer/pulsemon.iss, 2026-12-19)
+
+**Decision:** every system tool the elevated installer runs (sc / icacls /
+netsh / cmd / powershell) is resolved against {sys} (System32) via
+ExpandConstant at every call site, never through PATH; the
+PrivilegesRequiredOverridesAllowed=dialog line is removed so admin is
+mandatory.
+
+**Why:** the installer runs elevated (Program Files install + service
+registration). Calling a tool by bare name resolves it through PATH, so a
+rogue tool planted in a user-writable PATH dir ahead of System32 would execute
+with the installer's elevated rights — a local privilege escalation the
+installer itself hands over. {sys} resolves to C:\Windows\System32 regardless
+of PATH. powershell.exe is the one tool NOT in the {sys} root: it lives under
+{sys}\WindowsPowerShell\v1.0, so it is qualified to that full path (a blanket
+{sys}\powershell.exe would not resolve). The dialog override let an operator
+downgrade the elevated install to a non-elevated run, which cannot write Program
+Files or register the service; removing it makes the requirement explicit.
+
+**Pinned by:** TestInstallerQualifiesSystemToolsAgainstSys — the unqualified
+Exec(/RunHidden( call shapes are absent, the {sys}-qualified form is present for
+every tool, and the dialog override is gone. Source-shape pin (the .iss is
+compile-gated by ISCC only on the Windows release workflow). Sabotage-verified:
+qualification reverted + dialog re-added -> the pin reds on all three assertion
+groups; tree MD5-verified restored.
+
+**Gate:** gofmt/vet clean; full-package -race green.

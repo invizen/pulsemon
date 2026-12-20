@@ -34,7 +34,7 @@ func TestC2InstallerAclsUseLocaleIndependentSids(t *testing.T) {
 	if strings.Contains(iss, `NT AUTHORITY\SYSTEM`) {
 		t.Error("installer must not use the NT AUTHORITY\\SYSTEM display name (the *S-1-5-18 SID form is locale-independent)")
 	}
-	if !strings.Contains(iss, `if not RunHidden('icacls.exe', '"' + DataDir`) {
+	if !strings.Contains(iss, `if not RunHidden(ExpandConstant('{sys}\icacls.exe'),`) {
 		t.Error("the data-dir icacls grant must be wrapped in if not RunHidden(...) — a failed hardening must not pass silently")
 	}
 	if !strings.Contains(iss, `MsgBox('Warning: failed to harden data directory permissions.'`) {
@@ -419,6 +419,50 @@ func TestInstallerIsASCII(t *testing.T) {
 		if c > 0x7F {
 			t.Fatalf("installer/pulsemon.iss must be 100%% ASCII (ISCC reads it as ANSI); non-ASCII byte 0x%x at offset %d", c, i)
 		}
+	}
+}
+
+// TestInstallerQualifiesSystemToolsAgainstSys pins C5: every system tool the
+// elevated installer runs (sc / icacls / netsh / cmd / powershell) must be
+// resolved against {sys} (System32) via ExpandConstant, never through PATH —
+// a rogue tool planted in a user-writable PATH dir ahead of System32 would
+// execute with the installer's elevated rights. The elevation-downgrade
+// dialog override is also gone: admin is mandatory (Program Files + service
+// registration). Source-shape pin — the .iss is compile-gated by ISCC only on
+// the Windows release workflow, so this is the only gate-side teeth.
+// History: docs/DECISIONS.md -> c5-installer-path-hijack-and-elevation-dialog
+func TestInstallerQualifiesSystemToolsAgainstSys(t *testing.T) {
+	iss := readSource(t, "installer/pulsemon.iss")
+	// Unqualified call shapes must be gone. The Exec(/RunHidden( prefix keeps
+	// a comment or a PowerShell command string that merely mentions a tool from
+	// satisfying (or tripping) the check.
+	for _, bare := range []string{
+		`Exec('sc.exe'`, `RunHidden('sc.exe'`,
+		`Exec('icacls.exe'`, `RunHidden('icacls.exe'`,
+		`Exec('netsh.exe'`, `RunHidden('netsh.exe'`,
+		`Exec('cmd.exe'`, `RunHidden('cmd.exe'`,
+		`Exec('powershell.exe'`, `RunHidden('powershell.exe'`,
+	} {
+		if strings.Contains(iss, bare) {
+			t.Errorf("installer must not call a system tool unqualified (%s) — resolve it against {sys}, never PATH (a PATH-hijacked tool runs elevated)", bare)
+		}
+	}
+	// The {sys}-qualified form must be present for every tool (powershell.exe
+	// lives under {sys}\WindowsPowerShell\v1.0, not the {sys} root).
+	for _, qual := range []string{
+		`ExpandConstant('{sys}\sc.exe')`,
+		`ExpandConstant('{sys}\icacls.exe')`,
+		`ExpandConstant('{sys}\netsh.exe')`,
+		`ExpandConstant('{sys}\cmd.exe')`,
+		`ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe')`,
+	} {
+		if !strings.Contains(iss, qual) {
+			t.Errorf("installer must resolve this tool against {sys} via ExpandConstant, not PATH: %s", qual)
+		}
+	}
+	// The elevation-downgrade dialog is gone (admin is mandatory).
+	if strings.Contains(iss, "PrivilegesRequiredOverridesAllowed=dialog") {
+		t.Error("installer must not allow an elevation downgrade (PrivilegesRequiredOverridesAllowed=dialog) — Program Files + service registration require admin")
 	}
 }
 

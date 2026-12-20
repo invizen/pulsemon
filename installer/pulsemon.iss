@@ -38,7 +38,6 @@ ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 ; Admin is required: Program Files install + service registration.
 PrivilegesRequired=admin
-PrivilegesRequiredOverridesAllowed=dialog
 OutputDir=output
 OutputBaseFilename=pulsemon-setup-{#MyAppVersion}
 Compression=lzma2/max
@@ -91,6 +90,10 @@ begin
   Result := ExpandConstant('{commonappdata}\Pulsemon');
 end;
 
+// Helper tools are resolved against {sys} (System32) at every call site,
+// never through PATH: the installer runs elevated, and a rogue tool in a
+// user-writable PATH dir ahead of System32 would run with those rights.
+// powershell.exe lives under {sys}\WindowsPowerShell\v1.0, not {sys} root.
 // Run a command to completion, hidden. Returns True on exit code 0.
 function RunHidden(exe, params: string): Boolean;
 var
@@ -105,7 +108,7 @@ var
   rc: Integer;
 begin
   // sc query exits 0 only when the service exists.
-  Exec('sc.exe', 'query ' + ServiceName, '', SW_HIDE, ewWaitUntilTerminated, rc);
+  Exec(ExpandConstant('{sys}\sc.exe'), 'query ' + ServiceName, '', SW_HIDE, ewWaitUntilTerminated, rc);
   Result := (rc = 0);
 end;
 
@@ -142,12 +145,12 @@ begin
   // static form, and NT SERVICE\<name> resolves via the SCM, not the
   // locale table. The grant's return value IS checked: a failed
   // hardening must not pass silently.
-  if not RunHidden('icacls.exe', '"' + DataDir() + '" /T /inheritance:r /grant "NT SERVICE\Pulsemon:(OI)(CI)(M)" /grant "*S-1-5-32-544:(OI)(CI)(F)"') then
+  if not RunHidden(ExpandConstant('{sys}\icacls.exe'), '"' + DataDir() + '" /T /inheritance:r /grant "NT SERVICE\Pulsemon:(OI)(CI)(M)" /grant "*S-1-5-32-544:(OI)(CI)(F)"') then
     MsgBox('Warning: failed to harden data directory permissions.', mbError, MB_OK);
   // Drop the explicit SYSTEM grant a pre-VSA installer left behind (fresh
   // installs have none; the /remove on a missing entry is best-effort -
   // failure here is expected and ignored).
-  RunHidden('icacls.exe', '"' + DataDir() + '" /T /remove "*S-1-5-18"');
+  RunHidden(ExpandConstant('{sys}\icacls.exe'), '"' + DataDir() + '" /T /remove "*S-1-5-18"');
 end;
 
 procedure GrantServiceSelfAccess;
@@ -188,7 +191,7 @@ begin
   // what the self-update depends on.
   // History: docs/DECISIONS.md -> windows-vsa-scm-rights,
   //          windows-recovery-restart
-  if not Exec('powershell.exe',
+  if not Exec(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'),
     '-NoProfile -Command "$a = New-Object System.Security.Principal.NTAccount ''NT SERVICE\Pulsemon''; $sid = $a.Translate([System.Security.Principal.SecurityIdentifier]).Value; $sddl = ''D:(A;;CCLCSWRPWPDTLOCRRC;;;SY)(A;;CCDCLCSWRPWPDTLOCRSDRCWDWO;;;BA)(A;;CCLCSWLOCRRC;;;IU)(A;;CCLCSWLOCRRC;;;SU)(A;;CCLCSWLOCRRC;;;'' + $sid + '')S:(AU;FA;CCDCLCSWRPWPDTLOCRSDRCWDWO;;;WD)''; sc.exe sdset ' + ServiceName + ' $sddl; if ($LASTEXITCODE -ne 0) { exit 1 }; if ((sc.exe sdshow ' + ServiceName + ') -notmatch [regex]::Escape($sid)) { exit 2 }; exit 0"',
     '', SW_HIDE, ewWaitUntilTerminated, rc) or (rc <> 0) then
     MsgBox('The Pulsemon service was installed, but its virtual account could not be granted its service-query rights (it falls back to the standard grant; the monitor works).' #13#10 +
@@ -214,7 +217,7 @@ function WaitForServiceStopped(): Boolean;
 var
   rc: Integer;
 begin
-  Result := Exec('powershell.exe',
+  Result := Exec(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'),
     '-NoProfile -Command "$deadline = (Get-Date).AddSeconds(35); while ((Get-Date) -lt $deadline) { $svc = Get-Service -Name ' + ServiceName + ' -ErrorAction SilentlyContinue; if (-not $svc -or $svc.Status -eq ''Stopped'') { exit 0 }; Start-Sleep -Seconds 1 }; exit 1"',
     '', SW_HIDE, ewWaitUntilTerminated, rc) and (rc = 0);
   if not Result then
@@ -241,19 +244,19 @@ begin
   // registration is replaced by the obj= "NT SERVICE\Pulsemon" create below.
   if ServiceExists() then
   begin
-    RunHidden('sc.exe', 'stop ' + ServiceName);
+    RunHidden(ExpandConstant('{sys}\sc.exe'), 'stop ' + ServiceName);
     // sc stop is asynchronous: wait for STOPPED before deleting the
     // registration (the stop in PrepareToInstall already waited; this is
     // the safety-net path - see WaitForServiceStopped).
     WaitForServiceStopped;
-    RunHidden('sc.exe', 'delete ' + ServiceName);
+    RunHidden(ExpandConstant('{sys}\sc.exe'), 'delete ' + ServiceName);
   end;
   // obj= "NT SERVICE\Pulsemon": the service runs as its own VIRTUAL service
   // account - least privilege, no local account, no password to manage,
   // auditable by name. The SCM materializes the VSA at create time. ICMP
   // needs no elevation (unprivileged SOCK_DGRAM), so no probe path depends
   // on the full-privilege rights the old registration carried.
-  if not RunHidden('sc.exe',
+  if not RunHidden(ExpandConstant('{sys}\sc.exe'),
       'create ' + ServiceName +
       // binPath= with an escaped-inner-quote form: sc.exe strips ONE
       // layer of outer quotes, so the bare "..." form writes an UNQUOTED
@@ -285,21 +288,21 @@ begin
   // Deliberate: a compromised service can replace its own binary -
   // inherent to self-update; the update flow verifies sha256 + ed25519
   // signature BEFORE the swap, so this adds no network-facing surface.
-  RunHidden('icacls.exe', '"' + ExpandConstant('{app}') + '" /T /grant "NT SERVICE\Pulsemon:(OI)(CI)(M)"');
-  RunHidden('sc.exe', 'description ' + ServiceName + ' ' + #34 + 'Pulsemon network monitor (ICMP sensor dashboard)' + #34);
+  RunHidden(ExpandConstant('{sys}\icacls.exe'), '"' + ExpandConstant('{app}') + '" /T /grant "NT SERVICE\Pulsemon:(OI)(CI)(M)"');
+  RunHidden(ExpandConstant('{sys}\sc.exe'), 'description ' + ServiceName + ' ' + #34 + 'Pulsemon network monitor (ICMP sensor dashboard)' + #34);
   // Restart the service automatically if it crashes (10s, 30s, 60s
   // delays). CRASH SAFETY NET (2026-11-24, windows-update-staged): a
   // crashed service comes back automatically. The in-dashboard
   // self-update does NOT depend on it - it stages the binary and hands
   // the operator the restart (the VSA cannot start its own service,
   // integrity-enforced).
-  RunHidden('sc.exe', 'failure ' + ServiceName +
+  RunHidden(ExpandConstant('{sys}\sc.exe'), 'failure ' + ServiceName +
     ' reset= 86400 actions= restart/10000/restart/30000/restart/60000');
 end;
 
 procedure StartService;
 begin
-  RunHidden('sc.exe', 'start ' + ServiceName);
+  RunHidden(ExpandConstant('{sys}\sc.exe'), 'start ' + ServiceName);
 end;
 
 // Open the dashboard port (9299) in Windows Firewall so the dashboard is
@@ -310,8 +313,8 @@ end;
 // would expose the dashboard to that network. The homelab LAN is private.
 procedure OpenFirewallPort;
 begin
-  RunHidden('netsh.exe', 'advfirewall firewall delete rule name=pulsemon');
-  if not RunHidden('netsh.exe',
+  RunHidden(ExpandConstant('{sys}\netsh.exe'), 'advfirewall firewall delete rule name=pulsemon');
+  if not RunHidden(ExpandConstant('{sys}\netsh.exe'),
       'advfirewall firewall add rule name=pulsemon dir=in action=allow protocol=TCP localport=9299 profile=private,domain') then
     MsgBox('Could not open firewall port 9299. The dashboard still works on this' #13#10 +
            'machine (http://localhost:9299); add a firewall rule for LAN access.',
@@ -321,7 +324,7 @@ end;
 // Remove the firewall rule on uninstall.
 procedure RemoveFirewallPort;
 begin
-  RunHidden('netsh.exe', 'advfirewall firewall delete rule name=pulsemon');
+  RunHidden(ExpandConstant('{sys}\netsh.exe'), 'advfirewall firewall delete rule name=pulsemon');
 end;
 
 // Ask the service whether it is answering on its HTTP port. PowerShell
@@ -331,7 +334,7 @@ function HealthzAlive(): Boolean;
 var
   rc: Integer;
 begin
-  Result := Exec('powershell.exe',
+  Result := Exec(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'),
     '-NoProfile -Command "try { $r = Invoke-WebRequest -UseBasicParsing -Uri ''http://localhost:9299/api/healthz'' -TimeoutSec 2; if ($r.StatusCode -eq 200) { exit 0 } else { exit 1 } } catch { exit 1 }"',
     '', SW_HIDE, ewWaitUntilTerminated, rc) and (rc = 0);
 end;
@@ -399,7 +402,7 @@ begin
   // cmd.exe /C del via the same Exec + exit-code shape the rest of this
   // script already relies on (best-effort: a failed delete must not block
   // the install, but the operator must hear about the stranded secrets).
-  if not RunHidden('cmd.exe', '/C del /F /Q "' + preupdate + '"') then
+  if not RunHidden(ExpandConstant('{sys}\cmd.exe'), '/C del /F /Q "' + preupdate + '"') then
     MsgBox('Warning: could not remove the pre-upgrade database copy (' + preupdate + '). It contains database secrets - delete it manually.', mbInformation, MB_OK);
 end;
 
@@ -407,12 +410,12 @@ procedure StopAndDeleteService;
 begin
   if not ServiceExists() then
     Exit;
-  RunHidden('sc.exe', 'stop ' + ServiceName);
+  RunHidden(ExpandConstant('{sys}\sc.exe'), 'stop ' + ServiceName);
   // sc stop is asynchronous: wait for the SCM to report STOPPED (up to 35s)
   // before deleting the registration (a delete against a not-yet-stopped
   // service is deferred by the SCM; see WaitForServiceStopped).
   WaitForServiceStopped;
-  RunHidden('sc.exe', 'delete ' + ServiceName);
+  RunHidden(ExpandConstant('{sys}\sc.exe'), 'delete ' + ServiceName);
 end;
 
 // Copy the SQLite DB to pulsemon.db.preupdate as a pre-upgrade safety
@@ -442,7 +445,7 @@ begin
   NeedsRestart := False; // the service restart is handled in ssPostInstall
   if ServiceExists() then
   begin
-    RunHidden('sc.exe', 'stop ' + ServiceName);
+    RunHidden(ExpandConstant('{sys}\sc.exe'), 'stop ' + ServiceName);
     // sc stop is asynchronous: wait for STOPPED (up to 35s, the graceful
     // shutdown can drain for 30s) so the .exe handle is released before
     // the overwrite and the DB copy below is a consistent snapshot.

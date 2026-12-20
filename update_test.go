@@ -6771,7 +6771,7 @@ func TestInstallerWaitsForServiceStopped(t *testing.T) {
 		if body == "" {
 			t.Fatalf("%s not found in installer/pulsemon.iss", proc)
 		}
-		if !strings.Contains(body, "sc.exe', 'stop ") {
+		if !strings.Contains(body, "sc.exe'), 'stop ") {
 			t.Fatalf("%s must request the service stop via sc.exe stop", proc)
 		}
 		if !strings.Contains(body, "WaitForServiceStopped") {
