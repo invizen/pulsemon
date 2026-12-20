@@ -10394,3 +10394,13 @@ restored.
 **Pinned by:** `TestCanaryLeaderCancelDoesNotEnterPathDown`, `TestCanaryWorkerCancelAbortsSingleFlight`, and `TestCanaryShutdownDuringSnapshotDoesNotPersistMute`; existing single-flight, entry-race, shutdown, keepalive, snapshot-lock, and boot-reconcile controls remain green. Sabotage-verified in separate scratch trees: restoring the per-sensor probe context, removing the worker-cancellation abort, passing the sensor context to `canaryEnter`, and restoring background mute writes with the entry cancellation guards removed each turn the corresponding pin red.
 
 **Gate:** gofmt/vet clean; full-package -race green (628.922s).
+
+## canary-entry-epoch-guard (canary.go, probe.go, 2026-12-20)
+
+**Decision:** boot reconciliation now runs before the immediate sensor sync, re-checks `canaryDown` after the boot ping, and captures the entry epoch in `canaryClassify`. `canaryEnter` accepts that epoch and re-validates it before and after the baseline snapshot, so a newer entry owns the baseline and mute. The epoch checks are combined with M5's worker-context cancellation checks; neither mechanism is removed. The boot path also refuses to clear a mute when a sensor entry won the race while the ping was in flight.
+
+**Why:** the old boot order allowed initial sensor loops to spawn before a stale mute was resolved, and a reachable boot ping could clear a newer path-down entry. An entry snapshot could likewise be overwritten by an older caller after a newer entry had installed its baseline. Epoch ownership closes those interleavings while preserving the worker-cancellation behavior fixed by `canary-worker-cancellation`.
+
+**Pinned by:** `TestCanaryRunBootReconcilePrecedesSensorLoops`, `TestCanaryBootReconcileRechecksDownAfterPing`, and `TestCanaryEnterEpochGuardKeepsNewerBaseline`. A post-snapshot test hook places the barrier after the baseline read; the epoch pin keeps the older snapshot context live so only the epoch guard can reject the stale snapshot, and M5's cancellation guard cannot mask it. Existing canary cancellation, single-flight, entry-race, shutdown, keepalive, snapshot-lock, and boot-reconcile controls remain green. Sabotage-verified separately: reversing the Run order fails the source-order pin, removing the post-ping down recheck clears the newer mute, and removing only the epoch clause lets the stale entry overwrite the newer baseline.
+
+**Gate:** gofmt/vet clean; full-package -race green (626.256s).

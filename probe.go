@@ -782,11 +782,12 @@ func (pw *ProbeWorker) Run(ctx context.Context) {
 	// sensor's cached series wholesale, so running it after probing started
 	// wiped any probe recorded during the warm window.
 	pw.warmStats(ctx)
-	pw.syncSensors(ctx) // immediate first pass
 	// Boot reconciliation (spec §6): a canary_silent flag left by a
 	// shutdown mid-outage must never orphan the mute — resolve it against
-	// the live gateway before the first sensor errors arrive.
+	// the live gateway BEFORE the first sensor errors can spawn loops.
+	// History: docs/DECISIONS.md → canary-entry-epoch-guard.
 	pw.canaryBootReconcile(ctx)
+	pw.syncSensors(ctx) // immediate first pass
 	for {
 		select {
 		case <-ctx.Done():

@@ -99,6 +99,9 @@ type canaryCall struct {
 var (
 	canaryEntryGapHook func()
 	canarySnapshotSeam func()
+	// canaryEntrySnapshotDoneHook fires after the baseline read and before
+	// the entry lock is reacquired, for deterministic epoch-race pins.
+	canaryEntrySnapshotDoneHook func()
 )
 
 // canaryPingFunc is the test seam for one gateway ping.
@@ -194,12 +197,14 @@ func (pw *ProbeWorker) canaryClassify(ctx context.Context) bool {
 	cw.active = nil
 	wasDown := cw.down
 	entering := !ok && !wasDown
+	var myEpoch uint64
 	if entering {
 		// The entry transition commits UNDER the single-flight lock, in
 		// the same critical section that clears `checking`: clearing the
 		// two flags apart let a transition arriving in the gap re-probe
 		// and enter again — a second keepalive overwriting since/entry.
 		cw.epoch++
+		myEpoch = cw.epoch
 		cw.down = true
 		cw.since = time.Now().UTC()
 	}
@@ -212,7 +217,7 @@ func (pw *ProbeWorker) canaryClassify(ctx context.Context) bool {
 		// skips the check because the canary is already down must still
 		// see delivery muted, or the pre-reload window fires individual
 		// cards into a dead path.
-		pw.canaryEnter(probeCtx)
+		pw.canaryEnter(probeCtx, myEpoch)
 	}
 	// ok is set BEFORE close: waiters read it only after <-done, and the
 	// close/receive pair is the happens-before edge. Closing wakes all
@@ -321,7 +326,15 @@ func (pw *ProbeWorker) canaryBootReconcile(ctx context.Context) {
 	// A nil target (no canary_target set, derivation failed) cannot be
 	// pinged: "unreachable" is the only honest verdict, so the mute stays
 	// and path-down re-engages for the next reconcile.
-	if target := pw.canaryTarget(ctx); target != nil && pw.canaryPingOnce(ctx, target) {
+	target := pw.canaryTarget(ctx)
+	reachable := target != nil && pw.canaryPingOnce(ctx, target)
+	// A sensor entry may have won the race while the boot ping was in
+	// flight. Its newer path-down owns the mute and must not be cleared.
+	// History: docs/DECISIONS.md → canary-entry-epoch-guard.
+	if pw.canaryDown() {
+		return
+	}
+	if reachable {
 		if err := pw.db.SetSetting(canarySilentSetting, "0"); err != nil {
 			log.Printf("canary: boot reconcile failed to clear %s: %v", canarySilentSetting, err)
 			return
@@ -356,17 +369,21 @@ func (pw *ProbeWorker) canaryBootReconcile(ctx context.Context) {
 // poisoned canary_silent flag for the next boot.
 // History: docs/DECISIONS.md -> m1-canary-state-machine-races
 // History: docs/DECISIONS.md → canary-worker-cancellation.
-func (pw *ProbeWorker) canaryEnter(ctx context.Context) {
+// History: docs/DECISIONS.md → canary-entry-epoch-guard.
+func (pw *ProbeWorker) canaryEnter(ctx context.Context, myEpoch uint64) {
 	cw := &pw.canary
 	cw.mu.Lock()
-	if !cw.down || ctx.Err() != nil {
+	if !cw.down || ctx.Err() != nil || cw.epoch != myEpoch {
 		cw.mu.Unlock()
-		return // a concurrent exit or shutdown won the race; no mute is ours
+		return // a concurrent exit, shutdown, or newer entry won the race
 	}
 	cw.mu.Unlock()
 	entry := pw.canarySnapshotActive(ctx)
+	if canaryEntrySnapshotDoneHook != nil {
+		canaryEntrySnapshotDoneHook()
+	}
 	cw.mu.Lock()
-	if !cw.down || ctx.Err() != nil {
+	if !cw.down || ctx.Err() != nil || cw.epoch != myEpoch {
 		cw.mu.Unlock()
 		return
 	}
