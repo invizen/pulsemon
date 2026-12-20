@@ -95,8 +95,19 @@ func parseVer(s string) semVer {
 		s = s[:i]
 	}
 	parts := strings.Split(s, ".")
-	if len(parts) < 2 {
+	// s-parsever-strict: exactly 2-3 segments and every segment all digits.
+	// A 4th segment ("v1.2.3.4") silently compared EQUAL to "v1.2.3" (the
+	// tail was dropped), and strconv.Atoi's sign acceptance let "+1.2.3"
+	// parse as a version — neither is semver.
+	if len(parts) < 2 || len(parts) > 3 {
 		return semVer{}
+	}
+	for _, p := range parts {
+		for i := 0; i < len(p); i++ {
+			if p[i] < '0' || p[i] > '9' {
+				return semVer{}
+			}
+		}
 	}
 	maj, e1 := strconv.Atoi(parts[0])
 	min, e2 := strconv.Atoi(parts[1])

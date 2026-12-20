@@ -137,7 +137,12 @@ func (pw *ProbeWorker) deriveStatus(ctx context.Context, c sensorConfig, lastSta
 		switch {
 		case lastStatus == "error" || len(recent) == 1:
 			upRule = true
-		case !isLost(recent[1]) && (lossPct < float64(c.lossWarn) || (lastStatus == "up" && c.lossWarn > 0)):
+		// s-status-redundant-guard: the inner lossWarn clause was dead —
+		// the outer gate already requires lossWarn > 0 (the contract is
+		// pinned by TestM16ZeroWarnNeverUp; the inner clause was
+		// historical layering, docs/DECISIONS.md ->
+		// m-batch-20261214-m16-zerowarn-never-up).
+		case !isLost(recent[1]) && (lossPct < float64(c.lossWarn) || lastStatus == "up"):
 			upRule = true
 		}
 	}

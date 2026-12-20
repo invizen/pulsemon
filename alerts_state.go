@@ -317,7 +317,7 @@ func (pw *ProbeWorker) setAlertState(ctx context.Context, id, status string, ts 
 		ON CONFLICT(sensor_id) DO UPDATE SET status = excluded.status, last_ts = excluded.last_ts`,
 		status, store.FormatTS(ts), id)
 	if err != nil {
-		log.Printf("alert: failed to persist alert_state for %s: %v", id, err)
+		log.Printf("alert: failed to persist alert_state for %s: %v", logSafe(id), err) // s-logsafe-consistency
 		return false
 	}
 	n, err := res.RowsAffected()
@@ -393,7 +393,7 @@ func (pw *ProbeWorker) scheduleAlertRetry(id, status string, expectedTS time.Tim
 		// logs its own). A shutdown abort (stopCtx cancelling the statement)
 		// is the expected shutdown-abort path, not a fault — stay quiet for it.
 		if pw.stopCtx.Err() == nil {
-			log.Printf("alert: failed to schedule retry for %s: %v", id, err)
+			log.Printf("alert: failed to schedule retry for %s: %v", logSafe(id), err) // s-logsafe-consistency
 		}
 		return
 	}
@@ -503,7 +503,7 @@ func (pw *ProbeWorker) scheduleRecoveryRetry(id, name, target, oldStatus, newSta
 			return // flapped back, paused, mid-delete, maintenance, or out of scope
 		}
 		if out := pw.sendAlert(id, name, target, oldStatus, newStatus, rttMs); out != deliveryOK {
-			log.Printf("alert: recovery retry for sensor %s failed again (%s); notification dropped (state rows are correct)", id, out)
+			log.Printf("alert: recovery retry for sensor %s failed again (%s); notification dropped (state rows are correct)", logSafe(id), out) // s-logsafe-consistency
 		}
 	})
 }
@@ -532,7 +532,7 @@ func (pw *ProbeWorker) scheduleErrorRetry(id, name, target, oldStatus, newStatus
 			return // flapped back, paused, mid-delete, maintenance, or out of scope
 		}
 		if out := pw.sendAlert(id, name, target, oldStatus, newStatus, rttMs); out != deliveryOK {
-			log.Printf("alert: error retry for sensor %s failed again (%s); notification dropped (state rows are correct)", id, out)
+			log.Printf("alert: error retry for sensor %s failed again (%s); notification dropped (state rows are correct)", logSafe(id), out) // s-logsafe-consistency
 		}
 	})
 }

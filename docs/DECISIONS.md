@@ -10180,3 +10180,153 @@ restored.
 **Pinned by:** web/test/batch_r_frontend.test.mjs R16 (preventDefault index precedes the guard index in all three wrappers; added to the ci.yml frontend list).
 
 **Gate:** sabotage reorders → node pin red; full -race green.
+
+## s-storm-idx-lazy-init — storm queue index init at the admission point (batch S nit)
+
+**Decision:** `stormAdmitLocked` lazily builds `queueIdx` before calling `appendStormEntry`.
+
+**Why:** `queueIdx` is only (re)built by `flushStorm` — a bucket that never flushed (bare worker, fresh process's first overflow) carries a nil index, and `appendStormEntry`'s write `idx[e.id] = len(q)` into a nil map panics (the read is safe; the review's cited bare-`&ProbeWorker{}` panic was real). The lazy init rides the one admission point that writes the map.
+
+**Pinned by:** TestStormQueueIdxLazyInit (bare worker + zero budget → both entries queued and indexed).
+
+**Gate:** sabotage removes the init → pin reds on the nil-map panic; full -race green.
+
+## s-cardfit-single-render — fitCardTarget renders once on the fast path (batch S nit)
+
+**Decision:** `fitCardTarget` stores `out := render(target)` and returns it when it fits.
+
+**Why:** the fast path called `render(target)` twice (measure + return) — pure waste on the common path (review nit).
+
+**Pinned by:** TestFitCardTargetSingleRender (counting render: fast path exactly 1 call; truncate path >= 2 as the positive control).
+
+**Gate:** sabotage restores the double call → pin red; full -race green.
+
+## s-discord-spoiler-escape — Discord-scoped pipe escape (batch S nit)
+
+**Decision:** new `discordEscape` (mdEscape + `|` → `\|`) applied in `discordCardBody` and the discord flavor of the storm summary; the shared `mdReplacer` stays pipe-free.
+
+**Why:** a sensor named `||x||` renders as a spoiler on Discord cards (review nit). The finding suggested adding `|` to `mdReplacer` — that would pollute Google Chat (no spoiler syntax; a literal backslash shows for unknown escapes), so the escape is Discord-scoped. The finding's companion claim (alertMarkupReplacer omits backtick) is NOT a defect: that replacer serves the Telegram HTML path, where backtick is not markup (declined, see s-nit-verdicts).
+
+**Pinned by:** TestDiscordSpoilerEscape (discord card + discord storm escape; google card + google storm stay raw).
+
+**Gate:** sabotage reverts either discord site → pin red; full -race green.
+
+## s-logsafe-consistency — uniform logSafe at the cited log sites (batch S nit)
+
+**Decision:** the five cited log lines (alerts.go queue-full; alerts_state.go persist/schedule/recovery-retry/error-retry; smtp.go STARTTLS-plaintext) wrap their values in `logSafe`.
+
+**Why:** logSafe scrubs control chars + caps length; sibling sites already used it and these did not — inconsistent, and the values can carry user-influenced text (host, provider verdict).
+
+**Pinned by:** TestLogSafeConsistency (source-shape: the exact cited lines carry the wrapper).
+
+**Gate:** sabotage unwraps one site → pin red; full -race green.
+
+## s-session-keep-log-guard — no "keeping session" claim on a dead ctx (batch S nit)
+
+**Decision:** the re-check-failed log in `sessionFrom` rides `if ctx.Err() == nil`.
+
+**Why:** on a client disconnect the re-check fails on the dead ctx and the request is rejected below — logging "keeping session" described the opposite of what happened (review nit).
+
+**Pinned by:** TestSessionKeepLogCtxGuard (source-shape: the log line sits inside the live-ctx guard).
+
+**Gate:** sabotage removes the guard → pin red; full -race green.
+
+## s-sweep-throttle-boundary — sweep drops known-good at exactly the TTL (batch S nit)
+
+**Decision:** `sweepThrottle` drops known-good entries at `now.Sub(t) >= knownGoodTTL`.
+
+**Why:** readers exempt strictly below the TTL (`< knownGoodTTL`); with `>` an entry at exactly the TTL survived one extra sweep while no longer exempt (review nit — boundary alignment).
+
+**Pinned by:** TestSweepThrottleBoundary (at-TTL swept, sub-TTL kept).
+
+**Gate:** sabotage reverts to `>` → pin red; full -race green.
+
+## s-blocklist-8char-adds — the cited 8+ char staples joined the blocklist (batch S nit)
+
+**Decision:** `changeme`, `passw0rd`, `pulsemon`, `00000000`, `11111111` added to `commonPasswords`.
+
+**Why:** `minPasswordLen = 8` admits 8-char passwords; the review's cited staples were absent. The sub-8-char entries the review called unreachable are KEPT (dead weight, zero cost, future-proofing if the minimum ever drops).
+
+**Pinned by:** TestBlocklistAdds (five blocked + an uncommon control unblocked).
+
+**Gate:** sabotage removes one entry → pin red; full -race green.
+
+## s-warmstats-scan-logs — warmStats logs dropped scan rows (batch S nit)
+
+**Decision:** the four silent `rows.Scan` drop/continue sites in warmStats log the error instead.
+
+**Why:** a corrupt row made a sensor silently never warm (or never publish) with no trace (review nit). The review's second claim — a completion log printing `len(byID)` instead of the published count — does not exist in the tree (no such log; declined as stale, see s-nit-verdicts).
+
+**Pinned by:** TestWarmStatsScanLogs (source-shape: no `== nil` scan drops remain; the four log lines present).
+
+**Gate:** sabotage restores a silent drop → pin red; full -race green.
+
+## s-immediatetx-goexit — immediateTx rescues a Goexit exit (batch S nit)
+
+**Decision:** a `handled` flag marks every exit that resolved the tx itself (fn error, COMMIT failure, COMMIT success); the panic-defer also rescues any exit that did not — covering `runtime.Goexit`.
+
+**Why:** Goexit unwinds fn without an error and past `recover()` (recover returns nil during Goexit) — the tx would ride back to the pool OPEN and wedge every later BEGIN IMMEDIATE on it ("cannot start a transaction within a transaction", writes dead until restart). Same class the panic guard already covered; Goexit was the gap (test seams, deadlock detectors).
+
+**Pinned by:** TestImmediateTxGoexitRollsBack (Goexit inside fn in a goroutine → a second ImmediateTx writes cleanly).
+
+**Gate:** sabotage removes the `!handled` arm → pin red (wedged second tx); full -race green.
+
+## s-maintwin-id-purpose — store generates the ID and validates the purpose (batch S nit)
+
+**Decision:** `InsertMaintWindow` always generates `w.ID` (the `if w.ID == ""` guard is gone) and rejects a purpose outside `ValidPurpose` at the store boundary.
+
+**Why:** the doc comment promises "id ... generated here so a caller can never collide or backdate one" — the guard honored a caller-supplied ID anyway (review nit). The purpose check makes the "validated window" claim true for every caller; the API handler 400s first, so the store error is defense-in-depth. The review's parseMaintDays sub-claims (duplicate days, nil vs empty slice) are declined: the handler normalizes on write, the lenient parse is documented, and callers test `len()` (see s-nit-verdicts).
+
+**Pinned by:** TestInsertMaintWindowIdPurpose (caller ID not honored; bogus purpose refused; default purpose applied).
+
+**Gate:** sabotage restores the guard / drops the check → pin red; full -race green.
+
+## s-settings-conflict-first — the cheap mutual-exclusion conflict runs before the DNS loop (batch S nit)
+
+**Decision:** the webhook_url + providers[google_chat] conflict check moved ahead of the provider validation loop in `validateSettingsPut`.
+
+**Why:** each provider can cost a 5s DNS lookup; a request that is already a 400 should not pay that (review nit — the n7 conflict existed but ran after the loop).
+
+**Pinned by:** TestSettingsConflictBeforeProviders (conflicting request with an INVALID provider URL must return the "not both" 400, not the provider error).
+
+**Gate:** sabotage restores the old order → pin red; full -race green.
+
+## s-status-redundant-guard — dead inner lossWarn clause removed (batch S nit)
+
+**Decision:** the up-rule's inner `&& c.lossWarn > 0` removed; the outer gate already requires `lossWarn > 0`.
+
+**Why:** the clause was dead code (review nit); the zero-warn contract is unchanged and stays pinned by TestM16ZeroWarnNeverUp (m-batch-20261214-m16-zerowarn-never-up).
+
+**Pinned by:** TestM16ZeroWarnNeverUp (existing — behavior-identical removal; no new pin).
+
+**Gate:** full -race green.
+
+## s-parsever-strict — parseVer rejects 4th segments and signed parts (batch S nit)
+
+**Decision:** `parseVer` requires 2-3 dot segments and every segment all digits.
+
+**Why:** `v1.2.3.4` silently compared EQUAL to `v1.2.3` (the 4th segment was dropped) and `strconv.Atoi`'s sign acceptance parsed `+1.2.3`/`-1.2.3` — neither is semver (review nit). Two-segment `1.2` and pre-release forms stay valid.
+
+**Pinned by:** TestParseVerStrict (six rejected shapes + three accepted controls).
+
+**Gate:** sabotage restores the old split/Atoi path → pin red; full -race green.
+
+## s-install-addr-underscore — the PULSEMON_ADDR gate admits underscores (batch S nit)
+
+**Decision:** the install.sh validation class is `^[]0-9A-Za-z._:[-]+$` (underscore added).
+
+**Why:** the comment above the gate promises "underscores" in allowed characters; the class omitted them (review nit).
+
+**Pinned by:** TestInstallAddrUnderscore (source-shape + the gate's own grep run against good/bad fixtures).
+
+**Gate:** sabotage removes the underscore → pin red; full -race green.
+
+## s-nit-verdicts — batch S declines (verified non-defects, no code change)
+
+**Decision:** four review nits are declined as verified non-defects; no code change.
+
+**Why:** (1) alertMarkupReplacer "omits backtick" — that replacer serves the Telegram HTML path where backtick is not markup; no escape needed. (2) `Enabled()` wall-clock `enabledAtFast` — the existing `diff >= 0` guard + monotonic `time.Since` in the mutex path is the DOCUMENTED design (backward NTP step falls back to the mutex, correct but slower); the atomic.Pointer refactor optimizes correct, rare-path code in a dieted hot path. (3) auth_session "omits `if live` before delete" — the delete targets a key that is absent when `!live` (no-op), the lock is held, and session tokens are random (no re-create hazard). (4) `newRawEchoID` can return 0 — echo ID 0 is a valid, harmless ICMP ID for the raw send+match path; the suggested 0→probeID remap would reintroduce the fixed guessable shared key the raw-ID randomness exists to avoid. Also stale: the warmStats "logs len(byID)" claim (no such log exists).
+
+**Pinned by:** nothing (no behavior changed).
+
+**Gate:** full -race green.

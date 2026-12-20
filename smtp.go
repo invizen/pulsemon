@@ -464,7 +464,7 @@ func (pw *ProbeWorker) sendSMTPWith(ctx context.Context, cfg smtpConfig, subject
 		return fmt.Errorf("%w: credentials are configured but the connection to %s is plaintext (no STARTTLS); set tls_mode=starttls or remove the username/password", errSMTPPermanentConfig, cfg.Host)
 	}
 	if !tlsOn && cfg.TLS == "auto" && cfg.User == "" {
-		log.Printf("smtp: %s does not offer STARTTLS; sending in plaintext (no credentials configured)", cfg.Host)
+		log.Printf("smtp: %s does not offer STARTTLS; sending in plaintext (no credentials configured)", logSafe(cfg.Host)) // s-logsafe-consistency
 	}
 
 	if cfg.User != "" {

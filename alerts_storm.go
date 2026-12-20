@@ -128,6 +128,13 @@ func (pw *ProbeWorker) stormAdmitLocked(dir stormDir, e stormEntry) bool {
 		b.count++
 		return true
 	}
+	// s-storm-idx-lazy-init: queueIdx is only (re)built by flushStorm —
+	// a bucket that never flushed (bare worker, fresh process) carries a
+	// nil index, and appendStormEntry's WRITE into a nil map panics (the
+	// read is safe). Init at the one admission point that writes it.
+	if b.queueIdx == nil {
+		b.queueIdx = map[string]int{}
+	}
 	b.queue = appendStormEntry(b.queue, b.queueIdx, e)
 	pw.armStormFlushLocked(dir)
 	return false

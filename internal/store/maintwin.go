@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"sort"
 	"strconv"
 	"strings"
@@ -95,11 +96,19 @@ func (db *Store) InsertMaintWindow(ctx context.Context, w MaintWindow) (MaintWin
 	if n >= maxMaintWindows {
 		return MaintWindow{}, ErrTooManyMaintWindows
 	}
-	if w.ID == "" {
-		w.ID = NewID()
-	}
+	// s-maintwin-id-purpose: the ID is ALWAYS generated here — the doc
+	// contract above promises a caller can never collide or backdate one,
+	// so a caller-supplied ID is not honored (the old `if w.ID == ""`
+	// guard let one through).
+	w.ID = NewID()
 	if w.Purpose == "" {
 		w.Purpose = PurposeMaintenance
+	}
+	// s-maintwin-id-purpose: the store boundary validates the purpose too
+	// (the API handler 400s first; this keeps the "validated window" doc
+	// contract true for every caller, present and future).
+	if !ValidPurpose(w.Purpose) {
+		return MaintWindow{}, fmt.Errorf("store: unknown maintenance window purpose %q", w.Purpose)
 	}
 	w.CreatedAt = Now()
 	enabled := 0

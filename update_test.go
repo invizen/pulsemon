@@ -2210,7 +2210,9 @@ func TestM17LegacyRawBytesSigningRemoved(t *testing.T) {
 // answering" on TLS installs.
 func TestM17InstallShAddrValidationAndHTTPSHealth(t *testing.T) {
 	sh := readSource(t, "install.sh")
-	valIdx := strings.Index(sh, `grep -qzE '^[]0-9A-Za-z.:[-]+$'`)
+	// Needle follows the s-install-addr-underscore widening of the class
+	// (the underscore the comment above the gate always promised).
+	valIdx := strings.Index(sh, `grep -qzE '^[]0-9A-Za-z._:[-]+$'`)
 	unitIdx := strings.Index(sh, `Environment="PULSEMON_ADDR=$PULSEMON_ADDR"`)
 	if valIdx < 0 || unitIdx < 0 {
 		t.Fatalf("install.sh must validate PULSEMON_ADDR before the unit file interpolates it (idx: %d, %d)", valIdx, unitIdx)

@@ -251,7 +251,11 @@ func (pw *ProbeWorker) warmStats(ctx context.Context) {
 	var keys []warmKey
 	for rows.Next() {
 		var k warmKey
-		if rows.Scan(&k.sk, &k.id) == nil {
+		if err := rows.Scan(&k.sk, &k.id); err != nil {
+			// s-warmstats-scan-logs: the silent drop hid a corrupt row —
+			// the sensor never warms and nothing says why.
+			log.Printf("stats warm: sensor list row scan failed: %v", err)
+		} else {
 			keys = append(keys, k)
 		}
 	}
@@ -333,6 +337,9 @@ func (pw *ProbeWorker) warmStats(ctx context.Context) {
 			var rtt *float64
 			var mRaw int
 			if err := rows.Scan(&sk, &tsMS, &rtt, &mRaw); err != nil {
+				// s-warmstats-scan-logs: log the dropped row instead of
+				// continuing silently.
+				log.Printf("stats warm: 24h row scan failed: %v", err)
 				continue
 			}
 			id := skByID[sk]
@@ -433,6 +440,9 @@ func (pw *ProbeWorker) warmStats(ctx context.Context) {
 		for rows.Next() {
 			var r row
 			if err := rows.Scan(&r.tsMS, &r.rtt, &r.mRaw); err != nil {
+				// s-warmstats-scan-logs: log the dropped row instead of
+				// continuing silently.
+				log.Printf("stats warm: last-60 row scan failed for %s: %v", k.id, err)
 				continue
 			}
 			got = append(got, r)
@@ -524,7 +534,11 @@ func (pw *ProbeWorker) warmStats(ctx context.Context) {
 		}
 		for rows.Next() {
 			var id string
-			if rows.Scan(&id) == nil {
+			if err := rows.Scan(&id); err != nil {
+				// s-warmstats-scan-logs: same silent-drop class as the
+				// sensor list — log instead of hiding the row.
+				log.Printf("stats warm: existence re-check row scan failed: %v", err)
+			} else {
 				alive[id] = true
 			}
 		}

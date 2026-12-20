@@ -160,11 +160,16 @@ func stormSummaryMarkdown(entries []stormEntry, maxRunes int, dir stormDir, disc
 	if !discord {
 		neutralize = func(s string) string { return s }
 	}
+	// s-discord-spoiler-escape: Discord names also carry the pipe escape.
+	nameEsc := mdEscape
+	if discord {
+		nameEsc = discordEscape
+	}
 	for i, e := range entries {
 		if dir == stormDirRealert {
-			lines[i] = bold + mdEscape(neutralize(e.name)) + ": still " + e.state + " (re-alert) (" + neutralize(stormDisplayTarget(e.target)) + ")" + bold
+			lines[i] = bold + nameEsc(neutralize(e.name)) + ": still " + e.state + " (re-alert) (" + neutralize(stormDisplayTarget(e.target)) + ")" + bold
 		} else {
-			lines[i] = bold + mdEscape(neutralize(e.name)) + ": " + e.oldState + " → " + e.state + " (" + neutralize(stormDisplayTarget(e.target)) + ")" + bold
+			lines[i] = bold + nameEsc(neutralize(e.name)) + ": " + e.oldState + " → " + e.state + " (" + neutralize(stormDisplayTarget(e.target)) + ")" + bold
 		}
 	}
 	return truncateSummaryLines(header, lines, maxRunes)
@@ -384,8 +389,11 @@ func fitCardTarget(target string, maxRunes int, render func(string) string) stri
 	if maxRunes <= 0 {
 		return render(target)
 	}
-	if utf8.RuneCountInString(render(target)) <= maxRunes {
-		return render(target)
+	// s-cardfit-single-render: render ONCE — the old shape measured and
+	// returned with two render() calls on the fast path.
+	out := render(target)
+	if utf8.RuneCountInString(out) <= maxRunes {
+		return out
 	}
 	rs := []rune(target)
 	lo, hi := 0, len(rs) // longest mid with render(rs[:mid]+"…") <= maxRunes
@@ -432,6 +440,15 @@ var mdReplacer = strings.NewReplacer(
 	"[", "\\[",
 	"]", "\\]",
 )
+
+// discordEscape is mdEscape plus Discord's spoiler delimiter: a sensor
+// named ||x|| renders as a spoiler on Discord cards. The pipe is escaped
+// ONLY on the Discord paths — Google Chat has no spoiler syntax and shows
+// a literal backslash for an unknown escape, so the shared mdReplacer
+// stays pipe-free. History: docs/DECISIONS.md -> s-discord-spoiler-escape.
+func discordEscape(s string) string {
+	return strings.ReplaceAll(mdEscape(s), "|", "\\|")
+}
 
 func cardFor(oldState, state, name, target string, rttMs float64) string {
 	return fitCardTarget(alertTarget(target), googleChatMax,
@@ -489,7 +506,7 @@ func discordCardRe(state, name, target string, rttMs float64) string {
 // display-processed (mention-neutralized + alertDisplayTarget + cap); the
 // name is escaped here (free text).
 func discordCardBody(oldState, state, name, target string, rttMs float64, reAlert bool) string {
-	name = mdEscape(discordMentionSafe(name))
+	name = discordEscape(discordMentionSafe(name))
 	icon := statusIcon(state)
 	if icon == "" {
 		icon = "✅"

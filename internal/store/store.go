@@ -1713,13 +1713,24 @@ func immediateTx(ctx context.Context, gdb *sql.DB, fn func(c *sql.Conn) error) e
 	// writes wedged until restart. Registered AFTER the conn.Close defer
 	// so it runs BEFORE it (LIFO); the panic is re-raised for the HTTP
 	// layer to log.
+	//
+	// s-immediatetx-goexit: `handled` also covers runtime.Goexit — a Goexit
+	// unwinds fn WITHOUT an error and past recover() (recover returns nil
+	// during Goexit), so the tx would ride back to the pool OPEN and wedge
+	// every later BEGIN IMMEDIATE on it. The defer catches every exit that
+	// did not resolve the tx itself.
+	handled := false
 	defer func() {
 		if r := recover(); r != nil {
 			rescueRollback("panic in tx function")
 			panic(r)
 		}
+		if !handled {
+			rescueRollback("tx function exited without commit (Goexit)")
+		}
 	}()
 	if err := fn(conn); err != nil {
+		handled = true
 		rescueRollback("tx function error")
 		return err
 	}
@@ -1730,8 +1741,10 @@ func immediateTx(ctx context.Context, gdb *sql.DB, fn func(c *sql.Conn) error) e
 		// to the pool holding the write lock with database/sql unaware.
 		// The rescue is a no-op if the commit actually landed.
 		rescueRollback("COMMIT failure")
+		handled = true
 		return err
 	}
+	handled = true
 	return nil
 }
 

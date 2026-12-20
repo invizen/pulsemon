@@ -785,9 +785,11 @@ func (a *AuthState) sweepThrottle(now time.Time) {
 	}
 	// Known-good IP buckets: drop entries older than
 	// knownGoodTTL, so a stale IP stops being exempt from the per-username
-	// lockout.
+	// lockout. s-sweep-throttle-boundary: >= matches the readers' strict <
+	// exemption — an entry at exactly the TTL is no longer exempt, so the
+	// sweep must drop it in the same pass instead of one pass late.
 	for ip, t := range a.loginThrottle.knownGood {
-		if now.Sub(t) > knownGoodTTL {
+		if now.Sub(t) >= knownGoodTTL {
 			delete(a.loginThrottle.knownGood, ip)
 			delete(a.loginThrottle.knownGoodFails, ip)
 		}

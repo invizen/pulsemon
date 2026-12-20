@@ -37,7 +37,7 @@ PULSEMON_ADDR="${PULSEMON_ADDR:-:9299}"
 # the heredoc. grep -qzE matches the WHOLE string (a newline inside the
 # value cannot pass by matching one line of it). Hard error before any
 # file is written.
-if ! printf '%s' "$PULSEMON_ADDR" | grep -qzE '^[]0-9A-Za-z.:[-]+$'; then
+if ! printf '%s' "$PULSEMON_ADDR" | grep -qzE '^[]0-9A-Za-z._:[-]+$'; then
   echo "pulsemon: invalid PULSEMON_ADDR='$PULSEMON_ADDR' (expected ':PORT', 'HOST:PORT', '[v6]:PORT', or a bare PORT)" >&2
   exit 1
 fi

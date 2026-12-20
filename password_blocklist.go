@@ -35,7 +35,8 @@ var commonPasswords = map[string]bool{
 	"1q2w3e4r": true, "1q2w3e4r5t": true, "1qaz2wsx": true,
 	"1qaz2wsx3edc": true, "1qazxsw2": true, "228844": true, "232323": true,
 	"252525": true, "332211": true, "443322": true, "555555": true,
-	"55555555": true, "654321": true, "654321654321": true, "666666": true,
+	"55555555": true, "00000000": true, "11111111": true,
+	"654321": true, "654321654321": true, "666666": true,
 	"696969": true, "69696969": true, "777777": true, "77777777": true,
 	"8675309": true, "888888": true, "88888888": true, "987654": true,
 	"987654321": true, "9876543210": true, "999999": true, "99999999": true,
@@ -84,6 +85,9 @@ var commonPasswords = map[string]bool{
 	"nirvana1": true, "nirvana123": true, "packard": true,
 	"panther": true, "panther1": true, "panther123": true, "panthers": true,
 	"panthers1": true, "password": true, "password1": true,
+	// s-blocklist-8char-adds: the finding's cited 8+ char staples that
+	// minPasswordLen=8 can actually admit.
+	"changeme": true, "passw0rd": true, "pulsemon": true,
 	"password123": true, "password1234": true, "password2": true,
 	"password2000": true, "password99": true, "peaches": true, "peanut": true,
 	"pepper": true, "pepper1": true, "pepper123": true, "phoenix": true,

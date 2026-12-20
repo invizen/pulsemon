@@ -43,7 +43,7 @@ func (pw *ProbeWorker) enqueueAlert(id string, job func()) bool {
 	case ch <- job:
 		return true
 	default:
-		log.Printf("alert: sensor %s alert queue full (8 pending); dropping alert", id)
+		log.Printf("alert: sensor %s alert queue full (8 pending); dropping alert", logSafe(id)) // s-logsafe-consistency
 		return false
 	}
 }

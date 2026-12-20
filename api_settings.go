@@ -311,6 +311,18 @@ func (s *Server) validateSettingsPut(w http.ResponseWriter, r *http.Request, req
 		respondWithError(w, http.StatusBadRequest, "providers cannot exceed 10 entries")
 		return nil, nil, false
 	}
+	// s-settings-conflict-first: the cheap mutual-exclusion conflict runs
+	// BEFORE the provider loop — each provider can cost a 5s DNS lookup,
+	// and a request that is already a 400 should not pay that.
+	// History: docs/DECISIONS.md -> n-batch-20261214-n7-settings-both
+	if req.WebhookURL != nil {
+		for _, prov := range req.Providers {
+			if prov.Kind == "google_chat" {
+				respondWithError(w, http.StatusBadRequest, "send either providers or the legacy webhook_url for google_chat, not both")
+				return nil, nil, false
+			}
+		}
+	}
 	seenKind := make(map[string]bool, len(req.Providers))
 	for i, prov := range req.Providers {
 		if seenKind[prov.Kind] {
@@ -322,18 +334,6 @@ func (s *Server) validateSettingsPut(w http.ResponseWriter, r *http.Request, req
 		if err := validateProviderUpdate(r.Context(), prov.Kind, prov.URL, prov.Enabled, prov.Extra, storedExtras[i]); err != nil {
 			respondWithError(w, http.StatusBadRequest, err.Error())
 			return nil, nil, false
-		}
-	}
-	// The legacy webhook_url alias and a providers[] entry for the same
-	// kind both target google_chat: applying both silently overwrote one
-	// with the other. Ambiguity is a 400, not a merge.
-	// History: docs/DECISIONS.md -> n-batch-20261214-n7-settings-both
-	if req.WebhookURL != nil {
-		for _, prov := range req.Providers {
-			if prov.Kind == "google_chat" {
-				respondWithError(w, http.StatusBadRequest, "send either providers or the legacy webhook_url for google_chat, not both")
-				return nil, nil, false
-			}
 		}
 	}
 	if req.WebhookURL != nil {

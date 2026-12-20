@@ -270,7 +270,11 @@ func (a *AuthState) SessionUserAndRenewal(ctx context.Context, tok string, renew
 			// Query error keeps the userExists fail-open tradeoff (a
 			// DB hiccup must not kill live sessions) and is NOT
 			// cached — the next request re-queries.
-			log.Printf("auth: account re-check failed for %q (keeping session): %v", s.user, err)
+			// s-session-keep-log-guard: the "keeping session" claim is
+			// only true for a LIVE ctx — a dead one rejects below.
+			if ctx.Err() == nil {
+				log.Printf("auth: account re-check failed for %q (keeping session): %v", s.user, err)
+			}
 		case nowHash != s.passwordHash:
 			reject = true // delete+recreate or out-of-band password change
 		default:
