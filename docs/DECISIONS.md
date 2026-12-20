@@ -9799,3 +9799,58 @@ restored.
 
 **Gate:** gofmt/vet clean; full -race suite green; sabotage of either half turns its pin red.
 
+
+## p-m16-delete-invalidate (api_sensors.go, 2026-12-19)
+
+**Decision:** DELETE /api/sensors/{id} invalidates the cached sensor count at all three count-affecting points (after claiming 'deleting', in restoreState's success branch, and after the final DELETE FROM sensors); GET /api/sensors/{id} applies the same gateway-canary overlay as the list path (active + canaryDown -> "warning").
+
+**Why:** POST/clone invalidate the count but DELETE never did — at PULSEMON_MAX_SENSORS, deleting a sensor and creating/cloning a replacement within the 2s cache TTL returned a false 409 "sensor limit reached", and healthz over-reported the count. The inspector modal (polled every 5s on the detail endpoint) showed raw up/error while the card showed WARN during a canary outage.
+
+**Pinned by:** TestSensorCapDeleteThenCreateWithinCacheTTL (cap -> prime -> delete -> create within TTL must be 201) and TestSensorByIDCanaryOverlayMatchesList (canary down -> both endpoints say "warning").
+
+**Gate:** gofmt/vet clean; full -race suite green; sabotage (drop the final invalidate / the detail overlay) turns the pins red.
+
+
+## p-m17-updater-rollback (update_watchdog.go, update_cli.go, update_install.go, update_api.go, update.go, update_windows.go, sqlite_err.go, 2026-12-19)
+
+**Decision:** (1) watchdogUnitStopper resolves systemctl via systemctlPath(). (2) handleRestart --restart writes the .preupdate snapshot before the restart (best effort) and rolls back on BOTH failure paths via rollbackAfterFailedUpdate (confirmed-stopped restore -> binary rollback -> restart); the success path consumes the snapshot, an impossible restore keeps it (0600) as the manual anchor. (3) runWatchdog polls healthz + sensor count ONCE (waitSensorCount) and hands the count to verifySensorsIntactWatchdog; openHealthzDB retries SQLITE_BUSY-family opens only (isSqliteBusyErr, result-code based) before the fail-open fallback. (4) Windows backupBinary returns errUpdateRestartPending on a locked .prev; handleUpdate maps it to 409.
+
+**Why:** A bare "systemctl" bypassed the $PATH-hijack protection. performRestart failing (broken exe after the old service stopped; ENOEXEC) returned 1 and skipped the rollback, leaving the old service DOWN. A CLI binary-only rollback over a forward-migrated DB bricked the old binary (ver > schemaVersionHead). A service dying between the two watchdog polls made the verifier's !ok branch return "the unhealthy path owns it" PAST the unhealthy branch — exit 0, no rollback, stranded .preupdate; a transient BUSY open failure silently dropped listener_https_port and falsely rolled back a healthy custom-port TLS update. A second staged update on Windows hit ERROR_ACCESS_DENIED on the running service's image lock -> 500.
+
+**Pinned by:** TestM17WatchdogUnitStopperUsesSystemctlPath, TestM17RestartFailureRollsBack, TestM17RestartFailureKeepsCreatedBackupWhenRestoreImpossible, TestM17RestartPathConsumesPreUpdateDB, TestM17WatchdogDeadServiceBetweenPollsRollsBack, TestM17WatchdogRetriesBusyOpenHealthzDB, TestM17WindowsLockedPrevIsRestartPending.
+
+**Gate:** gofmt/vet clean (linux + windows); full -race suite green; sabotage of each vector turns its pin red.
+
+
+## p-m18-installer-preupdate-runhidden (installer/pulsemon.iss, 2026-12-19)
+
+**Decision:** RunHidden returns `Exec(...) and (rc = 0)` as ONE statement; BackupDatabasePreUpdate copies with FailIfExists=False.
+
+**Why:** FileCopy(..., True) refuses to overwrite an existing .preupdate (stale from a prior uninstall/failed upgrade/TLS upgrade) and the result was discarded — the upgrade silently kept the stale DB instead of backing up the live one. RunHidden discarded Exec's launch result: when the executable fails to launch, rc stays 0 and RunHidden returned a false True, masking failed icacls hardening or sc steps.
+
+**Pinned by:** TestM18RunHiddenIncludesExecLaunchResult, TestM18PreUpdateBackupOverwritesStaleCopy.
+
+**Gate:** TestInstallerIsASCII green (comments ASCII-only); full -race suite green; sabotage turns the pins red.
+
+
+## p-m19-auth-user-dbpath-and-legacy-token-tx (main.go, internal/store/store.go, 2026-12-19)
+
+**Decision:** runAuthUser resolves PULSEMON_DB via healthzDBPath() (unit-env fallback) and rejects relative paths. MigrateLegacyAuthToken runs as ONE transaction on a pinned tx conn: the token is read under the write lock BEFORE the count seam and the INSERT carries the read hash (no re-read); the legacyTokenUserCount seam takes *sql.Conn.
+
+**Why:** install.sh sets PULSEMON_DB in the systemd unit, not the operator's shell — auth-user add wrote the wrong DB (default /data/pulsemon.db) while the live service stayed in open setup mode. The non-tx shape had a TOCTOU: a concurrent auth-user add + token clear between UserCount() and ImmediateTx committed an 'admin' with an empty password_hash.
+
+**Pinned by:** TestAuthUserUnitEnvFallback, TestAuthUserRejectsRelativeDBPath, TestLegacyTokenMigrationSingleTxInterleaving.
+
+**Gate:** gofmt/vet clean; full -race suite green (both packages); sabotage (subquery re-read) turns the interleaving pin red.
+
+
+## p-m20-window-filter-and-spark-resnap (web/app.js, 2026-12-19)
+
+**Decision:** One setSchedWindows(r) helper applies the purpose !== 'silent' filter on load/toggle/delete/create; showAuthGate clears silentWindows too. layoutSparklines stamps data-laid-out with the snapped width on the full pass and re-applies the cached (or derived) width on the skip pass to any unstamped container.
+
+**Why:** Mutations re-assigned the whole feed unfiltered — any window create/toggle/delete leaked every DND window into the Settings Maintenance list, and showAuthGate forgot silentWindows (stale DND list across accounts). The fleetSig skip missed reconcileKeyed-replaced fresh nodes (flex-1, unsnapped) and cached signatures from 0-card mounts.
+
+**Pinned by:** web/test/m20_frontend_regressions.test.mjs (toggle/delete filter, shared-assignment shape, authgate reset, replaced-container resnap, 0-card-signature resnap).
+
+**Gate:** node --test green (m35 + m20); sabotage turns the pins red.
+
