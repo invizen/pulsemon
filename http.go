@@ -516,8 +516,16 @@ var probeTransport = &http.Transport{
 	// handshake itself. DialContext (probeDial) serves the plain-HTTP
 	// path with the same pin lookup; HTTPS uses DialTLSContext, so the
 	// two never interfere.
-	DialContext:    probeDial,
-	DialTLSContext: probeDialTLS,
+	// Probes discard the body — only the status code and TLS handshake
+	// matter. Letting net/http negotiate gzip would wrap the body in a
+	// *gzip.Reader (no internal mutex): the bounded-drain abort and the
+	// post-copy Close would race a blocked Read (data race + panic
+	// risk), and a gzip-bomb response would burn decompression CPU for
+	// bytes that are only discarded. Raw body: no wrapper, no waste.
+	// History: docs/DECISIONS.md -> m7-probe-no-gzip.
+	DisableCompression: true,
+	DialContext:        probeDial,
+	DialTLSContext:     probeDialTLS,
 }
 
 // probeFreshTransport serves every req.Close-flagged request.
@@ -1299,7 +1307,15 @@ func probeHTTP(ctx context.Context, target string, timeout time.Duration, cert *
 	// reuse, so the drain carries a short hard bound. History:
 	// docs/DECISIONS.md -> m-batch-20261214-m8-bounded-body-drain.
 	if (resp.Request == nil || !resp.Request.Close) && resp.ContentLength <= drainBodyCap {
-		bound := time.AfterFunc(250*time.Millisecond, func() { _ = resp.Body.Close() })
+		// Abort via the request context's cancel — net/http's
+		// concurrency-safe body-cancel path — NOT a concurrent
+		// resp.Body.Close(): a compressed body is a *gzip.Reader (no
+		// internal mutex), and Close racing a blocked Read is a data
+		// race (and a panic risk). DisableCompression on the transport
+		// removes the wrapper for probes; this bound covers the
+		// slow-drip case without touching the body from two goroutines.
+		// History: docs/DECISIONS.md -> m7-probe-no-gzip.
+		bound := time.AfterFunc(250*time.Millisecond, cancel)
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, drainBodyCap))
 		bound.Stop()
 	}

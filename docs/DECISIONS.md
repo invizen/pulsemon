@@ -9712,4 +9712,12 @@ restored.
 
 **Pinned by:** TestSMTPReadBudgetCapsHostileRelay — a 4 MiB newline-less stream must fail with the read-limit refusal, not a transport error after the stream ends.
 
-**Gate:** gofmt/vet clean; full -race suite green; sabotage (raw conn to NewClient) turns the pin red.
+**Gate:** gofmt/vet clean; full -race suite green; sabotage (raw conn to NewClient) turns the pin red.## m7-probe-no-gzip
+
+**Decision:** probeTransport sets DisableCompression: true, and the bounded keep-alive drain aborts via the request context's cancel() (time.AfterFunc(250ms, cancel)) instead of a concurrent resp.Body.Close().
+
+**Why:** net/http wraps gzip-negotiated bodies in *gzip.Reader (no internal mutex); the old 250ms timer fired Close into a blocked Read — a -race data race plus panic risk on slow-drip gzipped responses. Probes discard the body (only status + TLS matter), so gzip negotiation is pure waste and a gzip-bomb surface; DisableCompression removes the wrapper, and cancel routes the abort through net/http's concurrency-safe body-cancel path.
+
+**Pinned by:** TestM7ProbeTransportDisablesCompression, TestM7DrainAbortUsesRequestCancel (source needles: the cancel form present, the Close form absent), TestM7GzipSlowDripProbeNoRace (e2e gzip slow-drip probe returns 200 cleanly under -race).
+
+**Gate:** gofmt/vet clean; full -race suite green; sabotage of either half turns its pin red.
