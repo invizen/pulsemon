@@ -72,6 +72,10 @@ type canaryState struct {
 	entry    []canarySensorRef // active sensors at entry (digest baseline)
 	checking bool
 	active   *canaryCall // in-flight check; waiters block on call.done, not a value channel
+	// epoch bumps on every path-down ENTRY. A canaryExit's async flow
+	// carries the epoch it left under and refuses to unmute once the
+	// counter has moved: a newer entry owns the mute now.
+	epoch uint64
 }
 
 // canaryCall is one in-flight single-flight check. Waiters close over the
@@ -85,6 +89,17 @@ type canaryCall struct {
 	done chan struct{}
 	ok   bool
 }
+
+// Test seams for the path-down state machine (production: nil).
+// canaryEntryGapHook fires in canaryClassify at the exact point the old
+// code left a gap — after the single-flight lock is released, before
+// canaryEnter runs: a pin probes whether path-down is already committed
+// there. canarySnapshotSeam runs inside canarySnapshotActive so a
+// lock-probe pin can prove the baseline DB read happens OUTSIDE cw.mu.
+var (
+	canaryEntryGapHook func()
+	canarySnapshotSeam func()
+)
 
 // canaryPingFunc is the test seam for one gateway ping.
 type canaryPingFunc func(ctx context.Context, ip net.IP) bool
@@ -157,17 +172,33 @@ func (pw *ProbeWorker) canaryClassify(ctx context.Context) bool {
 	cw.checking = false
 	cw.active = nil
 	wasDown := cw.down
+	entering := !ok && !wasDown
+	if entering {
+		// The entry transition commits UNDER the single-flight lock, in
+		// the same critical section that clears `checking`: clearing the
+		// two flags apart let a transition arriving in the gap re-probe
+		// and enter again — a second keepalive overwriting since/entry.
+		cw.epoch++
+		cw.down = true
+		cw.since = time.Now().UTC()
+	}
 	cw.mu.Unlock()
+	if canaryEntryGapHook != nil {
+		canaryEntryGapHook()
+	}
+	if entering {
+		// Mute BEFORE the verdict channel closes: a transition that
+		// skips the check because the canary is already down must still
+		// see delivery muted, or the pre-reload window fires individual
+		// cards into a dead path.
+		pw.canaryEnter(ctx)
+	}
 	// ok is set BEFORE close: waiters read it only after <-done, and the
 	// close/receive pair is the happens-before edge. Closing wakes all
 	// waiters; a single channel send would wake only one.
 	call.ok = ok
 	close(call.done)
-
-	switch {
-	case !ok && !wasDown:
-		pw.canaryEnter(ctx)
-	case ok && wasDown:
+	if !entering && ok && wasDown {
 		pw.canaryExit(ctx)
 	}
 	return ok
@@ -276,23 +307,38 @@ func (pw *ProbeWorker) canaryBootReconcile(ctx context.Context) {
 	}
 	cw := &pw.canary
 	cw.mu.Lock()
+	cw.epoch++
 	cw.down = true
 	cw.since = time.Time{} // booted into the outage: duration unknown
-	cw.entry = pw.canarySnapshotActive(ctx)
 	cw.mu.Unlock()
-	go pw.canaryKeepalive(pw.stopCtx)
+	// Snapshot OUTSIDE cw.mu — same reason as canaryEnter: the DB read
+	// must not stall canaryDown's readers.
+	entry := pw.canarySnapshotActive(ctx)
+	cw.mu.Lock()
+	cw.entry = entry
+	cw.mu.Unlock()
+	pw.startCanaryKeepalive()
 	log.Printf("canary: boot mid-outage — path-down re-engaged; keepalive running")
 }
 
-// canaryEnter engages path-down: mute delivery fleet-wide through the
-// snapshot seam (silent_active precedent), snapshot the active sensors as
-// the digest baseline, and start the keepalive loop.
+// canaryEnter completes the path-down entry canaryClassify committed
+// under the single-flight lock (down/since/epoch): snapshot the baseline
+// OUTSIDE cw.mu — the DB read must not stall canaryDown's readers (the
+// sensor overlay, healthz) — persist the mute, and start the tracked
+// keepalive. The down/since writes stay in the caller's critical section
+// so no transition can slip between them.
+// History: docs/DECISIONS.md -> m1-canary-state-machine-races
 func (pw *ProbeWorker) canaryEnter(ctx context.Context) {
 	cw := &pw.canary
 	cw.mu.Lock()
-	cw.down = true
-	cw.since = time.Now().UTC()
-	cw.entry = pw.canarySnapshotActive(ctx)
+	if !cw.down {
+		cw.mu.Unlock()
+		return // a concurrent exit won the race; the mute is not ours to set
+	}
+	cw.mu.Unlock()
+	entry := pw.canarySnapshotActive(ctx)
+	cw.mu.Lock()
+	cw.entry = entry
 	cw.mu.Unlock()
 	if pw.db != nil {
 		if err := pw.db.SetSetting(canarySilentSetting, "1"); err != nil {
@@ -301,7 +347,28 @@ func (pw *ProbeWorker) canaryEnter(ctx context.Context) {
 	}
 	pw.reloadAlertSettings()
 	log.Printf("canary: gateway unreachable — path-down ON; alert delivery muted, sensors display warning")
-	go pw.canaryKeepalive(pw.stopCtx)
+	pw.startCanaryKeepalive()
+}
+
+// startCanaryKeepalive spawns the keepalive TRACKED in pw.wg, riding Run's
+// ctx: main cancels Run's ctx before shutdownAlerts drains, so Run's
+// wg.Wait reaps the keepalive before the alert drain. An untracked
+// `go pw.canaryKeepalive(pw.stopCtx)` kept ticking through the pre-drain
+// window, where a success fired canaryExit -> launchAlert -> alertWG.Add(1)
+// concurrently with alertWG.Wait() (WaitGroup misuse panic), and the
+// goroutine outlived Run into db.Close. Tests never run Run: runCtx nil
+// falls back to stopCtx, which their cleanup cancels.
+// History: docs/DECISIONS.md -> m1-canary-state-machine-races
+func (pw *ProbeWorker) startCanaryKeepalive() {
+	ctx := pw.runCtx
+	if ctx == nil {
+		ctx = pw.stopCtx
+	}
+	pw.wg.Add(1)
+	go func() {
+		defer pw.wg.Done()
+		pw.canaryKeepalive(ctx)
+	}()
 }
 
 // canaryKeepalive pings the gateway every canaryKeepEvery while path-down
@@ -358,10 +425,29 @@ func (pw *ProbeWorker) canaryExit(ctx context.Context) {
 	since := cw.since
 	entry := cw.entry
 	cw.entry = nil
+	myEpoch := cw.epoch
 	cw.mu.Unlock()
 
 	pw.launchAlert(func() {
+		// Shutdown: stopCtx is cancelled (StopAlerts) — leave canary_silent
+		// at "1" so canaryBootReconcile re-resolves it next boot instead of
+		// an unmute racing the drain erasing the flag mid-outage.
+		if pw.stopCtx.Err() != nil {
+			return
+		}
 		dg := pw.canaryFreshDigest(pw.stopCtx, since, entry)
+		if pw.stopCtx.Err() != nil {
+			return // digest aborted mid-round: no unmute on partial evidence
+		}
+		// A newer path-down entry owns the mute now: unmuting here would
+		// silence a live outage (the flap during the digest window).
+		cw.mu.Lock()
+		superseded := cw.epoch != myEpoch || cw.down
+		cw.mu.Unlock()
+		if superseded {
+			log.Printf("canary: exit superseded by a newer path-down entry; mute left to it")
+			return
+		}
 		// Unmute now: the digest is the first delivery of the restored path.
 		if pw.db != nil {
 			if err := pw.db.SetSetting(canarySilentSetting, "0"); err != nil {
@@ -377,6 +463,9 @@ func (pw *ProbeWorker) canaryExit(ctx context.Context) {
 // canarySnapshotActive is the digest baseline: every sensor the worker
 // probes when path-down engages.
 func (pw *ProbeWorker) canarySnapshotActive(ctx context.Context) []canarySensorRef {
+	if canarySnapshotSeam != nil {
+		canarySnapshotSeam()
+	}
 	if pw.db == nil {
 		return nil
 	}

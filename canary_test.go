@@ -539,3 +539,178 @@ func TestCanaryDigestRender(t *testing.T) {
 		t.Fatalf("zero-since blurb = %q", b)
 	}
 }
+
+// TestCanaryEntryTransitionUnderSingleFlightLock: the entry transition
+// (down/since/epoch) must be committed UNDER the single-flight lock, at
+// the exact point the old code left a gap. A transition arriving there
+// must find path-down already committed — re-probing and re-entering
+// meant a second keepalive overwriting since/entry.
+func TestCanaryEntryTransitionUnderSingleFlightLock(t *testing.T) {
+	f := newCanaryFixture(t, false)
+	var downAtHook bool
+	var reprobe bool
+	canaryEntryGapHook = func() {
+		downAtHook = f.pw.canaryDown()
+		reprobe = f.pw.canaryCheckOnTransition("error")
+	}
+	t.Cleanup(func() { canaryEntryGapHook = nil })
+	if f.pw.canaryClassify(context.Background()) {
+		t.Fatal("setup: unreachable gateway must report unreachable")
+	}
+	if !downAtHook {
+		t.Fatal("entry gap: path-down must be committed before the single-flight lock is released")
+	}
+	if reprobe {
+		t.Fatal("entry gap: an error transition must not re-trigger the check — path-down was not committed under the lock")
+	}
+	if got := f.pings.Load(); got != canaryRetries {
+		t.Fatalf("pings = %d, want %d — the entry gap re-probed", got, canaryRetries)
+	}
+}
+
+// TestCanaryStaleExitCannotClobberReentry: a gateway flap during the exit
+// digest window must not let the older exit's unmute overwrite the mute a
+// newer entry just set — the epoch the exit left under tells it the mute
+// is no longer its own.
+func TestCanaryStaleExitCannotClobberReentry(t *testing.T) {
+	f := newCanaryFixture(t, false)
+	fcSensor(t, f.db, "x1", "stale-one", "active")
+	f.db.Exec(`UPDATE sensors SET status = 'error'`)
+	// Slow digest: the exit's async flow is still mid-round when the
+	// gateway flaps back down.
+	f.pw.probe = func(ctx context.Context, probeType, target string, timeout time.Duration) probeOutcome {
+		time.Sleep(150 * time.Millisecond)
+		return probeOutcome{}
+	}
+	ctx := context.Background()
+	if f.pw.canaryClassify(ctx) {
+		t.Fatal("setup: unreachable gateway must report unreachable")
+	}
+	f.gwUp.Store(true)
+	f.pw.canaryExit(ctx) // exit committed; digest runs ~150ms
+	// Gateway flaps down again while the stale exit is mid-digest.
+	f.gwUp.Store(false)
+	if f.pw.canaryClassify(ctx) {
+		t.Fatal("re-entry: unreachable gateway must report unreachable")
+	}
+	// Wait past the stale exit's unmute point, then assert the mute the
+	// re-entry owns is still in place.
+	deadline := time.Now().Add(700 * time.Millisecond)
+	for time.Now().Before(deadline) {
+		if f.setting(t) == "0" {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	f.pw.DrainAlerts(3 * time.Second)
+	if got := f.setting(t); got != "1" {
+		t.Fatalf("canary_silent = %q after re-entry: the stale exit clobbered the re-entry's mute", got)
+	}
+	if !f.pw.canaryDown() {
+		t.Fatal("re-entry must keep path-down engaged")
+	}
+}
+
+// TestCanaryExitSkipsUnmuteOnShutdown: a shutdown-cancelled stopCtx must
+// leave canary_silent at "1" so canaryBootReconcile re-resolves it next
+// boot — clearing it mid-shutdown erases the flag the next boot needs.
+func TestCanaryExitSkipsUnmuteOnShutdown(t *testing.T) {
+	f := newCanaryFixture(t, false)
+	fcSensor(t, f.db, "y1", "shutdown-one", "active")
+	ctx := context.Background()
+	if f.pw.canaryClassify(ctx) {
+		t.Fatal("setup: unreachable gateway must report unreachable")
+	}
+	f.gwUp.Store(true)
+	f.pw.stopCancel() // StopAlerts' cancel: shutdown in flight
+	f.pw.canaryExit(ctx)
+	f.pw.DrainAlerts(2 * time.Second)
+	time.Sleep(100 * time.Millisecond) // let any (wrong) unmute land
+	if got := f.setting(t); got != "1" {
+		t.Fatalf("canary_silent = %q after a shutdown exit: the flag must stay set for boot reconcile", got)
+	}
+	if f.pw.canaryDown() {
+		t.Fatal("exit must still clear the in-memory down state")
+	}
+}
+
+// TestCanaryKeepaliveRidesRunCtx: the keepalive must ride Run's ctx and
+// stay tracked in pw.wg — an untracked stopCtx-riding keepalive keeps
+// ticking through the shutdown drain window (alertWG.Add racing
+// alertWG.Wait) and outlives Run into db.Close.
+func TestCanaryKeepaliveRidesRunCtx(t *testing.T) {
+	f := newCanaryFixture(t, false)
+	runCtx, runCancel := context.WithCancel(context.Background())
+	t.Cleanup(runCancel)
+	f.pw.runCtx = runCtx
+	ctx := context.Background()
+	if f.pw.canaryClassify(ctx) {
+		t.Fatal("setup: unreachable gateway must report unreachable")
+	}
+	if !f.pw.canaryDown() {
+		t.Fatal("setup: path-down must be engaged")
+	}
+	time.Sleep(60 * time.Millisecond) // keepalive ticks a few times (gw down)
+	before := f.pings.Load()
+	runCancel() // Run's ctx dies: the tracked keepalive must exit with it
+	time.Sleep(80 * time.Millisecond)
+	after := f.pings.Load()
+	if after > before+1 {
+		t.Fatalf("keepalive kept pinging after Run's ctx cancel (%d -> %d): it is not riding Run's ctx", before, after)
+	}
+	// Tracked in wg: Run's Wait must return once the keepalive exits.
+	waited := make(chan struct{})
+	go func() { f.pw.wg.Wait(); close(waited) }()
+	select {
+	case <-waited:
+	case <-time.After(2 * time.Second):
+		t.Fatal("pw.wg.Wait never returned: the keepalive is not tracked in wg")
+	}
+	f.pw.stopCancel()
+	f.pw.DrainAlerts(2 * time.Second)
+}
+
+// TestCanarySnapshotOutsideCanaryLock: the baseline DB read must run
+// OUTSIDE cw.mu — canaryDown's readers (the sensor overlay, healthz)
+// must not stall behind it.
+func TestCanarySnapshotOutsideCanaryLock(t *testing.T) {
+	f := newCanaryFixture(t, false)
+	inSnapshot := make(chan struct{})
+	release := make(chan struct{})
+	canarySnapshotSeam = func() {
+		close(inSnapshot)
+		<-release
+	}
+	t.Cleanup(func() { canarySnapshotSeam = nil })
+	classifyDone := make(chan bool, 1)
+	go func() { classifyDone <- f.pw.canaryClassify(context.Background()) }()
+	<-inSnapshot // entry committed; the snapshot is blocked inside the seam
+	probed := make(chan bool, 1)
+	go func() { probed <- f.pw.canaryDown() }()
+	select {
+	case <-probed:
+	case <-time.After(2 * time.Second):
+		close(release)
+		<-classifyDone
+		t.Fatal("canaryDown blocked behind the snapshot: the baseline DB read runs under cw.mu")
+	}
+	close(release)
+	<-classifyDone
+	if !f.pw.canaryDown() {
+		t.Fatal("setup: path-down must be engaged")
+	}
+}
+
+// TestDoProbeCanaryBlindInit: doProbe's canaryBlind must initialize from
+// the live path-down state — an error transition arriving while path-down
+// is already engaged skips the check, and a false init would fire
+// individual cards into the mute window.
+func TestDoProbeCanaryBlindInit(t *testing.T) {
+	src := readSource(t, "probe.go")
+	if !strings.Contains(src, "canaryBlind := pw.canaryDown()") {
+		t.Fatal("doProbe must initialize canaryBlind from pw.canaryDown(): transitions during an engaged path-down must stay blind")
+	}
+	if strings.Contains(src, "canaryBlind := false") {
+		t.Fatal("doProbe still initializes canaryBlind = false: transitions during path-down leak individual alerts")
+	}
+}

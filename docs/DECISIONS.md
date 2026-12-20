@@ -9543,3 +9543,43 @@ qualification reverted + dialog re-added -> the pin reds on all three assertion
 groups; tree MD5-verified restored.
 
 **Gate:** gofmt/vet clean; full-package -race green.
+## m1-canary-state-machine-races (canary.go, probe.go, 2026-12-19)
+
+**Decision:** The path-down state machine closes its interleave gaps. The
+entry transition (epoch++, down, since) commits under the single-flight
+lock in the same critical section that clears `checking`, and the mute
+(persist + snapshot reload) lands before the verdict channel closes.
+`canaryExit` captures the epoch it left under, and its async flow refuses
+to unmute when stopCtx is cancelled or a newer entry has moved the counter.
+The entry baseline snapshot runs outside `cw.mu` (canaryEnter and
+canaryBootReconcile). The keepalive is spawned tracked in `pw.wg` riding
+Run's ctx (stopCtx fallback for tests). doProbe initializes `canaryBlind`
+from `canaryDown()`.
+
+**Why:** Five races on the same state machine, each independently
+reachable: (1) clearing `checking` and setting `down` under separate lock
+acquisitions let a transition arriving in the gap re-probe and re-enter —
+a second keepalive overwriting `since`/`entry`; (2) the exit digest runs
+up to 35s before clearing `canary_silent`, so a gateway flap during that
+window let the older exit unmute a live outage; (3) the keepalive was a
+bare `go` on stopCtx — a tick inside the pre-drain window fired
+canaryExit -> launchAlert -> alertWG.Add racing alertWG.Wait (WaitGroup
+misuse panic), and it outlived Run into db.Close; (4) the baseline DB
+snapshot ran under `cw.mu`, stalling every canaryDown reader (sensor
+overlay, healthz) behind SQLite I/O; (5) doProbe initialized
+`canaryBlind = false`, so an error transition arriving while path-down was
+already engaged (check skipped) fired individual cards into the mute
+window.
+
+**Pinned by:** TestCanaryEntryTransitionUnderSingleFlightLock (seam at the
+old gap: path-down committed + no re-probe),
+TestCanaryStaleExitCannotClobberReentry (flap during the digest: mute
+survives), TestCanaryExitSkipsUnmuteOnShutdown (cancelled stopCtx: flag
+stays set for boot reconcile), TestCanaryKeepaliveRidesRunCtx (keepalive
+stops on Run-ctx cancel + wg.Wait returns),
+TestCanarySnapshotOutsideCanaryLock (lock-probe: canaryDown never blocks
+behind the snapshot), TestDoProbeCanaryBlindInit (source pin).
+Sabotage-verified: each vector restored -> the named pin reds on its own
+assertion; tree MD5-verified restored.
+
+**Gate:** gofmt/vet clean; full-package -race green.

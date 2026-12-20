@@ -512,6 +512,12 @@ type ProbeWorker struct {
 	stopCtx    context.Context
 	stopCancel context.CancelFunc
 
+	// runCtx is Run's context, captured at Run entry. The canary
+	// keepalive rides it (tracked in wg) so Run's wg.Wait reaps it before
+	// shutdownAlerts drains alertWG; nil outside Run (tests), where the
+	// keepalive falls back to stopCtx.
+	runCtx context.Context
+
 	// retrySleepCtx bounds the IDLE retry sleepers (the 60-90s delayed
 	// recovery/error/storm-summary re-offers). shutdownAlerts cancels
 	// it BEFORE the pre-drain so the sleepers exit without holding
@@ -728,6 +734,10 @@ func (pw *ProbeWorker) sweepInterruptedDeletes(ctx context.Context) {
 // must be waited on first (wg.Wait), so the caller can treat Run's return as
 // "no probe is in flight" and safely close the database.
 func (pw *ProbeWorker) Run(ctx context.Context) {
+	// Capture Run's ctx BEFORE anything can spawn the canary keepalive
+	// (canaryBootReconcile below, sensor loops after): the keepalive
+	// rides it so wg.Wait reaps it before shutdownAlerts drains.
+	pw.runCtx = ctx
 	ticker := time.NewTicker(5 * time.Second)
 	defer ticker.Stop()
 	retention := time.NewTicker(1 * time.Hour)
@@ -1989,7 +1999,11 @@ func (pw *ProbeWorker) doProbe(ctx context.Context, c sensorConfig) {
 	// blind-window digest. Manual maintenance keeps the canary dormant
 	// (manual always wins). An already-down check is skipped: the
 	// keepalive owns the ping cadence then.
-	canaryBlind := false
+	// Init from the live state: an error transition arriving while
+	// path-down is ALREADY engaged skips the check (canaryCheckOnTransition
+	// false) — a false init would fire individual cards into the mute
+	// window before the reload lands.
+	canaryBlind := pw.canaryDown()
 	if pw.canaryCheckOnTransition(newStatus) {
 		canaryBlind = !pw.canaryClassify(ctx)
 	}
