@@ -131,9 +131,11 @@ function showAuthGate() {
   // in-memory state, close every modal, re-render the empty grid.
   SENSORS = []; EVENTS = []; SETTINGS = {};
   // Discarded drafts must not survive the gate: a stale scopeDraft /
-  // schedWindows / UPDATE_LATEST re-applies on the next Save.
+  // schedWindows / UPDATE_LATEST re-applies on the next Save. M20.1:
+  // silentWindows joins the reset — a stale DND list would show the
+  // previous session's windows to the next account.
   // History: docs/DECISIONS.md -> m-batch-20261214-m23-frontend-contract.
-  scopeDraft = null; schedWindows = []; UPDATE_LATEST = null;
+  scopeDraft = null; schedWindows = []; silentWindows = []; UPDATE_LATEST = null;
   activeTags = new Set(); searchQ = ''; inspectId = null; formTagsCache = [];
   meIsAdmin = true;
   for (const id of ['settings-backdrop', 'alerts-backdrop', 'acc-modal', 'modal-backdrop', 'insp-backdrop']) {
@@ -791,6 +793,41 @@ function layoutSparklines() {
   const fleetSig = window.innerWidth + 'x' + (window.devicePixelRatio || 1) + 'x' + SENSORS.length;
   if (window._sparkFleetSig === fleetSig) {
     document.querySelectorAll('[data-h]').forEach(b => { if (b.style.height !== b.dataset.h) b.style.height = b.dataset.h; });
+    // M20.2: the fleet signature (innerWidth x dpr x SENSORS.length) misses
+    // REPLACED card nodes — the 5s poll's keyed reconcile (replaceChild)
+    // produces fresh .spark-bar elements with flex-1 and no snapped width,
+    // and a table→cards switch or a cleared search filter re-mounts cards
+    // under a cached signature. Re-apply the cached snapped width to any
+    // container the last full pass never stamped (a container with no bars
+    // — paused/collecting — is never stamped, so its later bars get the
+    // width then). The m35 shim containers have no getAttribute/setAttribute:
+    // the stamp is a guarded no-op there.
+    const containers = document.querySelectorAll('[data-sparkline]');
+    if (containers.length) {
+      let wStr = window._sparkLastW;
+      if (!wStr) {
+        // A cached signature from a 0-card mount (table view, or a cleared
+        // filter before the cards existed): no width was ever computed —
+        // derive it from the first mounted container (clientWidth math,
+        // no forced style read).
+        const c0 = document.querySelector('[data-sparkline]');
+        const w0 = c0 && c0.clientWidth ? (c0.clientWidth / 60 - gap * (59 / 60)) / (window.devicePixelRatio || 1) : 0;
+        wStr = w0 > 0 ? w0 + 'px' : '';
+      }
+      if (wStr) {
+        containers.forEach(c => {
+          const stamped = c.getAttribute ? c.getAttribute('data-laid-out') : null;
+          if (stamped === wStr) return;
+          const bars = c.querySelectorAll('.spark-bar');
+          if (!bars.length) return; // no bars to snap: never mark laid-out
+          bars.forEach(b => {
+            if (b.style.flex !== 'none') b.style.flex = 'none';
+            if (b.style.width !== wStr) b.style.width = wStr;
+          });
+          if (c.setAttribute) c.setAttribute('data-laid-out', wStr);
+        });
+      }
+    }
     return;
   }
   window._sparkFleetSig = fleetSig;
@@ -807,20 +844,27 @@ function layoutSparklines() {
     // out of the box at certain window widths. Floor guarantees the snapped
     // total <= inner while keeping the device-pixel snap from v0.2.7.
     const barD = Math.max(1, Math.floor((innerD - (bars.length - 1) * gapD) / bars.length));
-    plans.push({ bars, w: barD / dpr });
+    plans.push({ c: c, bars, w: barD / dpr });
   });
   // CSP-safe: bar heights live in data-h (no inline style attribute, which the
   // strict Content-Security-Policy blocks). Apply them via the style property.
   // Every write happens here, strictly after every read above — and only when
   // the value actually differs from what is already set.
   document.querySelectorAll('[data-h]').forEach(b => { if (b.style.height !== b.dataset.h) b.style.height = b.dataset.h; });
+  let lastW = '';
   plans.forEach(p => {
     const w = p.w + 'px';
     p.bars.forEach(b => {
       if (b.style.flex !== 'none') b.style.flex = 'none';
       if (b.style.width !== w) b.style.width = w;
     });
+    // M20.2: stamp the snapped width so a later skip pass can re-apply it
+    // to replaced/re-mounted cards (guarded: the m35 container shim has no
+    // setAttribute).
+    if (p.c.setAttribute) p.c.setAttribute('data-laid-out', w);
+    lastW = w;
   });
+  window._sparkLastW = lastW;
 }
 
 function cardHtml(s) {
@@ -1981,12 +2025,18 @@ function renderSchedList() {
       '</div>';
   }).join('');
 }
+// M20.1: the shared /api/maintenance-windows feed carries BOTH purposes;
+// every mutation response re-assigns the whole list, so the maintenance-
+// only filter lives in ONE helper — the old shape filtered only the
+// initial load, and creating, toggling, or deleting any window leaked
+// every DND window into the Settings Maintenance list.
+function setSchedWindows(r) {
+  schedWindows = (r.windows || []).filter(w => w.purpose !== 'silent');
+}
 async function loadSchedWindows() {
   try {
     const r = await api('/api/maintenance-windows');
-    // The shared feed carries both purposes; this list is
-    // maintenance-only (Do Not Disturb windows live in the Alerts modal).
-    schedWindows = (r.windows || []).filter(w => w.purpose !== 'silent');
+    setSchedWindows(r);
     fillTzLabel('sched-tz', r.server_tz);
   } catch (e) {
     schedWindows = [];
@@ -2031,7 +2081,7 @@ async function schedToggle(id) {
   const next = !(w && w.enabled);
   try {
     const r = await api('/api/maintenance-windows/' + encodeURIComponent(id), { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ enabled: next }) });
-    schedWindows = r.windows || [];
+    setSchedWindows(r);
     renderSchedList();
   } catch (e) {
     setMsg('failed: ' + e.message, 'bad');
@@ -2041,7 +2091,7 @@ async function schedToggle(id) {
 async function schedDelete(id) {
   try {
     const r = await api('/api/maintenance-windows/' + encodeURIComponent(id), { method: 'DELETE' });
-    schedWindows = r.windows || [];
+    setSchedWindows(r);
     renderSchedList();
     setMsg('window deleted', 'ok');
   } catch (e) {
@@ -2078,7 +2128,7 @@ async function schedCreateRun(ev) {
   };
   try {
     const r = await api('/api/maintenance-windows', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
-    schedWindows = r.windows || [];
+    setSchedWindows(r);
     renderSchedList();
     $('sched-form').classList.add('hidden');
     setMsg('maintenance window added', 'ok');
