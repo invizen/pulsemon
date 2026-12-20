@@ -9747,3 +9747,13 @@ restored.
 **Pinned by:** TestM10FlushBeforeBodyKeepsDeferredStatus — through a REAL net/http server (the recorder's Flush is a no-op, so the existing TestM3FlushBeforeBodyCommitsNothing cannot see the defect): a pre-body Flush must leave the deferred 201 + CE + gzip body intact.
 
 **Gate:** gofmt/vet clean; full -race suite green; sabotage (bypass-only guard) turns the pin red.
+## o-m11-fullday-dst-wallclock (maint_sched.go, 2026-12-19)
+
+**Decision:** activeOccurrence anchors a DurMin-1440 window's end at the SAME StartMin on the NEXT wall-clock day (time.Date day+1), not at start+24h elapsed; every other window keeps elapsed arithmetic. The elapsed-time doc comment carries the exception.
+
+**Why:** On a 25-hour fall-back day the elapsed end stops an hour before midnight (a 24h maintenance window resumes the fleet / a 24h DND unmutes and replays alerts for the last hour); on a 23-hour spring-forward day it overruns into the next day (a weekly Sunday window reads "active" Monday morning). The reviewer's StartMin==0-only special case misses the existing non-zero-start full-day pin shape; wall-clock day-to-day covers every StartMin.
+
+**Pinned by:** TestM11FullDayWindowWallClockDay — fall-back-day coverage at 23:30 CST, a 06:00-start window spanning to 06:00 today, and a weekly Sunday window NOT leaking into Monday on the 23-hour day.
+
+**Gate:** gofmt/vet clean; full -race suite green; sabotage (elapsed end restored) turns the pin red.
+

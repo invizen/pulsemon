@@ -64,6 +64,42 @@ func TestWindowActiveAt(t *testing.T) {
 	}
 }
 
+// TestM11FullDayWindowWallClockDay pins the DST full-day contract: a
+// DurMin-1440 window spans wall-clock day-to-day, not 24h elapsed —
+// on America/Chicago's 25-hour fall-back day (2026-11-01) the elapsed
+// end leaves the last hour uncovered (the fleet resumes for an hour /
+// DND unmutes), and on a 23-hour spring-forward day an elapsed end
+// leaks an hour into the next day (a weekly Sunday window still reads
+// "active" Monday morning). The fix generalizes past StartMin==0: any
+// full-day window ends at the SAME StartMin the next day.
+// History: docs/DECISIONS.md -> m11-fullday-dst-wallclock.
+func TestM11FullDayWindowWallClockDay(t *testing.T) {
+	chi, err := time.LoadLocation("America/Chicago")
+	if err != nil {
+		t.Skipf("tz database unavailable: %v", err)
+	}
+	// 2026-11-01 (25h, fall-back) and 2026-03-08 (23h, spring-forward)
+	// are both Sundays in Chicago.
+	fullday := store.MaintWindow{Repeat: "daily", StartMin: 0, DurMin: 1440}
+	fullday6 := store.MaintWindow{Repeat: "daily", StartMin: 6 * 60, DurMin: 1440}
+	weeklySun := store.MaintWindow{Repeat: "weekly", Days: []int{0}, StartMin: 0, DurMin: 1440}
+
+	// Fall-back night: the last wall-clock hour stays covered.
+	if !windowActiveAt(fullday, time.Date(2026, 11, 1, 23, 30, 0, 0, chi)) {
+		t.Error("full-day window left [23:00, 24:00) CST on the 25-hour fall-back day uncovered")
+	}
+	// Between-occurrence gap for a 06:00 start: yesterday's occurrence
+	// spans to 06:00 TODAY wall-clock, not 05:00 (elapsed).
+	if !windowActiveAt(fullday6, time.Date(2026, 11, 2, 5, 30, 0, 0, chi)) {
+		t.Error("06:00-start full-day window ended an hour early on the fall-back day (gap before today's occurrence)")
+	}
+	// Spring-forward: a weekly Sunday full-day window must NOT leak into
+	// Monday 00:30 (the elapsed end overran the 23-hour day).
+	if windowActiveAt(weeklySun, time.Date(2026, 3, 9, 0, 30, 0, 0, chi)) {
+		t.Error("weekly full-day window leaked into the next day on the 23-hour spring-forward day")
+	}
+}
+
 // TestDismissedCoversActiveSpringForward pins the DST dismissal case
 // (America/Chicago, 2026-03-08 spring-forward): a daily 05:00-08:00 window
 // with a manual resume at 05:10 CDT must stay dismissed at 06:00/06:30

@@ -64,7 +64,11 @@ const (
 // minutes from midnight ON ITS DAY, measured in ELAPSED time: candidate
 // start instants are built with time.Date in t.Location() for today and
 // yesterday (a span ≤ 1440 min cannot reach further back), and coverage is
-// start <= t < start + DurMin minutes elapsed. Wall-clock minute arithmetic
+// start <= t < start + DurMin minutes elapsed — EXCEPT a DurMin of 1440,
+// which spans wall-clock day-to-day (to the same minute the NEXT day):
+// elapsed arithmetic on a 25-hour fall-back day leaves the last hour
+// uncovered and on a 23-hour spring-forward day leaks an hour into the
+// next day, breaking the invariant below. Wall-clock minute arithmetic
 // skipped a window whose minutes do not exist on a spring-forward night and
 // double-fires or splits one across a fall-back night; elapsed arithmetic
 // fires each window exactly once (a non-existent start normalizes forward —
@@ -91,7 +95,14 @@ func activeOccurrence(w store.MaintWindow, t time.Time) (time.Time, bool) {
 			continue
 		}
 		start := time.Date(day.Year(), day.Month(), day.Day(), w.StartMin/60, w.StartMin%60, 0, 0, t.Location())
-		if !t.Before(start) && t.Before(start.Add(dur)) {
+		end := start.Add(dur)
+		if w.DurMin == 1440 {
+			// Full-day: wall-clock midnight-to-midnight (same StartMin the
+			// next day), so a fall-back day's extra hour stays covered and a
+			// spring-forward day's missing hour does not leak into the next.
+			end = time.Date(day.Year(), day.Month(), day.Day()+1, w.StartMin/60, w.StartMin%60, 0, 0, t.Location())
+		}
+		if !t.Before(start) && t.Before(end) {
 			return start, true
 		}
 	}
