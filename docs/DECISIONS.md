@@ -9757,3 +9757,13 @@ restored.
 
 **Gate:** gofmt/vet clean; full -race suite green; sabotage (elapsed end restored) turns the pin red.
 
+
+## o-m15-tls-effport-reprobe (tls_settings.go, 2026-12-19)
+
+**Decision:** The in-lock preflight re-probe compares the pre-flight's probedPort against the EFFECTIVE port re-read under tlsSettingsMu (c.httpsPort / req.Port) and probes whenever the pair no longer matches (live-listener and same-port clean probes excluded). The DB-cert same-port skip now counts as validated.
+
+**Why:** The old in-lock re-probe fired only for the port-only-raced-cert case; the symmetric race slipped through — a cert-only PUT pre-probed the OLD port while a concurrent port-only PUT (no cert yet: probe skipped) moved the stored port to an unbindable :443, and the cert-only PUT then installed + restarted onto :443 unprobed (boot crash loop on unprivileged installs).
+
+**Pinned by:** TestTLSUploadCertOnlyReprobesEffectivePort — a concurrent port move in the pre-lock→lock window (tlsPreLockSeam) yields 409 with nothing written; a no-move control installs with exactly one probe.
+
+**Gate:** gofmt/vet clean; full -race suite green; sabotage (req.Port-only condition restored) turns the pin red.

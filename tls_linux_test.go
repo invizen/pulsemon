@@ -680,6 +680,76 @@ func TestTLSUploadPortOnlyChangePreflights(t *testing.T) {
 	}
 }
 
+// TestTLSUploadCertOnlyReprobesEffectivePort pins M15: the in-lock
+// re-probe covered only the port-only-raced-cert case; the symmetric
+// race slipped through — a cert-only PUT pre-probes the OLD port, a
+// concurrent port-only PUT (no cert yet: probe skipped) moves the
+// stored port to an unbindable :443, and the cert-only PUT then
+// installed + restarted onto :443 unprobed (boot crash loop on
+// unprivileged installs). The re-probe now compares the pre-flight's
+// port against the EFFECTIVE port re-read under the lock.
+// History: docs/DECISIONS.md -> m15-tls-effport-reprobe.
+func TestTLSUploadCertOnlyReprobesEffectivePort(t *testing.T) {
+	// Race case: the concurrent PUT's port commit lands in the
+	// pre-lock→lock window (tlsPreLockSeam).
+	srv, tlsDirPath := newTLSTestServer(t)
+	if err := srv.db.SetSetting("listener_https_port", "9443"); err != nil {
+		t.Fatal(err)
+	}
+	orig := tlsTestBind
+	tlsTestBind = func(network, addr string) error {
+		if strings.HasSuffix(addr, ":443") {
+			return &net.OpError{Op: "listen", Net: "tcp", Err: &os.SyscallError{Syscall: "bind", Err: syscall.EACCES}}
+		}
+		return nil
+	}
+	t.Cleanup(func() { tlsTestBind = orig })
+	oldSeam := tlsPreLockSeam
+	tlsPreLockSeam = func(s *Server) {
+		if err := s.db.SetSetting("listener_https_port", "443"); err != nil {
+			t.Error(err)
+		}
+	}
+	t.Cleanup(func() { tlsPreLockSeam = oldSeam })
+
+	cert, key, _ := makeTestCert(t, "rsa")
+	body, _ := json.Marshal(map[string]any{"cert": cert, "key": key})
+	req := httptest.NewRequest(http.MethodPost, "/api/settings/tls", strings.NewReader(string(body)))
+	rec := httptest.NewRecorder()
+	srv.handleTLSSettingsPut(rec, req)
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("cert-only PUT with a concurrent port move to :443 = %d, want 409", rec.Code)
+	}
+	for _, n := range []string{"cert.pem", "key.pem"} {
+		if _, err := os.Stat(filepath.Join(tlsDirPath, n)); err == nil {
+			t.Errorf("%s written despite the unbindable effective port", n)
+		}
+	}
+	tlsPreLockSeam = oldSeam // the control must run without the race seam
+
+	// Control: no concurrent move — the pre-flight's same-port result
+	// stands, the install proceeds, and the in-lock re-probe stays silent.
+	srv2, _ := newTLSTestServer(t)
+	if err := srv2.db.SetSetting("listener_https_port", "9443"); err != nil {
+		t.Fatal(err)
+	}
+	probed := 0
+	orig2 := tlsTestBind
+	tlsTestBind = func(network, addr string) error { probed++; return nil }
+	t.Cleanup(func() { tlsTestBind = orig2 })
+	certB, keyB, _ := makeTestCert(t, "ec")
+	bodyB, _ := json.Marshal(map[string]any{"cert": certB, "key": keyB})
+	reqB := httptest.NewRequest(http.MethodPost, "/api/settings/tls", strings.NewReader(string(bodyB)))
+	recB := httptest.NewRecorder()
+	srv2.handleTLSSettingsPut(recB, reqB)
+	if recB.Code != http.StatusOK {
+		t.Fatalf("cert-only PUT, no concurrent move = %d, want 200", recB.Code)
+	}
+	if probed != 1 {
+		t.Errorf("probes = %d, want 1 (pre-flight only — the in-lock re-probe must stay silent on a same-port clean probe)", probed)
+	}
+}
+
 // ---- consolidated from tls_restart_expiry_linux_test.go ----
 
 // R1-followup2 concern-4 pins: the tlsRestarting flag is TIME-BOUND.

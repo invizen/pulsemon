@@ -357,6 +357,13 @@ var tlsTestBind = func(network, addr string) error {
 	return l.Close()
 }
 
+// tlsPreLockSeam is a test seam, called after the pre-flight bind probe
+// and before tlsSettingsMu is taken (nil in production; tests set it and
+// MUST restore it). It pins the pre-lock→lock window a concurrent PUT's
+// commit must land in to race the effective port (the cert-only vs
+// port-only pair).
+var tlsPreLockSeam func(s *Server)
+
 // tlsSettingsMu serializes TLS pair installs (POST) and removals
 // (DELETE). The disk mutations (temp writes, renames, removes) and the
 // restart scheduling must be atomic with respect to each other: a
@@ -621,18 +628,26 @@ func (s *Server) handleTLSSettingsPut(w http.ResponseWriter, r *http.Request) {
 	liveAddr, liveOK := boundListenerAddr.Load().(string)
 	targetLive := liveOK && liveAddr == httpsAddrFor(targetPort)
 	probedTarget := targetLive
-	// skippedNoCert: a port-only PUT whose PRE-LOCK snapshot had no cert
-	// pair — the probe was skipped for lack of a cert, not because the
-	// port is safe. The in-lock re-probe below only fires for this case
-	// (a cert may have landed under the lock); the DB-cert same-port
-	// skip and the live-listener skip are both safe without a probe.
-	skippedNoCert := req.Port != nil && cert == "" && c.certPath == ""
-	if !targetLive && !(c.certPath != "" && c.httpsPort == targetPort) && (cert != "" || (req.Port != nil && c.certPath != "")) {
-		if err := tlsTestBind("tcp", httpsAddrFor(targetPort)); err != nil {
-			respondWithError(w, http.StatusConflict, tlsBindConflictMsg(targetPort, err))
-			return
+	// probedPort is the port probedTarget validates — the in-lock
+	// re-probe below compares it against the EFFECTIVE port (a
+	// concurrent PUT can move the port under the lock).
+	probedPort := targetPort
+	if !targetLive {
+		switch {
+		case c.certPath != "" && c.httpsPort == targetPort:
+			// DB-cert same-port skip: safe without a probe; the
+			// in-lock re-probe treats it as validated.
+			probedTarget = true
+		case cert != "" || (req.Port != nil && c.certPath != ""):
+			if err := tlsTestBind("tcp", httpsAddrFor(targetPort)); err != nil {
+				respondWithError(w, http.StatusConflict, tlsBindConflictMsg(targetPort, err))
+				return
+			}
+			probedTarget = true
 		}
-		probedTarget = true
+	}
+	if tlsPreLockSeam != nil {
+		tlsPreLockSeam(s)
 	}
 
 	// Serialize the disk/DB/restart critical section against concurrent
@@ -665,16 +680,23 @@ func (s *Server) handleTLSSettingsPut(w http.ResponseWriter, r *http.Request) {
 		// History: docs/DECISIONS.md → m3-tls-restart-state.
 		c := loadListenerCfg(s.db)
 		restartNow = c.certPath != "" || cert != ""
-		// Port-only PUT race: the preflight skipped the probe because the
-		// PRE-LOCK snapshot had no cert pair; a concurrent cert upload
-		// landed before this lock. The restarted process would now serve
-		// TLS on an UNPROBED port — probe it here and reject the save
-		// instead of writing a crash-loop config.
+		// Re-probe the EFFECTIVE port: the pre-flight above validated
+		// the port as of the PRE-LOCK snapshot; a concurrent PUT that
+		// moved the port under the lock (a cert-only PUT probed the OLD
+		// port; a port-only PUT saw no cert and skipped the probe) must
+		// not restart onto an unprobed target. The live-listener skip
+		// and a same-port clean probe both stand.
 		// History: docs/DECISIONS.md ->
-		// m-batch-20261214-m14-live-listener-probe.
-		if req.Port != nil && !probedTarget && skippedNoCert && c.certPath != "" {
-			if err := tlsTestBind("tcp", httpsAddrFor(*req.Port)); err != nil {
-				errCode, errMsg = http.StatusConflict, tlsBindConflictMsg(*req.Port, err)
+		// m-batch-20261214-m14-live-listener-probe, m15-tls-effport-reprobe.
+		effPort := c.httpsPort
+		if req.Port != nil {
+			effPort = *req.Port
+		}
+		effAddr, effOK := boundListenerAddr.Load().(string)
+		effLive := effOK && effAddr == httpsAddrFor(effPort)
+		if restartNow && !effLive && !(probedTarget && probedPort == effPort) {
+			if err := tlsTestBind("tcp", httpsAddrFor(effPort)); err != nil {
+				errCode, errMsg = http.StatusConflict, tlsBindConflictMsg(effPort, err)
 				return
 			}
 		}
