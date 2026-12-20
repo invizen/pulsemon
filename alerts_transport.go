@@ -882,6 +882,14 @@ func (pw *ProbeWorker) postJSON(url string, payload map[string]any) error {
 	err := pw.retryAlert(func() (bool, time.Duration, error) {
 		code, header, respBody, err := pw.doWebhookPost(pw.stopCtx, url, body)
 		if err != nil {
+			// doWebhookPost marks an unbuildable request permanent:
+			// retrying it burns 3 attempts + the 2s/10s schedule inside
+			// the per-sensor alert FIFO on a request that can never be
+			// built.
+			var pe *permanentDeliveryError
+			if errors.As(err, &pe) {
+				return false, 0, err
+			}
 			return pw.stopCtx.Err() == nil, 0, err
 		}
 		switch {

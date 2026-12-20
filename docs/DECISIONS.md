@@ -9777,3 +9777,25 @@ restored.
 
 **Gate:** gofmt/vet clean; full -race suite green; sabotage (guards removed) turns the pin red.
 
+
+## o-m12-postjson-permanent-no-retry (alerts_transport.go, 2026-12-19)
+
+**Decision:** postJSON's retry closure stops on a *permanentDeliveryError (errors.As) and returns immediately — the same classification doWebhookPost already applies internally.
+
+**Why:** doWebhookPost wraps an unbuildable request (corrupt webhook URL from env/legacy DB) in permanentDeliveryError precisely so callers stop retrying; the old closure ignored the wrap and burned 3 attempts + the 2s/10s schedule (~12s) inside the per-sensor alert FIFO on EVERY alert. TestM21 drove doWebhookPost directly and missed the caller.
+
+**Pinned by:** TestM12PostJSONNoRetryPermanentURL — postJSON on a malformed URL surfaces the permanent error in well under the retry schedule's first sleep.
+
+**Gate:** gofmt/vet clean; full -race suite green; sabotage (guard removed) turns the pin red.
+
+
+## o-m14-warm-reset-guard-and-carryover-snapshot (stats.go, probe.go, 2026-12-19)
+
+**Decision:** ResetStatsFor/ResetStatsAll bump a statsMu-guarded clear-sequence (statsResetSeq; per-id statsResetPerID); warmStats captures the seq before its read and skips publishing any sensor cleared after that. The carry-over loop snapshots lastTs/lastTsMS ONCE before the loop instead of re-evaluating them per appended entry.
+
+**Why:** go pw.Run starts concurrently with the HTTP listener: a history clear landing mid-warm had its cache entry re-installed from the pre-clear series — GetStats/deriveStatus then read rows SQLite no longer has (resurrected history, spurious alerts). And the dynamic per-iteration threshold dropped the second of two same-ms live probes (the first append moves it past its twin; Windows timer ticks / PingNow+tick collisions make same-ms common) and let a mixed tsMS==0 entry reset the ms threshold, re-carrying warmed rows.
+
+**Pinned by:** TestM14WarmPublishSkipsClearedSensor (clear via warmPrePublishSeam: no republish) and TestM14CarryOverKeepsSameMsTwins (both same-ms twins carry: 3 entries, not 2). TestWarmStatsCarryOverShape's m9 needle updated to the snapshot form (intent unchanged: >= keeps same-second entries).
+
+**Gate:** gofmt/vet clean; full -race suite green; sabotage of either half turns its pin red.
+

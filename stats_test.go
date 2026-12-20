@@ -2516,3 +2516,87 @@ func TestM15PurgeOld61st(t *testing.T) {
 		t.Fatal("61 old probes not reported purgeable")
 	}
 }
+
+// ---- consolidated from m14_warm_reset_test.go ----
+
+// TestM14WarmPublishSkipsClearedSensor pins part 1: a history clear
+// (ResetStatsFor/All) landing while warmStats reads must OWN the cache —
+// publishing the pre-clear series would resurrect wiped history
+// (GetStats/deriveStatus then read rows SQLite no longer has).
+// History: docs/DECISIONS.md -> m14-warm-reset-guard.
+func TestM14WarmPublishSkipsClearedSensor(t *testing.T) {
+	db := fcDB(t)
+	fcSensor(t, db, "m14r", "m14r", "active")
+	for i := 0; i < 3; i++ {
+		fcProbe(t, db, "m14r", time.Now().UTC().Add(-time.Duration(i)*time.Minute), 1.0)
+	}
+	pw := NewProbeWorker(db)
+	ctx := context.Background()
+
+	// Control: a plain warm publishes the history.
+	pw.warmStats(ctx)
+	pw.statsMu.RLock()
+	_, ok := pw.statsCache["m14r"]
+	pw.statsMu.RUnlock()
+	if !ok {
+		t.Fatal("control: plain warm did not publish the sensor's series")
+	}
+
+	// A clear landing after the warm READ (the seam fires pre-publish):
+	// the DB rows go + the cache entry is wiped — the publish must skip.
+	old := warmPrePublishSeam
+	warmPrePublishSeam = func(p *ProbeWorker) {
+		if _, err := db.Exec(`DELETE FROM probes WHERE sk = (SELECT sk FROM sensors WHERE id = 'm14r')`); err != nil {
+			t.Error(err)
+		}
+		p.ResetStatsFor("m14r")
+	}
+	t.Cleanup(func() { warmPrePublishSeam = old })
+	pw.warmStats(ctx)
+
+	pw.statsMu.RLock()
+	_, ok = pw.statsCache["m14r"]
+	pw.statsMu.RUnlock()
+	if ok {
+		t.Fatal("warm republished a pre-clear series after the history clear (resurrected wiped history)")
+	}
+}
+
+// TestM14CarryOverKeepsSameMsTwins pins part 2: the carry-over loop's
+// thresholds must snapshot ONCE — re-evaluating lastTsMS per iteration
+// dropped the second of two same-ms live probes (the first append moved
+// the threshold past its twin; Windows timer ticks and PingNow+tick
+// collisions make same-ms probes common).
+// History: docs/DECISIONS.md -> m14-carryover-snapshot.
+func TestM14CarryOverKeepsSameMsTwins(t *testing.T) {
+	db := fcDB(t)
+	fcSensor(t, db, "m14c", "m14c", "active")
+	T := time.Now().UTC().Add(-time.Hour).UnixMilli()
+	if _, err := db.Exec(`INSERT INTO probes (sk, ts_ms, rtt_ms, resolved_ip) VALUES ((SELECT sk FROM sensors WHERE id = 'm14c'), ?, 1.0, '127.0.0.1')`, T); err != nil {
+		t.Fatal(err)
+	}
+	pw := NewProbeWorker(db)
+	// Two live probes landed during the warm read — same ms, both newer
+	// than the DB row the warm read captured.
+	live := &probeSeries{}
+	live.append(probeEntry{ts: T/1000 + 1, tsMS: T + 1, rtt: 5})
+	live.append(probeEntry{ts: T/1000 + 1, tsMS: T + 1, rtt: 6})
+	pw.statsMu.Lock()
+	pw.statsCache["m14c"] = live
+	pw.statsMu.Unlock()
+
+	pw.warmStats(context.Background())
+
+	pw.statsMu.RLock()
+	s := pw.statsCache["m14c"]
+	var n int
+	if s != nil {
+		s.mu.RLock()
+		n = s.len()
+		s.mu.RUnlock()
+	}
+	pw.statsMu.RUnlock()
+	if n != 3 {
+		t.Fatalf("merged series holds %d entries, want 3 (DB row + both same-ms live twins — the dynamic threshold dropped the twin)", n)
+	}
+}

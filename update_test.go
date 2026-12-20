@@ -6922,7 +6922,8 @@ func TestPingNowInsertGuardedByDeletingState(t *testing.T) {
 // m9 sub-claim 1: warmStats carries `old` forward even when the warm snapshot
 // is empty (no `a.series.len() > 0` guard), takes the WRITE lock for the
 // carry-over (mutually exclusive with a concurrent recordProbe append), and
-// uses >= (not >) so a same-second probe is kept.
+// uses >= (not >) so a same-second probe is kept. The thresholds snapshot
+// ONCE before the loop (m14: dynamic re-evaluation dropped same-ms twins).
 func TestWarmStatsCarryOverShape(t *testing.T) {
 	src := readSource(t, "stats.go")
 	if regexp.MustCompile(`old != nil && a\.series\.len\(\) > 0`).MatchString(src) {
@@ -6931,8 +6932,8 @@ func TestWarmStatsCarryOverShape(t *testing.T) {
 	if !regexp.MustCompile(`old\.mu\.Lock\(\)[\s\S]*?for _, e := range old\.snapshot\(\)`).MatchString(src) {
 		t.Fatal("warmStats must take old.mu.Lock() (write lock) for the carry-over, not RLock")
 	}
-	if !regexp.MustCompile(`e\.ts >= a\.series\.lastTs\(\)`).MatchString(src) {
-		t.Fatal("warmStats must use e.ts >= a.series.lastTs() (keep same-second entries), not >")
+	if !regexp.MustCompile(`snapLastTs := a\.series\.lastTs\(\)[\s\S]*?e\.ts >= snapLastTs`).MatchString(src) {
+		t.Fatal("warmStats must snapshot lastTs ONCE and use e.ts >= snapLastTs (keep same-second entries), not > and not a dynamic re-read")
 	}
 }
 
@@ -7010,6 +7011,27 @@ func TestM21PermanentUrlErr(t *testing.T) {
 	var pe *permanentDeliveryError
 	if !errors.As(err, &pe) {
 		t.Fatalf("malformed URL not classified permanent: %v", err)
+	}
+}
+
+// m12: postJSON's retry loop must RESPECT doWebhookPost's permanent
+// classification — TestM21 drove doWebhookPost directly and missed the
+// caller: the defect shape retries an unbuildable URL 3x + the 2s/10s
+// schedule (~12s) inside the per-sensor alert FIFO on EVERY alert.
+// History: docs/DECISIONS.md -> m12-postjson-permanent-no-retry.
+func TestM12PostJSONNoRetryPermanentURL(t *testing.T) {
+	pw := &ProbeWorker{}
+	pw.stopCtx, pw.stopCancel = context.WithCancel(context.Background())
+	defer pw.stopCancel()
+	start := time.Now()
+	err := pw.postJSON("http://exa mple.invalid", map[string]any{"text": "x"})
+	el := time.Since(start)
+	var pe *permanentDeliveryError
+	if !errors.As(err, &pe) {
+		t.Fatalf("postJSON did not surface the permanent error: %v", err)
+	}
+	if el > 2*time.Second {
+		t.Errorf("postJSON took %v on a permanent URL error — the retry schedule ran (defect: 3 attempts + ~12s of sleeps)", el)
 	}
 }
 

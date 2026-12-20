@@ -209,6 +209,13 @@ var warmChunkRowsErrSeam func() error
 // and MUST restore it.
 var warmBackfillRowsErrSeam func(id string) error
 
+// warmPrePublishSeam is a test seam, called right before the warm publish
+// takes statsMu — after both read phases, the widest point of the
+// read→publish window a history clear must land in to hit the
+// resurrected-history defect. Nil in production; tests set it and MUST
+// restore it (warmListedSeam is the precedent).
+var warmPrePublishSeam func(pw *ProbeWorker)
+
 // warmStats loads every active AND paused sensor's 24h probe history into the
 // cache so a fresh process (deploy/restart) serves populated cards immediately
 // instead of blanking them until each sensor re-accumulates a window. Paused
@@ -217,6 +224,11 @@ var warmBackfillRowsErrSeam func(id string) error
 // and the raw tier is capped per sensor (max(1h, last 60)), so the extra
 // sensors are memory-safe. Runs once, before probing starts.
 func (pw *ProbeWorker) warmStats(ctx context.Context) {
+	// Capture the clear-sequence BEFORE any read: a ResetStatsFor/All
+	// landing mid-warm owns the cache — the publish below skips it.
+	pw.statsMu.Lock()
+	resetSeqAtWarm := pw.statsResetSeq
+	pw.statsMu.Unlock()
 	// ctx: the warm UNION query on a large DB is
 	// the first thing Run does; a shutdown landing during it must be able
 	// to abort the load instead of serving from a half-warmed process.
@@ -481,6 +493,9 @@ func (pw *ProbeWorker) warmStats(ctx context.Context) {
 	}
 	alive := make(map[string]bool, len(keys))
 	aliveAll := false
+	if warmPrePublishSeam != nil {
+		warmPrePublishSeam(pw)
+	}
 	pw.statsMu.Lock()
 	if ctx.Err() != nil {
 		log.Printf("stats warm: aborted before publish (shutdown)")
@@ -536,6 +551,12 @@ func (pw *ProbeWorker) warmStats(ctx context.Context) {
 		if !aliveAll && !alive[sid] {
 			continue // deleted since the list query — never publish a ghost series
 		}
+		// A history clear that landed after warm began owns the cache:
+		// publishing the pre-clear series would resurrect wiped history
+		// (GetStats/deriveStatus would read rows SQLite no longer has).
+		if pw.statsResetSeq > resetSeqAtWarm || pw.statsResetPerID[sid] > resetSeqAtWarm {
+			continue
+		}
 		// Don't clobber a live write that landed DURING the warm read:
 		// recordProbe (probe loop or API PingNow) may have appended a
 		// fresher entry while this chunk query was in flight. Carry the
@@ -563,12 +584,18 @@ func (pw *ProbeWorker) warmStats(ctx context.Context) {
 		// RWMutex.
 		if old := pw.statsCache[sid]; old != nil {
 			old.mu.Lock()
+			// Thresholds snapshot ONCE: re-evaluating lastTs/lastTsMS per
+			// iteration lets a same-ms live twin drop (the first append
+			// moves the threshold past it) and a mixed tsMS==0 entry reset
+			// the ms threshold to 0, re-carrying warmed rows.
+			snapLastTs := a.series.lastTs()
+			snapLastTsMS := a.series.lastTsMS()
 			for _, e := range old.snapshot() {
 				if e.tsMS == 0 {
-					if e.ts >= a.series.lastTs() {
+					if e.ts >= snapLastTs {
 						a.series.append(e)
 					}
-				} else if e.tsMS > a.series.lastTsMS() {
+				} else if e.tsMS > snapLastTsMS {
 					a.series.append(e)
 				}
 			}
@@ -763,6 +790,13 @@ func (pw *ProbeWorker) ResetStatsFor(id string) {
 	}
 	pw.mu.Unlock()
 	pw.statsMu.Lock()
+	// The clear-sequence bump invalidates any in-flight warm publish for
+	// this sensor (warmStats compares against its captured seq).
+	pw.statsResetSeq++
+	if pw.statsResetPerID == nil {
+		pw.statsResetPerID = make(map[string]uint64)
+	}
+	pw.statsResetPerID[id] = pw.statsResetSeq
 	delete(pw.statsCache, id)
 	pw.statsMu.Unlock()
 	pw.alertMemMu.Lock()
@@ -783,6 +817,7 @@ func (pw *ProbeWorker) ResetStatsAll() {
 	}
 	pw.mu.Unlock()
 	pw.statsMu.Lock()
+	pw.statsResetSeq++ // fleet clear: invalidates every in-flight warm publish
 	pw.statsCache = make(map[string]*probeSeries)
 	pw.statsMu.Unlock()
 	pw.alertMemMu.Lock()
