@@ -7,6 +7,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -778,5 +779,138 @@ func TestWindowsRouteDerivationLocaleIndependent(t *testing.T) {
 	}
 	if !strings.Contains(src, "exec.CommandContext(") {
 		t.Fatal("canary_windows.go must bound route.exe with context.CommandContext")
+	}
+}
+
+// TestCanaryDigestRespectsAlertsGate: maintenance or a manual mute begun
+// between the exit decision and the delivery must suppress the card —
+// same contract as deliverStormSummary (the exit flow is async).
+func TestCanaryDigestRespectsAlertsGate(t *testing.T) {
+	withPlainTransport(t, func() {
+		f := newCanaryFixture(t, false)
+		fcSensor(t, f.db, "q1", "gated-one", "active")
+		var hits atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			hits.Add(1)
+			w.WriteHeader(200)
+		}))
+		defer srv.Close()
+		fcProviders(t, f.db, map[string]string{"discord": srv.URL})
+		f.pw.reloadAlertSettings()
+		ctx := context.Background()
+		if f.pw.canaryClassify(ctx) {
+			t.Fatal("setup: unreachable gateway must report unreachable")
+		}
+		f.gwUp.Store(true)
+		// Maintenance ON in the delivery gap: the exit flow already
+		// decided; the card must not land in a silenced chat.
+		if err := f.db.SetSetting("maintenance_mode", "1"); err != nil {
+			t.Fatal(err)
+		}
+		f.pw.reloadAlertSettings()
+		f.pw.canaryExit(ctx)
+		f.pw.DrainAlerts(3 * time.Second)
+		if got := hits.Load(); got != 0 {
+			t.Fatalf("provider hits = %d, want 0 — the digest ignored the alerts gate", got)
+		}
+	})
+}
+
+// TestCanaryProbeRoundBounded: the digest round must fan out through a
+// concurrency bound — one goroutine per entry sensor fires the whole
+// fleet at once on a large fleet — while still reporting every sensor.
+func TestCanaryProbeRoundBounded(t *testing.T) {
+	f := newCanaryFixture(t, false)
+	const n = 30
+	entry := make([]canarySensorRef, n)
+	for i := range entry {
+		id := fmt.Sprintf("r%d", i)
+		fcSensor(t, f.db, id, id, "active")
+		entry[i] = canarySensorRef{id: id, name: id}
+	}
+	var cur, max int
+	var mu sync.Mutex
+	f.pw.probe = func(ctx context.Context, probeType, target string, timeout time.Duration) probeOutcome {
+		mu.Lock()
+		cur++
+		if cur > max {
+			max = cur
+		}
+		mu.Unlock()
+		time.Sleep(10 * time.Millisecond)
+		mu.Lock()
+		cur--
+		mu.Unlock()
+		return probeOutcome{}
+	}
+	out := f.pw.canaryProbeRound(context.Background(), entry)
+	if len(out) != n {
+		t.Fatalf("fresh results = %d, want %d — the bound dropped sensors", len(out), n)
+	}
+	if max > canaryRoundConcurrency {
+		t.Fatalf("round concurrency = %d, want <= %d", max, canaryRoundConcurrency)
+	}
+}
+
+// TestCanaryProbeRoundSkipsInactive: a sensor paused mid-outage is not
+// being monitored — the round must not spend its budget probing it.
+func TestCanaryProbeRoundSkipsInactive(t *testing.T) {
+	f := newCanaryFixture(t, false)
+	fcSensor(t, f.db, "p1", "active-one", "active")
+	fcSensor(t, f.db, "p2", "paused-one", "active")
+	f.db.Exec(`UPDATE sensors SET target = '10.0.0.1' WHERE id = 'p1'`)
+	f.db.Exec(`UPDATE sensors SET target = '10.0.0.2' WHERE id = 'p2'`)
+	ctx := context.Background()
+	if f.pw.canaryClassify(ctx) {
+		t.Fatal("setup: unreachable gateway must report unreachable")
+	}
+	// Paused AFTER entry: the baseline holds both, the round must not.
+	f.db.Exec(`UPDATE sensors SET state = 'paused' WHERE id = 'p2'`)
+	f.gwUp.Store(true)
+	var probed []string
+	var mu sync.Mutex
+	f.pw.probe = func(ctx context.Context, probeType, target string, timeout time.Duration) probeOutcome {
+		mu.Lock()
+		probed = append(probed, target)
+		mu.Unlock()
+		return probeOutcome{}
+	}
+	f.pw.canaryExit(ctx)
+	f.pw.DrainAlerts(3 * time.Second)
+	mu.Lock()
+	defer mu.Unlock()
+	for _, got := range probed {
+		if got == "10.0.0.2" {
+			t.Fatal("round probed a sensor paused mid-outage")
+		}
+	}
+	if len(probed) == 0 {
+		t.Fatal("active sensor was not probed")
+	}
+}
+
+// TestCanaryProbeRoundRecoversPanics: a panic in one sensor's probe must
+// not take the process down — the panicking sensor is left without a
+// fresh result (the caller falls back to derived status); the others
+// report normally.
+func TestCanaryProbeRoundRecoversPanics(t *testing.T) {
+	f := newCanaryFixture(t, false)
+	fcSensor(t, f.db, "g1", "good-one", "active")
+	fcSensor(t, f.db, "g2", "boom-one", "active")
+	f.db.Exec(`UPDATE sensors SET target = '10.0.0.1' WHERE id = 'g1'`)
+	f.db.Exec(`UPDATE sensors SET target = '10.0.0.2' WHERE id = 'g2'`)
+	f.pw.probe = func(ctx context.Context, probeType, target string, timeout time.Duration) probeOutcome {
+		if target == "10.0.0.2" {
+			panic("test panic")
+		}
+		return probeOutcome{}
+	}
+	entry := []canarySensorRef{{id: "g1", name: "good-one"}, {id: "g2", name: "boom-one"}}
+	out := f.pw.canaryProbeRound(context.Background(), entry)
+	if lost, ok := out["g1"]; !ok || lost {
+		t.Fatalf("healthy sensor fresh result = (%v, %v), want (false, true)", lost, ok)
+	}
+	if _, ok := out["g2"]; ok {
+		t.Fatal("panicked sensor must be absent (recover -> no fresh result)")
 	}
 }

@@ -9618,3 +9618,36 @@ kept, re-engaged). Sabotage-verified: each vector restored -> the named
 pin reds on its own assertion; tree MD5-verified restored.
 
 **Gate:** gofmt/vet clean (GOOS=windows vet included); full-package -race green.
+## m3-digest-gating-and-bounded-round (canary.go, 2026-12-19)
+
+**Decision:** The path-restored digest honors the alerts gate at delivery
+(alertsEnabled re-check, same contract as deliverStormSummary — the exit
+flow is async, so maintenance or a manual mute begun in the gap suppresses
+the card). The digest probe round is bounded by canaryRoundConcurrency
+(16, context-aware acquisition so deadline pressure skips queued sensors),
+recovers per-goroutine panics (the panicking sensor is left without a
+fresh result; the caller falls back to derived status), and probes ACTIVE
+sensors only (a sensor paused mid-outage is not being monitored). The
+per-sensor SELECT is kept: the semaphore bounds the query fan-out, the
+digest is a once-per-recovery event, and batching would require a new
+multi-column store API the defect does not justify.
+
+**Why:** Three defects on the exit path: (1) deliverCanaryDigest checked
+only resolveDestinations — a card could land in a chat silenced by
+maintenance or a manual mute between the exit decision and the async
+delivery; (2) canaryProbeRound spawned one goroutine per entry sensor —
+a 500-sensor fleet fires 500 concurrent probes and queries in a 35s
+window — and had no recover, so one sensor's probe panic crashed the
+process; (3) the round's query had no state filter, spending the round's
+budget on sensors the operator paused mid-outage (and counting their
+"recovery" as a recovery).
+
+**Pinned by:** TestCanaryDigestRespectsAlertsGate (maintenance in the gap:
+zero provider hits), TestCanaryProbeRoundBounded (30-sensor round:
+concurrency high-water <= 16, all 30 reported),
+TestCanaryProbeRoundSkipsInactive (paused mid-outage: never probed),
+TestCanaryProbeRoundRecoversPanics (panicking sensor absent, healthy
+sensor reported, process alive). Sabotage-verified: each vector restored
+-> the named pin reds on its own assertion; tree MD5-verified restored.
+
+**Gate:** gofmt/vet clean; full-package -race green.

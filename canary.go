@@ -550,14 +550,21 @@ func (pw *ProbeWorker) canaryFreshDigest(ctx context.Context, since time.Time, e
 	return dg
 }
 
-// canaryProbeRound pulses each entry sensor once — concurrently, each with
-// its own configured timeout — and reports which were lost. Bounded by
-// canaryRoundDeadline: a sensor whose probe has not landed by then is absent
-// from the map (the caller falls back to derived status). Rows are NOT
-// written — these are digest-evidence probes; the next scheduled tick
-// records its own fresh row within one interval, and writing here would
-// duplicate the probe-write path (guarded INSERT + statsCache lockstep) in
-// the most-adjudicated region for no digest benefit.
+// canaryRoundConcurrency bounds the digest round's fan-out: one goroutine
+// per entry sensor fires the whole fleet at once on a large fleet (socket
+// + DB flood); the round deadline bounds the wall time either way.
+const canaryRoundConcurrency = 16
+
+// canaryProbeRound pulses each entry sensor once — concurrently, bounded
+// by canaryRoundConcurrency, each with its own configured timeout — and
+// reports which were lost. Bounded by canaryRoundDeadline: a sensor whose
+// probe has not landed by then is absent from the map (the caller falls
+// back to derived status). Rows are NOT written — these are digest-evidence
+// probes; the next scheduled tick records its own fresh row within one
+// interval, and writing here would duplicate the probe-write path
+// (guarded INSERT + statsCache lockstep) in the most-adjudicated region
+// for no digest benefit.
+// History: docs/DECISIONS.md -> m3-digest-gating-and-bounded-round
 func (pw *ProbeWorker) canaryProbeRound(ctx context.Context, entry []canarySensorRef) map[string]bool {
 	if len(entry) == 0 || pw.db == nil {
 		return nil
@@ -567,15 +574,33 @@ func (pw *ProbeWorker) canaryProbeRound(ctx context.Context, entry []canarySenso
 	out := make(map[string]bool, len(entry))
 	var mu sync.Mutex
 	var wg sync.WaitGroup
+	sem := make(chan struct{}, canaryRoundConcurrency)
 	for _, e := range entry {
 		wg.Add(1)
 		go func(e canarySensorRef) {
 			defer wg.Done()
+			// A panic in one sensor's probe must not take the process
+			// down: recover, log, leave the sensor without a fresh
+			// result (the caller falls back to derived status).
+			defer func() {
+				if r := recover(); r != nil {
+					log.Printf("canary: digest round panic on sensor %s: %v", e.id, r)
+				}
+			}()
+			select {
+			case sem <- struct{}{}:
+			case <-roundCtx.Done():
+				return // deadline: queued behind the bound; no fresh result
+			}
+			defer func() { <-sem }()
 			var target, probeType string
 			var timeoutMS int
+			// Active only: a sensor paused mid-outage is not being
+			// monitored; probing it would spend the round's budget on
+			// a verdict nobody reads (the caller falls back to status).
 			if err := pw.db.QueryRowContext(roundCtx,
-				`SELECT target, type, timeout_ms FROM sensors WHERE id = ?`, e.id).Scan(&target, &probeType, &timeoutMS); err != nil {
-				return // deleted or unreadable: no fresh result
+				`SELECT target, type, timeout_ms FROM sensors WHERE id = ? AND state = 'active'`, e.id).Scan(&target, &probeType, &timeoutMS); err != nil {
+				return // deleted, paused, or unreadable: no fresh result
 			}
 			timeout := time.Duration(timeoutMS) * time.Millisecond
 			if timeout <= 0 {
@@ -600,6 +625,14 @@ func (pw *ProbeWorker) canaryProbeRound(ctx context.Context, entry []canarySenso
 // digest that fires late is worse than one that does not (spec open
 // question, leaning no).
 func (pw *ProbeWorker) deliverCanaryDigest(dg canaryDigest) {
+	// Maintenance or a manual mute can begin between the exit decision
+	// and this delivery (launchAlert queues the job, it does not run it
+	// inline): re-check so the card never lands in a chat silenced in
+	// the gap — same contract as deliverStormSummary.
+	if !pw.alertsEnabled() {
+		log.Printf("canary: digest not delivered — alerts silenced in the gap")
+		return
+	}
 	dests, ok := pw.resolveDestinations()
 	if !ok {
 		log.Printf("canary: digest not delivered — provider list unreadable")
