@@ -326,6 +326,49 @@ func TestCardsFitProviderCaps(t *testing.T) {
 	}
 }
 
+// C2 pin: fitCardTarget binary-searches target PREFIXES and the render
+// callback applies alertTarget per probe. alertTarget strips userinfo only
+// when the '@' is inside the probed prefix, so a RAW-target search over a
+// userinfo-bearing target converges inside the userinfo and ships the
+// password. The builders must strip ONCE (alertTarget(target)) before the
+// fit. Each target is sized to overflow its provider's cap so the SEARCH —
+// not the full-fit fast path — runs; the ellipsis assertion proves it.
+// History: docs/DECISIONS.md -> c2-cardfit-credential-leak
+func TestCardFitStripsCredentialsBeforeTruncation(t *testing.T) {
+	const pw = "Sup3rS3cretPw"
+	cred := "https://admin:" + pw
+	discordTarget := cred + strings.Repeat("*", 700) + "@nas.lan/" + strings.Repeat("*", 700)
+	chatTarget := cred + strings.Repeat("*", 1400) + "@nas.lan/" + strings.Repeat("*", 1400)
+	telegramTarget := cred + strings.Repeat("&", 900) + "@nas.lan/" + strings.Repeat("&", 900)
+
+	cases := []struct {
+		name string
+		card string
+		cap  int
+	}{
+		{"discord", discordCard("up", "error", "s1", discordTarget, 0), discordContentMax},
+		{"discord_re", discordCardRe("error", "s1", discordTarget, 0), discordContentMax},
+		{"google_chat", cardFor("up", "error", "s1", chatTarget, 0), googleChatMax},
+		{"google_chat_re", cardForRe("error", "s1", chatTarget, 0), googleChatMax},
+		{"telegram", telegramCard("up", "error", "s1", telegramTarget, 0), telegramTextMax},
+		{"telegram_re", telegramCardRe("error", "s1", telegramTarget, 0), telegramTextMax},
+	}
+	for _, c := range cases {
+		if strings.Contains(c.card, pw) {
+			t.Errorf("%s: card carries the userinfo password (the fit converged inside the userinfo): %q", c.name, c.card)
+		}
+		if n := utf8.RuneCountInString(c.card); n > c.cap {
+			t.Errorf("%s: card is %d runes, cap %d", c.name, n, c.cap)
+		}
+		if !strings.Contains(c.card, "…") {
+			t.Errorf("%s: target did not overflow the cap (no ellipsis) — the pin would be vacuous", c.name)
+		}
+		if !strings.Contains(c.card, "s1") || !strings.Contains(c.card, "State") {
+			t.Errorf("%s: truncated card lost the sensor/state lines", c.name)
+		}
+	}
+}
+
 // ---- consolidated from m2_ip_parse_test.go ----
 
 // m2 pins: host/IP parser hygiene.

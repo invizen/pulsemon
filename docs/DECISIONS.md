@@ -9437,3 +9437,29 @@ canaryRetries pings). Sabotage-verified: buffered-1 shape restored ->
 the broadcast pin reds; tree MD5-verified restored.
 
 **Gate:** gofmt/vet clean; full-package -race green (Commit (backfilled)).
+
+## c2-cardfit-credential-leak (alerts_format.go, telegram.go, 2026-12-19)
+
+**Decision:** all six card builders (cardFor, cardForRe, discordCard,
+discordCardRe, telegramCard, telegramCardRe) now pass alertTarget(target)
+— credentials and query stripped ONCE — into fitCardTarget, instead of the
+raw target. fitCardTarget's doc now states the caller contract.
+
+**Why:** fitCardTarget binary-searches the LONGEST rune prefix of the target
+whose RENDERED form fits the provider cap, and the render callback applies
+alertTarget per probe. alertTarget strips userinfo only when the '@' is
+inside the probed prefix, so rendered-fit is non-monotonic across the '@':
+for a target with a long userinfo and an escape-expanding path, the search
+converges strictly inside the userinfo and the card ships
+https://admin:***… to Discord/Chat/Telegram. The full render overflows
+the cap (Discord 2000; Chat/Telegram 4096), so the search — not the
+full-fit fast path — is what runs.
+
+**Pinned by:** TestCardFitStripsCredentialsBeforeTruncation — per provider,
+a userinfo-bearing target sized to overflow that provider's cap (Discord
+700'*', Chat 1400'*', Telegram 900'&'), asserting the password is absent,
+the card is within cap, the ellipsis is present (the search actually ran),
+and the sensor/state lines survive. Sabotage-verified: raw-target search
+restored -> the password assertion reds; tree MD5-verified restored.
+
+**Gate:** gofmt/vet clean; full-package -race green.

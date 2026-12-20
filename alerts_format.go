@@ -372,6 +372,14 @@ func alertDisplayTarget(target string) string {
 // 3x and Telegram's escape up to 5x, so the cap is load-bearing for every
 // webhook provider. History: docs/DECISIONS.md ->
 // m-batch-20261214-m17-rendered-fit.
+//
+// Callers MUST pass an alertTarget-processed target (credentials/query
+// stripped). The search measures target PREFIXES and alertTarget strips
+// userinfo only when the '@' lands inside the probed prefix, so rendered-fit
+// is non-monotonic across the '@': searching a RAW target can converge
+// strictly inside the userinfo and ship the password on the card. Stripping
+// once up front makes every prefix credential-free. History:
+// docs/DECISIONS.md -> c2-cardfit-credential-leak.
 func fitCardTarget(target string, maxRunes int, render func(string) string) string {
 	if maxRunes <= 0 {
 		return render(target)
@@ -426,12 +434,12 @@ var mdReplacer = strings.NewReplacer(
 )
 
 func cardFor(oldState, state, name, target string, rttMs float64) string {
-	return fitCardTarget(target, googleChatMax,
+	return fitCardTarget(alertTarget(target), googleChatMax,
 		func(t string) string { return cardForBody(oldState, state, name, alertDisplayTarget(t), rttMs, false) })
 }
 
 func cardForRe(state, name, target string, rttMs float64) string {
-	return fitCardTarget(target, googleChatMax,
+	return fitCardTarget(alertTarget(target), googleChatMax,
 		func(t string) string { return cardForBody(state, state, name, alertDisplayTarget(t), rttMs, true) })
 }
 
@@ -464,14 +472,14 @@ func cardForBody(oldState, state, name, target string, rttMs float64, reAlert bo
 // first: credentials stripped, mention tokens neutralized and
 // markup percent-encoded.
 func discordCard(oldState, state, name, target string, rttMs float64) string {
-	return fitCardTarget(target, discordContentMax,
+	return fitCardTarget(alertTarget(target), discordContentMax,
 		func(t string) string {
 			return discordCardBody(oldState, state, name, discordMentionSafe(alertDisplayTarget(t)), rttMs, false)
 		})
 }
 
 func discordCardRe(state, name, target string, rttMs float64) string {
-	return fitCardTarget(target, discordContentMax,
+	return fitCardTarget(alertTarget(target), discordContentMax,
 		func(t string) string {
 			return discordCardBody(state, state, name, discordMentionSafe(alertDisplayTarget(t)), rttMs, true)
 		})
