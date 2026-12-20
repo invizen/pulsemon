@@ -262,10 +262,11 @@ func (a *AuthState) SessionUserAndRenewal(ctx context.Context, tok string, renew
 	if e, fresh := a.userOKCache[s.user]; !fresh || time.Since(e.at) >= userOKTTL || e.hash != s.passwordHash {
 		a.mu.Unlock()
 		nowHash, err := userHashQuery(a, ctx, s.user)
-		reject := false
+		accountGone := false
+		hashMismatch := false
 		switch {
 		case errors.Is(err, sql.ErrNoRows):
-			reject = true // out-of-band remove
+			accountGone = true // out-of-band remove
 		case err != nil:
 			// Query error keeps the userExists fail-open tradeoff (a
 			// DB hiccup must not kill live sessions) and is NOT
@@ -276,29 +277,36 @@ func (a *AuthState) SessionUserAndRenewal(ctx context.Context, tok string, renew
 				log.Printf("auth: account re-check failed for %q (keeping session): %v", s.user, err)
 			}
 		case nowHash != s.passwordHash:
-			reject = true // delete+recreate or out-of-band password change
+			hashMismatch = true // delete+recreate or out-of-band password change
 		default:
 			queriedOK = true
 			cachedHash = nowHash
 		}
 		a.mu.Lock()
 		queried = true
-		if reject {
-			// Definitive proof the account is gone or replaced: drop
-			// EVERY session of the user — the presented token plus the
-			// siblings minted under the dead identity (they carry the
-			// same stale hash and would ride until their own TTL) —
-			// and the caches that would keep validating the dead
-			// account. dropUserSessions semantics, inline (the lock is
-			// held; the method would re-lock).
-			for t, ss := range a.sessions {
-				if ss.user == s.user {
-					delete(a.sessions, t)
+		if accountGone || hashMismatch {
+			// Missing accounts revoke all sessions; a hash mismatch revokes
+			// only stale-hash siblings and preserves the current rotation.
+			// History: docs/DECISIONS.md → session-hash-mismatch-scope.
+			if accountGone {
+				for t, ss := range a.sessions {
+					if ss.user == s.user {
+						delete(a.sessions, t)
+					}
+				}
+				a.removeGen++
+				delete(a.userOKCache, s.user)
+				delete(a.credGen, s.user)
+			} else {
+				for t, ss := range a.sessions {
+					if ss.user == s.user && ss.passwordHash != nowHash {
+						delete(a.sessions, t)
+					}
+				}
+				if e, ok := a.userOKCache[s.user]; ok && e.hash != nowHash {
+					delete(a.userOKCache, s.user)
 				}
 			}
-			a.removeGen++
-			delete(a.userOKCache, s.user)
-			delete(a.credGen, s.user)
 			delete(a.adminCache, s.user)
 			a.adminCacheGen++
 			a.mu.Unlock()

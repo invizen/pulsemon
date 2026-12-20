@@ -10364,3 +10364,13 @@ restored.
 **Pinned by:** `TestKnownGoodBurstStopsAtRevocationCap` — eight concurrent admissions with cap three and an active user lock produce exactly three kind-2 admissions and five kind-0 refusals, leave `knownGoodFails` at three, and still revoke on `recordUserFail`. Existing `TestKnownGoodChargeAtAdmission`, `TestN3RecordUserFailRespectsTTL`, and `TestDietedFilesStayBelowCommentRatioOne` remain green. Sabotage-verified in a separate scratch tree: removing the cap makes the burst pin fail with eight admissions instead of three.
 
 **Gate:** gofmt/vet clean; full-package -race green (625.679s).
+
+## session-hash-mismatch-scope (auth_session.go, 2026-12-20)
+
+**Decision:** `SessionUserAndRenewal` now distinguishes a missing account from a password-hash mismatch. A missing account retains the blanket revocation of every session for that user, increments `removeGen`, and clears `credGen`. A hash mismatch deletes only sessions whose mint-time `passwordHash` differs from the current hash, invalidates a stale `userOKCache` entry, and leaves `removeGen` and `credGen` untouched so newly minted current-hash sessions and in-flight rotations survive. Both paths invalidate the user's admin cache.
+
+**Why:** the old shared rejection branch treated a stale poll as proof that the whole account identity was gone. During an in-app password change or an out-of-band reset, that deleted newly minted valid sessions and could cross-abort another user's rotation through the global removal generation. Scoping only the mismatch path preserves the fail-closed missing-account behavior without the self-logout side effect.
+
+**Pinned by:** `TestSessionHashMismatchPreservesCurrentSessions` — a stale token is rejected while a current-hash token remains live and validates, with `removeGen`/`credGen` unchanged and stale caches invalidated; `TestSessionAccountGoneStillWipesUserSessions` — a missing account still deletes all of that user's sessions, preserves another user's session, and performs the generation/cache cleanup. Existing `TestSessionRevokedOnOutBandRecreate`, `TestRotateAbortsWhenUserRemovedMidRotation`, `TestSessionUserDeletedUserRejected`, and `TestDietedFilesStayBelowCommentRatioOne` remain green. Sabotage-verified in separate scratch trees: removing mismatch rejection lets the stale token validate; restoring blanket deletion fails the current-session assertion.
+
+**Gate:** gofmt/vet clean; full-package -race green (628.745s).
