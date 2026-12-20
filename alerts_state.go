@@ -65,6 +65,15 @@ func (pw *ProbeWorker) markSilentSuppressed(id string) {
 	pw.silentSuppressed[id] = true
 }
 
+// hasSilentSuppressed reports whether a DND-exit replay is still owed.
+// The scheduler uses it to avoid stranding marks after a failed replay read.
+// History: docs/DECISIONS.md → silent-replay-retry-batch.
+func (pw *ProbeWorker) hasSilentSuppressed() bool {
+	pw.alertMemMu.Lock()
+	defer pw.alertMemMu.Unlock()
+	return len(pw.silentSuppressed) > 0
+}
+
 // shouldMarkSilentSuppressed reports whether a swallowed error transition
 // owes a DND-exit replay: an alertable transition, not path-down-blind,
 // and the silent window the ONLY gate that swallowed it. Out-of-scope
@@ -107,6 +116,12 @@ func (pw *ProbeWorker) replaySilentSuppressed(ctx context.Context) {
 	if pw.db == nil {
 		return
 	}
+	// A stale silent snapshot must not drain marks into a gate that rejects
+	// every send. Keep them for the next scheduler tick instead.
+	// History: docs/DECISIONS.md → silent-replay-retry-batch.
+	if pw.alertSettings().silent || !pw.alertsEnabled() {
+		return
+	}
 	pw.alertMemMu.Lock()
 	ids := make([]string, 0, len(pw.silentSuppressed))
 	for id := range pw.silentSuppressed {
@@ -119,7 +134,7 @@ func (pw *ProbeWorker) replaySilentSuppressed(ctx context.Context) {
 	statuses, err := pw.db.SensorStatusesFor(ctx, ids)
 	if err != nil {
 		log.Printf("silent-replay: status read failed: %v", err)
-		return // marks stay: the next exit edge retries
+		return // marks stay: a later scheduler tick retries
 	}
 	names, errN := pw.db.SensorNamesFor(ctx, ids)
 	targets, errT := pw.db.SensorTargetsFor(ctx, ids)
@@ -127,8 +142,23 @@ func (pw *ProbeWorker) replaySilentSuppressed(ctx context.Context) {
 		log.Printf("silent-replay: name/target read failed: %v %v", errN, errT)
 		return // marks stay
 	}
-	// Reads succeeded: drain the marks now — only the ids read (a mark
-	// added concurrently during the reads survives).
+	// Batch the fire-time state and routing reads too. The caller's ctx is
+	// essential here: pw.stopCtx belongs to delivery shutdown, not to this
+	// scheduler-owned replay. State/status failures stay fail-closed; tags
+	// retain the unified gate's fail-open behavior.
+	// History: docs/DECISIONS.md → silent-replay-retry-batch.
+	states, errS := pw.db.SensorStatesFor(ctx, ids)
+	if errS != nil {
+		log.Printf("silent-replay: state read failed: %v", errS)
+		return // marks stay
+	}
+	tags, errG := pw.db.SensorTagsFor(ctx, ids)
+	if errG != nil {
+		log.Printf("silent-replay: tag read failed (fail open): %v", errG)
+		tags = nil
+	}
+	// Required reads succeeded: drain the marks now — only the ids read (a
+	// mark added concurrently during the reads survives).
 	pw.alertMemMu.Lock()
 	for _, id := range ids {
 		delete(pw.silentSuppressed, id)
@@ -140,9 +170,14 @@ func (pw *ProbeWorker) replaySilentSuppressed(ctx context.Context) {
 		if !ok || st != "error" {
 			continue // recovered (or deleted) during the window: nothing owed
 		}
-		// Fire-time gate (same as the retry paths): paused / mid-delete /
-		// maintenance / out-of-scope sensors get nothing.
-		if !pw.alertRetryMayFire(id, "error") {
+		// Fire-time gate from the batched snapshots: paused / mid-delete,
+		// maintenance-silenced, or out-of-scope sensors get nothing.
+		// History: docs/DECISIONS.md → silent-replay-retry-batch.
+		state, stateOK := states[id]
+		if !stateOK || state != "active" || !pw.alertsEnabled() {
+			continue
+		}
+		if errG == nil && !pw.shouldAlert(id, tags[id]) {
 			continue
 		}
 		name, target := names[id], targets[id]

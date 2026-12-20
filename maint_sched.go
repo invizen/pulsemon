@@ -224,6 +224,9 @@ func (s *Server) schedReconcile(ctx context.Context, now time.Time) {
 // purely derived from the window table, so the boot pass self-heals a
 // stale value after a crash.
 func (s *Server) schedReconcileSilent(ctx context.Context, active []store.MaintWindow, settings map[string]string) {
+	if s.probeWorker == nil {
+		return // no live snapshot or replay consumer; never dereference it below
+	}
 	want := ""
 	if len(active) > 0 {
 		want = "1"
@@ -236,14 +239,22 @@ func (s *Server) schedReconcileSilent(ctx context.Context, active []store.MaintW
 	// wedges (every later tick sees cur == want and never retries), and
 	// alerts stay muted for the rest of the window. A mismatch retries on
 	// the next tick (the write is idempotent).
-	if cur == want && (s.probeWorker == nil || s.probeWorker.alertSettings().silent == wantBool) {
-		return // no transition and the snapshot agrees — the common case
+	if cur == want && s.probeWorker.alertSettings().silent == wantBool &&
+		(want != "" || !s.probeWorker.hasSilentSuppressed()) {
+		return // no transition, snapshot agrees, and no replay is owed
 	}
 	if err := s.db.SetSettingCtx(ctx, silentActiveSetting, want); err != nil {
 		log.Printf("silent-sched: write state: %v", err)
 		return
 	}
 	s.probeWorker.reloadAlertSettings()
+	// A failed reload keeps the last good snapshot. Never replay into that
+	// stale gate: the marks must survive until a later tick reloads cleanly.
+	// History: docs/DECISIONS.md → silent-replay-retry-batch.
+	if s.probeWorker.alertSettings().silent != wantBool {
+		log.Printf("silent-sched: settings reload did not reach wanted state; reconcile deferred")
+		return
+	}
 	if want == "1" {
 		log.Printf("silent-sched: silent time started (%d window(s)) — alerts muted, probes running", len(active))
 	} else {

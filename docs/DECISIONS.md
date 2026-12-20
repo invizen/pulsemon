@@ -10404,3 +10404,13 @@ restored.
 **Pinned by:** `TestCanaryRunBootReconcilePrecedesSensorLoops`, `TestCanaryBootReconcileRechecksDownAfterPing`, and `TestCanaryEnterEpochGuardKeepsNewerBaseline`. A post-snapshot test hook places the barrier after the baseline read; the epoch pin keeps the older snapshot context live so only the epoch guard can reject the stale snapshot, and M5's cancellation guard cannot mask it. Existing canary cancellation, single-flight, entry-race, shutdown, keepalive, snapshot-lock, and boot-reconcile controls remain green. Sabotage-verified separately: reversing the Run order fails the source-order pin, removing the post-ping down recheck clears the newer mute, and removing only the epoch clause lets the stale entry overwrite the newer baseline.
 
 **Gate:** gofmt/vet clean; full-package -race green (626.256s).
+
+## silent-replay-retry-batch (maint_sched.go, alerts_state.go, 2026-12-20)
+
+**Decision:** `schedReconcileSilent` returns before dereferencing a nil worker, does not short-circuit an exit while suppressed marks remain, and defers reconciliation when the post-write settings reload has not reached the requested silent state. `replaySilentSuppressed` returns before draining marks when silent/maintenance/canary delivery is muted. Its state/status/name/target reads and the batched `SensorStatesFor`/`SensorTagsFor` fire-time reads all use the caller's context; required-read failures retain marks, state/status failures stay fail-closed, and tags retain the unified gate's fail-open rule. This extends `m4-silent-replay-gating` and `m5-silent-reconcile-wedge` without changing their stamp or delivery contracts.
+
+**Why:** a transient reload failure could drain marks into a stale silent gate, while a sensor-read failure left marks stranded behind the scheduler's agreement short-circuit. The old per-sensor `alertRetryMayFire` also issued point queries with `pw.stopCtx`, ignoring the scheduler's cancellation budget.
+
+**Pinned by:** `TestSilentReplayRetryKeepsMarksWhileSilent`, `TestSchedReconcileSilentRetriesMarksAfterReadFailure`, `TestSchedReconcileSilentNilWorker`, `TestSchedReconcileSilentDefersReplayOnReloadFailure`, and `TestSilentReplayQueryCountConstant`; existing silent replay, snapshot-wedge, paused-sensor, stamp, and transient-delivery controls remain green. Four compile-green sabotage vectors (early return, reload guard, replay gate, per-sensor gate) each failed on their intended assertion.
+
+**Gate:** gofmt/vet clean; targeted pins and diet/doc pins green; full-package -race green (626.459s).
