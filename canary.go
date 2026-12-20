@@ -166,9 +166,30 @@ func (pw *ProbeWorker) canaryClassify(ctx context.Context) bool {
 	cw.active = call
 	cw.mu.Unlock()
 
-	ok := pw.canaryProbe(ctx)
+	// The sensor's ctx may cancel independently. The shared probe and any
+	// entry side effects belong to the worker, so a cancelled leader cannot
+	// turn a reachable gateway into a fleet-wide path-down.
+	// History: docs/DECISIONS.md → canary-worker-cancellation.
+	probeCtx := pw.runCtx
+	if probeCtx == nil {
+		probeCtx = pw.stopCtx
+	}
+	if probeCtx == nil {
+		probeCtx = context.Background()
+	}
+	ok := pw.canaryProbe(probeCtx)
 
 	cw.mu.Lock()
+	if probeCtx.Err() != nil {
+		// A worker shutdown is not a negative gateway verdict. Clear the
+		// single-flight state and wake waiters without committing an entry.
+		cw.checking = false
+		cw.active = nil
+		cw.mu.Unlock()
+		call.ok = true
+		close(call.done)
+		return true
+	}
 	cw.checking = false
 	cw.active = nil
 	wasDown := cw.down
@@ -191,7 +212,7 @@ func (pw *ProbeWorker) canaryClassify(ctx context.Context) bool {
 		// skips the check because the canary is already down must still
 		// see delivery muted, or the pre-reload window fires individual
 		// cards into a dead path.
-		pw.canaryEnter(ctx)
+		pw.canaryEnter(probeCtx)
 	}
 	// ok is set BEFORE close: waiters read it only after <-done, and the
 	// close/receive pair is the happens-before edge. Closing wakes all
@@ -330,24 +351,37 @@ func (pw *ProbeWorker) canaryBootReconcile(ctx context.Context) {
 // OUTSIDE cw.mu — the DB read must not stall canaryDown's readers (the
 // sensor overlay, healthz) — persist the mute, and start the tracked
 // keepalive. The down/since writes stay in the caller's critical section
-// so no transition can slip between them.
+// so no transition can slip between them. The worker ctx bounds both the
+// snapshot and the mute write: a cancelled shutdown must not persist a
+// poisoned canary_silent flag for the next boot.
 // History: docs/DECISIONS.md -> m1-canary-state-machine-races
+// History: docs/DECISIONS.md → canary-worker-cancellation.
 func (pw *ProbeWorker) canaryEnter(ctx context.Context) {
 	cw := &pw.canary
 	cw.mu.Lock()
-	if !cw.down {
+	if !cw.down || ctx.Err() != nil {
 		cw.mu.Unlock()
-		return // a concurrent exit won the race; the mute is not ours to set
+		return // a concurrent exit or shutdown won the race; no mute is ours
 	}
 	cw.mu.Unlock()
 	entry := pw.canarySnapshotActive(ctx)
 	cw.mu.Lock()
+	if !cw.down || ctx.Err() != nil {
+		cw.mu.Unlock()
+		return
+	}
 	cw.entry = entry
 	cw.mu.Unlock()
 	if pw.db != nil {
-		if err := pw.db.SetSetting(canarySilentSetting, "1"); err != nil {
+		if err := pw.db.SetSettingCtx(ctx, canarySilentSetting, "1"); err != nil {
+			if ctx.Err() != nil {
+				return
+			}
 			log.Printf("canary: failed to set %s: %v", canarySilentSetting, err)
 		}
+	}
+	if ctx.Err() != nil {
+		return
 	}
 	pw.reloadAlertSettings()
 	log.Printf("canary: gateway unreachable — path-down ON; alert delivery muted, sensors display warning")

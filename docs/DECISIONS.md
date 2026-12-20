@@ -10384,3 +10384,13 @@ restored.
 **Pinned by:** `TestRedirectStripsSensitiveHeadersOnUntrustedHops` — cross-port and subdomain hops lose both sensitive headers, while the exact same-host/same-port control preserves them; `TestRedirectSameHostCrossPortIsJudged`, `TestProbeHTTPRedirectHopsCarryUA`, and `TestCheckRedirectDowngradeClassification` remain green. Sabotage-verified in a separate scratch tree: removing the two header deletions makes both untrusted-hop assertions fail.
 
 **Gate:** gofmt/vet clean; full-package -race green (626.652s).
+
+## canary-worker-cancellation (canary.go, canary_cancel_test.go, 2026-12-20)
+
+**Decision:** `canaryClassify` runs the shared gateway probe and passes the worker-scoped context to `canaryEnter`: `runCtx` first, then `stopCtx`, then `context.Background()` for bare test workers. The per-sensor context remains only the waiter-cancellation boundary. If the worker context is cancelled after the probe, the leader clears the single-flight state and broadcasts a non-outage verdict without committing path-down. `canaryEnter` re-checks the entry state and worker context after the snapshot, writes `canary_silent` through `SetSettingCtx`, and skips reload/keepalive side effects on cancellation.
+
+**Why:** a sensor that happened to lead the shared check could be disconnected mid-probe; its cancelled context produced `ok=false`, committed a fleet path-down, and wrote the mute through a background DB operation. Cancelling Run during the entry snapshot could likewise leave a poisoned `canary_silent=1` for the next boot. The worker owns the shared operation, while cancellation-aware entry checks and the DB write prevent shutdown from persisting a false outage.
+
+**Pinned by:** `TestCanaryLeaderCancelDoesNotEnterPathDown`, `TestCanaryWorkerCancelAbortsSingleFlight`, and `TestCanaryShutdownDuringSnapshotDoesNotPersistMute`; existing single-flight, entry-race, shutdown, keepalive, snapshot-lock, and boot-reconcile controls remain green. Sabotage-verified in separate scratch trees: restoring the per-sensor probe context, removing the worker-cancellation abort, passing the sensor context to `canaryEnter`, and restoring background mute writes with the entry cancellation guards removed each turn the corresponding pin red.
+
+**Gate:** gofmt/vet clean; full-package -race green (628.922s).
