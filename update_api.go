@@ -301,15 +301,23 @@ func (s *Server) handleUpdate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Safety copy of the data DB BEFORE the swap (VACUUM INTO, consistent
-	// while serving): the update watchdog compares the post-restart
-	// sensor count against this backup and restores it if the update lost
-	// the .preupdate safety copy is written ONLY in the watchdog
-	// branch below (the sole consumer). The install-and-hint branch
-	// (Windows / no live service) has no watchdog, so writing it here
-	// would strand a full DB copy on disk and a stale baseline for a
-	// later update's watchdog.
+	// The .preupdate safety copy is written ONLY in the watchdog
+	// branch below (the API auto-restart consumer); the CLI
+	// `update --restart` path writes and consumes its own (M17-3 —
+	// handleRestart). The install-and-hint branch (Windows / no live
+	// service) has neither consumer, so writing one here would strand
+	// a full DB copy on disk and a stale baseline for a later
+	// update's watchdog.
 	if err := installBinary(tmp, exe, digest); err != nil {
+		// M17-5: the previous staged .prev is locked by the
+		// still-running old service image (a staged update from a
+		// previous round awaits its restart — apiAutoRestart=false).
+		// Rotating the locked .prev aside would fail the same way, so
+		// the honest answer is a 409 "restart pending", not a 500.
+		if errors.Is(err, errUpdateRestartPending) {
+			respondWithError(w, http.StatusConflict, "restart pending: the running service holds pulsemon.exe.prev — restart pulsemon before staging another update")
+			return
+		}
 		respondInternal(w, "install", err)
 		return
 	}

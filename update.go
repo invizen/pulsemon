@@ -527,13 +527,16 @@ func runUpdate(args []string) int {
 	}
 	uInfo("sha256:  " + digest + " ✓")
 
-	// the CLI path does NOT spawn the in-process watchdog, so there
-	// is no consumer for a .preupdate safety copy. Writing one would
-	// strand a full DB copy (bcrypt hashes, webhook tokens, SMTP
-	// passwords) on disk forever AND leave a stale baseline a later
-	// dashboard update's watchdog could restore over a legitimately
-	// smaller live DB. Only the API auto-restart branch (which spawns
-	// the watchdog) writes it — see backupPreUpdateForWatchdog.
+	// the CLI path does NOT spawn the in-process watchdog HERE — but
+	// `update --restart` performs automatic binary rollback, so
+	// handleRestart writes and consumes its own .preupdate safety copy
+	// (M17-3: a forward schema migration + binary-only rollback would
+	// brick the old binary on ver > schemaVersionHead). The
+	// install-and-hint branch (no --restart) has no consumer, so
+	// writing one here would strand a full DB copy (bcrypt hashes,
+	// webhook tokens, SMTP passwords) on disk AND leave a stale
+	// baseline a later watchdog could restore over a legitimately
+	// smaller live DB.
 
 	if err := installBinary(tmp, exe, digest); err != nil {
 		uErr("install: " + err.Error())

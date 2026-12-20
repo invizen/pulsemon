@@ -95,12 +95,17 @@ end;
 // user-writable PATH dir ahead of System32 would run with those rights.
 // powershell.exe lives under {sys}\WindowsPowerShell\v1.0, not {sys} root.
 // Run a command to completion, hidden. Returns True on exit code 0.
+// M18: the Exec LAUNCH result must be part of the return -- if Exec cannot
+// start the executable (missing/blocked tool), rc is never written and
+// stays 0, so the old two-statement shape (`Result := Exec(...); Result :=
+// (rc = 0);`) returned True for a command that never ran -- masking a failed
+// icacls hardening or sc step. Same `and (rc = 0)` shape as
+// WaitForServiceStopped/HealthzAlive below.
 function RunHidden(exe, params: string): Boolean;
 var
   rc: Integer;
 begin
-  Result := Exec(exe, params, '', SW_HIDE, ewWaitUntilTerminated, rc);
-  Result := (rc = 0);
+  Result := Exec(exe, params, '', SW_HIDE, ewWaitUntilTerminated, rc) and (rc = 0);
 end;
 
 function ServiceExists(): Boolean;
@@ -426,11 +431,15 @@ end;
 // running service via `VACUUM INTO` (see update.go) before the binary
 // swap. Best-effort: a failed copy must never block the upgrade - it only
 // degrades to "no extra safety net".
+// M18: FailIfExists=False -- a .preupdate left by a prior uninstall, failed
+// upgrade, or TLS upgrade must be OVERWRITTEN with the live DB. With True
+// (and the result discarded) the copy silently failed and the upgrade kept
+// the STALE old DB as its rollback anchor.
 // History: docs/DECISIONS.md -> windows-upgrade-safety
 procedure BackupDatabasePreUpdate;
 begin
   if FileExists(DataDir() + '\pulsemon.db') then
-    FileCopy(DataDir() + '\pulsemon.db', DataDir() + '\pulsemon.db.preupdate', True);
+    FileCopy(DataDir() + '\pulsemon.db', DataDir() + '\pulsemon.db.preupdate', False);
 end;
 
 // Stop a running pulsemon service BEFORE the [Files] section overwrites

@@ -222,6 +222,43 @@ func TestC2PreUpdateBackupCleanedAfterHealthyUpgrade(t *testing.T) {
 	}
 }
 
+// TestM18RunHiddenIncludesExecLaunchResult pins M18.2: RunHidden must AND
+// the Exec LAUNCH result with the exit code — if Exec cannot start the
+// executable, rc is never written and stays 0, so the old two-statement
+// shape (`Result := Exec(...); Result := (rc = 0);`) returned True for a
+// command that never ran, masking a failed icacls hardening or sc step.
+func TestM18RunHiddenIncludesExecLaunchResult(t *testing.T) {
+	iss := readSource(t, "installer/pulsemon.iss")
+	pi := strings.Index(iss, "function RunHidden")
+	if pi < 0 {
+		t.Fatal("installer must define RunHidden")
+	}
+	body := issBlockFailClosed(t, iss[pi:], "RunHidden")
+	if !strings.Contains(body, "Result := Exec(exe, params, '', SW_HIDE, ewWaitUntilTerminated, rc) and (rc = 0);") {
+		t.Error("RunHidden must return Exec(...) AND (rc = 0) — a launch failure leaves rc at 0 and the old shape reported success for a command that never ran")
+	}
+	if strings.Contains(body, "Result := Exec(exe, params, '', SW_HIDE, ewWaitUntilTerminated, rc);\n  Result := (rc = 0);") {
+		t.Error("the two-statement RunHidden shape clobbers the launch result — do not reintroduce it")
+	}
+}
+
+// TestM18PreUpdateBackupOverwritesStaleCopy pins M18.1: the pre-upgrade
+// safety copy must OVERWRITE a stale pulsemon.db.preupdate (FailIfExists=
+// False). FileCopy(..., True) fails when the destination exists — from a
+// prior uninstall, failed upgrade, or TLS upgrade — and the discarded
+// result left the upgrade with the STALE old DB as its rollback anchor.
+func TestM18PreUpdateBackupOverwritesStaleCopy(t *testing.T) {
+	iss := readSource(t, "installer/pulsemon.iss")
+	pi := strings.Index(iss, "procedure BackupDatabasePreUpdate")
+	if pi < 0 {
+		t.Fatal("installer must define BackupDatabasePreUpdate")
+	}
+	body := issBlockFailClosed(t, iss[pi:], "BackupDatabasePreUpdate")
+	if !strings.Contains(body, `FileCopy(DataDir() + '\pulsemon.db', DataDir() + '\pulsemon.db.preupdate', False);`) {
+		t.Error("BackupDatabasePreUpdate must FileCopy(..., False) — True means FailIfExists and a stale .preupdate silently survives as the rollback anchor")
+	}
+}
+
 // issBlockFailClosed cuts text (which starts at the block of interest) at the
 // first column-0 "end;". Fail-closed: no terminator is an error, and so is a
 // slice that swallowed another procedure/function (this block's own "end;"
@@ -576,7 +613,7 @@ func TestWindowsUpdateStaged(t *testing.T) {
 	// bus the service ran on — after the stop, re-detection reports "").
 	// (runWatchdog lives in update_watchdog.go — the file split.)
 	upd := stripGoComments(readSource(t, "update_watchdog.go"))
-	if !strings.Contains(upd, "verifySensorsIntactWatchdog(db, prev, dst, bus)") {
+	if !strings.Contains(upd, "verifySensorsIntactWatchdog(db, prev, dst, bus, liveCount)") {
 		t.Error("runWatchdog's healthy path must call verifySensorsIntactWatchdog with the spawn-time bus (the 'sensors wiped' guard must restart on the bus the service ran on, not a post-stop re-detection)")
 	}
 }

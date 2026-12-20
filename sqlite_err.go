@@ -36,3 +36,20 @@ func isUniqueConstraintErr(err error) bool {
 	}
 	return false
 }
+
+// isSqliteBusyErr reports whether err is a transient SQLITE_BUSY-family
+// lock, judged by RESULT CODE (the driver-upgrade-proof pattern of
+// isUniqueConstraintErr). These are the lock shapes a concurrent startup
+// migration produces while InitSchema holds the write lock — the open
+// failure class the watchdog's openHealthzDB retry exists for (M17-4).
+func isSqliteBusyErr(err error) bool {
+	var se *sqlite.Error
+	if !errors.As(err, &se) {
+		return false
+	}
+	switch se.Code() {
+	case sqlite3.SQLITE_BUSY, sqlite3.SQLITE_BUSY_SNAPSHOT:
+		return true
+	}
+	return false
+}

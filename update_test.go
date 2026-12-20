@@ -1650,10 +1650,10 @@ func TestHandleUpdateRetainsLockFileForGC(t *testing.T) {
 // stranded backup.
 func TestM11VerifierOutcomeGatesExitCode(t *testing.T) {
 	wdb := readSource(t, "update_watchdog.go")
-	if !strings.Contains(wdb, "func verifySensorsIntactWatchdog(db *store.Store, prevBin, dstBin, bus string) bool") {
+	if !strings.Contains(wdb, "func verifySensorsIntactWatchdog(db *store.Store, prevBin, dstBin, bus string, liveCount int) bool") {
 		t.Error("verifySensorsIntactWatchdog must return bool (M11)")
 	}
-	if !strings.Contains(wdb, "if !verifySensorsIntactWatchdog(db, prev, dst, bus)") {
+	if !strings.Contains(wdb, "if !verifySensorsIntactWatchdog(db, prev, dst, bus, liveCount)") {
 		t.Error("runWatchdog must gate its exit code on the verifier's outcome (M11)")
 	}
 	for _, anchor := range []string{"still alive after", "watchdog: update lock:"} {
@@ -1678,6 +1678,242 @@ func TestM11VerifierOutcomeGatesExitCode(t *testing.T) {
 		if seg := wdb[i : i+400]; !strings.Contains(seg, "return false") {
 			t.Errorf("verifier failure path %q does not return false (M11)", anchor)
 		}
+	}
+}
+
+// ---- M17 (batch P) updater & rollback pins ----
+
+// TestM17WatchdogUnitStopperUsesSystemctlPath pins M17.1: the watchdog's
+// unit stopper must resolve systemctl via systemctlPath() — a bare
+// "systemctl" bypasses the resolveSystemctl $PATH-hijack protection and
+// lets a test's fake-systemctl seam be shadowed by a host binary.
+func TestM17WatchdogUnitStopperUsesSystemctlPath(t *testing.T) {
+	wdb := stripGoComments(readSource(t, "update_watchdog.go"))
+	i := strings.Index(wdb, "func watchdogUnitStopper(")
+	if i < 0 {
+		t.Fatal("watchdogUnitStopper not found")
+	}
+	rest := wdb[i:]
+	end := strings.Index(rest, "\nfunc ")
+	if end < 0 {
+		end = len(rest)
+	}
+	body := rest[:end]
+	if strings.Contains(body, `exec.CommandContext(ctx, "systemctl"`) {
+		t.Error("watchdogUnitStopper must not invoke a bare \"systemctl\" (M17.1)")
+	}
+	if !strings.Contains(body, "systemctlPath()") {
+		t.Error("watchdogUnitStopper must resolve systemctl via systemctlPath() (M17.1)")
+	}
+}
+
+// TestM17WatchdogRetriesBusyOpenHealthzDB pins M17.4's two watchdog
+// mechanics at source level: the BUSY-family openHealthzDB retry (a
+// nil-DB fallback there loses the custom listener_https_port and falsely
+// rolls back a healthy custom-port TLS update) and the combined
+// waitSensorCount poll replacing the double-poll.
+func TestM17WatchdogRetriesBusyOpenHealthzDB(t *testing.T) {
+	wdb := stripGoComments(readSource(t, "update_watchdog.go"))
+	if !strings.Contains(wdb, "isSqliteBusyErr(dbErr)") {
+		t.Error("runWatchdog must retry BUSY-family openHealthzDB failures (M17.4)")
+	}
+	if !strings.Contains(wdb, "liveCount, ok, detail := restartSensorWait(db, timeout)") {
+		t.Error("runWatchdog must use the combined waitSensorCount poll (M17.4)")
+	}
+}
+
+// TestM17WatchdogDeadServiceBetweenPollsRollsBack pins M17.4's defect
+// end-to-end: a service dead at the healthz+count poll must land in the
+// unhealthy branch (restore + rollback). The OLD double-poll shape passed
+// waitHealthyWithTimeout here (the live server answers) and then the
+// verifier's SECOND poll — stubbed dead below, standing in for a service
+// that died between the two — returned "the unhealthy path owns it" PAST
+// the unhealthy branch: exit 0 with the binary still NEW and .preupdate
+// stranded.
+func TestM17WatchdogDeadServiceBetweenPollsRollsBack(t *testing.T) {
+	prev, dst := unhealthyWatchdogFixture(t)
+	bkp := m11Backup(t)
+	// A LIVE healthz server stands in for "the first poll succeeded".
+	hz := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Write([]byte(`{"status":"ok","sensors":1,"version":"v9.9.9"}`))
+	}))
+	defer hz.Close()
+	setHealthzTarget(t, hz)
+	// PULSEMON_DB is the fixture's nonexistent path — openHealthzDB
+	// returns (nil, nil), so the BUSY retry does not engage.
+
+	oD, oP := detectRestart, performRestart
+	oS, oStop := serviceStateFn, stopForRestoreFn
+	oWait := restartSensorWait
+	detectRestart = func() string { return "" }
+	performRestart = func(string, bool) error { return nil }
+	serviceStateFn = func(string) (string, error) { return "stopped", nil }
+	stopForRestoreFn = func(string) error { return nil }
+	restartSensorWait = func(*store.Store, time.Duration) (int, bool, string) {
+		return 0, false, "service died between polls"
+	}
+	t.Cleanup(func() {
+		detectRestart, performRestart = oD, oP
+		serviceStateFn, stopForRestoreFn = oS, oStop
+		restartSensorWait = oWait
+	})
+
+	code := runWatchdog(prev, dst, "user", time.Second, 0)
+	if code != 0 {
+		t.Fatalf("exit = %d, want 0 (rollback succeeded)", code)
+	}
+	if b, _ := os.ReadFile(dst); string(b) != "OLD" {
+		t.Errorf("dst = %q, want OLD — a service dead at the combined poll must roll back (the old double-poll exited 0 with the NEW binary in place)", b)
+	}
+	if _, err := os.Stat(bkp); !os.IsNotExist(err) {
+		t.Errorf(".preupdate must be consumed by the unhealthy path (stat err = %v)", err)
+	}
+	if b, _ := os.ReadFile(os.Getenv("PULSEMON_DB")); string(b) != "PREUPDATE-DATA" {
+		t.Errorf("live DB = %q, want the restored pre-update snapshot", b)
+	}
+}
+
+// TestM17RestartFailureRollsBack pins M17.2: performRestart failing (the
+// old service stopped, the new binary in place — Windows StartService on
+// a broken/wrong-arch exe, Linux ENOEXEC) must roll the pair back. The
+// old shape returned 1 immediately and skipped the rollback entirely.
+func TestM17RestartFailureRollsBack(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("PULSEMON_DB", filepath.Join(dir, "pulsemon.db"))
+	t.Setenv("PULSEMON_ADDR", "127.0.0.1:1") // dead: the post-rollback poll fails fast
+	prev := filepath.Join(dir, "pulsemon.prev")
+	dst := filepath.Join(dir, "pulsemon")
+	if err := os.WriteFile(prev, []byte("OLD"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(dst, []byte("NEW"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	h := &restartHarness{detectBus: "user", restartErr: errForTest}
+	withRestart(t, h)
+	oldHT := healthzTimeout
+	healthzTimeout = 1 * time.Second
+	t.Cleanup(func() { healthzTimeout = oldHT })
+
+	code, out := captureOutput(t, func() int { return handleRestart(dst, true) })
+	if code != 1 {
+		t.Fatalf("handleRestart = %d, want 1: %s", code, out)
+	}
+	if b, _ := os.ReadFile(dst); string(b) != "OLD" {
+		t.Errorf("dst = %q, want OLD — a failed restart must roll the binary back (M17.2)", b)
+	}
+	if !strings.Contains(out, "rolling back to the previous binary") {
+		t.Errorf("output missing the rollback line: %s", out)
+	}
+}
+
+// TestM17RestartPathConsumesPreUpdateDB pins M17.3's success side: a
+// successful --restart removes the .preupdate safety copy it wrote — a
+// kept copy is a second copy of every DB secret and a stale restore
+// baseline.
+func TestM17RestartPathConsumesPreUpdateDB(t *testing.T) {
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "pulsemon.db")
+	t.Setenv("PULSEMON_DB", dbPath)
+	st, err := store.NewStore(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st.Close()
+	prev := filepath.Join(dir, "pulsemon.prev")
+	dst := filepath.Join(dir, "pulsemon")
+	if err := os.WriteFile(prev, []byte("OLD"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(dst, []byte("NEW"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	h := &restartHarness{detectBus: "user"}
+	withRestart(t, h)
+	hz := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Write([]byte(`{"status":"ok","sensors":0}`))
+	}))
+	defer hz.Close()
+	setHealthzTarget(t, hz)
+
+	code, out := captureOutput(t, func() int { return handleRestart(dst, true) })
+	if code != 0 {
+		t.Fatalf("handleRestart = %d, want 0: %s", code, out)
+	}
+	if _, err := os.Stat(preUpdateBackupPath()); !os.IsNotExist(err) {
+		t.Errorf(".preupdate must be consumed after a successful update (stat err = %v)", err)
+	}
+}
+
+// TestM17RestartFailureKeepsCreatedBackupWhenRestoreImpossible pins
+// M17.3's failure side AND the creation side at once: --restart writes
+// the .preupdate snapshot BEFORE the restart (a forward schema migration
+// + binary-only rollback would brick the old binary on
+// ver > schemaVersionHead), and when the restore is impossible the
+// snapshot is KEPT (0600) as the manual anchor while the binary rollback
+// still runs. The old shape never wrote a backup at all.
+func TestM17RestartFailureKeepsCreatedBackupWhenRestoreImpossible(t *testing.T) {
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "pulsemon.db")
+	t.Setenv("PULSEMON_DB", dbPath)
+	st, err := store.NewStore(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st.Close()
+	prev := filepath.Join(dir, "pulsemon.prev")
+	dst := filepath.Join(dir, "pulsemon")
+	if err := os.WriteFile(prev, []byte("OLD"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(dst, []byte("NEW"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	h := &restartHarness{detectBus: "user"}
+	withRestart(t, h)
+	t.Setenv("PULSEMON_ADDR", "127.0.0.1:1") // dead healthz → waitHealthy fails
+	oldHT := healthzTimeout
+	healthzTimeout = 1 * time.Second
+	t.Cleanup(func() { healthzTimeout = oldHT })
+	// The restore is impossible: the service cannot be confirmed stopped.
+	oS, oStop := serviceStateFn, stopForRestoreFn
+	serviceStateFn = func(string) (string, error) { return "running", nil }
+	stopForRestoreFn = func(string) error { return errors.New("stop denied") }
+	t.Cleanup(func() { serviceStateFn, stopForRestoreFn = oS, oStop })
+
+	code, out := captureOutput(t, func() int { return handleRestart(dst, true) })
+	if code != 1 {
+		t.Fatalf("handleRestart = %d, want 1: %s", code, out)
+	}
+	bkp := preUpdateBackupPath()
+	if _, err := os.Stat(bkp); err != nil {
+		t.Fatalf(".preupdate must be KEPT as the manual-restore anchor when the restore is impossible — and handleRestart must have CREATED it (the old shape never wrote one): %v", err)
+	}
+	if !strings.Contains(out, "KEPT the pre-update backup") {
+		t.Errorf("output missing the kept-backup diagnostic: %s", out)
+	}
+	// The binary rollback still runs (the watchdog's adjudication: the
+	// known-good binary is the best available state).
+	if b, _ := os.ReadFile(dst); string(b) != "OLD" {
+		t.Errorf("dst = %q, want OLD (the binary rollback runs even when the DB restore is impossible)", b)
+	}
+}
+
+// TestM17WindowsLockedPrevIsRestartPending pins M17.5 at source level
+// (the locked-image behavior is Windows-only; the gate runs GOOS=windows
+// vet/build): a locked .prev from a previous staged update must surface
+// as errUpdateRestartPending mapped to a 409, not a generic 500.
+func TestM17WindowsLockedPrevIsRestartPending(t *testing.T) {
+	w := readSource(t, "update_windows.go")
+	if !strings.Contains(w, "errUpdateRestartPending") {
+		t.Error("backupBinary must return errUpdateRestartPending on a locked .prev (M17.5: the old shape failed with HTTP 500 ERROR_ACCESS_DENIED)")
+	}
+	api := readSource(t, "update_api.go")
+	if !strings.Contains(api, "errors.Is(err, errUpdateRestartPending)") {
+		t.Error("handleUpdate must map errUpdateRestartPending (M17.5)")
+	}
+	if !strings.Contains(api, "http.StatusConflict") {
+		t.Error("the restart-pending mapping must answer 409 Conflict (M17.5)")
 	}
 }
 
@@ -5909,7 +6145,7 @@ func TestVerifySensorsRestartsWithSpawnBus(t *testing.T) {
 		performRestart, detectRestart = oldPerf, oldDetect
 	})
 
-	verifySensorsIntactWatchdog(nil, prevBin, dstBin, "user")
+	verifySensorsIntactWatchdog(nil, prevBin, dstBin, "user", 1)
 
 	if n := liveSensorCount(t, dir); n != 3 {
 		t.Errorf("live DB after restore = %d sensors, want 3 (from the backup)", n)
@@ -6081,7 +6317,7 @@ func TestVerifySensorsClosesLiveDBBeforeRestore(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	verifySensorsIntactWatchdog(st, prevBin, dstBin, "")
+	verifySensorsIntactWatchdog(st, prevBin, dstBin, "", h.liveCount)
 
 	if _, err := st.DB.Query("SELECT count(*) FROM sensors"); err == nil {
 		t.Error("live DB handle must be closed by the verifier (query succeeded after verify) — restore must not run under a live handle")
@@ -6212,7 +6448,7 @@ func TestVerifySensorsRefusesRestoreWhenStopNotConfirmed(t *testing.T) {
 		performRestart, detectRestart = oldPerf, oldDetect
 	})
 
-	verifySensorsIntactWatchdog(nil, prevBin, dstBin, "user")
+	verifySensorsIntactWatchdog(nil, prevBin, dstBin, "user", 1)
 
 	if n := liveSensorCount(t, dir); n != 1 {
 		t.Errorf("live DB = %d sensors, want 1 (MUST be untouched — the stop was not confirmed stopped)", n)
@@ -6251,7 +6487,7 @@ exit 1
 	restartSensorWait = func(*store.Store, time.Duration) (int, bool, string) { return 1, true, "test" }
 	t.Cleanup(func() { restartSensorWait = oldWait })
 
-	verifySensorsIntactWatchdog(nil, prevBin, dstBin, "user")
+	verifySensorsIntactWatchdog(nil, prevBin, dstBin, "user", 1)
 
 	if n := liveSensorCount(t, dir); n != 1 {
 		t.Errorf("live DB = %d sensors, want 1 (MUST be untouched — the service is mid-activation and holds the DB)", n)
@@ -6416,7 +6652,7 @@ func TestVerifySensorsIntactNoAction(t *testing.T) {
 	h := &verifyHarness{liveCount: 3, liveOK: true, serviceState: "running"}
 	withVerifyHarness(t, h)
 
-	verifySensorsIntactWatchdog(nil, prevBin, dstBin, "")
+	verifySensorsIntactWatchdog(nil, prevBin, dstBin, "", h.liveCount)
 
 	if h.stopped || h.restarted {
 		t.Error("intact sensors: no stop/restart expected")
@@ -6439,7 +6675,7 @@ func TestVerifySensorsDataLossStoppedServiceRestores(t *testing.T) {
 	h := &verifyHarness{liveCount: 1, liveOK: true, serviceState: "stopped"}
 	withVerifyHarness(t, h)
 
-	verifySensorsIntactWatchdog(nil, prevBin, dstBin, "")
+	verifySensorsIntactWatchdog(nil, prevBin, dstBin, "", h.liveCount)
 
 	if h.stopped {
 		t.Error("stopped service: no stop call expected")
@@ -6472,7 +6708,7 @@ func TestVerifySensorsDataLossRunningStopDenied(t *testing.T) {
 	}
 	withVerifyHarness(t, h)
 
-	verifySensorsIntactWatchdog(nil, prevBin, dstBin, "")
+	verifySensorsIntactWatchdog(nil, prevBin, dstBin, "", h.liveCount)
 
 	if n := liveSensorCount(t, dir); n != 1 {
 		t.Errorf("live DB = %d sensors, want 1 (MUST be untouched when the stop is denied)", n)
@@ -6495,7 +6731,7 @@ func TestVerifySensorsDataLossRunningStopSucceeds(t *testing.T) {
 	h := &verifyHarness{liveCount: 1, liveOK: true, serviceState: "running"}
 	withVerifyHarness(t, h)
 
-	verifySensorsIntactWatchdog(nil, prevBin, dstBin, "")
+	verifySensorsIntactWatchdog(nil, prevBin, dstBin, "", h.liveCount)
 
 	if !h.stopped {
 		t.Error("running service: the stop must be attempted first")
@@ -6517,7 +6753,7 @@ func TestVerifySensorsNoBackupSkips(t *testing.T) {
 	h := &verifyHarness{liveCount: 3, liveOK: true, serviceState: "running"}
 	withVerifyHarness(t, h)
 
-	verifySensorsIntactWatchdog(nil, prevBin, dstBin, "")
+	verifySensorsIntactWatchdog(nil, prevBin, dstBin, "", h.liveCount)
 
 	if h.stopped || h.restarted {
 		t.Error("no backup: no action expected")
@@ -6533,7 +6769,7 @@ func TestVerifySensorsZeroBackupSkips(t *testing.T) {
 	h := &verifyHarness{liveCount: 0, liveOK: true, serviceState: "running"}
 	withVerifyHarness(t, h)
 
-	verifySensorsIntactWatchdog(nil, prevBin, dstBin, "")
+	verifySensorsIntactWatchdog(nil, prevBin, dstBin, "", h.liveCount)
 
 	if h.stopped || h.restarted {
 		t.Error("empty backup: no action expected")
@@ -6543,22 +6779,11 @@ func TestVerifySensorsZeroBackupSkips(t *testing.T) {
 	}
 }
 
-// The live count is unavailable (healthz answered no usable count): the
-// unhealthy watchdog path owns that case — the verifier does not double-act.
-func TestVerifySensorsLiveCountUnavailableSkips(t *testing.T) {
-	dir, prevBin, dstBin := setupVerifyFixture(t, 1, 3)
-	h := &verifyHarness{liveCount: -1, liveOK: false, serviceState: "running"}
-	withVerifyHarness(t, h)
-
-	verifySensorsIntactWatchdog(nil, prevBin, dstBin, "")
-
-	if h.stopped || h.restarted {
-		t.Error("unverifiable live count: no action expected")
-	}
-	if n := liveSensorCount(t, dir); n != 1 {
-		t.Errorf("live DB = %d sensors, want 1 (untouched)", n)
-	}
-}
+// M17.4: the verifier-level "live count unavailable → skip" test is gone —
+// the combined wait moved that adjudication to runWatchdog: an unanswered
+// service never reaches the verifier (it lands in the unhealthy branch,
+// restore + rollback). TestM17WatchdogDeadServiceBetweenPollsRollsBack
+// pins the new shape end-to-end.
 
 // A VERIFIED update (sensors intact) must remove
 // the pre-update backup. A surviving snapshot is the stale-baseline trap:
@@ -6572,7 +6797,7 @@ func TestVerifySensorsIntactRemovesVerifiedBackup(t *testing.T) {
 	withVerifyHarness(t, h)
 
 	backup := filepath.Join(dir, "pulsemon.db.preupdate")
-	verifySensorsIntactWatchdog(nil, prevBin, dstBin, "")
+	verifySensorsIntactWatchdog(nil, prevBin, dstBin, "", h.liveCount)
 
 	if _, err := os.Stat(backup); !os.IsNotExist(err) {
 		t.Errorf("verified backup must be removed after a healthy update (stat err=%v) — a stale snapshot is a false-positive restore waiting to happen", err)
@@ -6591,7 +6816,7 @@ func TestVerifySensorsDataLossKeepsBackup(t *testing.T) {
 	withVerifyHarness(t, h)
 
 	backup := filepath.Join(dir, "pulsemon.db.preupdate")
-	verifySensorsIntactWatchdog(nil, prevBin, dstBin, "")
+	verifySensorsIntactWatchdog(nil, prevBin, dstBin, "", h.liveCount)
 
 	if _, err := os.Stat(backup); err != nil {
 		t.Errorf("the data-loss path restores FROM the backup — it must keep it (stat err=%v)", err)
@@ -6679,8 +6904,8 @@ func TestInstallerPreStopDBBackup(t *testing.T) {
 	if !regexp.MustCompile(`(?m)^procedure BackupDatabasePreUpdate`).MatchString(iss) {
 		t.Fatal("installer/pulsemon.iss is missing the BackupDatabasePreUpdate() procedure")
 	}
-	if !regexp.MustCompile(`FileCopy\(DataDir\(\) \+ '\\pulsemon\.db', DataDir\(\) \+ '\\pulsemon\.db\.preupdate', True\)`).MatchString(iss) {
-		t.Fatal("BackupDatabasePreUpdate() must FileCopy pulsemon.db -> pulsemon.db.preupdate")
+	if !regexp.MustCompile(`FileCopy\(DataDir\(\) \+ '\\pulsemon\.db', DataDir\(\) \+ '\\pulsemon\.db\.preupdate', False\)`).MatchString(iss) {
+		t.Fatal("BackupDatabasePreUpdate() must FileCopy pulsemon.db -> pulsemon.db.preupdate (M18: FailIfExists=False so a stale .preupdate is overwritten)")
 	}
 	prepare := regexp.MustCompile(`(?s)function PrepareToInstall.*?end;`).FindString(iss)
 	if prepare == "" {
@@ -7046,7 +7271,7 @@ func TestM21VerifierReturnsFalseWhenPostRestoreRestartFails(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if verifySensorsIntactWatchdog(st, prevBin, dstBin, "user") {
+	if verifySensorsIntactWatchdog(st, prevBin, dstBin, "user", h.liveCount) {
 		t.Fatal("post-restore restart failure must return false — recovery actions do not fire after a clean stop")
 	}
 }
@@ -7060,7 +7285,7 @@ func TestM21VerifierReturnsFalseWhenNoRestartBus(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if verifySensorsIntactWatchdog(st, prevBin, dstBin, "") {
+	if verifySensorsIntactWatchdog(st, prevBin, dstBin, "", h.liveCount) {
 		t.Fatal("no restart bus must return false — recovery actions do not fire after a clean stop")
 	}
 }

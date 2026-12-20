@@ -235,7 +235,7 @@ func r1VerifierOutcome(t *testing.T, h *verifyHarness) bool {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return verifySensorsIntactWatchdog(st, prevBin, dstBin, "user")
+	return verifySensorsIntactWatchdog(st, prevBin, dstBin, "user", h.liveCount)
 }
 
 func TestR1VerifierReturnsFalseWhenStopDenied(t *testing.T) {
@@ -534,7 +534,7 @@ func TestM8WatchdogRestartIsBlocking(t *testing.T) {
 			performRestart, detectRestart = oldPerf, oldDetect
 		})
 
-		verifySensorsIntactWatchdog(nil, prevBin, dstBin, "user")
+		verifySensorsIntactWatchdog(nil, prevBin, dstBin, "user", 1)
 		if len(noBlocks) != 1 || noBlocks[0] {
 			t.Fatalf("noBlock = %v, want [false] — external process, restart confirmed before the watchdog exits", noBlocks)
 		}

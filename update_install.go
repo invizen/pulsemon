@@ -19,6 +19,14 @@ import (
 	"time"
 )
 
+// errUpdateRestartPending marks the Windows backupBinary failure where the
+// still-running old service image holds the OS lock on <exe>.prev (a staged
+// update from a previous round awaits its restart — apiAutoRestart=false).
+// Rotating the locked .prev aside would hit the same lock, so handleUpdate
+// maps the sentinel to a 409 "restart pending" instead of a generic 500
+// (M17-5). Defined platform-neutrally: only update_windows.go produces it.
+var errUpdateRestartPending = errors.New("restart pending: the running service holds pulsemon.exe.prev")
+
 // installBinary swaps the running binary. On Linux the running process keeps
 // the old inode alive, so writing a temp file in the same directory and
 // renaming it over the original is atomic and safe — no "text file busy".
@@ -547,10 +555,12 @@ func backupDatabasePreUpdate(live *store.Store) error {
 }
 
 // preUpdateBackupPath is the on-disk location of the pre-update DB
-// safety copy (next to the data DB). ONLY the in-process watchdog
-// (the API auto-restart branch) consumes and deletes it — a path
-// with no consumer (CLI / Windows install-and-hint) must not leave
-// one behind (residual secrets + stale-baseline wipe trap).
+// safety copy (next to the data DB). Consumers: the in-process watchdog
+// (the API auto-restart branch) and the CLI `update --restart` path
+// (M17-3 — its rollback restores from it, its success path removes it,
+// so it writes one before restarting). A path with no consumer (CLI
+// install-and-hint / Windows) must not leave one behind (residual
+// secrets + stale-baseline wipe trap).
 func preUpdateBackupPath() string {
 	return filepath.Join(filepath.Dir(healthzDBPath()), "pulsemon.db.preupdate")
 }

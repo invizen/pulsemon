@@ -71,18 +71,44 @@ func runWatchdog(prev, dst, bus string, timeout time.Duration, oldPid int) int {
 	}
 	defer lockFile.Close()
 
-	db, _ := openHealthzDB() // fail-open: the watchdog's health check falls back to the default port (the documented read-only-open contract)
-	ok, detail := waitHealthyWithTimeout(db, timeout)
+	// healthz is answered from a READ-ONLY handle — the service is
+	// mid-activation (InitSchema holds the write lock for seconds) and a
+	// read-write open here would block until the lock clears. Fail-open:
+	// the watchdog's health check falls back to the default port (the
+	// documented read-only-open contract).
+	//
+	// M17-4: a TRANSIENT BUSY-family open failure used to fall through
+	// to the nil fallback silently: healthzTargets then lost the custom
+	// listener_https_port and probed the default port, falsely rolling
+	// back a HEALTHY custom-port TLS update. Retry BUSY codes briefly;
+	// any other open error — a genuinely missing/corrupt DB — keeps the
+	// documented fail-open (nil db + default targets).
+	db, dbErr := openHealthzDB()
+	for attempts := 0; db == nil && dbErr != nil && isSqliteBusyErr(dbErr) && attempts < openHealthzDBRetryLimit; attempts++ {
+		time.Sleep(openHealthzDBRetryDelay)
+		db, dbErr = openHealthzDB()
+	}
+	// M17-4: ONE poll answers healthz AND the sensor count
+	// (waitSensorCount subsumes waitHealthyWithTimeout — same targets,
+	// same payload check, plus the count). The old shape polled
+	// healthz here and counted again INSIDE the verifier: a service
+	// dying between the two polls made the verifier's !ok branch return
+	// true — "the unhealthy path owns it" — with execution already past
+	// the unhealthy branch, exiting 0 with no rollback and stranding
+	// .preupdate. With the combined wait, an unanswered service lands
+	// in the unhealthy branch below (restore + rollback), which is the
+	// correct adjudication.
+	//
+	// Healthy is not the same as intact: the v1.1.19->v1.1.20 incident
+	// left a HEALTHY service with its sensors wiped — the verifier is
+	// the belt-and-suspenders check (DB restore + binary rollback if
+	// the live sensor count dropped below the pre-update one), and it
+	// reports its own outcome (a restore or rollback failure exits 1,
+	// the box needs a human, instead of a silent 0).
+	liveCount, ok, detail := restartSensorWait(db, timeout)
 	if ok {
 		uInfo("watchdog: service is healthy after restart (" + detail + ")")
-		// Healthy is not the same as intact: the v1.1.19->v1.1.20
-		// incident left a HEALTHY service with its sensors wiped. This
-		// is the belt-and-suspenders check (DB restore + binary rollback
-		// if the live sensor count dropped below the pre-update one).
-		// the verifier reports its own outcome — a restore or
-		// rollback failure exits 1 (the box needs a human) instead of
-		// a silent 0.
-		if !verifySensorsIntactWatchdog(db, prev, dst, bus) {
+		if !verifySensorsIntactWatchdog(db, prev, dst, bus, liveCount) {
 			return 1
 		}
 		return 0
@@ -384,9 +410,11 @@ func restoreDatabaseFile(backup, live string) error {
 // the return value is the self-heal's outcome — false when a DB
 // restore or binary rollback FAILED or could not proceed (stop denied,
 // state unconfirmed): runWatchdog then exits 1 (the box needs a human).
-// Clean skips (no backup, empty baseline, intact sensors, unverifiable
-// live count) and completed self-heals return true.
-func verifySensorsIntactWatchdog(db *store.Store, prevBin, dstBin, bus string) bool {
+// Clean skips (no backup, empty baseline, intact sensors) and completed
+// self-heals return true. (M17-4: the live count arrives from the
+// caller's combined waitSensorCount poll — an unanswered service never
+// reaches the verifier; runWatchdog's unhealthy branch owns it.)
+func verifySensorsIntactWatchdog(db *store.Store, prevBin, dstBin, bus string, liveCount int) bool {
 	// Close the live handle on every exit path (the healthy path's restore
 	// closes it even earlier, right after the live count is in hand, so the
 	// -wal/-shm deletion and rename are not blocked by a live handle).
@@ -439,11 +467,11 @@ func verifySensorsIntactWatchdog(db *store.Store, prevBin, dstBin, bus string) b
 		return true
 	}
 
-	live, ok, detail := restartSensorWait(db, restartSensorWaitTimeout)
-	if !ok {
-		logLine("live sensor count unavailable (%s) — the watchdog's unhealthy path owns a service that will not answer; leaving data as-is", detail)
-		return true
-	}
+	// M17-4: the live sensor count arrives as a parameter from the
+	// caller's combined waitSensorCount poll — the old internal
+	// restartSensorWait here was the SECOND poll that let a service
+	// dying between the two return "the unhealthy path owns it" PAST
+	// the unhealthy branch (exit 0, no rollback, stranded .preupdate).
 	// Close the live handle before the service can be stopped and the
 	// staged backup renamed over the live path: a live handle makes the
 	// -wal/-shm deletion and the rename fail on Windows (sharing violation)
@@ -451,7 +479,7 @@ func verifySensorsIntactWatchdog(db *store.Store, prevBin, dstBin, bus string) b
 	if db != nil {
 		db.Close()
 	}
-	rest, reason := sensorRestoreDecision(live, want, true)
+	rest, reason := sensorRestoreDecision(liveCount, want, true)
 	if !rest {
 		logLine("sensors intact: %s", reason)
 		// The update is VERIFIED: this snapshot has served its purpose, so
@@ -549,7 +577,14 @@ func verifySensorsIntactWatchdog(db *store.Store, prevBin, dstBin, bus string) b
 // shrink them. History: docs/DECISIONS.md -> m-batch-20261214-m24-wdtimeout.
 var (
 	wdOldProcTimeout = 45 * time.Second
-	lockRetryBudget  = 10 * time.Second
+	// M17-4: the BUSY-family openHealthzDB retry budget — the startup
+	// migration lock can outlive the initial open, and a nil-DB fallback
+	// there silently loses the custom listener_https_port (a false
+	// rollback of a healthy custom-port TLS update). Shrinkable for
+	// tests; only SQLITE_BUSY-family codes retry (isSqliteBusyErr).
+	openHealthzDBRetryLimit = 20
+	openHealthzDBRetryDelay = 500 * time.Millisecond
+	lockRetryBudget         = 10 * time.Second
 )
 
 // waitForProcessExit reports whether pid exited within timeout.
@@ -661,7 +696,11 @@ func watchdogUnitStopper(unit, bus string) func() {
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), watchdogSpawnTimeout)
 		defer cancel()
-		c := exec.CommandContext(ctx, "systemctl", args...)
+		// M17-1: systemctlPath(), not a bare "systemctl" — the
+		// resolveSystemctl lookup keeps the $PATH-hijack protection the
+		// restart paths have, and a test's fake-systemctl seam cannot be
+		// bypassed by a host binary on PATH.
+		c := exec.CommandContext(ctx, systemctlPath(), args...)
 		c.WaitDelay = 2 * time.Second
 		if err := c.Run(); err != nil {
 			fmt.Fprintf(os.Stderr, "pulsemon: stopping watchdog unit %s: %v\n", unit, err)

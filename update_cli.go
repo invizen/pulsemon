@@ -2,11 +2,13 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -56,6 +58,17 @@ func handleRestart(exe string, restart bool) int {
 		return 0
 	}
 	uInfo("restarting pulsemon (" + d + " service)...")
+	// M17-3: --restart performs automatic binary rollback on failure
+	// (both paths below), so it CONSUMES the .preupdate safety copy: a
+	// new binary that ran a forward schema migration before failing
+	// waitHealthy must not roll back to an old binary that refuses
+	// ver > schemaVersionHead (a bricked install). Write the snapshot
+	// BEFORE the restart — best effort, the same contract as the API
+	// path's backupPreUpdateForWatchdog (a failed backup degrades to
+	// "no DB restore"). The success path removes it; the failure path
+	// restores from it. (preUpdateBackupPath's "no consumer" premise
+	// missed this path.)
+	backupPreUpdateForWatchdog(nil)
 	// Blocking restart: systemctl returns only once the old process
 	// has exited, so the waitHealthy poll below cannot be answered by the
 	// old binary still draining. History: docs/DECISIONS.md →
@@ -63,6 +76,12 @@ func handleRestart(exe string, restart bool) int {
 	if err := performRestart(d, false); err != nil {
 		uErr("restart failed: " + err.Error())
 		uErr("the new binary is installed but the service did not restart — check: " + journalHint(d))
+		// M17-2: the old shape returned 1 here and skipped the rollback
+		// entirely — the old service is DOWN with the new binary in
+		// place (Windows StartService on a broken/wrong-arch exe after
+		// the old service stopped, Linux ENOEXEC). Roll the pair back
+		// before reporting.
+		rollbackAfterFailedUpdate(exe, d)
 		return 1
 	}
 	// Poll healthz to confirm the new binary actually came up. The new
@@ -76,39 +95,121 @@ func handleRestart(exe string, restart bool) int {
 	}
 	if ok, detail := waitHealthy(db); ok {
 		uInfo("pulsemon is up and healthy after restart (" + detail + ")")
+		// M17-3: the update took — consume the safety copy: a kept
+		// copy is a second copy of every DB secret and a stale restore
+		// baseline (the same adjudication the watchdog's verified path
+		// applies).
+		consumePreUpdateBackupAfterSuccess()
 	} else {
 		// The new binary is not answering: roll the install back to
 		// <exe>.prev, restart once more, and report exit 1 (the update
 		// did not take, even if the old binary comes back healthy).
 		uErr("service restarted but is not answering healthz yet (" + detail + ")")
-		uErr("rolling back to the previous binary (" + exe + ".prev) and restarting...")
-		// rollbackBinaryFile, not rollbackBinary: on Windows a
-		// rename over the still-mapped image fails, and the platform
-		// helper stops the service best-effort first — the same
-		// primitive the watchdog's rollback sites use. On non-Windows
-		// it is the same plain rename.
-		if rerr := rollbackBinaryFile(exe+".prev", exe); rerr != nil {
-			uErr("rollback failed: " + rerr.Error())
-			uErr("check: " + journalHint(d))
-			return 1
-		}
-		// Blocking, same invariant as the restart above: the
-		// post-rollback waitHealthy must not see the broken binary
-		// still draining answer for it.
-		if perr := performRestart(d, false); perr != nil {
-			uErr("restart after rollback failed: " + perr.Error())
-			uErr("check: " + journalHint(d))
-			return 1
-		}
-		if ok, detail2 := waitHealthy(db); ok {
-			uInfo("rolled back to the previous binary; pulsemon is healthy again (" + detail2 + ")")
-		} else {
-			uErr("rolled back to the previous binary, but it is not answering healthz either (" + detail2 + ")")
-			uErr("check: " + journalHint(d))
-		}
+		rollbackAfterFailedUpdate(exe, d)
 		return 1
 	}
 	return 0
+}
+
+// rollbackAfterFailedUpdate undoes a failed `pulsemon update --restart`:
+// restore the .preupdate DB snapshot (confirmed-stopped contract), roll
+// the binary back to <exe>.prev, restart once more, and report. BOTH
+// failure paths call it (M17-2): performRestart failing (the old service
+// stopped, the new binary in place — the old shape returned 1 here and
+// skipped the rollback) and waitHealthy failing (the new binary does not
+// answer). The caller returns 1 either way: the update did not take,
+// even if the old binary comes back healthy.
+func rollbackAfterFailedUpdate(exe, bus string) {
+	// DB first: the binary rollback below restarts the service, and a
+	// restore under a live writer corrupts — the same confirmed-stopped
+	// ordering the watchdog's unhealthy path uses (stop if needed, then
+	// re-read the state). An owed-but-impossible restore keeps the
+	// backup as the manual anchor and the binary rollback STILL runs
+	// (the watchdog's adjudication: the known-good binary is the best
+	// available state; the box needs a human for the DB).
+	restorePreUpdateBackupForRestart(bus)
+	uErr("rolling back to the previous binary (" + exe + ".prev) and restarting...")
+	// rollbackBinaryFile, not rollbackBinary: on Windows a
+	// rename over the still-mapped image fails, and the platform
+	// helper stops the service best-effort first — the same
+	// primitive the watchdog's rollback sites use. On non-Windows
+	// it is the same plain rename.
+	if rerr := rollbackBinaryFile(exe+".prev", exe); rerr != nil {
+		uErr("rollback failed: " + rerr.Error())
+		uErr("check: " + journalHint(bus))
+		return
+	}
+	// Blocking, same invariant as the restart above: the
+	// post-rollback waitHealthy must not see the broken binary
+	// still draining answer for it.
+	if perr := performRestart(bus, false); perr != nil {
+		uErr("restart after rollback failed: " + perr.Error())
+		uErr("check: " + journalHint(bus))
+		return
+	}
+	pdb, _ := openHealthzDB()
+	if pdb != nil {
+		defer pdb.Close()
+	}
+	if ok, detail := waitHealthy(pdb); ok {
+		uInfo("rolled back to the previous binary; pulsemon is healthy again (" + detail + ")")
+	} else {
+		uErr("rolled back to the previous binary, but it is not answering healthz either (" + detail + ")")
+		uErr("check: " + journalHint(bus))
+	}
+}
+
+// restorePreUpdateBackupForRestart performs the confirmed-stopped
+// .preupdate DB restore the watchdog's unhealthy path does, for the CLI
+// --restart rollback (M17-3): stop the service if a live/transitional
+// process holds the DB, confirm stopped, restore the snapshot over the
+// live DB, drop the consumed backup. Returns true when a restore was OWED
+// and could not complete — the backup is KEPT (0600) as the manual-restore
+// anchor and the live DB is left untouched (a restore under a live writer
+// corrupts data).
+func restorePreUpdateBackupForRestart(bus string) bool {
+	bkp := preUpdateBackupPath()
+	if _, serr := os.Stat(bkp); serr != nil {
+		return false // no backup: nothing owed
+	}
+	state, sErr := serviceStateFn(bus)
+	if state == "running" || state == "pending" {
+		// A live (or in-transition) process may hold the DB: stop it
+		// first, then re-read the state (the watchdog's gate).
+		_ = stopForRestoreFn(bus)
+		state, sErr = serviceStateFn(bus)
+	}
+	if state != "stopped" || sErr != nil {
+		why := "state=" + strconv.Quote(state)
+		if sErr != nil {
+			why += ", err=" + sErr.Error()
+		}
+		uErr("cannot confirm the service is stopped (" + why + ") — KEPT the pre-update backup " + bkp + " (0600) as the manual-restore anchor instead of restoring under a live writer; if the rolled-back binary refuses the database schema, stop the service and restore " + bkp + " over the data DB manually")
+		if cerr := os.Chmod(bkp, 0o600); cerr != nil {
+			uWarn("could not tighten the kept pre-update backup " + bkp + " to 0600: " + cerr.Error())
+		}
+		return true
+	}
+	if err := restoreDatabaseFile(bkp, healthzDBPath()); err != nil {
+		uErr("DATABASE RESTORE FAILED (" + err.Error() + ") — the pre-update backup " + bkp + " was kept for a manual restore")
+		return true
+	}
+	uInfo("pre-update database restored from " + bkp)
+	if rerr := os.Remove(bkp); rerr != nil && !errors.Is(rerr, os.ErrNotExist) {
+		uWarn("restored pre-update backup " + bkp + " could not be removed: " + rerr.Error())
+	}
+	return false
+}
+
+// consumePreUpdateBackupAfterSuccess drops the verified .preupdate safety
+// copy (M17-3): the update took, so the snapshot has served its purpose —
+// a kept copy is a second copy of every DB secret and a stale restore
+// baseline (the same adjudication the watchdog's verified path applies).
+func consumePreUpdateBackupAfterSuccess() {
+	bkp := preUpdateBackupPath()
+	if err := os.Remove(bkp); err != nil && !errors.Is(err, os.ErrNotExist) {
+		uWarn("verified pre-update backup " + bkp + " could not be removed: " + err.Error())
+	}
 }
 
 // handleRollbackRestart is the post-rollback restart decision for
