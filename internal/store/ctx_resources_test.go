@@ -28,7 +28,7 @@ func TestApplyMaintenanceTxHonorsCancelledCtx(t *testing.T) {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	if err := applyMaintenanceStmts(ctx, tx, true, []string{"s1"}, `["s1"]`); err == nil {
+	if _, err := applyMaintenanceStmts(ctx, tx, true, []string{"s1"}, `["s1"]`); err == nil {
 		t.Fatal("applyMaintenanceStmts succeeded with a cancelled context; the Execs must be ctx-aware")
 	}
 	if err := tx.Rollback(); err != nil {

@@ -681,6 +681,13 @@ func spawnUpdateWatchdog(exe, bus string) (func(), error) {
 	return func() {
 		if cmd.Process != nil {
 			_ = cmd.Process.Kill()
+			// r-watchdog-reap: Kill without Wait leaves a <defunct>
+			// zombie until this process exits (the stopper runs after
+			// a failed performRestart — exactly when the parent lives
+			// on). detachSpawn only Starts, so this Wait is the sole
+			// reaper; run it off the stopper's path so the caller is
+			// not blocked on the child's exit.
+			go func() { _ = cmd.Wait() }()
 		}
 	}, nil
 }

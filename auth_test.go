@@ -5370,8 +5370,8 @@ func TestAuthOffRebindingMutationStillBlocked(t *testing.T) {
 	if rr.Code != http.StatusMisdirectedRequest {
 		t.Fatalf("mutation from non-allowlisted host: %d, want 421", rr.Code)
 	}
-	if got := len(srv.fetchSensors(context.Background())); got != 0 {
-		t.Fatalf("sensor count after rejected mutation = %d, want 0", got)
+	if got, err := srv.fetchSensors(context.Background()); err != nil || len(got) != 0 {
+		t.Fatalf("sensor count after rejected mutation = (%d, %v), want (0, nil)", len(got), err)
 	}
 }
 

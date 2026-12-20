@@ -1393,6 +1393,11 @@ function nameErr(name) {
 
 let _submitSensorBusy = false;
 async function submitSensor(ev) {
+  // r-submit-preventdefault-first: cancel the native form submit BEFORE
+  // the busy guard — the double-click's second click hits the guard and
+  // returns, and without preventDefault the browser submits natively
+  // and reloads the page mid-POST.
+  ev.preventDefault();
   if (_submitSensorBusy) return;
   _submitSensorBusy = true;
   try { await submitSensorRun(ev); } finally { _submitSensorBusy = false; }
@@ -2100,6 +2105,9 @@ async function schedDelete(id) {
 }
 let _schedCreateBusy = false;
 async function schedCreate(ev) {
+  // r-submit-preventdefault-first: see submitSensor — the busy guard's
+  // early return must not let the native form submit through.
+  ev.preventDefault();
   if (_schedCreateBusy) return;
   _schedCreateBusy = true;
   try { await schedCreateRun(ev); } finally { _schedCreateBusy = false; }
@@ -2221,6 +2229,9 @@ async function silentDelete(id) {
 }
 let _silentCreateBusy = false;
 async function silentCreate(ev) {
+  // r-submit-preventdefault-first: see submitSensor — the busy guard's
+  // early return must not let the native form submit through.
+  ev.preventDefault();
   if (_silentCreateBusy) return;
   _silentCreateBusy = true;
   try { await silentCreateRun(ev); } finally { _silentCreateBusy = false; }

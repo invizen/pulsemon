@@ -241,14 +241,17 @@ func (s *Server) checkSensorCap(ctx context.Context, w http.ResponseWriter) bool
 	return true
 }
 
-func (s *Server) fetchSensors(ctx context.Context) []Sensor {
+func (s *Server) fetchSensors(ctx context.Context) ([]Sensor, error) {
 	// 'deleting' rows are in-flight deletions (marked by the DELETE
 	// handler before the cascade runs — see sensor-delete-deleting-state):
 	// hide them so the dashboard drops the sensor the moment deletion
 	// starts instead of showing a zombie with an unknown state.
+	// r-fetch-loud: the error is RETURNED, not swallowed into a nil
+	// sentinel — the handler logs it via respondInternal instead of a
+	// traceless 500.
 	rows, err := s.db.QueryContext(ctx, "SELECT "+sensorCols+" FROM sensors WHERE state <> 'deleting' ORDER BY name")
 	if err != nil {
-		return nil
+		return nil, err
 	}
 	defer rows.Close()
 
@@ -267,11 +270,11 @@ func (s *Server) fetchSensors(ctx context.Context) []Sensor {
 		out = append(out, sn)
 	}
 	// A mid-stream iteration error (DB file I/O failure) ends rows.Next()
-	// without a query error: surface it via the nil sentinel the callers
-	// already treat as "query failed" instead of a truncated fleet view.
+	// without a query error: surface it to the handler (which logs via
+	// respondInternal) instead of a truncated fleet view.
 	if err := rows.Err(); err != nil {
 		log.Printf("API: sensor query failed mid-stream: %v", err)
-		return nil
+		return nil, err
 	}
 
 	// ONE batched tag query after the loop — never a per-sensor query inside
@@ -283,11 +286,11 @@ func (s *Server) fetchSensors(ctx context.Context) []Sensor {
 	}
 	tagMap, err := s.db.SensorTagsFor(ctx, ids)
 	if err != nil {
-		// Nil sentinel: the handler 500s. Returning the fleet with the
-		// tags silently missing would render partial data as complete
-		//
+		// r-fetch-loud: RETURN the error — the handler logs via
+		// respondInternal. Returning the fleet with the tags silently
+		// missing would render partial data as complete
 		log.Printf("API: sensor tag batch query failed: %v", err)
-		return nil
+		return nil, err
 	}
 	for i := range out {
 		// GET must emit "tags": [] (not null) for tagless sensors, matching the
@@ -299,7 +302,7 @@ func (s *Server) fetchSensors(ctx context.Context) []Sensor {
 		}
 		out[i].Tags = tags
 	}
-	return out
+	return out, nil
 }
 
 // fillHTTPView attaches the probe-worker's last HTTP status code and cert
@@ -380,9 +383,9 @@ func (s *Server) viewerTarget(r *http.Request, target string) string {
 func (s *Server) handleSensors(w http.ResponseWriter, r *http.Request) {
 	switch r.Method {
 	case http.MethodGet:
-		sensors := s.fetchSensors(r.Context())
-		if sensors == nil {
-			respondWithError(w, http.StatusInternalServerError, "failed to read sensors")
+		sensors, err := s.fetchSensors(r.Context())
+		if err != nil {
+			respondInternal(w, "read sensors", err)
 			return
 		}
 		// Viewers (non-admin sessions) get every target as

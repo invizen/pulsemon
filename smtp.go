@@ -332,6 +332,13 @@ func (pw *ProbeWorker) sendSMTPWith(ctx context.Context, cfg smtpConfig, subject
 	if cfg.TLS == "none" && cfg.User != "" {
 		return fmt.Errorf("%w: tls_mode none is plaintext — refusing to send credentials over it; set tls_mode=starttls or remove the username/password", errSMTPPermanentConfig)
 	}
+	// r-smtp-tls-precheck: an out-of-domain tls_mode (only a legacy/corrupt
+	// stored row could produce one — the PUT validates the domain) must fail
+	// BEFORE the dial: the post-dial default arm costs a wasted connect +
+	// banner + the full retry ladder for a config that can never succeed.
+	if cfg.TLS != "" && cfg.TLS != "auto" && cfg.TLS != "starttls" && cfg.TLS != "tls" && cfg.TLS != "none" {
+		return fmt.Errorf("%w: smtp: unknown tls_mode %q — re-save the provider with a valid mode", errSMTPPermanentConfig, cfg.TLS)
+	}
 	if strings.ContainsAny(cfg.From, "\r\n\x00") || strings.ContainsAny(cfg.To, "\r\n\x00") {
 		return fmt.Errorf("%w: stored address contains control characters — re-save it", errSMTPPermanentConfig)
 	}
@@ -435,7 +442,10 @@ func (pw *ProbeWorker) sendSMTPWith(ctx context.Context, cfg smtpConfig, subject
 	default:
 		// Fail closed: an unknown tls_mode (a legacy/corrupt stored value
 		// that slipped past save-time validation) must never silently fall
-		// through to plaintext.
+		// through to plaintext. r-smtp-tls-precheck: unreachable for
+		// out-of-domain modes — the top-of-function check rejects before
+		// any dial — and the bare classification stays the
+		// n-batch-20261214-n5-alert-nits contract.
 		return fmt.Errorf("smtp: unknown tls_mode %q", cfg.TLS)
 	}
 

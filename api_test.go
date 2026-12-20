@@ -2822,7 +2822,10 @@ func TestFetchSensorsTagsEmptyArrayNot(t *testing.T) {
 	db := newTestDB(t)
 	fcSensor(t, db, "s1", "tagless", "active")
 	srv := NewServer(db, NewProbeWorker(db))
-	got := srv.fetchSensors(context.Background())
+	got, err := srv.fetchSensors(context.Background())
+	if err != nil {
+		t.Fatalf("fetchSensors: %v", err)
+	}
 	if len(got) != 1 {
 		t.Fatalf("want 1 sensor, got %d", len(got))
 	}

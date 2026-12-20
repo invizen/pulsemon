@@ -4944,11 +4944,26 @@ func TestN5SMTPPortUpperBound(t *testing.T) {
 
 func TestN5AlertNits(t *testing.T) {
 	smtp := readSource(t, "smtp.go")
-	if strings.Contains(smtp, "errSMTPPermanentConfig, cfg.TLS") {
-		t.Error("smtp.go still carries the unreachable tls_mode default arm in sendSMTPWith (n5)")
+	// r-smtp-tls-precheck (batch R m10.3): the permanent classification
+	// moved to the TOP-of-function pre-dial check — the post-dial arm
+	// stays the n-batch-20261214-n5-alert-nits bare fail-closed backstop
+	// (unreachable for out-of-domain modes; a bare error there never
+	// burns the retry ladder). The old blanket absence check for
+	// `errSMTPPermanentConfig, cfg.TLS` is scoped to the arm now: the
+	// pre-check legitimately wraps it.
+	if strings.Contains(smtp, `errSMTPPermanentConfig, cfg.TLS`) {
+		// allowed ONLY in the pre-dial check; the arm must be bare.
+		armIdx := strings.Index(smtp, "return fmt.Errorf(\"smtp: unknown tls_mode %q\", cfg.TLS)")
+		preIdx := strings.Index(smtp, "%w: smtp: unknown tls_mode %q")
+		if armIdx < 0 || preIdx < 0 || preIdx > armIdx {
+			t.Error("smtp.go tls_mode classification is malformed: pre-check and bare arm both required (n-batch-20261214-n5-alert-nits + r-smtp-tls-precheck)")
+		}
 	}
 	if !strings.Contains(smtp, `smtp: unknown tls_mode %q`) {
-		t.Error("smtpDial's fail-closed backstop for an out-of-domain tls_mode is gone (n5)")
+		t.Error("smtpDial's fail-closed backstop for an out-of-domain tls_mode is gone (n-batch-20261214-n5-alert-nits)")
+	}
+	if !strings.Contains(smtp, "%w: smtp: unknown tls_mode %q") {
+		t.Error("the pre-dial unknown-tls_mode check is gone (r-smtp-tls-precheck)")
 	}
 
 	wh := readSource(t, "webhook.go")

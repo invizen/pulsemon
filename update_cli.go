@@ -309,7 +309,16 @@ var restartServiceHint = "the new binary is installed; restart the pulsemon serv
 // back to the system bus. Probing via is-active (exit code, not output) means
 // root's nonexistent user bus and non-systemd hosts both report "" — the safe
 // "don't guess a restart" answer.
+// History: docs/DECISIONS.md -> r-healthcheck-no-systemctl
 func detectRestartSystemd() string {
+	// No systemd, no probes: inside a scratch container the Docker
+	// healthcheck runs this every 30s, and the two is-active execs are
+	// pure waste (they can only fail — there is no systemd to ask).
+	// /run/systemd/system is the standard sd_booted marker: absent ==
+	// not a systemd host, same "" answer, zero spawns.
+	if !fileExists("/run/systemd/system") {
+		return ""
+	}
 	if systemctlActive("user") {
 		return "user"
 	}

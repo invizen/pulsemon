@@ -63,6 +63,24 @@ func loadListenerCfgCtx(ctx context.Context, db *store.Store) listenerCfg {
 	return loadListenerCfgFrom(db.GetSettingCtx(ctx, "listener_https_port"))
 }
 
+// loadListenerCfgErrCtx is loadListenerCfgCtx that SURFACES the DB read
+// error instead of swallowing it to the 443 default: the TLS mutation
+// handlers decide restart/re-probe behavior from this config, and a
+// failed read reported as "port 443" falsely triggers the root-port
+// conflict path on 8443 installs. An absent key is still ("", nil) —
+// the default port is the documented answer there.
+// History: docs/DECISIONS.md -> r-tls-fail-loud-cfg
+func loadListenerCfgErrCtx(ctx context.Context, db *store.Store) (listenerCfg, error) {
+	if db == nil {
+		return loadListenerCfgFrom(""), nil
+	}
+	port, err := db.GetSettingErrCtx(ctx, "listener_https_port")
+	if err != nil {
+		return listenerCfg{}, err
+	}
+	return loadListenerCfgFrom(port), nil
+}
+
 // loadListenerCfgFrom is the db-read-free core of loadListenerCfg: it takes
 // the already-fetched listener_https_port so a settings GET can reuse its
 // single snapshot. tlsDir ignores its arg (env-derived), so nil is

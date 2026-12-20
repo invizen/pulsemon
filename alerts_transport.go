@@ -780,13 +780,18 @@ var alertRetryDelays = []time.Duration{2 * time.Second, 10 * time.Second}
 // redactErr strips the request URL out of a net/http error. url.Error.Error()
 // embeds the full URL, and every webhook URL here carries its credential
 // (Telegram bot token, Discord/Chat key), so logging or returning the raw error
-// would leak the secret to journald and to the browser.
+// would leak the secret to journald and to the browser. Every layer is
+// unwrapped: a NESTED *url.Error (a redirect hop, a wrapped transport error)
+// keeps its own URL in Error(), so returning the outer .Err alone would still
+// leak. History: docs/DECISIONS.md -> r-redact-loop.
 func redactErr(err error) error {
-	var ue *neturl.Error
-	if errors.As(err, &ue) {
-		return ue.Err
+	for {
+		var ue *neturl.Error
+		if !errors.As(err, &ue) {
+			return err
+		}
+		err = ue.Err
 	}
-	return err
 }
 
 // maxAlertRetryAfter caps a provider's Retry-After so one hostile or buggy

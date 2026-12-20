@@ -8,7 +8,7 @@ import (
 	"hash/fnv"
 	"log"
 	"math"
-	"net"
+	"net/netip"
 	"regexp"
 	"runtime/debug"
 	"sort"
@@ -2399,8 +2399,12 @@ func validTarget(t string) bool {
 	if len(t) > 253 {
 		return false
 	}
-	if ip := net.ParseIP(t); ip != nil {
-		return ip.To4() != nil // accept IPv4; IPv6 targets are not supported
+	// r-target-strict-ipv4: netip.Is4 — net.ParseIP + To4() != nil lets
+	// the IPv4-MAPPED IPv6 shape ("::ffff:10.0.0.1") through an IPv4-only
+	// validator (To4 unwraps the mapped form); Is4() is false for Is4In6,
+	// the strict answer. The mapped literal is still an IPv6 target.
+	if addr, err := netip.ParseAddr(t); err == nil {
+		return addr.Is4() // accept IPv4; IPv6 targets are not supported
 	}
 	if targetRe.MatchString(t) {
 		return true

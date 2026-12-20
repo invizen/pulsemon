@@ -271,6 +271,27 @@ func (h *pulsemonHandler) Execute(args []string, r <-chan svc.ChangeRequest, s c
 	}
 	s <- svc.Status{State: svc.Running, Accepts: svc.AcceptStop | svc.AcceptShutdown}
 
+	// r-scm-stop-checkpoint: the drain (25s) + finalSQLiteHygiene (30s)
+	// can reach 55s — past the 40s WaitHint, and an un-ticked hint lets
+	// the SCM kill the process mid-checkpoint (Error 1053, the exact
+	// failure the startup path already documents). Tick CheckPoint while
+	// draining, same as the Running loop does for startup — and RE-ARM
+	// the hint with every tick (WaitHint rides along, verbatim copy).
+	waitDrain := func() {
+		t := time.NewTicker(5 * time.Second)
+		defer t.Stop()
+		cp := uint32(0)
+		for {
+			select {
+			case <-done:
+				return
+			case <-t.C:
+				cp++
+				s <- svc.Status{State: svc.StopPending, WaitHint: 40000, CheckPoint: cp}
+			}
+		}
+	}
+
 	for {
 		select {
 		case req, ok := <-r:
@@ -282,7 +303,7 @@ func (h *pulsemonHandler) Execute(args []string, r <-chan svc.ChangeRequest, s c
 				// drain on box shutdown.
 				s <- svc.Status{State: svc.StopPending, WaitHint: 40000}
 				close(stop)
-				<-done
+				waitDrain() // checkpointed wait: r-scm-stop-checkpoint
 				s <- svc.Status{State: svc.Stopped}
 				return false, 0
 			}
@@ -295,7 +316,7 @@ func (h *pulsemonHandler) Execute(args []string, r <-chan svc.ChangeRequest, s c
 				// shutdown is not killed.
 				s <- svc.Status{State: svc.StopPending, WaitHint: 40000}
 				close(stop)
-				<-done // wait for the clean shutdown before reporting Stopped
+				waitDrain() // checkpointed wait: r-scm-stop-checkpoint
 				s <- svc.Status{State: svc.Stopped}
 				return false, 0
 			}

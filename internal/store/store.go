@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/google/uuid"
@@ -61,6 +62,13 @@ type Store struct {
 	// Close must not stall behind an in-flight tick — a tick interrupted by
 	// the closing handles fails best-effort (its errors are ignored).
 	hygieneCancel context.CancelFunc
+	// hygieneMu serializes the periodic pass and Close's final pass: the
+	// cancel above stops FUTURE ticks, but a tick already running can meet
+	// the final pass — two concurrent wal_checkpoint(TRUNCATE)s on one file.
+	// Both callers TryLock and skip: the next tick (or the next boot) owns
+	// the checkpoint, and Close must never block on a tick.
+	// History: docs/DECISIONS.md -> r-hygiene-tryscale
+	hygieneMu sync.Mutex
 }
 
 // Close closes both handles. Shadows the embedded sql.DB.Close so callers
@@ -141,6 +149,12 @@ func (db *Store) runSQLiteHygieneLoop(ctx context.Context) {
 // is SKIPPED (busy=1, errors ignored) — the next tick is 15 minutes away
 // and the WAL stays bounded by journal_size_limit.
 func (db *Store) sqliteHygienePass(ctx context.Context) {
+	// r-hygiene-tryscale: one pass at a time, ever — Close's final pass
+	// TryLocks too, so a tick already running never meets it.
+	if !db.hygieneMu.TryLock() {
+		return
+	}
+	defer db.hygieneMu.Unlock()
 	tctx, cancel := context.WithTimeout(ctx, sqliteHygieneTimeout)
 	defer cancel()
 	// Bounded acquisition: a SATURATED pool must
@@ -206,6 +220,13 @@ func sqliteHygieneOnConn(ctx context.Context, conn *sql.Conn, busyMs int) {
 // saturated pool); any failure here (pool closed/saturated, lock held past
 // the bound) is ignored — the WAL is left for the next tick or boot.
 func (db *Store) finalSQLiteHygiene() {
+	// r-hygiene-tryscale: skip (do not block, do not double-checkpoint)
+	// when a periodic tick is already running — the next tick owns the
+	// checkpoint, and Close must not stall behind one.
+	if !db.hygieneMu.TryLock() {
+		return
+	}
+	defer db.hygieneMu.Unlock()
 	// Bounded acquisition: measured 30.0s on the
 	// gate box — Conn(ctx) parked behind a saturated pool (every connection
 	// in use). Skip instead; the WAL is reclaimed by the next boot.
@@ -1040,6 +1061,13 @@ func (db *Store) applyMigrationOnce(v int, m schemaMigration) error {
 	if err := tx.QueryRow(`PRAGMA user_version`).Scan(&cur); err != nil {
 		return err
 	}
+	// r-migration-head-check: a DB stamped NEWER than this build's head is
+	// a downgrade — every migration below would no-op (cur >= v) and the
+	// old binary would run against a schema it does not know. Fail loud
+	// instead of silently.
+	if cur > schemaVersionHead {
+		return fmt.Errorf("database schema v%d is newer than this build's head v%d — refusing to run migrations (downgrade guard)", cur, schemaVersionHead)
+	}
 	if cur >= v {
 		return nil
 	}
@@ -1376,10 +1404,11 @@ func EnterMaintenanceInTx(ctx context.Context, tx *sql.Tx) ([]string, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := applyMaintenanceStmts(ctx, tx, true, ids, string(snap)); err != nil {
+	resumed, err := applyMaintenanceStmts(ctx, tx, true, ids, string(snap))
+	if err != nil {
 		return nil, err
 	}
-	return ids, nil
+	return resumed, nil
 }
 
 // EnterMaintenanceWithFreshSnapshot enters maintenance mode with the
@@ -1457,10 +1486,11 @@ func LeaveMaintenanceInTx(ctx context.Context, tx *sql.Tx) (ids []string, change
 			return nil, false, fmt.Errorf("maintenance snapshot is not valid JSON (%q): %w", snap, err)
 		}
 	}
-	if err := applyMaintenanceStmts(ctx, tx, false, ids, ""); err != nil {
-		return nil, false, err
+	resumed, rerr := applyMaintenanceStmts(ctx, tx, false, ids, "")
+	if rerr != nil {
+		return nil, false, rerr
 	}
-	return ids, true, nil
+	return resumed, true, nil
 }
 
 // LeaveMaintenanceFromSnapshot leaves maintenance mode reading the
@@ -1507,7 +1537,7 @@ func (db *Store) LeaveMaintenanceFromSnapshot(ctx context.Context) (ids []string
 // the caller owns atomicity). ctx is threaded into every Exec so a dead
 // request context aborts the transition mid-statement instead of parking
 // on the write lock.
-func applyMaintenanceStmts(ctx context.Context, tx *sql.Tx, on bool, ids []string, snapJSON string) error {
+func applyMaintenanceStmts(ctx context.Context, tx *sql.Tx, on bool, ids []string, snapJSON string) ([]string, error) {
 
 	state := "paused"
 	modeVal := "1"
@@ -1517,7 +1547,15 @@ func applyMaintenanceStmts(ctx context.Context, tx *sql.Tx, on bool, ids []strin
 		snapJSON = "" // clear the snapshot on resume
 	}
 
-	// 1. Pause/resume the sensors (chunked to stay under SQLite's param limit).
+	// 1. Pause/resume the sensors (chunked to stay under SQLite's param
+	// limit). RETURNING id hands back the ids the UPDATE actually touched
+	// — a snapshot id DELETEd (or marked 'deleting') mid-maintenance is
+	// filtered out here, so the caller's paused/resumed set can never
+	// contain a dead id. (The old raw-snapshot return fed dead ids into
+	// the caller's SetPaused fast path, re-creating wasPaused/gens entries
+	// for rows that no longer exist.)
+	// History: docs/DECISIONS.md -> r-maintenance-returning
+	resumed := make([]string, 0, len(ids))
 	if len(ids) > 0 {
 		for start := 0; start < len(ids); start += InQueryChunk {
 			end := start + InQueryChunk
@@ -1539,9 +1577,23 @@ func applyMaintenanceStmts(ctx context.Context, tx *sql.Tx, on bool, ids []strin
 			// row about to be deleted (FK errors, alerts, statsCache
 			// churn). On the enter path this is a no-op: the snapshot is
 			// built from state='active' rows in the same tx.
-			if _, err := tx.ExecContext(ctx, "UPDATE sensors SET state = ? WHERE id IN ("+strings.Join(q, ",")+") AND state <> 'deleting'", args...); err != nil {
-				return err
+			rows, err := tx.QueryContext(ctx, "UPDATE sensors SET state = ? WHERE id IN ("+strings.Join(q, ",")+") AND state <> 'deleting' RETURNING id", args...)
+			if err != nil {
+				return nil, err
 			}
+			for rows.Next() {
+				var id string
+				if err := rows.Scan(&id); err != nil {
+					rows.Close()
+					return nil, err
+				}
+				resumed = append(resumed, id)
+			}
+			if err := rows.Err(); err != nil {
+				rows.Close()
+				return nil, err
+			}
+			rows.Close()
 		}
 	}
 
@@ -1549,17 +1601,17 @@ func applyMaintenanceStmts(ctx context.Context, tx *sql.Tx, on bool, ids []strin
 	if _, err := tx.ExecContext(ctx, `INSERT INTO settings (setting_key, value, updated_at) VALUES (?, ?, ?)
 		ON CONFLICT(setting_key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
 		"maintenance_active_ids", snapJSON, Now()); err != nil {
-		return err
+		return nil, err
 	}
 
 	// 3. Set the mode flag.
 	if _, err := tx.ExecContext(ctx, `INSERT INTO settings (setting_key, value, updated_at) VALUES (?, ?, ?)
 		ON CONFLICT(setting_key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
 		"maintenance_mode", modeVal, Now()); err != nil {
-		return err
+		return nil, err
 	}
 
-	return nil
+	return resumed, nil
 }
 
 // AllTags returns each distinct tag with the number of sensors using it.
@@ -1845,6 +1897,20 @@ func (db *Store) GetSettingCtx(ctx context.Context, key string) string {
 func (db *Store) GetSettingErr(key string) (string, error) {
 	var v string
 	err := db.QueryRow("SELECT value FROM settings WHERE setting_key = ?", key).Scan(&v)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	return v, nil
+}
+
+// GetSettingErrCtx is GetSettingErr on the caller's context (the Store
+// context rule): request-scoped readers pass r.Context().
+func (db *Store) GetSettingErrCtx(ctx context.Context, key string) (string, error) {
+	var v string
+	err := db.QueryRowContext(ctx, "SELECT value FROM settings WHERE setting_key = ?", key).Scan(&v)
 	if errors.Is(err, sql.ErrNoRows) {
 		return "", nil
 	}

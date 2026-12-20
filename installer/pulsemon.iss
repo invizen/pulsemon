@@ -339,9 +339,14 @@ function HealthzAlive(): Boolean;
 var
   rc: Integer;
 begin
-  Result := Exec(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'),
-    '-NoProfile -Command "try { $r = Invoke-WebRequest -UseBasicParsing -Uri ''http://localhost:9299/api/healthz'' -TimeoutSec 2; if ($r.StatusCode -eq 200) { exit 0 } else { exit 1 } } catch { exit 1 }"',
-    '', SW_HIDE, ewWaitUntilTerminated, rc) and (rc = 0);
+  // r-healthz-native: probe with the binary's own -healthz-http - it is
+  // TLS-aware (reads the listener config and probes the scheme in use).
+  // The old plain-HTTP probe of the fixed local port always failed on
+  // TLS installs: OpenDashboard stalled 15s and CleanPreUpdateBackup
+  // kept pulsemon.db.preupdate (all DB secrets) permanently.
+  // History: docs/DECISIONS.md -> windows-upgrade-safety, r-healthz-native
+  Result := Exec(ExpandConstant('{app}\pulsemon.exe'), '-healthz-http', '',
+    SW_HIDE, ewWaitUntilTerminated, rc) and (rc = 0);
 end;
 
 // Open the dashboard in the default browser after install - but only once

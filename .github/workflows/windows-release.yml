@@ -116,7 +116,11 @@ jobs:
             throw "innosetup-$isver.exe sha256 mismatch: got $actualSha256, want $expectedSha256 — refusing to execute an unverified installer"
           }
           Write-Host "Inno Setup $isver sha256 verified: $actualSha256"
-          Start-Process -FilePath "innosetup-$isver.exe" -ArgumentList '/SILENT' -Wait
+          # r-installer-exit-check: -PassThru + an explicit exit-code gate.
+          # A silently failing pinned installer used to fall through to the
+          # runner's preinstalled (unpinned) ISCC when Test-Path found it.
+          $p = Start-Process -FilePath "innosetup-$isver.exe" -ArgumentList '/SILENT' -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "pinned Inno Setup $isver installer exited $($p.ExitCode) — refusing to fall back to the runner's preinstalled ISCC" }
           $pinned = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
           if (-not (Test-Path $pinned)) { throw "pinned ISCC 6.7.3 not found after install: $pinned" }
           Write-Host "Pinned Inno Setup $isver installed: $pinned"

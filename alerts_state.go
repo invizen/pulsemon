@@ -218,7 +218,14 @@ func (pw *ProbeWorker) maybeRealert(ctx context.Context, c sensorConfig, status 
 			if pw.alertMem == nil {
 				pw.alertMem = make(map[string]alertMemEntry)
 			}
-			pw.alertMem[c.id] = alertMemEntry{status: ls, ts: t}
+			// r-alertmem-ctx-guard: a cancelled ctx means the sensor's
+			// loop is going away and Remove(id) has run (or is about
+			// to) — writing the stamp back would resurrect a ghost
+			// entry for a dead sensor. The check sits under the same
+			// lock Remove takes, so it is atomic against that path.
+			if ctx.Err() == nil {
+				pw.alertMem[c.id] = alertMemEntry{status: ls, ts: t}
+			}
 			pw.alertMemMu.Unlock()
 		}
 		lastStatus, lastT = ls, parsedT

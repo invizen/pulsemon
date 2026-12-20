@@ -3570,6 +3570,8 @@ claims to test.
 **Pinned by:** `auth_reauth_test.go` (`TestReauthMissingCurrentPassword` 400-per-endpoint, `TestReauthWrongCurrentPassword` 403 + no state mutation per endpoint, `TestReauthLastUserGuardOrdering` reauth→guard ordering, `TestReauthThrottle` 7-wrong-spray → 429 on the shared per-IP bucket, `TestReauthBootstrapUnaffected` bootstrap open + next add gated) and `web/test/auth_reauth.test.mjs` (add-user POST carries the current password, remove-user and disable-auth open the password modal and send no destructive call until it verifies, bootstrap create sends NO current_password, the add-user box ships an `autocomplete="current-password"` input). The UI re-uses the account modal in a confirm mode (current-password field only) for delete/disable; the add-user form gains a "Your password" field. Sabotage check: removing the `reauthCurrentPassword` call from any of the three handlers reds the missing/wrong/throttle pins; reverting the UI modal reds the frontend pins.
 
 ## windows-upgrade-safety (web/app.js, web/index.html, web/test/conn_banner.test.mjs, installer/pulsemon.iss, update.go, update_api.go, restart_helper_windows.go, internal/store/store.go, store_backup_test.go, update_preupdate_test.go, restart_helper_windows_test.go, upgrade_safety_test.go, 2026-11-23)
+
+> **Amended (probe mechanism):** HealthzAlive is now the binary's native -healthz-http (TLS-aware) — r-healthz-native (batch R m13.2); the upgrade-safety flow stands.
 **Decision:** four independent hardenings so a Windows upgrade can never again look (or be) a sensor wipe. (1) The dashboard shows a "waiting for the pulsemon server" banner while `refresh()` cannot reach the API (the 5s poller is the retry; the banner is its visible half) — a page loaded during the service-down window of an upgrade no longer renders the silent "no sensors" empty state that reads as data loss. (2) The installer polls `http://localhost:9299/api/healthz` (PowerShell, up to ~15s) and opens the browser only once the service answers; a TLS install (no plain-HTTP port) falls back to the old open-after-timeout behavior. (3) The in-dashboard/CLI self-update writes `pulsemon.db.preupdate` — a consistent `VACUUM INTO` snapshot (`Store.BackupTo`, valid while serving, no service pause) — BEFORE the binary swap; the Windows `__restart-helper`, after starting the service, polls healthz for the live sensor count and, if it DROPPED below the backup's count, takes the update lock, stops the service, restores the backup DB (removing the stale -wal/-shm first so they cannot replay over the snapshot), rolls the binary back to `.prev`, and restarts on the known-good pair. (4) The installer makes the same `pulsemon.db.preupdate` copy (plain `FileCopy`, valid because the service is stopped) in `PrepareToInstall` before the .exe overwrite and on the uninstall path.
 **Why:** zendev QA (2026-11-23) showed the v1.1.19 in-dashboard self-update "wiping" the sensors: the DB file's CreationTime (10/11/2026) proved it was never deleted — the installer's `OpenDashboard` fires in `ssPostInstall` ~4s before the service binds its port, the first `fetch('/api/sensors')` hits a dead port, and the UI renders the empty state until the next 5s tick. Zero data loss, maximum scare. The display fix (items 1+2) removes the scare on both upgrade paths (installer + self-update, since the browser tab hits the same dead port); items 3+4 are belt-and-suspenders: a genuine data-losing update (corrupt swap, bad migration, a future code path deleting rows) is now detected by count comparison and auto-restored, on every Windows upgrade path, with the restart log (`pulsemon-restart.log`) as the post-mortem audience. The verifier deliberately does NOT act on unverifiable states (no backup, no usable healthz): the update watchdog already owns the "service did not come up" case (binary rollback), and double-acting risks clobbering a healthy install. Restore fires only on a DROPPED count — sensors added during the window (count went UP) are not loss.
 **Pinned by:** `web/test/conn_banner.test.mjs` (banner shown on a dead-server page load, hidden on the next successful refresh, text escalates after 3 failures, positive control; sabotage-verified), `upgrade_safety_test.go` (`TestInstallerDashboardHealthzGated`: HealthzAlive polls before the ShellExec open; `TestInstallerPreStopDBBackup`: FileCopy to pulsemon.db.preupdate in PrepareToInstall AND the uninstall path), `internal/store/store_backup_test.go` (`TestStoreBackupToSnapshotIsConsistent`: the VACUUM INTO snapshot is standalone and excludes post-backup writes), `update_preupdate_test.go` (`TestBackupDatabasePreUpdateMakesConsistentCopy` via PULSEMON_DB, `TestBackupDatabasePreUpdateNoDBIsBestEffort` — no DB = no panic, no file, update proceeds, `TestSensorRestoreDecision` — the pure decision core: drop=restore, intact/added/no-backup/unavailable=no-restore), `restart_helper_windows_test.go` (windows-tagged: intact=no action, data-loss=stop+restore+rollback+start, no-backup=skip, unhealthy=no double-act; compile-gated via `GOOS=windows go build`/`go vet` on the gate box, executable on a Windows host). Sabotage-verified: removing the banner wiring from `refresh()` reds 4/5 frontend pins; the .iss pins red when the poll or the FileCopy is dropped.
@@ -4441,6 +4443,8 @@ the race is pinned deterministically — no timing, no `-count` roulette.
 Both sabotage-verified (pre-fix guard fails the first pin).
 
 ## maintenance-resume-skips-deleting (M2)
+
+> **Amended (return contract):** the returned id set is the RETURNING set, not the raw snapshot — r-maintenance-returning (batch R m11.1); the no-revive contract stands.
 
 `applyMaintenanceTx` (the shared body of both maintenance transitions) ran
 `UPDATE sensors SET state = ? WHERE id IN (...)` with no state guard. The
@@ -5396,6 +5400,8 @@ appears, NOT the waiting banner`. Sabotage-verified: removing the
 (the banner shows, `connFails` = 1); restore passes.
 
 ## open-mode-host-shape (api_middleware.go, main.go, README.md, docs/DEFERRED.md, 2026-12-03)
+
+> **Superseded (one arm):** the empty-Host case — r-host-empty-refuse (batch R m9.1) refuses "" instead of leaving it open; the shape gate itself stands.
 
 **Decision:** with `PULSEMON_ALLOWED_HOSTS` UNSET, the unauthenticated open
 surfaces are now host-gated by shape instead of fully open: the
@@ -9974,3 +9980,203 @@ restored.
 **Pinned by:** the overlay pin itself (state-driven, deterministic).
 
 **Gate:** re-run green on the box; the tip CI run closes it.
+
+## r-host-empty-refuse — empty Host is refused, not fail-open (batch R m9.1)
+
+**Decision:** `setupHostSafe("")` returns false — an empty Host header (HTTP/1.0, stripped proxy) is not a LAN shape and must not pass the single-label fall-through. Operators with a non-browser client set `PULSEMON_ALLOWED_HOSTS`.
+
+**Why:** the original "stays open" rationale (open-mode-host-shape) covered browsers only; a crafted raw HTTP/1.0 request is exactly the unauthenticated caller the gate exists to bound (review m9.1).
+
+**Pinned by:** TestSetupHostSafeTable (`{"", false}` — flipped in place, comment names both entries).
+
+**Gate:** sabotage re-allows "" → pin red; full -race green.
+
+## r-tls-fail-loud-cfg — TLS mutation config reads fail loud (batch R m9.2)
+
+**Decision:** `loadListenerCfgErrCtx` (new) surfaces the DB read error; the three TLS mutation call sites (PUT pre-lock, PUT in-lock, DELETE) refuse with 500 instead of proceeding on the swallowed 443 default. New `store.GetSettingErrCtx` is the ctx-aware fail-loud getter.
+
+**Why:** a failed read reported as "port 443" falsely trips the root-port conflict path on 8443 installs (review m9.2); the swallowing `loadListenerCfg` stays for the GET payload path.
+
+**Pinned by:** TestLoadListenerCfgErrCtxSurfacesDBError (live/absent/closed), TestTLSSettingsCfgReadIsFailLoudSourceShape (zero `loadListenerCfg(s.db)` in tls_settings.go, 3 Err call sites).
+
+**Gate:** sabotage reverts a call site → source pin red; full -race green.
+
+## r-tls-rollback-atomic — cert rollback restores via temp+Sync+rename (batch R m9.3)
+
+**Decision:** `tlsRollbackPair` stages each restore through `tlsCreateTemp` + `Sync` + `os.Rename` (the install path's own write shape), cleaning the temp on any failure.
+
+**Why:** an in-place write can leave a half-written cert/key on crash or ENOSPC — the diverged-disk state rollback exists to undo (review m9.3).
+
+**Pinned by:** TestTLSRollbackPairAtomicRestore (bytes + no temp residue + had=false removal), TestTLSRollbackPairNoInPlaceWriteSourceShape.
+
+**Gate:** sabotage restores in-place writes → shape pin red; full -race green.
+
+## r-smtp-field-caps — SMTP from/to join the 256-byte cap (batch R m10.1)
+
+**Decision:** `validateProviderUpdateInternal` caps SMTP `from`/`to` at `maxProviderFieldLen` (raw length — they persist whatever the writer sends), joining chat_id/username/password.
+
+**Why:** the addresses were uncapped up to the 1 MiB body limit while every sibling field was capped (review m10.1, extends m-batch-20261214-m12-raw-cred-cap).
+
+**Pinned by:** TestSmtpFromToFieldCapped (257 refused, 256 boundary passes).
+
+**Gate:** sabotage drops from/to from the arm → pin red; full -race green.
+
+## r-canary-target-visible — canary_target is trimmed, strict-IPv4, and readable (batch R m10.2)
+
+**Decision:** PUT trims `canary_target` to the stored form and refuses the IPv4-mapped IPv6 shape via `netip.Is4()`; `settingsPayload` returns it on GET.
+
+**Why:** `net.ParseIP`+`To4()` let `::ffff:10.0.0.1` through (an IPv6 literal the canary would dial mapped), and the GET omitted the field entirely — write-only setting (review m10.2).
+
+**Pinned by:** TestCanaryTargetTrimMappedVisible (mapped 400 + nothing stored, padded trimmed+stored, payload reads back).
+
+**Gate:** sabotage reverts the To4 check or drops the payload key → pin red; full -race green.
+
+## r-smtp-tls-precheck — unknown tls_mode fails permanent before the dial (batch R m10.3)
+
+**Decision:** `sendSMTPWith` rejects an out-of-domain `cfg.TLS` at the top (before semaphore/dial/banner) wrapped in `errSMTPPermanentConfig`. The post-dial default arm stays n5's BARE fail-closed backstop — the pre-check makes it unreachable for out-of-domain modes, so its classification never matters.
+
+**Why:** the old post-dial check burned a connect + banner + the full retry ladder for a config that can never succeed (review m10.3). The n5 pin's blanket absence check for `errSMTPPermanentConfig, cfg.TLS` is scoped to the arm in the same batch — the pre-check legitimately wraps it.
+
+**Pinned by:** TestSmtpUnknownTLSModePreDialPermanent (classified permanent; `auto` still reaches the dial).
+
+**Gate:** sabotage removes the top check → pin red; full -race green.
+
+## r-maintenance-returning — maintenance transitions return the RETURNING set (batch R m11.1)
+
+**Decision:** `applyMaintenanceStmts` collects ids via `UPDATE ... RETURNING id` and both callers return THAT set — never the raw snapshot.
+
+**Why:** a snapshot id deleted (or 'deleting') mid-maintenance is filtered by the UPDATE guard, so the returned set can never contain a dead id; the old raw return fed dead ids into the caller's SetPaused fast path (review m11.1).
+
+**Pinned by:** TestLeaveMaintenanceDoesNotReviveDeletingSensor (assertion flipped in place to `[keep]` — the M2 no-revive contract is the state assert, untouched; names maintenance-resume-skips-deleting + this slug).
+
+**Gate:** sabotage returns the raw snapshot → pin red; full -race green.
+
+## r-migration-head-check — a newer-than-head schema is a refused downgrade (batch R m11.2)
+
+**Decision:** `applyMigrationOnce` refuses in-tx when `cur > schemaVersionHead` (fail loud) instead of no-op-ing every step and letting an old binary run a schema it does not know. DEFERRED tx + 517 retry KEPT: the suggested ImmediateTx is not expressible per-tx through database/sql (connection-level DSN only), and the m6-migration-tx-recheck probe-verified convergence stands.
+
+**Why:** the head check closes the silent-downgrade hole; the tx-mode deviation is documented here rather than forcing a DSN-wide lock-mode change (review m11.2, deviation documented per skill rule).
+
+**Pinned by:** TestMigrationHeadRejectsNewerSchema (stamp head+1 → refusal naming the downgrade).
+
+**Gate:** sabotage removes the check → pin red; full -race green.
+
+## r-hygiene-tryscale — hygiene passes serialize via TryLock (batch R m11.3)
+
+**Decision:** `Store.hygieneMu` — both `sqliteHygienePass` and `finalSQLiteHygiene` TryLock and skip; neither blocks on the other.
+
+**Why:** the hygiene cancel stops FUTURE ticks, but a tick already running can meet Close's final pass — two concurrent `wal_checkpoint(TRUNCATE)`s on one file (review m11.3).
+
+**Pinned by:** TestFinalHygieneSkipsOnHeldLock + TestHygienePassSkipsOnHeldLock (held lock → pass returns, never blocks).
+
+**Gate:** sabotage swaps TryLock for Lock → block pins red (timeout); full -race green.
+
+## r-alertmem-ctx-guard — the miss-path alertMem stamp is ctx-guarded (batch R m12.1)
+
+**Decision:** the `maybeRealert` miss-path write of `pw.alertMem[c.id]` is guarded by `ctx.Err() == nil` under `alertMemMu` (the same lock Remove takes).
+
+**Why:** a cancelled ctx means the sensor's loop is going away and Remove(id) has run or is about to — the unguarded write resurrected a ghost entry for a dead sensor (review m12.1). The race cannot be driven behaviorally (a dead ctx fails the SELECT before the write), so the pin is source-shape; the live-ctx stamp path is covered by the existing realert tests.
+
+**Pinned by:** TestMaybeRealertMissStampGuardSourceShape.
+
+**Gate:** sabotage removes the guard → pin red; full -race green.
+
+## r-redact-loop — redactErr unwraps EVERY url.Error layer (batch R m12.2)
+
+**Decision:** `redactErr` loops `errors.As` → `err = ue.Err` until no `*url.Error` remains, instead of unwrapping once.
+
+**Why:** a NESTED url.Error (redirect hop, wrapped transport error) keeps its own credential-carrying URL in Error(); returning the outer .Err alone still leaked (review m12.2).
+
+**Pinned by:** TestRedactErrUnwrapsNestedURLError (nested pair → innermost only; single layer + plain error unchanged).
+
+**Gate:** sabotage reverts to single As → pin red; full -race green.
+
+## r-healthcheck-no-systemctl — no systemd marker, no systemctl probes (batch R m13.1)
+
+**Decision:** `detectRestartSystemd` returns "" when `/run/systemd/system` (the sd_booted marker) is absent, before the two `is-active` execs.
+
+**Why:** the Docker healthcheck runs the chain every 30s in scratch containers where both probes can only fail — two wasted spawns per tick (review m13.1). Same "" answer as today on non-systemd hosts, zero spawns.
+
+**Pinned by:** TestDetectRestartSystemdSkipsWithoutMarker (guard precedes the probes; the gate box has systemd so the skip cannot be driven behaviorally).
+
+**Gate:** sabotage removes the guard → pin red; full -race green.
+
+## r-healthz-native — the installer health probe is the binary's own -healthz-http (batch R m13.2)
+
+**Decision:** `HealthzAlive` (pulsemon.iss) execs `{app}\pulsemon.exe -healthz-http` and gates on rc=0 — TLS-aware by construction (it reads the listener config).
+
+**Why:** the plain-HTTP probe of the fixed local port always failed on TLS installs: OpenDashboard stalled 15s and CleanPreUpdateBackup kept `pulsemon.db.preupdate` (all DB secrets) permanently (review m13.2).
+
+**Pinned by:** TestInstallerHealthzProbesNativeBinary + TestInstallerDashboardHealthzGated (assertion flipped in place to the native probe; names windows-upgrade-safety + this slug).
+
+**Gate:** sabotage restores the Invoke-WebRequest probe → both pins red; full -race green.
+
+## r-installer-exit-check — the pinned Inno install's exit code is gated (batch R m13.3)
+
+**Decision:** windows-release.yml `-PassThru`s the pinned installer and throws on a non-zero exit before the Test-Path check.
+
+**Why:** a silently failing pinned installer fell through to the runner's preinstalled (unpinned) ISCC when Test-Path found it (review m13.3).
+
+**Pinned by:** TestWindowsReleaseGatesInstallerExitCode (source-shape: -PassThru + ExitCode + throw at the Start-Process site).
+
+**Gate:** sabotage drops -PassThru → pin red; full -race green.
+
+## r-watchdog-reap — the plain-detach stopper reaps the killed child (batch R m14.1)
+
+**Decision:** after `cmd.Process.Kill()`, the stopper runs `go func() { _ = cmd.Wait() }()` — detachSpawn only Starts, so this is the sole reaper, off the caller's path.
+
+**Why:** Kill without Wait leaves a `<defunct>` zombie for the life of the updater — the stopper runs exactly when the parent lives on, after a failed performRestart (review m14.1).
+
+**Pinned by:** TestWatchdogStopperReapsChild (Kill and Wait both present in the stopper body).
+
+**Gate:** sabotage drops the reap → pin red; full -race green.
+
+## r-scm-stop-checkpoint — the SCM drain wait ticks CheckPoint (batch R m14.2)
+
+**Decision:** main_windows.go grows `waitDrain()` — a 5s ticker re-posting `StopPending` with `CheckPoint` and the WaitHint re-armed; BOTH drain arms (SCM-channel-close, Stop/Shutdown) wait through it.
+
+**Why:** drain (25s) + finalSQLiteHygiene (30s) can reach 55s — past the single 40s hint — and an un-ticked hint lets the SCM kill mid-checkpoint (Error 1053; the startup path already documents the re-arm rule) (review m14.2).
+
+**Pinned by:** TestScmStopDrainCheckpoints (2 call sites; ticker + CheckPoint + WaitHint in the closure; windows-only file pinned at source level per the house pattern).
+
+**Gate:** sabotage reverts an arm to bare `<-done` → pin red; full -race green.
+
+## r-fetch-loud — fetchSensors returns its error (batch R m15.1)
+
+**Decision:** `fetchSensors` returns `([]Sensor, error)`; `handleSensors` logs via `respondInternal`. The nil-sentinel contract is gone.
+
+**Why:** the swallowed query error 500'd with zero log trace — a silent failure mode for the fleet view (review m15.1).
+
+**Pinned by:** TestFetchSensorsReturnsErrorLoud (closed DB → error returned; respondInternal at the call site).
+
+**Gate:** sabotage swallows the error → pin red; full -race green.
+
+## r-static-api-404-first — unknown /api/ paths 404 before the method gate (batch R m15.2)
+
+**Decision:** `handleStatic` checks the `/api/` prefix BEFORE the GET/HEAD method gate.
+
+**Why:** an unknown `POST /api/nonexistent` returned 405 — claiming the path exists but the method does not — instead of 404 (review m15.2). Registered routes are unaffected (the mux answers their method mismatches).
+
+**Pinned by:** TestStaticApiUnknownPathIs404Not405 (POST /api/nonexistent → 404; POST /index.html → 405 intact).
+
+**Gate:** sabotage reorders the checks → pin red; full -race green.
+
+## r-target-strict-ipv4 — IPv4-only target validators refuse the mapped form (batch R m15.3)
+
+**Decision:** `validTarget` uses `netip.ParseAddr` + `addr.Is4()` — the IPv4-mapped IPv6 literal (`::ffff:10.0.0.1`) is refused (Is4 false for Is4In6). `validTCPTarget` delegates, so both validators are strict.
+
+**Why:** `net.ParseIP` + `To4() != nil` let the mapped shape through an IPv4-only validator — it is an IPv6 literal the probe stack does not support (review m15.3).
+
+**Pinned by:** TestValidTargetRejectsMappedIPv6 (mapped refused; plain IPv4 + IPv6 cases intact).
+
+**Gate:** sabotage reverts to To4 → pin red; full -race green.
+
+## r-submit-preventdefault-first — submit guards cancel natively before the busy check (batch R m16)
+
+**Decision:** `submitSensor`/`schedCreate`/`silentCreate` call `ev.preventDefault()` as their FIRST statement, before the busy-guard return.
+
+**Why:** the busy guard's early return ran before any preventDefault (which lived in the *Run functions), so a double-click's second click let the browser submit natively and reload the page mid-POST (review m16).
+
+**Pinned by:** web/test/batch_r_frontend.test.mjs R16 (preventDefault index precedes the guard index in all three wrappers; added to the ci.yml frontend list).
+
+**Gate:** sabotage reorders → node pin red; full -race green.

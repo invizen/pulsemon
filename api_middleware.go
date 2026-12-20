@@ -213,6 +213,15 @@ func (s *Server) hostAllowed(host string) bool {
 func setupHostSafe(hostport string) bool {
 	h, _, _ := splitHostPortLenient(hostport)
 	h = strings.TrimSuffix(h, ".")
+	// An EMPTY Host (HTTP/1.0 request, or a proxy that strips the header)
+	// is not a LAN shape — the single-label fall-through below would
+	// return true for it ("no dot = LAN name"), failing OPEN on the
+	// unauthenticated surfaces. Refuse it: the caller cannot be a
+	// browser page origin, and the allowlist is the operator's answer.
+	// History: docs/DECISIONS.md -> r-host-empty-refuse
+	if h == "" {
+		return false
+	}
 	if h == "localhost" || net.ParseIP(h) != nil || !strings.Contains(h, ".") {
 		return true // IP literal, localhost, or a single-label LAN name
 	}

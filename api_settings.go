@@ -7,8 +7,8 @@ import (
 	"errors"
 	"fmt"
 	"log"
-	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"pulsemon/internal/store"
@@ -104,7 +104,11 @@ func (s *Server) settingsPayload(ctx context.Context) (map[string]any, error) {
 		"realert_min":         realert,
 		"maintenance_mode":    maint == "1",
 		"allow_unauth_update": unauth == "1",
-		"tls":                 s.tlsPayloadFrom(loadListenerCfgFrom(settings["listener_https_port"])),
+		// r-canary-target-visible: the PUT accepted this and the GET
+		// omitted it — an operator who set it could not read it back
+		// to confirm (or to clear it deliberately).
+		"canary_target": settings["canary_target"],
+		"tls":           s.tlsPayloadFrom(loadListenerCfgFrom(settings["listener_https_port"])),
 	}, nil
 }
 
@@ -198,10 +202,17 @@ func (s *Server) validateSettingsPut(w http.ResponseWriter, r *http.Request, req
 		return nil, nil, false
 	}
 	if req.CanaryTarget != nil && *req.CanaryTarget != "" {
-		if ip := net.ParseIP(*req.CanaryTarget); ip == nil || ip.To4() == nil {
+		// r-canary-target-visible: trim to the stored form, and reject
+		// the IPv4-MAPPED IPv6 shape — net.ParseIP + To4() lets
+		// "::ffff:10.0.0.1" through, which is an IPv6 literal the
+		// canary would then dial as a mapped address. netip.Is4() is
+		// false for the mapped form (Is4In6), the strict IPv4 answer.
+		ct := strings.TrimSpace(*req.CanaryTarget)
+		if addr, err := netip.ParseAddr(ct); err != nil || !addr.Is4() {
 			respondWithError(w, http.StatusBadRequest, "canary_target must be an IPv4 address (empty = auto-derive)")
 			return nil, nil, false
 		}
+		*req.CanaryTarget = ct // validation and the in-tx write agree
 	}
 	// alert_filter items are tag names (scope=tags) or sensor ids
 	// (scope=sensors): bound and validate them like every other field in
@@ -793,7 +804,11 @@ func validateProviderUpdateInternal(ctx context.Context, kind string, url *strin
 		if k == "chat_id" && len(vv) > maxProviderFieldLen {
 			return fmt.Errorf("%s %s: too long (max %d bytes)", kind, k, maxProviderFieldLen)
 		}
-		if (k == "username" || k == "password") && len(v) > maxProviderFieldLen {
+		// r-smtp-field-caps: from/to join the RAW cap — they persist
+		// whatever the writer sends (credentials are stored untrimmed),
+		// so the raw length is the bounded form under either storage
+		// shape; an address is a single short token, 256 is generous.
+		if (k == "username" || k == "password" || k == "from" || k == "to") && len(v) > maxProviderFieldLen {
 			return fmt.Errorf("%s %s: too long (max %d bytes)", kind, k, maxProviderFieldLen)
 		}
 		if kind == "smtp" && k == "port" && vv != "" {
@@ -1160,7 +1175,9 @@ func applyProviderUpdateInTx(ctx context.Context, tx *sql.Tx, kind string, url *
 	return nil
 }
 
-// maxProviderFieldLen caps telegram chat_id / smtp username / password.
+// maxProviderFieldLen caps telegram chat_id / smtp username / password /
+// from / to (r-smtp-field-caps — the addresses were uncapped up to the
+// 1 MiB body limit).
 const maxProviderFieldLen = 256
 
 // extraFields maps a provider kind to the non-URL settings keys it accepts.

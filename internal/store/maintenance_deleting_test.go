@@ -38,8 +38,17 @@ func TestLeaveMaintenanceDoesNotReviveDeletingSensor(t *testing.T) {
 	if err != nil {
 		t.Fatalf("leave maintenance: %v", err)
 	}
-	if len(ids) != 2 {
-		t.Fatalf("leave returned %d ids, want 2 (the snapshot set): %v", len(ids), ids)
+	// r-maintenance-returning: the return is the RETURNING set — the ids
+	// the UPDATE actually touched — not the raw snapshot. 'doomed' is
+	// filtered by the state <> 'deleting' guard, so it must NOT appear
+	// here (the old raw-snapshot return fed dead ids to the caller's
+	// SetPaused fast path, re-creating wasPaused/gens entries for a row
+	// that is gone). The M2 contract this pin was written for — doomed
+	// must not be REVIVED — is the state assert below, untouched.
+	// History: docs/DECISIONS.md -> maintenance-resume-skips-deleting,
+	// r-maintenance-returning.
+	if len(ids) != 1 || ids[0] != "keep" {
+		t.Fatalf("leave returned %v, want exactly [keep] (the RETURNING set, dead ids excluded)", ids)
 	}
 
 	var keepState, doomedState string

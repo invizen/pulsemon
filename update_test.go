@@ -6890,8 +6890,14 @@ func TestInstallerDashboardHealthzGated(t *testing.T) {
 	if !regexp.MustCompile(`(?m)^function HealthzAlive`).MatchString(iss) {
 		t.Fatal("installer/pulsemon.iss is missing the HealthzAlive() function (healthz poll before opening the dashboard)")
 	}
-	if !regexp.MustCompile(`Invoke-WebRequest[^)]*9299/api/healthz`).MatchString(iss) {
-		t.Fatal("HealthzAlive() must probe http://localhost:9299/api/healthz")
+	// r-healthz-native: the probe is the binary's own -healthz-http
+	// (TLS-aware). The old pin asserted the plain-HTTP Invoke-WebRequest
+	// probe of the fixed local port, which always failed on TLS installs
+	// (stalled OpenDashboard 15s and stranded pulsemon.db.preupdate with
+	// all DB secrets). History: docs/DECISIONS.md -> windows-upgrade-safety,
+	// r-healthz-native.
+	if !regexp.MustCompile(`Exec\(ExpandConstant\('\{app\}\\pulsemon\.exe'\), '-healthz-http'`).MatchString(iss) {
+		t.Fatal("HealthzAlive() must probe the native pulsemon.exe -healthz-http (TLS-aware)")
 	}
 	// OpenDashboard must LOOP on HealthzAlive before the ShellExec open.
 	// (Whole-file index ordering: the procedure body nests a `for` block,

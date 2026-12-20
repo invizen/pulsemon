@@ -245,18 +245,22 @@ func (s *Server) handleHealthz(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleStatic(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodGet && r.Method != http.MethodHead {
-		respondWithError(w, http.StatusMethodNotAllowed, "method not allowed")
-		return
-	}
 	path := r.URL.Path
 	// an /api/ path reaching the static catch-all is an
 	// unregistered endpoint (registered ones never fall through — the
 	// mux answers its own method mismatches with 405). API clients get
 	// the JSON error envelope here, not the text/plain 404 page a
 	// browser gets from http.NotFound.
+	// r-static-api-404-first: this check runs BEFORE the method gate —
+	// an unknown POST /api/nonexistent is a 404 (the endpoint does not
+	// exist; its method is irrelevant), not a 405 (which would claim
+	// the path exists but the method does not).
 	if path == "/api" || strings.HasPrefix(path, "/api/") {
 		respondWithError(w, http.StatusNotFound, "not found")
+		return
+	}
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		respondWithError(w, http.StatusMethodNotAllowed, "method not allowed")
 		return
 	}
 	if path == "/" {

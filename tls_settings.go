@@ -504,16 +504,43 @@ var tlsSetListenerPort = func(ctx context.Context, db *store.Store, port int) er
 // the certificate, or set the port again). Key-first order matches the
 // DELETE contract — a partial rollback stays retryable.
 func tlsRollbackPair(dir string, oldCert []byte, hadCert bool, oldKey []byte, hadKey bool) {
+	// r-tls-rollback-atomic: restore via temp + Sync + rename, matching
+	// the install path's own write shape — an in-place write can leave
+	// a half-written cert/key on crash or ENOSPC, which is exactly the
+	// diverged-disk state rollback exists to undo.
 	restore := func(name string, data []byte, had bool) {
 		path := filepath.Join(dir, name)
-		if had {
-			if err := os.WriteFile(path, data, 0o600); err != nil {
-				log.Printf("TLS: ROLLBACK failed to restore %s — disk pair diverged from DB: %v", name, err)
+		if !had {
+			if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+				log.Printf("TLS: ROLLBACK failed to remove %s — disk pair diverged from DB: %v", name, err)
 			}
 			return
 		}
-		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
-			log.Printf("TLS: ROLLBACK failed to remove %s — disk pair diverged from DB: %v", name, err)
+		tmp, err := tlsCreateTemp(dir, "."+name+".rollback.tmp*")
+		if err != nil {
+			log.Printf("TLS: ROLLBACK failed to stage %s — disk pair diverged from DB: %v", name, err)
+			return
+		}
+		tmpName := tmp.Name()
+		fail := func(op string, err error) {
+			_ = tmp.Close() // Close twice is a harmless ErrClosed (install-path rule)
+			_ = tlsRemoveTemp(tmpName)
+			log.Printf("TLS: ROLLBACK failed to restore %s (%s) — disk pair diverged from DB: %v", name, op, err)
+		}
+		if _, err := tmp.Write(data); err != nil {
+			fail("write", err)
+			return
+		}
+		if err := tmp.Sync(); err != nil { // durable before rename
+			fail("sync", err)
+			return
+		}
+		if err := tmp.Close(); err != nil {
+			fail("close", err)
+			return
+		}
+		if err := os.Rename(tmpName, path); err != nil {
+			fail("rename", err)
 		}
 	}
 	restore("key.pem", oldKey, hadKey)
@@ -559,8 +586,15 @@ func (s *Server) handleTLSSettingsPut(w http.ResponseWriter, r *http.Request) {
 
 	// A pair install while env serves TLS is dead storage (PULSEMON_CERT
 	// wins at boot) — refuse it the way DELETE does: no unused key on
-	// disk, no pointless restart.
-	c := loadListenerCfg(s.db)
+	// disk, no pointless restart. The config read is FAIL-LOUD: a DB
+	// error reported as the 443 default would falsely trip the
+	// root-port conflict path on 8443 installs.
+	// History: docs/DECISIONS.md -> r-tls-fail-loud-cfg
+	c, cfgErr := loadListenerCfgErrCtx(r.Context(), s.db)
+	if cfgErr != nil {
+		respondInternal(w, "read listener config", cfgErr)
+		return
+	}
 	if req.Cert != "" && c.source == "env" {
 		respondWithError(w, http.StatusConflict, "TLS is configured by environment (PULSEMON_CERT/PULSEMON_KEY); stop those to use the dashboard upload")
 		return
@@ -678,7 +712,13 @@ func (s *Server) handleTLSSettingsPut(w http.ResponseWriter, r *http.Request) {
 		// longer exists (or misses one that just appeared). The preflight bind
 		// above keeps the pre-lock snapshot on purpose: it is advisory.
 		// History: docs/DECISIONS.md → m3-tls-restart-state.
-		c := loadListenerCfg(s.db)
+		// r-tls-fail-loud-cfg: in-lock read is fail-loud too — a swallowed
+		// DB error here would feed the restart decision a phantom 443.
+		c, cerr := loadListenerCfgErrCtx(r.Context(), s.db)
+		if cerr != nil {
+			failOp, failErr = "read listener config", cerr
+			return
+		}
 		restartNow = c.certPath != "" || cert != ""
 		// Re-probe the EFFECTIVE port: the pre-flight above validated
 		// the port as of the PRE-LOCK snapshot; a concurrent PUT that
@@ -940,7 +980,13 @@ func (s *Server) handleTLSSettingsDelete(w http.ResponseWriter, r *http.Request)
 			errCode, errMsg = http.StatusServiceUnavailable, "TLS restart in flight; the process is being replaced — retry once it is back"
 			return
 		}
-		c := loadListenerCfg(s.db)
+		// r-tls-fail-loud-cfg: fail-loud read — the env-source check below
+		// must not run on a phantom config from a failed DB read.
+		c, cerr := loadListenerCfgErrCtx(r.Context(), s.db)
+		if cerr != nil {
+			failOp, failErr = "read listener config", cerr
+			return
+		}
 		if c.source == "env" {
 			errCode, errMsg = http.StatusConflict, "TLS is configured by environment (PULSEMON_CERT/PULSEMON_KEY); stop those to use the dashboard upload"
 			return
