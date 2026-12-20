@@ -9712,6 +9712,8 @@ restored.
 
 **Gate:** gofmt/vet clean; full-package -race green.## m6-smtp-read-budget
 
+**Superseded:** by `smtp-implicit-tls-conn-type` (2026-12-20); the read-budget cap remains, but its 128 KiB shape and the limiter/TLS wrapper order are defined by that entry.
+
 **Decision:** sendSMTPWith wraps the raw/TLS conn in a limitReadConn (64 KiB total read budget per session, `smtpReadBudget` a var so pins can shrink it) before handing it to smtp.NewClient; writes ride the embedded net.Conn untouched.
 
 **Why:** net/smtp reads responses through textproto.Reader, which grows its buffer without bound on a newline-less line — a malicious/compromised relay (or plaintext MITM) can stream hundreds of MB inside the 15s conn deadline, ×8 smtpSem slots = OOM. The deadline bounds TIME; this bounds VOLUME. A legitimate session reads well under 1 KiB, so the cap is pure headroom. (Webhook responses already carry the same class of cap via io.LimitReader — alerts_transport.go.)
@@ -10330,3 +10332,13 @@ restored.
 **Pinned by:** nothing (no behavior changed).
 
 **Gate:** full -race green.
+
+## smtp-implicit-tls-conn-type (smtp.go, smtp_implicit_tls_test.go, 2026-12-20)
+
+**Decision:** `sendSMTPWith` puts `limitReadConn` underneath implicit TLS: it wraps `rawConn`, passes that limiter to `tls.Client`, and passes the resulting concrete `*tls.Conn` to `smtp.NewClient`. Plaintext and STARTTLS retain the limiter-before-`StartTLS` shape, and the abort callback still closes immutable `rawConn`. `smtpReadBudget` is 128 KiB because the limiter now also counts TLS handshake records and certificate chains.
+
+**Why:** `net/smtp.NewClient` detects implicit TLS with a direct `conn.(*tls.Conn)` assertion. The old order passed `*limitReadConn`, so `c.tls` stayed false and `smtp.PlainAuth` rejected every authenticated non-localhost SMTPS session with `unencrypted connection`; the retry path then treated that transport error as retryable. The 64 KiB cap could also trip on large certificate chains once the limiter was moved underneath TLS.
+
+**Pinned by:** `TestSMTPImplicitTLSAuthenticatedNonLocalhost` — explicit `tls`, `auto`+465, and a >64 KiB/<120 KiB certificate-chain arm all authenticate and deliver through a non-localhost configured host; `TestC1ImplicitTLSAbortNoInterfaceRace`, `TestC1ImplicitTLSHappyPathStillDelivers`, `TestSMTPStartTLSUsesConfigSeam`, and `TestSMTPReadBudgetCapsHostileRelay` remain green. Sabotage-verified in separate scratch trees: restoring the pre-fix `smtp.go` makes the new pin fail with `smtp auth: unencrypted connection`; restoring 64 KiB makes only the large-chain arm fail with `smtp response exceeded read limit`.
+
+**Gate:** gofmt/vet clean; full-package -race green.

@@ -282,10 +282,12 @@ var (
 // buffer unboundedly on a long line without a newline or continuous 220-/250-
 // continuation lines — a malicious or compromised relay (or a plaintext MITM)
 // can stream hundreds of MB within the deadline, and smtpSem runs 8 sessions
-// in parallel. A legitimate session reads well under 1 KiB (greeting + a few
-// short replies), so the cap is pure headroom. The conn-level deadline bounds
-// TIME; this bounds VOLUME. History: docs/DECISIONS.md → m6-smtp-read-budget.
-var smtpReadBudget int64 = 64 << 10
+// in parallel. A legitimate SMTP conversation reads well under 1 KiB; an
+// implicit-TLS handshake also crosses this limiter and can carry a large
+// certificate chain, so the cap is 128 KiB — still pure headroom. The
+// conn-level deadline bounds TIME; this bounds VOLUME. History:
+// docs/DECISIONS.md → m6-smtp-read-budget, smtp-implicit-tls-conn-type.
+var smtpReadBudget int64 = 128 << 10
 
 // limitReadConn is a net.Conn whose Read side is capped at rem bytes total;
 // once the budget is spent every further Read fails, so a hostile relay
@@ -387,11 +389,18 @@ func (pw *ProbeWorker) sendSMTPWith(ctx context.Context, cfg smtpConfig, subject
 	stop := context.AfterFunc(budget, func() { _ = rawConn.Close() })
 	defer stop()
 
-	// Implicit TLS ("tls" mode, or "auto" on 465): handshake on the raw conn
-	// BEFORE the SMTP conversation starts.
+	// Put the read limiter underneath any implicit-TLS wrapper. net/smtp
+	// detects TLS with a direct *tls.Conn assertion; handing it a
+	// *limitReadConn makes PlainAuth reject non-localhost AUTH as plaintext.
+	// History: docs/DECISIONS.md → smtp-implicit-tls-conn-type.
+	limited := &limitReadConn{Conn: rawConn, rem: smtpReadBudget}
+	conn = limited
+
+	// Implicit TLS ("tls" mode, or "auto" on 465): handshake on the limited
+	// raw conn BEFORE the SMTP conversation starts.
 	implicitTLS := cfg.TLS == "tls" || (cfg.TLS == "auto" && cfg.Port == 465)
 	if implicitTLS {
-		tc := tls.Client(rawConn, smtpTLSConfigFn(cfg.Host))
+		tc := tls.Client(limited, smtpTLSConfigFn(cfg.Host))
 		if err := tc.HandshakeContext(budget); err != nil {
 			rawConn.Close()
 			return fmt.Errorf("smtp tls handshake: %w", err)
@@ -404,10 +413,10 @@ func (pw *ProbeWorker) sendSMTPWith(ctx context.Context, cfg smtpConfig, subject
 		conn = tc
 	}
 
-	// The read side is capped (limitReadConn): a hostile relay streaming a
-	// newline-less response would otherwise grow net/smtp's buffer without
-	// bound inside the deadline (see smtpReadBudget).
-	c, err := smtp.NewClient(&limitReadConn{Conn: conn, rem: smtpReadBudget}, cfg.Host)
+	// NewClient must receive the concrete *tls.Conn for implicit TLS. For
+	// plaintext/STARTTLS it receives the limiter as before; StartTLS wraps
+	// that limiter itself and sets its TLS flag.
+	c, err := smtp.NewClient(conn, cfg.Host)
 	if err != nil {
 		conn.Close()
 		return fmt.Errorf("smtp hello %s: %w", cfg.Host, err)
