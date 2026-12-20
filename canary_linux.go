@@ -4,6 +4,7 @@
 package main
 
 import (
+	"context"
 	"encoding/hex"
 	"net"
 	"os"
@@ -11,19 +12,34 @@ import (
 	"strings"
 )
 
-// deriveGatewayIP parses /proc/net/route for the default route
-// (Destination 00000000, lowest Metric) and returns its gateway. The
-// Gateway field is little-endian hex: 0101A8C0 = 192.168.1.1.
-func deriveGatewayIP() (net.IP, error) {
+// deriveGatewayIP parses /proc/net/route for the default route (lowest
+// Metric) and returns its gateway. ctx is accepted for seam symmetry with
+// the Windows leg; the file read needs no bound.
+func deriveGatewayIP(ctx context.Context) (net.IP, error) {
 	data, err := os.ReadFile("/proc/net/route")
 	if err != nil {
 		return nil, err
 	}
+	return parseLinuxDefaultRoute(data)
+}
+
+// parseLinuxDefaultRoute selects the default route from a /proc/net/route
+// table: Destination AND Mask both 00000000 (a zero destination with a
+// non-zero mask is not the default route), RTF_GATEWAY (0x2) set (host and
+// on-link rows are not gateway routes), lowest Metric wins. The Gateway
+// field is little-endian hex: 0101A8C0 = 192.168.1.1. Columns: Iface
+// Destination Gateway Flags RefCnt Use Metric Mask MTU Window IRTT.
+// History: docs/DECISIONS.md -> m2-platform-route-derivation
+func parseLinuxDefaultRoute(data []byte) (net.IP, error) {
 	var best net.IP
 	bestMetric := ^uint64(0)
 	for _, line := range strings.Split(string(data), "\n")[1:] {
 		f := strings.Fields(line)
-		if len(f) < 8 || f[1] != "00000000" {
+		if len(f) < 8 || f[1] != "00000000" || f[7] != "00000000" {
+			continue
+		}
+		flags, ferr := strconv.ParseUint(f[3], 16, 32)
+		if ferr != nil || flags&0x2 == 0 { // RTF_GATEWAY
 			continue
 		}
 		metric, merr := strconv.ParseUint(f[6], 10, 64)

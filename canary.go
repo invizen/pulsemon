@@ -205,7 +205,8 @@ func (pw *ProbeWorker) canaryClassify(ctx context.Context) bool {
 }
 
 // canaryProbe pings the gateway up to canaryRetries times. A failed ping
-// re-derives the default route first: a NIC rename (the zenpve outage)
+// re-derives the target via canaryTarget (the configured canary_target
+// when set, else the default route): a NIC rename (the zenpve outage)
 // moves the gateway, and pinging the old IP would read "path down" forever
 // after the new path is live.
 func (pw *ProbeWorker) canaryProbe(ctx context.Context) bool {
@@ -229,7 +230,7 @@ func (pw *ProbeWorker) canaryProbe(ctx context.Context) bool {
 		if pw.canaryPingOnce(ctx, target) {
 			return true
 		}
-		if t := pw.deriveGateway(ctx); t != nil {
+		if t := pw.canaryTarget(ctx); t != nil {
 			target = t
 		}
 	}
@@ -273,7 +274,7 @@ func (pw *ProbeWorker) deriveGateway(ctx context.Context) net.IP {
 		ip, _ := pw.canaryGw()
 		return ip
 	}
-	ip, err := deriveGatewayIP()
+	ip, err := deriveGatewayIP(ctx)
 	if err != nil {
 		log.Printf("canary: default-route derivation failed: %v", err)
 		return nil
@@ -296,7 +297,10 @@ func (pw *ProbeWorker) canaryBootReconcile(ctx context.Context) {
 	if pw.canaryDown() {
 		return // already engaged this process
 	}
-	if pw.canaryPingOnce(ctx, pw.canaryTarget(ctx)) {
+	// A nil target (no canary_target set, derivation failed) cannot be
+	// pinged: "unreachable" is the only honest verdict, so the mute stays
+	// and path-down re-engages for the next reconcile.
+	if target := pw.canaryTarget(ctx); target != nil && pw.canaryPingOnce(ctx, target) {
 		if err := pw.db.SetSetting(canarySilentSetting, "0"); err != nil {
 			log.Printf("canary: boot reconcile failed to clear %s: %v", canarySilentSetting, err)
 			return

@@ -9583,3 +9583,38 @@ Sabotage-verified: each vector restored -> the named pin reds on its own
 assertion; tree MD5-verified restored.
 
 **Gate:** gofmt/vet clean; full-package -race green.
+## m2-platform-route-derivation (canary.go, canary_linux.go, canary_windows.go, 2026-12-19)
+
+**Decision:** Default-route derivation is locale-independent and strictly
+filtered on both platforms. The Windows leg stops matching English section
+headers — route print's active table precedes the persistent one, so the
+first default-shaped row (0.0.0.0 / 0.0.0.0 / real gateway) is the active
+default route in every locale — and bounds route.exe with a 5s
+context. The Linux leg requires Destination AND Mask 00000000 plus the
+RTF_GATEWAY flag, lowest Metric wins (parse extracted into
+parseLinuxDefaultRoute for direct pinning). canaryProbe's retry re-derives
+via canaryTarget so a configured canary_target survives retries, and
+canaryBootReconcile refuses to ping a nil target (unverifiable -> mute
+stays, path-down re-engages).
+
+**Why:** Four defects on the same derivation path: (1) the Windows leg
+matched "Active Routes:" — on any non-English locale the header never
+matched, deriveGatewayIP always returned errNoDefaultRoute, and the
+canary wedged into permanent path-down (plus the exec had no timeout);
+(2) the Linux leg filtered only Destination, accepting zero-destination
+rows with non-zero masks and rows without RTF_GATEWAY; (3) canaryProbe's
+retry re-derived via deriveGateway, dropping an explicitly configured
+canary_target and pinging the derived gateway instead; (4) boot
+reconcile passed canaryTarget straight into the ping with no nil check —
+an unnameable target "pinged" as whatever the stub said, clearing the
+mute on no evidence.
+
+**Pinned by:** TestLinuxDefaultRouteParseFilters (mask/flags/metric
+table), TestWindowsRouteDerivationLocaleIndependent (source pin: no
+English header match + CommandContext), TestCanaryRetryKeepsConfiguredTarget
+(recording ping stub: configured target across all retries),
+TestCanaryBootReconcileNilTargetKeepsMute (nil derivation: no ping, mute
+kept, re-engaged). Sabotage-verified: each vector restored -> the named
+pin reds on its own assertion; tree MD5-verified restored.
+
+**Gate:** gofmt/vet clean (GOOS=windows vet included); full-package -race green.

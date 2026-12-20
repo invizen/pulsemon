@@ -714,3 +714,69 @@ func TestDoProbeCanaryBlindInit(t *testing.T) {
 		t.Fatal("doProbe still initializes canaryBlind = false: transitions during path-down leak individual alerts")
 	}
 }
+
+// TestCanaryRetryKeepsConfiguredTarget: a failed ping re-derives the
+// target via canaryTarget — the configured canary_target must survive the
+// retry; the old deriveGateway re-derivation dropped it and pinged the
+// derived gateway instead.
+func TestCanaryRetryKeepsConfiguredTarget(t *testing.T) {
+	f := newCanaryFixture(t, false)
+	if err := f.db.SetSetting(canaryTargetSetting, "10.9.8.7"); err != nil {
+		t.Fatal(err)
+	}
+	var targets []string
+	f.pw.canaryPing = func(ctx context.Context, ip net.IP) bool {
+		targets = append(targets, ip.String())
+		return false
+	}
+	if f.pw.canaryClassify(context.Background()) {
+		t.Fatal("setup: unreachable gateway must report unreachable")
+	}
+	if len(targets) != canaryRetries {
+		t.Fatalf("pings = %d, want %d", len(targets), canaryRetries)
+	}
+	for _, got := range targets {
+		if got != "10.9.8.7" {
+			t.Fatalf("retry pinged %s — the configured canary_target was dropped", got)
+		}
+	}
+}
+
+// TestCanaryBootReconcileNilTargetKeepsMute: boot reconcile must not ping
+// a nil target (no canary_target, derivation failed). "Unreachable" is
+// the only honest verdict then: the mute stays and path-down re-engages.
+func TestCanaryBootReconcileNilTargetKeepsMute(t *testing.T) {
+	f := newCanaryFixture(t, false)
+	f.pw.canaryGw = func() (net.IP, error) { return nil, nil }
+	if err := f.db.SetSetting(canarySilentSetting, "1"); err != nil {
+		t.Fatal(err)
+	}
+	pinged := 0
+	f.pw.canaryPing = func(ctx context.Context, ip net.IP) bool {
+		pinged++
+		return true // gateway "up" — but we cannot name it, so no evidence
+	}
+	f.pw.canaryBootReconcile(context.Background())
+	if pinged != 0 {
+		t.Fatal("boot reconcile pinged an unnameable target (nil IP)")
+	}
+	if got := f.setting(t); got != "1" {
+		t.Fatalf("canary_silent = %q: an unverifiable boot must keep the mute for the next reconcile", got)
+	}
+	if !f.pw.canaryDown() {
+		t.Fatal("unverifiable boot must re-engage path-down")
+	}
+}
+
+// TestWindowsRouteDerivationLocaleIndependent: the Windows leg must not
+// match English section headers (non-English locales wedge the canary
+// into permanent path-down) and must bound route.exe with a context.
+func TestWindowsRouteDerivationLocaleIndependent(t *testing.T) {
+	src := readSource(t, "canary_windows.go")
+	if strings.Contains(src, "Active Routes:") {
+		t.Fatal("canary_windows.go still matches the English route-table header — non-English locales wedge the canary")
+	}
+	if !strings.Contains(src, "exec.CommandContext(") {
+		t.Fatal("canary_windows.go must bound route.exe with context.CommandContext")
+	}
+}
