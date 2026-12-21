@@ -1840,7 +1840,10 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 	if n > 500 {
 		n = 500
 	}
-	rows, err := s.db.QueryContext(r.Context(), `SELECT e.id, e.sensor_id, COALESCE(s.name, e.sensor_id), e.ts, e.from_status, e.to_status, e.note
+	// The event columns are nullable in the schema; empty strings keep legacy
+	// rows visible instead of dropping them during Scan.
+	// History: docs/DECISIONS.md → m12-events-feed-nullable-columns.
+	rows, err := s.db.QueryContext(r.Context(), `SELECT e.id, e.sensor_id, COALESCE(s.name, e.sensor_id), e.ts, COALESCE(e.from_status, ''), COALESCE(e.to_status, ''), COALESCE(e.note, '')
 		FROM events e LEFT JOIN sensors s ON s.id = e.sensor_id
 		ORDER BY e.ts DESC LIMIT ?`, n)
 	if err != nil {

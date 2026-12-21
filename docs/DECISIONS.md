@@ -10600,3 +10600,13 @@ restored.
 **Sabotage-verified:** the old single-block parser, uncapped read, whole-pair cert rollback, and in-place restore each failed its intended pin in an isolated copy; the gate tree remained unchanged (`SABOTAGE_M11=PASS`).
 
 **Gate:** gofmt, go vet . ./internal/store, targeted race tests and doc pins, sabotage, and full-package -race green (pulsemon 642.498s).
+
+## m12-events-feed-nullable-columns (api_sensors.go, 2026-12-21)
+
+**Decision:** `handleEvents` coalesces nullable event columns to empty strings so legacy rows remain visible; non-NULL values are unchanged.
+
+**Why:** the schema permits `NULL` in `from_status`, `to_status`, and `note`, but scanning directly into strings made `rows.Scan` fail and silently dropped those events from the feed.
+
+**Pinned by:** `TestEventsFeedCoalescesNullableColumns`, with both a nullable row and a normal control row. Sabotage restoring the direct scans fails with `events feed returned 1 rows, want 2`.
+
+**Gate:** gofmt, vet, targeted race/doc/diet pins, sabotage, independent review, and full-package -race green (pulsemon 636.627s).
