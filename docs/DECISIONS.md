@@ -10775,3 +10775,12 @@ restored.
 
 **Gate:** gofmt, Linux/Windows vet, targeted `-race` pins, three-vector sabotage green. Consolidated full two-package `-race` union gate green (`pulsemon 640.740s`, `internal/store 12.724s`); CI remains pending.
 
+## maintwin-cap-atomic (internal/store/maintwin.go, internal/store/maintwin_cap_test.go, 2026-12-21)
+
+**Decision:** `InsertMaintWindow` validates first, then runs the `SELECT COUNT(*)` cap check and the `INSERT` inside one `ImmediateTx`. `BEGIN IMMEDIATE` takes the write lock before either statement, so concurrent POSTs serialize on the count and exactly one wins the last slot.
+
+**Why:** the cap was a separate `COUNT(*)` followed by an `INSERT` on the multi-connection pool, so two concurrent inserts at 99 rows could both observe room and land 101 windows. Validation moved ahead of the transaction (an invalid window at the cap now reports its validation error rather than the cap).
+
+**Pinned by:** `TestInsertMaintWindowCapEnforced` (seed to 99, two racing inserts: exactly one success and one `ErrTooManyMaintWindows`, 100 rows stored, further sequential insert refused).
+
+**Gate:** gofmt, Linux/Windows vet, targeted `-race` pins, three-vector sabotage green. Consolidated full two-package `-race` union gate green (`pulsemon 640.740s`, `internal/store 12.724s`); CI remains pending.

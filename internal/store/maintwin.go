@@ -12,10 +12,11 @@ import (
 
 // maxMaintWindows caps the stored window table: the scheduler scans the
 // FULL table every tick (maintSchedTick), so an unbounded table is
-// unbounded per-tick work. The COUNT-then-INSERT is not atomic — two
-// concurrent POSTs can land one over the cap; the cap is a DoS bound,
-// not a strict invariant.
-// History: docs/DECISIONS.md -> m-batch-20261214-m9-maintwin-input-bounds.
+// unbounded per-tick work. The count check and the insert run inside
+// one ImmediateTx, so concurrent POSTs cannot both observe room and
+// land one over the cap.
+// History: docs/DECISIONS.md -> m-batch-20261214-m9-maintwin-input-bounds
+// History: docs/DECISIONS.md → maintwin-cap-atomic
 const maxMaintWindows = 100
 
 // ErrTooManyMaintWindows is returned by InsertMaintWindow at the cap;
@@ -89,13 +90,6 @@ func (db *Store) ListMaintWindows(ctx context.Context) ([]MaintWindow, error) {
 // InsertMaintWindow adds one validated window; id and timestamp are
 // generated here so a caller can never collide or backdate one.
 func (db *Store) InsertMaintWindow(ctx context.Context, w MaintWindow) (MaintWindow, error) {
-	var n int
-	if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM maintenance_windows`).Scan(&n); err != nil {
-		return MaintWindow{}, err
-	}
-	if n >= maxMaintWindows {
-		return MaintWindow{}, ErrTooManyMaintWindows
-	}
 	// s-maintwin-id-purpose: the ID is ALWAYS generated here — the doc
 	// contract above promises a caller can never collide or backdate one,
 	// so a caller-supplied ID is not honored (the old `if w.ID == ""`
@@ -134,9 +128,23 @@ func (db *Store) InsertMaintWindow(ctx context.Context, w MaintWindow) (MaintWin
 	if w.Enabled {
 		enabled = 1
 	}
-	_, err := db.ExecContext(ctx, `INSERT INTO maintenance_windows (id, label, repeat_kind, days, start_min, dur_min, enabled, purpose, created_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		w.ID, w.Label, w.Repeat, formatMaintDays(w.Days), w.StartMin, w.DurMin, enabled, w.Purpose, w.CreatedAt)
+	// Cap check + insert in one ImmediateTx: BEGIN IMMEDIATE takes the
+	// write lock before either statement, so two concurrent inserts
+	// cannot both read n=99 and both commit past the cap.
+	// History: docs/DECISIONS.md → maintwin-cap-atomic
+	err := db.ImmediateTx(ctx, func(c *sql.Conn) error {
+		var n int
+		if err := c.QueryRowContext(ctx, `SELECT COUNT(*) FROM maintenance_windows`).Scan(&n); err != nil {
+			return err
+		}
+		if n >= maxMaintWindows {
+			return ErrTooManyMaintWindows
+		}
+		_, err := c.ExecContext(ctx, `INSERT INTO maintenance_windows (id, label, repeat_kind, days, start_min, dur_min, enabled, purpose, created_at)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			w.ID, w.Label, w.Repeat, formatMaintDays(w.Days), w.StartMin, w.DurMin, enabled, w.Purpose, w.CreatedAt)
+		return err
+	})
 	if err != nil {
 		return MaintWindow{}, err
 	}
