@@ -10610,3 +10610,13 @@ restored.
 **Pinned by:** `TestEventsFeedCoalescesNullableColumns`, with both a nullable row and a normal control row. Sabotage restoring the direct scans fails with `events feed returned 1 rows, want 2`.
 
 **Gate:** gofmt, vet, targeted race/doc/diet pins, sabotage, independent review, and full-package -race green (pulsemon 636.627s).
+
+## m13-maintwin-schedule-validation (internal/store/maintwin.go, maint_sched.go, 2026-12-21)
+
+**Decision:** `InsertMaintWindow` rejects repeat values other than `daily`/`weekly`, `StartMin` outside 0–1439, `DurMin` outside 1–1440, and day values outside 0–6. `activeOccurrence` returns no occurrence for an unknown repeat instead of treating it as daily. List and parse reads remain lenient for legacy rows.
+
+**Why:** out-of-band or corrupt rows could bypass the API and pause the fleet every day as an unrecognized repeat.
+
+**Pinned by:** `TestInsertMaintWindowRejectsInvalidSchedule` (eight invalid shapes plus valid daily/weekly controls; existing `TestMaintWindowCRUDRoundTrip` retains the lenient-read control) and `TestActiveOccurrenceRejectsUnknownRepeat` (unknown plus daily/weekly controls). Sabotage of the repeat, start, duration, days, and activeOccurrence guards each fails its intended assertion (`SABOTAGE_M13=PASS`).
+
+**Gate:** gofmt, vet . ./internal/store, targeted race/doc pins, sabotage, independent review PASS, and full two-package -race green (author: pulsemon 631.939s, internal/store 12.601s; reviewer: pulsemon 621.300s, internal/store 13.354s).

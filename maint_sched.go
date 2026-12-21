@@ -88,6 +88,13 @@ const (
 // arithmetic DST-safe.
 // History: docs/DECISIONS.md -> m-batch-20261214-m10-dst-elapsed, dst-occurrence-single-source.
 func activeOccurrence(w store.MaintWindow, t time.Time) (time.Time, bool) {
+	// A corrupt repeat kind is not an implicit daily window.
+	// History: docs/DECISIONS.md -> m13-maintwin-schedule-validation.
+	switch w.Repeat {
+	case "daily", "weekly":
+	default:
+		return time.Time{}, false
+	}
 	dur := time.Duration(w.DurMin) * time.Minute
 	for _, off := range [2]int{0, -1} {
 		day := t.AddDate(0, 0, off)

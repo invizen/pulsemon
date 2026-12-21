@@ -110,6 +110,25 @@ func (db *Store) InsertMaintWindow(ctx context.Context, w MaintWindow) (MaintWin
 	if !ValidPurpose(w.Purpose) {
 		return MaintWindow{}, fmt.Errorf("store: unknown maintenance window purpose %q", w.Purpose)
 	}
+	// Keep writes strict while ListMaintWindows and parseMaintDays remain
+	// lenient for legacy rows.
+	// History: docs/DECISIONS.md -> m13-maintwin-schedule-validation.
+	switch w.Repeat {
+	case "daily", "weekly":
+	default:
+		return MaintWindow{}, fmt.Errorf("store: invalid maintenance window repeat %q", w.Repeat)
+	}
+	if w.StartMin < 0 || w.StartMin > 1439 {
+		return MaintWindow{}, fmt.Errorf("store: start_min must be 0-1439")
+	}
+	if w.DurMin < 1 || w.DurMin > 1440 {
+		return MaintWindow{}, fmt.Errorf("store: dur_min must be 1-1440")
+	}
+	for _, d := range w.Days {
+		if d < 0 || d > 6 {
+			return MaintWindow{}, fmt.Errorf("store: days must be 0 (Sun) through 6 (Sat)")
+		}
+	}
 	w.CreatedAt = Now()
 	enabled := 0
 	if w.Enabled {
