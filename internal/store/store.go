@@ -511,6 +511,11 @@ func (db *Store) InitSchema() error {
 		PRIMARY KEY (sensor_id, tag),
 		FOREIGN KEY (sensor_id) REFERENCES sensors(id) ON DELETE CASCADE
 	);
+	-- AllTags and DeleteTagReturning filter/group by tag alone; the PK's
+	-- leading sensor_id cannot serve those lookups. Boot DDL keeps this
+	-- replay-safe on existing DBs without a new versioned migration.
+	-- History: docs/DECISIONS.md -> n5-sensor-tags-and-stdin-cap
+	CREATE INDEX IF NOT EXISTS idx_sensor_tags_tag ON sensor_tags(tag);
 
 	CREATE TABLE IF NOT EXISTS alert_state (
 		sensor_id TEXT PRIMARY KEY,

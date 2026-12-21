@@ -93,7 +93,7 @@ func (s *Server) handleMaintWindows(w http.ResponseWriter, r *http.Request) {
 		}
 		s.respondMaintWindowsStatus(w, r, http.StatusCreated)
 	default:
-		respondWithError(w, http.StatusMethodNotAllowed, "method not allowed")
+		respondMethodNotAllowed(w, "GET, POST", "method not allowed")
 	}
 }
 
@@ -139,7 +139,7 @@ func (s *Server) handleMaintWindowByID(w http.ResponseWriter, r *http.Request) {
 		}
 		s.respondMaintWindows(w, r)
 	default:
-		respondWithError(w, http.StatusMethodNotAllowed, "method not allowed")
+		respondMethodNotAllowed(w, "PATCH, DELETE", "method not allowed")
 	}
 }
 

@@ -680,6 +680,8 @@ func TestM10OpenHealthzDBReadsSettingsAndRefusesWrites(t *testing.T) {
 // 8s healthcheck budget on a dead port), and each candidate gets a ~2s
 // budget so the whole poll fits the 8s timeout.
 
+// The read-only constructor contract remains M15. The path assertion is
+// updated for docs/DECISIONS.md → n1-healthcheck-unit-db-path.
 func TestM15HealthcheckUsesReadOnlyStore(t *testing.T) {
 	src := stripGoComments(readSource(t, "main.go"))
 	for _, name := range []string{"runHealthcheck", "runHealthcheckHTTP"} {
@@ -687,8 +689,8 @@ func TestM15HealthcheckUsesReadOnlyStore(t *testing.T) {
 		if !ok {
 			t.Fatalf("%s not found in main.go", name)
 		}
-		if !strings.Contains(body, "store.NewStoreReadOnly(dbPathFromEnv())") {
-			t.Errorf("%s must open the store via store.NewStoreReadOnly(dbPathFromEnv()) (M15: the RW constructor opens two pools, runs WAL pragmas every 30s, and creates a missing DB)", name)
+		if !strings.Contains(body, "store.NewStoreReadOnly(healthzDBPath())") {
+			t.Errorf("%s must open the store via store.NewStoreReadOnly(healthzDBPath()) (M15 read-only constructor; unit-env path)", name)
 		}
 		if strings.Contains(body, "store.NewStore(") {
 			t.Errorf("%s still calls the read-write store constructor (M15)", name)

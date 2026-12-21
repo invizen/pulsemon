@@ -176,9 +176,12 @@ func dispatch(args []string) dispatchKind {
 // writer), aliases probeDB to the main handle (one pool, zero writes),
 // and refuses to create a missing file — a server that has not created
 // its DB is not healthy. The COUNT additionally proves the schema exists.
+// The CLI healthchecks use the unit-env DB fallback; server startup deliberately
+// keeps dbPathFromEnv.
+// History: docs/DECISIONS.md → n1-healthcheck-unit-db-path
 // History: docs/DECISIONS.md → m15-healthz-readonly-and-target-order
 func runHealthcheck() dispatchKind {
-	db, err := store.NewStoreReadOnly(dbPathFromEnv())
+	db, err := store.NewStoreReadOnly(healthzDBPath())
 	if err != nil {
 		log.Printf("healthz: open: %v", err)
 		return dExit1
@@ -212,9 +215,12 @@ var healthzTargetTimeout = 2 * time.Second
 // budget and up to four candidates are polled), and a plain install (no
 // cert configured) probes the http:// candidates FIRST — https:443 first
 // would burn most of the 8s budget on a port nothing listens on.
+// The CLI healthchecks use the unit-env DB fallback; server startup deliberately
+// keeps dbPathFromEnv.
+// History: docs/DECISIONS.md → n1-healthcheck-unit-db-path
 // History: docs/DECISIONS.md → m15-healthz-readonly-and-target-order
 func runHealthcheckHTTP() dispatchKind {
-	db, err := store.NewStoreReadOnly(dbPathFromEnv())
+	db, err := store.NewStoreReadOnly(healthzDBPath())
 	if err != nil {
 		log.Printf("healthz-http: open: %v", err)
 		return dExit1
@@ -751,9 +757,12 @@ func parseAuthAddArgs(args []string) authAddArgs {
 
 // readPasswordLine reads one line from r, stripping the trailing newline
 // (and CR). An empty result is an error up front: it would otherwise hit
-// the weak-password gate with a confusing message.
+// the weak-password gate with a confusing message. The 4096-byte reader
+// bound prevents an unbounded newline-free allocation; existing password
+// validation still rejects overlong credentials.
+// History: docs/DECISIONS.md → n5-sensor-tags-and-stdin-cap
 func readPasswordLine(r io.Reader) (string, error) {
-	line, err := bufio.NewReader(r).ReadString('\n')
+	line, err := bufio.NewReader(io.LimitReader(r, 4096)).ReadString('\n')
 	if err != nil && !errors.Is(err, io.EOF) {
 		return "", err
 	}

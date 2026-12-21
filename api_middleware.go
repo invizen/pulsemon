@@ -118,6 +118,14 @@ func respondWithJSON(w http.ResponseWriter, code int, payload any) {
 	}
 }
 
+// respondMethodNotAllowed sets the RFC 9110 Allow header and preserves the
+// handler's existing 405 message.
+// History: docs/DECISIONS.md → n2-api-method-contract
+func respondMethodNotAllowed(w http.ResponseWriter, allow, msg string) {
+	w.Header().Set("Allow", allow)
+	respondWithError(w, http.StatusMethodNotAllowed, msg)
+}
+
 // respondThrottled answers a 429 with a Retry-After header derived from
 // wait (ceiling to whole seconds, minimum 1) and a caller-supplied message.
 // The throttle/lockout sites (login per-IP, login per-username, setup,

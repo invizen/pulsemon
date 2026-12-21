@@ -66,6 +66,16 @@ func effectivePort(u *url.URL) string {
 	return "80"
 }
 
+// certHostKey normalizes the cert-cache identity: default ports are explicit,
+// so https://h and https://h:443 share freshness and expiry state.
+// History: docs/DECISIONS.md → n3-protocol-parsing-edges
+func certHostKey(u *url.URL) string {
+	if u.Hostname() == "" {
+		return strings.ToLower(u.Scheme + "://" + u.Host)
+	}
+	return strings.ToLower(u.Scheme + "://" + net.JoinHostPort(u.Hostname(), effectivePort(u)))
+}
+
 // redirectTargetAllowed judges a redirect hop for the probe client. A
 // monitored public host can 302 the probe anywhere — cloud metadata
 // (169.254.169.254), loopback services — the same pivot the webhook
@@ -1205,7 +1215,7 @@ func probeHTTP(ctx context.Context, target string, timeout time.Duration, cert *
 		// so a pooled conn's cert is at most that old. A fresh handshake
 		// is forced only when the cert is stale, keeping the displayed
 		// expiry current without paying one handshake per probe.
-		hostKey := strings.ToLower(req.URL.Scheme + "://" + req.URL.Host)
+		hostKey := certHostKey(req.URL)
 		cert.mu.RLock()
 		lastRead, ok := cert.readTimes[hostKey]
 		na, hasNA := cert.notAfter[hostKey]
@@ -1304,7 +1314,7 @@ func probeHTTP(ctx context.Context, target string, timeout time.Duration, cert *
 			strings.EqualFold(req.URL.Scheme, "https") && !firstHopCertNA.IsZero()
 		mu.Unlock()
 		if writeCert {
-			hostKey := strings.ToLower(req.URL.Scheme + "://" + req.URL.Host)
+			hostKey := certHostKey(req.URL)
 			cert.mu.Lock()
 			now := time.Now()
 			cert.readTimes[hostKey] = now
@@ -1340,11 +1350,13 @@ func probeHTTP(ctx context.Context, target string, timeout time.Duration, cert *
 		}
 	}
 	// Opportunistic keep-alive drain, bounded two ways: a body larger
-	// than the cap can never reach EOF within it — draining would waste
-	// the read for zero reuse gain — and a streaming/slow-drip body must
-	// not pin the probe loop for the remaining timeout just to attempt
-	// reuse, so the drain carries a short hard bound. History:
-	// docs/DECISIONS.md -> m-batch-20261214-m8-bounded-body-drain.
+	// than the cap can never reach EOF within it — the +1 read observes
+	// EOF for an exact-cap body while still bounding an over-cap body.
+	// A streaming/slow-drip body must not pin the probe loop for the
+	// remaining timeout just to attempt reuse, so the drain carries a
+	// short hard bound. History:
+	// docs/DECISIONS.md -> m-batch-20261214-m8-bounded-body-drain,
+	// docs/DECISIONS.md → n3-protocol-parsing-edges.
 	if (resp.Request == nil || !resp.Request.Close) && resp.ContentLength <= drainBodyCap {
 		// Abort via the request context's cancel — net/http's
 		// concurrency-safe body-cancel path — NOT a concurrent
@@ -1355,7 +1367,7 @@ func probeHTTP(ctx context.Context, target string, timeout time.Duration, cert *
 		// slow-drip case without touching the body from two goroutines.
 		// History: docs/DECISIONS.md -> m7-probe-no-gzip.
 		bound := time.AfterFunc(250*time.Millisecond, cancel)
-		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, drainBodyCap))
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, drainBodyCap+1))
 		bound.Stop()
 	}
 	resp.Body.Close()

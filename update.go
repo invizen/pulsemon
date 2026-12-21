@@ -80,6 +80,47 @@ type semVer struct {
 	ok            bool
 }
 
+// validPreRelease rejects empty or sign-led identifiers and characters
+// outside the prerelease grammar. Hyphens inside an identifier stay valid.
+// History: docs/DECISIONS.md → n3-protocol-parsing-edges
+func validPreRelease(pre string) bool {
+	if pre == "" {
+		return false
+	}
+	for _, id := range strings.Split(pre, ".") {
+		if id == "" || id[0] == '+' || id[0] == '-' {
+			return false
+		}
+		for i := 0; i < len(id); i++ {
+			c := id[i]
+			if (c < '0' || c > '9') && (c < 'a' || c > 'z') &&
+				(c < 'A' || c > 'Z') && c != '-' {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// numericPreReleaseID canonicalizes an all-digit identifier for comparison
+// without strconv.Atoi's sign acceptance or int64 overflow.
+// History: docs/DECISIONS.md → n3-protocol-parsing-edges
+func numericPreReleaseID(id string) (string, bool) {
+	if id == "" {
+		return "", false
+	}
+	for i := 0; i < len(id); i++ {
+		if id[i] < '0' || id[i] > '9' {
+			return "", false
+		}
+	}
+	id = strings.TrimLeft(id, "0")
+	if id == "" {
+		id = "0"
+	}
+	return id, true
+}
+
 // parseVer parses a semver-ish version ("v1.2.3", "1.2.3-beta"). ok=false
 // means the string is not a version at all (e.g. the "dev" build default),
 // which callers treat as "older than any release". Build metadata (+build)
@@ -92,6 +133,9 @@ func parseVer(s string) semVer {
 	}
 	if i := strings.IndexByte(s, '-'); i >= 0 {
 		pre = s[i+1:]
+		if !validPreRelease(pre) {
+			return semVer{}
+		}
 		s = s[:i]
 	}
 	parts := strings.Split(s, ".")
@@ -127,25 +171,33 @@ func parseVer(s string) semVer {
 
 // comparePreRelease orders two pre-release labels per semver 11:
 // dot-separated identifiers compared left to right; numeric identifiers
-// compare as integers and sort BELOW alphanumeric ones; a shorter list is
-// smaller when all its identifiers equal the longer list's prefix.
+// compare by value without integer-size limits and sort BELOW alphanumeric
+// ones; a shorter list is smaller when all its identifiers equal the longer
+// list's prefix. Signed or empty identifiers are not numeric.
+// History: docs/DECISIONS.md → n3-protocol-parsing-edges
 func comparePreRelease(a, b string) int {
 	as := strings.Split(a, ".")
 	bs := strings.Split(b, ".")
 	for i := 0; i < len(as) && i < len(bs); i++ {
-		ai, aNum := strconv.Atoi(as[i])
-		bi, bNum := strconv.Atoi(bs[i])
+		ai, aNum := numericPreReleaseID(as[i])
+		bi, bNum := numericPreReleaseID(bs[i])
 		switch {
-		case aNum == nil && bNum == nil:
+		case aNum && bNum:
+			if len(ai) != len(bi) {
+				if len(ai) < len(bi) {
+					return -1
+				}
+				return 1
+			}
 			if ai != bi {
 				if ai < bi {
 					return -1
 				}
 				return 1
 			}
-		case aNum == nil:
+		case aNum:
 			return -1 // numeric sorts below alphanumeric
-		case bNum == nil:
+		case bNum:
 			return 1
 		default:
 			if as[i] != bs[i] {

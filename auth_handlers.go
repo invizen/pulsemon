@@ -116,7 +116,7 @@ func (s *Server) sessionFrom(r *http.Request) string {
 
 func (s *Server) handleAuthStatus(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
-		respondWithError(w, http.StatusMethodNotAllowed, "method not allowed")
+		respondMethodNotAllowed(w, "GET", "method not allowed")
 		return
 	}
 	user := s.sessionFrom(r)
@@ -153,7 +153,7 @@ var authDisconnectHook func()
 //     this tool's threat model — cap it at the reverse proxy.
 func (s *Server) handleAuthLogin(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
-		respondWithError(w, http.StatusMethodNotAllowed, "method not allowed")
+		respondMethodNotAllowed(w, "POST", "method not allowed")
 		return
 	}
 	// m-7: credential JSON is < 1 KiB — cap the body at 4 KiB BEFORE
@@ -296,7 +296,7 @@ func (s *Server) handleAuthLogin(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleAuthLogout(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
-		respondWithError(w, http.StatusMethodNotAllowed, "method not allowed")
+		respondMethodNotAllowed(w, "POST", "method not allowed")
 		return
 	}
 	// Drop every LIVE session token the request carries: a shadowing
@@ -523,7 +523,7 @@ func (s *Server) handleAuthUsers(w http.ResponseWriter, r *http.Request) {
 		}
 		respondWithJSON(w, http.StatusOK, map[string]any{"ok": true})
 	default:
-		respondWithError(w, http.StatusMethodNotAllowed, "method not allowed")
+		respondMethodNotAllowed(w, "GET, POST", "method not allowed")
 	}
 }
 
@@ -643,7 +643,7 @@ func (s *Server) reauthCurrentPassword(w http.ResponseWriter, r *http.Request, c
 // change-password-prekdf-gate.
 func (s *Server) handleAuthUserPassword(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
-		respondWithError(w, http.StatusMethodNotAllowed, "method not allowed")
+		respondMethodNotAllowed(w, "POST", "method not allowed")
 		return
 	}
 	r.Body = http.MaxBytesReader(w, r.Body, maxAuthBodyBytes)
@@ -771,7 +771,7 @@ func (s *Server) handleAuthUserPassword(w http.ResponseWriter, r *http.Request) 
 
 func (s *Server) handleAuthUserDelete(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodDelete {
-		respondWithError(w, http.StatusMethodNotAllowed, "method not allowed")
+		respondMethodNotAllowed(w, "DELETE", "method not allowed")
 		return
 	}
 	r.Body = http.MaxBytesReader(w, r.Body, maxAuthBodyBytes)
@@ -841,7 +841,7 @@ func (s *Server) handleAuthUserDelete(w http.ResponseWriter, r *http.Request) {
 // feet.
 func (s *Server) handleAuthDisable(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
-		respondWithError(w, http.StatusMethodNotAllowed, "method not allowed")
+		respondMethodNotAllowed(w, "POST", "method not allowed")
 		return
 	}
 	r.Body = http.MaxBytesReader(w, r.Body, maxAuthBodyBytes)

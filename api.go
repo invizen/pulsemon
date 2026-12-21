@@ -183,6 +183,12 @@ func (s *Server) routes() {
 
 // handleHealthz is a real check: DB must be reachable (SPEC §8, fix #5).
 func (s *Server) handleHealthz(w http.ResponseWriter, r *http.Request) {
+	// The route is GET-only; HEAD must not be treated as a successful healthcheck.
+	// History: docs/DECISIONS.md → n2-api-method-contract
+	if r.Method != http.MethodGet {
+		respondMethodNotAllowed(w, "GET", "method not allowed")
+		return
+	}
 	// The sensor count is a liveness signal, not a precise gauge: cache it for
 	// ~2s so frequent unauthenticated health checks don't do a DB COUNT per hit.
 	// A DB that goes down is detected on the next (uncached) query, up to 2s
@@ -254,10 +260,11 @@ func (s *Server) handleHealthz(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleStatic(w http.ResponseWriter, r *http.Request) {
 	path := r.URL.Path
 	// an /api/ path reaching the static catch-all is an
-	// unregistered endpoint (registered ones never fall through — the
-	// mux answers its own method mismatches with 405). API clients get
-	// the JSON error envelope here, not the text/plain 404 page a
-	// browser gets from http.NotFound.
+	// unregistered endpoint or a method mismatch the mux did not answer;
+	// method-less routes and unmatched method patterns can both land here.
+	// API clients get the JSON error envelope here, not the text/plain 404 page
+	// a browser gets from http.NotFound.
+	// History: docs/DECISIONS.md → n2-api-method-contract
 	// r-static-api-404-first: this check runs BEFORE the method gate —
 	// an unknown POST /api/nonexistent is a 404 (the endpoint does not
 	// exist; its method is irrelevant), not a 405 (which would claim
@@ -267,7 +274,7 @@ func (s *Server) handleStatic(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if r.Method != http.MethodGet && r.Method != http.MethodHead {
-		respondWithError(w, http.StatusMethodNotAllowed, "method not allowed")
+		respondMethodNotAllowed(w, "GET, HEAD", "method not allowed")
 		return
 	}
 	if path == "/" {

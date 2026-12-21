@@ -125,7 +125,7 @@ var getAllSettingsCtx = func(db *store.Store, ctx context.Context) (map[string]s
 
 // alertEnv reads an alert-provider environment fallback without allowing
 // surrounding whitespace to become part of a URL or make a blank value look
-// configured. History: docs/DECISIONS.md -> m16-alert-transport-hardening.
+// configured. History: docs/DECISIONS.md -> n4-alert-transport-hardening.
 func alertEnv(key string) string {
 	return strings.TrimSpace(os.Getenv(key))
 }
@@ -917,7 +917,7 @@ func (pw *ProbeWorker) postJSON(url string, payload map[string]any) error {
 			return false, 0, &permanentDeliveryError{errors.New("endpoint redirected (refused to follow — possible misconfiguration)")}
 		case code == http.StatusRequestTimeout:
 			// A timeout is transient: retry it like a network failure rather
-			// than misclassifying it as a permanent 4xx. History: docs/DECISIONS.md -> m16-alert-transport-hardening.
+			// than misclassifying it as a permanent 4xx. History: docs/DECISIONS.md -> n4-alert-transport-hardening.
 			return true, 0, fmt.Errorf("endpoint returned %d", code)
 		case code == http.StatusTooManyRequests || code == http.StatusServiceUnavailable:
 			// Honor the provider's Retry-After header for 429 and 503. The

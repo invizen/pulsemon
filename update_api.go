@@ -111,7 +111,7 @@ func (s *Server) handleUpdate(w http.ResponseWriter, r *http.Request) {
 	// Best-effort: the controller is never nil; a dropped error just leaves the server default write deadline standing.
 	_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(210 * time.Second))
 	if r.Method != http.MethodPost {
-		respondWithError(w, http.StatusMethodNotAllowed, "use POST /api/update")
+		respondMethodNotAllowed(w, "POST", "use POST /api/update")
 		return
 	}
 	// Container installs can never self-update (the image owns the binary),

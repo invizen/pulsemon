@@ -7488,7 +7488,8 @@ bug → own finding):
   assertion is now `runtime.GOOS != "windows"`. Go's os.Chmod on Windows maps only the read-only
   bit, so stat reports 0666 regardless of the tighten; Windows secrets protection rides the
   ACL/icacls layer, out of this pin's scope. The KEEP contract (backup survives as the manual-
-  restore anchor, exit 0, live DB untouched) stays asserted on every platform.
+  restore anchor, live DB untouched) stays asserted on every platform; the
+  later m17-watchdog-restore-exit-contract entry supersedes only the exit-code assertion.
 Not runnable on the integration box (Linux-only): these fixes are gated by the next
 batch-trial-merge CI run (test + test-windows jobs). Test-only changes; no product behavior moved.
 
@@ -10668,7 +10669,7 @@ restored.
 
 **Gate:** gofmt, Linux/Windows vet, Windows build, targeted race/doc pins, three-vector sabotage (`SABOTAGE_M16_UPDATE=PASS`), independent review PASS (`t_146678fe`), and full two-package -race green (author: pulsemon 635.190s, internal/store 12.794s; reviewer: pulsemon 637.212s, internal/store 12.678s).
 
-**Report-only follow-up for the n6 comment cleanup:** the n4 heading rename left three `History:` pointers citing the old `m16-alert-transport-hardening` slug (`alerts_transport.go` twice and `smtp.go` once). The resolver accepts slug-form references, so this does not block m16; update those pointers with the n6 stale-comment corrections.
+**Resolved follow-up (n6-stale-comments):** the n4 heading rename had left three `History:` pointers citing the old `m16-alert-transport-hardening` slug (`alerts_transport.go` twice and `smtp.go` once). Those pointers now cite `n4-alert-transport-hardening`.
 
 ## m17-watchdog-restore-exit-contract (update_watchdog.go, update_test.go, docs/DECISIONS.md, 2026-12-21)
 
@@ -10679,3 +10680,54 @@ restored.
 **Pinned by:** `TestM11UnhealthyPathKeepsBackupWhenRestoreImpossible` now requires exit `1` while asserting the kept 0600 backup, untouched live DB, binary rollback, and restart. `TestM11UnhealthyPathRestoreFailureExits1KeepsBackup`, `TestM11UnhealthyPathRestoresPreUpdateDB`, `TestR1UnhealthyRunningServiceIsStoppedThenRestored`, `TestM17WatchdogDeadServiceBetweenPollsRollsBack`, and the no-backup watchdog controls remain green. Sabotage removing the new assignment fails with `exit = 0, want 1` (`SABOTAGE_M17_WATCHDOG=PASS`).
 
 **Gate:** gofmt, Linux/Windows vet, Windows build, targeted race/doc pins, and sabotage green. Author full main-package -race green (`pulsemon 634.243s`); independent review PASS, including full two-package -race green (`pulsemon 639.881s`, `internal/store 12.793s`).
+
+## n1-healthcheck-unit-db-path (main.go, healthz_dbpath_test.go, healthz_test.go, 2026-12-21)
+
+**Decision:** `runHealthcheck` and `runHealthcheckHTTP` now open `healthzDBPath()` rather than `dbPathFromEnv()`, so CLI healthchecks use the shell environment or the systemd-unit `PULSEMON_DB` fallback. Server startup continues to use `dbPathFromEnv()`; this is deliberately not a server-path change.
+
+**Why:** systemd installations put `PULSEMON_DB` in the unit rather than the operator's shell. The old CLI path could open the default or another database and report a false health result.
+
+**Pinned by:** `TestHealthcheckUsesUnitDBPath` and `TestHealthcheckHTTPUsesUnitDBPath` drive both CLI forms with a unit-only database path and an empty shell environment. `TestM15HealthcheckUsesReadOnlyStore` is updated to require `healthzDBPath()` while retaining the M15 read-only/no-RW-constructor assertions. Sabotage restoring both opens to `dbPathFromEnv()` fails the intended assertions (`N1_SABOTAGE=PASS`).
+
+**Gate:** gofmt, Linux/Windows vet, Windows build, targeted race/doc pins, and sabotage green. Consolidated full two-package -race green (`pulsemon 640.399s`, `internal/store 12.667s`); independent review declined by user; CI remains pending.
+
+## n2-api-method-contract (api.go, api_middleware.go, api_sensors.go, api_settings.go, auth_handlers.go, maint_api.go, update_api.go, api_method_contract_test.go, 2026-12-21)
+
+**Decision:** The shared `respondMethodNotAllowed` helper now sets the RFC 9110 `Allow` header while preserving the existing 405 message. The enumerated 25 call sites use explicit method sets; `/api/healthz` is GET-only, static content allows `GET, HEAD`, and the settings/maintenance/auth/update handlers retain their route-specific methods. The static catch-all comment now distinguishes unregistered paths from method mismatches the mux did not answer, including method-less routes and unmatched method patterns. PingNow cooldown and busy responses use `respondThrottled`, producing `Retry-After: 2` and `Retry-After: 1` respectively.
+
+**Why:** the old 405 responses omitted `Allow`, and PingNow's 429 responses omitted the retry hint clients need. HEAD healthchecks also incorrectly followed the successful GET path instead of the route's method contract.
+
+**Pinned by:** `TestAPIMethodNotAllowedContract` checks every enumerated call, rejects direct 405 calls, and pins the corrected static catch-all comment; `TestHealthzHeadMethodContract`, `TestStaticMethodNotAllowedAllow`, and `TestSettingsMethodNotAllowedAllow` check the observable headers/statuses; `TestPingNow429RetryAfter` covers both cooldown and busy branches. Removing the `Allow` assignment, reverting both PingNow responses, and restoring the stale catch-all comment each fail their intended assertions (`N2_SABOTAGE=PASS`).
+
+**Gate:** gofmt, Linux/Windows vet, Windows build, targeted race/doc pins, and sabotage green. Consolidated full two-package -race green (`pulsemon 640.399s`, `internal/store 12.667s`); independent review declined by user; CI remains pending.
+
+## n3-protocol-parsing-edges (http.go, canary.go, canary_linux.go, update.go, protocol_edges_test.go, canary_route_flags_linux_test.go, statscache_test.go, 2026-12-21)
+
+**Decision:** Certificate-cache keys normalize default ports; HTTP draining reads `drainBodyCap+1` so an exact-cap chunked body can reach EOF; Linux default-route parsing requires both `RTF_UP` and `RTF_GATEWAY`; canary targets require strict IPv4 and reject IPv4-mapped IPv6; prerelease parsing rejects empty, sign-led, and illegal identifiers, while numeric prerelease identifiers compare by canonical length and lexically without integer overflow.
+
+**Why:** the old keys split cert freshness across equivalent default-port URLs, exact-cap drains could discard a reusable connection, down routes could be selected, mapped IPv6 could become an IPv4 canary, and malformed or huge prerelease identifiers could be accepted or compared incorrectly. The old probe observed `v1.2.3-`, `v1.2.3-alpha..1`, signed `-1`/`+1`, and overflowing numeric identifiers being mishandled.
+
+**Pinned by:** `TestCertHostKeyNormalizesDefaultPort`, `TestProbeHTTPDrainExactCapReusesConn` (the fixture holds EOF pending after the exact-cap bytes so the cap-only revert cannot coalesce into a false pass), `TestCanaryTargetRejectsMappedIPv6`, `TestLinuxDefaultRouteRequiresRTFUp`, `TestParseVerPrereleaseStrict`, and `TestComparePreReleaseStrict`, including valid controls. `TestN1CertTrackerKeyLowercased` is updated to require both `certHostKey(req.URL)` call sites while retaining the cert-case contract. All six original old-shape sabotage vectors and the certHostKey call-site revert fail on their intended assertions (`N3_SABOTAGE=PASS`).
+
+**Gate:** gofmt, Linux/Windows vet, Windows build, targeted race/doc pins, and sabotage green. Consolidated full two-package -race green (`pulsemon 640.399s`, `internal/store 12.667s`); independent review declined by user; CI remains pending.
+
+## n5-sensor-tags-and-stdin-cap (internal/store/store.go, main.go, internal/store/sensor_tags_index_test.go, stdin_cap_test.go, 2026-12-21)
+
+**Decision:** The every-boot schema DDL creates `idx_sensor_tags_tag` on `sensor_tags(tag)` with `IF NOT EXISTS`, restoring it on fresh and already-migrated databases without adding a numbered migration slot. `readPasswordLine` wraps its reader in `io.LimitReader(r, 4096)`, bounding newline-free input allocation; the existing 72-byte password validation remains the credential-length gate.
+
+**Why:** the `(sensor_id, tag)` primary key cannot serve the tag-only `AllTags` grouping or `DeleteTagReturning` lookup, and an unbounded newline-free stdin read could allocate without limit.
+
+**Pinned by:** `TestSensorTagsTagIndexBootReplay` checks the index column and replay restoration; `TestReadPasswordLineBoundsNewlineFreeInput` checks the exact underlying-read cap and a short-line control, with `TestReadPasswordLine` retained as the existing newline/CRLF/empty control. Removing the index and reverting the reader each fail their intended assertions (`N5_SABOTAGE=PASS`).
+
+**Gate:** gofmt, Linux/Windows vet, Windows build, targeted race/doc pins, and sabotage green. Consolidated full two-package -race green (`pulsemon 640.399s`, `internal/store 12.667s`); independent review declined by user; CI remains pending.
+
+## n6-stale-comments (api_settings.go, status.go, alerts_transport.go, smtp.go, docs/DECISIONS.md, stale_comments_test.go, 2026-12-21)
+
+**Decision:** The settings comment now says DNS validation uses the request context; the status comment no longer claims the newest probe is necessarily a loss at the ERROR branch. The three alert/SMTP History pointers cite `n4-alert-transport-hardening`, and the Windows triage parenthetical now scopes supersession to the exit-code assertion while retaining the KEEP backup/rollback/live-DB guard contract. These are text corrections only; no production behavior changed.
+
+**Why:** the old comments described superseded context and status behavior, pointed at a retired DECISIONS slug, and left an outdated exit-code parenthetical beside a guard that remains in force.
+
+**Pinned by:** `TestN6StaleCommentsCorrected` reads every affected source through `readSource` and checks the corrected claims, pointer counts, and scoped supersession. Settings, status, History-pointer, and Windows-parenthetical sabotage vectors each fail the pin (`N6_SABOTAGE=PASS`).
+
+**Gate:** gofmt, Linux/Windows vet, Windows build, targeted race/doc pins, and sabotage green. Consolidated full two-package -race green (`pulsemon 640.399s`, `internal/store 12.667s`); independent review declined by user; CI remains pending.
+

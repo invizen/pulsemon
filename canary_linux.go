@@ -25,11 +25,12 @@ func deriveGatewayIP(ctx context.Context) (net.IP, error) {
 
 // parseLinuxDefaultRoute selects the default route from a /proc/net/route
 // table: Destination AND Mask both 00000000 (a zero destination with a
-// non-zero mask is not the default route), RTF_GATEWAY (0x2) set (host and
-// on-link rows are not gateway routes), lowest Metric wins. The Gateway
-// field is little-endian hex: 0101A8C0 = 192.168.1.1. Columns: Iface
-// Destination Gateway Flags RefCnt Use Metric Mask MTU Window IRTT.
-// History: docs/DECISIONS.md -> m2-platform-route-derivation
+// non-zero mask is not the default route), RTF_UP (0x1) AND RTF_GATEWAY
+// (0x2) set (down and on-link rows are not gateway routes), lowest Metric
+// wins. The Gateway field is little-endian hex: 0101A8C0 = 192.168.1.1.
+// Columns: Iface Destination Gateway Flags RefCnt Use Metric Mask MTU Window IRTT.
+// History: docs/DECISIONS.md -> m2-platform-route-derivation,
+// docs/DECISIONS.md → n3-protocol-parsing-edges.
 func parseLinuxDefaultRoute(data []byte) (net.IP, error) {
 	var best net.IP
 	bestMetric := ^uint64(0)
@@ -39,7 +40,7 @@ func parseLinuxDefaultRoute(data []byte) (net.IP, error) {
 			continue
 		}
 		flags, ferr := strconv.ParseUint(f[3], 16, 32)
-		if ferr != nil || flags&0x2 == 0 { // RTF_GATEWAY
+		if ferr != nil || flags&0x3 != 0x3 { // RTF_UP | RTF_GATEWAY
 			continue
 		}
 		metric, merr := strconv.ParseUint(f[6], 10, 64)

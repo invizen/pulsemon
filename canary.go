@@ -17,6 +17,7 @@ import (
 	"html"
 	"log"
 	"net"
+	"net/netip"
 	"strings"
 	"sync"
 	"time"
@@ -282,12 +283,15 @@ func (pw *ProbeWorker) canaryPingOnce(ctx context.Context, ip net.IP) bool {
 }
 
 // canaryTarget resolves the canary target: the canary_target setting when
-// it parses as an IPv4 address, else the derived default gateway.
+// it is a strict IPv4 address (IPv4-mapped IPv6 is rejected), else the
+// derived default gateway.
+// History: docs/DECISIONS.md → n3-protocol-parsing-edges
 func (pw *ProbeWorker) canaryTarget(ctx context.Context) net.IP {
 	if pw.db != nil {
 		if v := pw.db.GetSettingCtx(ctx, canaryTargetSetting); v != "" {
-			if ip := net.ParseIP(v); ip != nil && ip.To4() != nil {
-				return ip.To4()
+			if addr, err := netip.ParseAddr(v); err == nil && addr.Is4() {
+				ip := addr.As4()
+				return net.IP(ip[:])
 			}
 			log.Printf("canary: canary_target %q is not an IPv4 address — deriving default route", v)
 		}

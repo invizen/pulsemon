@@ -114,7 +114,7 @@ func (s *Server) settingsPayload(ctx context.Context) (map[string]any, error) {
 
 func (s *Server) handleSettingsGet(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
-		respondWithError(w, http.StatusMethodNotAllowed, "method not allowed")
+		respondMethodNotAllowed(w, "GET", "method not allowed")
 		return
 	}
 	payload, err := s.settingsPayload(r.Context())
@@ -301,12 +301,13 @@ func (s *Server) validateSettingsPut(w http.ResponseWriter, r *http.Request, req
 	// for the one rule where stored state is security-relevant.)
 	storedExtras = make([]map[string]string, len(req.Providers))
 	// cap the providers array AND reject duplicate kinds. Each
-	// provider triggers a 5s context.Background() DNS lookup in
-	// validateWebhookURL/validateSMTPHost, so an unbounded array pins
-	// the request goroutine for minutes (a LAN DoS). A homelab monitor
-	// has at most a handful of alert channels; 10 is generous. A second
+	// provider triggers a 5s DNS lookup in
+	// validateWebhookURL/validateSMTPHost using the request context, so an
+	// unbounded array pins the request goroutine for minutes (a LAN DoS).
+	// A homelab monitor has at most a handful of alert channels; 10 is generous. A second
 	// provider of the same kind is meaningless (the system can't tell
 	// two google_chat URLs apart) — rejecting it also bounds the array.
+	// History: docs/DECISIONS.md → n6-stale-comments
 	if len(req.Providers) > 10 {
 		respondWithError(w, http.StatusBadRequest, "providers cannot exceed 10 entries")
 		return nil, nil, false
@@ -638,7 +639,7 @@ func (s *Server) applyMaintenanceEffects(m maintenanceOutcome) {
 
 func (s *Server) handleSettingsPut(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPut {
-		respondWithError(w, http.StatusMethodNotAllowed, "method not allowed")
+		respondMethodNotAllowed(w, "PUT", "method not allowed")
 		return
 	}
 	var req settingsPutReq
@@ -1197,7 +1198,7 @@ var extraFields = map[string]map[string]bool{
 
 func (s *Server) handleSettingsTest(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
-		respondWithError(w, http.StatusMethodNotAllowed, "method not allowed")
+		respondMethodNotAllowed(w, "POST", "method not allowed")
 		return
 	}
 	// Body: {"kind":"google_chat"|"discord"}. The dashboard tests the provider

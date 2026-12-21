@@ -538,7 +538,7 @@ func (s *Server) handleSensors(w http.ResponseWriter, r *http.Request) {
 		})
 
 	default:
-		respondWithError(w, http.StatusMethodNotAllowed, "method not allowed")
+		respondMethodNotAllowed(w, "GET, POST", "method not allowed")
 	}
 }
 
@@ -1054,7 +1054,7 @@ func (s *Server) handleSensorByID(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusNoContent)
 
 	default:
-		respondWithError(w, http.StatusMethodNotAllowed, "method not allowed")
+		respondMethodNotAllowed(w, "GET, PATCH, DELETE", "method not allowed")
 	}
 }
 
@@ -1086,7 +1086,7 @@ func setSensorTagsInConn(ctx context.Context, c *sql.Conn, id string, tags []str
 // runs on schedule; 1s fallback for a legacy zeroed row).
 func (s *Server) handleSensorPing(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
-		respondWithError(w, http.StatusMethodNotAllowed, "method not allowed")
+		respondMethodNotAllowed(w, "POST", "method not allowed")
 		return
 	}
 	// The pulse runs the sensor's OWN timeout — up to the 30000ms API cap —
@@ -1108,11 +1108,11 @@ func (s *Server) handleSensorPing(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if errors.Is(err, errPulseCoolingDown) {
-			respondWithError(w, http.StatusTooManyRequests, "pulse too soon — try again in a moment")
+			respondThrottled(w, pulseNowCooldown, "pulse too soon — try again in a moment")
 			return
 		}
 		if errors.Is(err, errPulseBusy) {
-			respondWithError(w, http.StatusTooManyRequests, "too many pulses in flight — try again in a moment")
+			respondThrottled(w, time.Second, "too many pulses in flight — try again in a moment")
 			return
 		}
 		if errors.Is(err, errSensorDeleting) {
@@ -1150,7 +1150,7 @@ func pulseResponse(o probeOutcome) map[string]any {
 // handleSensorHistory returns the last N probe records (SPEC §4, fix #4).
 func (s *Server) handleSensorHistory(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
-		respondWithError(w, http.StatusMethodNotAllowed, "method not allowed")
+		respondMethodNotAllowed(w, "GET", "method not allowed")
 		return
 	}
 	id := r.PathValue("id")
@@ -1237,7 +1237,7 @@ func (s *Server) handleSensorHistory(w http.ResponseWriter, r *http.Request) {
 // or to flush bad data (e.g. from a period when probing was broken).
 func (s *Server) handleSensorClearHistory(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodDelete {
-		respondWithError(w, http.StatusMethodNotAllowed, "method not allowed")
+		respondMethodNotAllowed(w, "DELETE", "method not allowed")
 		return
 	}
 	// a large cascade/wipe on slow storage can exceed the 30s server
@@ -1373,7 +1373,7 @@ var deleteRowsBatched = func(ctx context.Context, db *store.Store, table, where 
 // so the whole fleet rebuilds its windows from the next probe tick.
 func (s *Server) handleClearAllHistory(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodDelete {
-		respondWithError(w, http.StatusMethodNotAllowed, "method not allowed")
+		respondMethodNotAllowed(w, "DELETE", "method not allowed")
 		return
 	}
 	// a large cascade/wipe on slow storage can exceed the 30s server
@@ -1465,7 +1465,7 @@ var patchScanHook func(err error) error
 // (name-copy, name-copy2, ...). The clone starts PAUSED, like a new sensor.
 func (s *Server) handleSensorClone(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
-		respondWithError(w, http.StatusMethodNotAllowed, "method not allowed")
+		respondMethodNotAllowed(w, "POST", "method not allowed")
 		return
 	}
 	id := r.PathValue("id")
@@ -1704,7 +1704,7 @@ func (s *Server) handleTags(w http.ResponseWriter, r *http.Request) {
 		}
 		respondWithJSON(w, http.StatusOK, map[string]any{"status": "deleted", "sensors_updated": len(tagged)})
 	default:
-		respondWithError(w, http.StatusMethodNotAllowed, "method not allowed")
+		respondMethodNotAllowed(w, "GET, DELETE", "method not allowed")
 	}
 }
 
@@ -1720,7 +1720,7 @@ type GraphPoint struct {
 // handleSensorGraph returns bucketed RTT/loss points for a 1h or 24h range.
 func (s *Server) handleSensorGraph(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
-		respondWithError(w, http.StatusMethodNotAllowed, "method not allowed")
+		respondMethodNotAllowed(w, "GET", "method not allowed")
 		return
 	}
 	id := r.PathValue("id")
@@ -1826,7 +1826,7 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if r.Method != http.MethodGet {
-		respondWithError(w, http.StatusMethodNotAllowed, "method not allowed")
+		respondMethodNotAllowed(w, "GET, DELETE", "method not allowed")
 		return
 	}
 	n := 50

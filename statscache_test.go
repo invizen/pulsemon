@@ -763,12 +763,12 @@ func TestN1DNSCacheKeyCaseInsensitive(t *testing.T) {
 
 func TestN1CertTrackerKeyLowercased(t *testing.T) {
 	src := readSource(t, "http.go")
-	// Both hostKey construction sites (fresh-handshake read + cert write)
-	// must wrap the scheme://host key in strings.ToLower.
-	if n := strings.Count(src, "strings.ToLower(req.URL.Scheme + \"://\" + req.URL.Host)"); n != 2 {
-		t.Errorf("http.go has %d lowercased hostKey sites, want 2 (read + write) — a raw key re-splits the cert cache by host case (n1)", n)
+	// Both hostKey construction sites must delegate to certHostKey, which
+	// lowercases the key and normalizes default ports (read + write).
+	if n := strings.Count(src, "hostKey := certHostKey(req.URL)"); n != 2 {
+		t.Errorf("http.go has %d certHostKey call sites, want 2 (read + write) — a raw key re-splits the cert cache", n)
 	}
 	if strings.Contains(src, "hostKey := req.URL.Scheme + \"://\" + req.URL.Host\n") {
-		t.Error("http.go still builds a hostKey without strings.ToLower (n1)")
+		t.Error("http.go still builds a hostKey without certHostKey")
 	}
 }

@@ -150,9 +150,11 @@ func (pw *ProbeWorker) deriveStatus(ctx context.Context, c sensorConfig, lastSta
 		return "up"
 	}
 
-	// ERROR: down_after consecutive losses from the newest probe. (The
-	// newest probe is a loss here, so this and the up check are mutually
-	// exclusive.)
+	// ERROR: down_after consecutive losses from the newest probe. The up
+	// check above is conditional, so reaching this branch does not by itself
+	// prove recent[0] is a loss; the loop still counts only consecutive
+	// failures from recent[0] downward.
+	// History: docs/DECISIONS.md → n6-stale-comments
 	consec := 0
 	for _, r := range recent {
 		if isLost(r) {

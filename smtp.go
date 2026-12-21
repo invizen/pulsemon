@@ -517,7 +517,7 @@ func (pw *ProbeWorker) sendSMTPWith(ctx context.Context, cfg smtpConfig, subject
 		return fmt.Errorf("smtp DATA: %w", err)
 	}
 	// from is already normalized by smtpEnvelopeAddr; parsing it again is
-	// redundant and can disagree with the envelope. History: docs/DECISIONS.md -> m16-alert-transport-hardening.
+	// redundant and can disagree with the envelope. History: docs/DECISIONS.md -> n4-alert-transport-hardening.
 	domain := smtpMsgIDDomain(from, cfg.Host)
 
 	msgIDBytes := make([]byte, 16)
