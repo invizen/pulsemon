@@ -9163,6 +9163,8 @@ test pins the clock to the faked 05:30.
 
 ## gateway-canary (canary.go, canary_linux.go, canary_windows.go, alerts.go, probe.go, api_sensors.go, api.go, web/app.js, 2026-12-16)
 
+**Superseded (2026-12-21) in part:** by `canary-ever-reached-gate` — a nil target or a gateway that has never answered this process no longer engages path-down (sensor faults instead), and boot reconcile clears a stale mute in those cases; the reachable/unreachable reclassification and digest still stand.
+
 **Decision:** v1.5.2 gateway canary + auto path-down. A sensor error transition
 triggers a ping of the default gateway (single-flight; 3 quick retries ~2s
 apart). Gateway reachable → the error is the sensor's (normal alerting).
@@ -9631,8 +9633,8 @@ mute on no evidence.
 table), TestWindowsRouteDerivationLocaleIndependent (source pin: no
 English header match + CommandContext), TestCanaryRetryKeepsConfiguredTarget
 (recording ping stub: configured target across all retries),
-TestCanaryBootReconcileNilTargetKeepsMute (nil derivation: no ping, mute
-kept, re-engaged). Sabotage-verified: each vector restored -> the named
+TestCanaryBootReconcileNilTargetClearsMute (nil derivation: no ping,
+stale mute cleared; superseded 2026-12-21 by canary-ever-reached-gate). Sabotage-verified: each vector restored -> the named
 pin reds on its own assertion; tree MD5-verified restored.
 
 **Gate:** gofmt/vet clean (GOOS=windows vet included); full-package -race green.
@@ -10730,4 +10732,14 @@ restored.
 **Pinned by:** `TestN6StaleCommentsCorrected` reads every affected source through `readSource` and checks the corrected claims, pointer counts, and scoped supersession. Settings, status, History-pointer, and Windows-parenthetical sabotage vectors each fail the pin (`N6_SABOTAGE=PASS`).
 
 **Gate:** gofmt, Linux/Windows vet, Windows build, targeted race/doc pins, and sabotage green. Consolidated full two-package -race green (`pulsemon 640.399s`, `internal/store 12.667s`); independent review declined by user; CI remains pending.
+
+## canary-ever-reached-gate (canary.go, probe.go, api_settings.go, web/app.js, web/index.html, 2026-12-21)
+
+**Decision:** Path-down entry requires evidence the gateway can answer: `canaryState.everReached` latches on any successful `canaryPingOnce`, and `canaryClassify` enters only when `!ok && !wasDown && everReached`. A nil `canaryTarget` (no `canary_target`, derivation failed) or `canary_target="off"` (new, case-insensitive, normalized on PUT) classifies as a sensor fault, never unreachable. `canaryBootReconcile` clears a stale `canary_silent` flag when disabled or the target is nil instead of re-engaging; `ProbeWorker.Run` calls `canaryWarm` (one ping) after boot reconcile and before `syncSensors` to learn `everReached` before the first sensor error. A keepalive tick on a disabled canary exits path-down. The Settings modal gains a Gateway canary panel (empty = auto-derive, IPv4 = pin, `off` = disable) and the README documents the canary.
+
+**Why:** a gateway that never answers ICMP (firewalled router, VPC router) or a host with no derivable default route (on-link `default dev wg0`, policy routing, isolated VLAN) previously turned the first genuine sensor error into permanent path-down: fleet mute, every sensor displayed warning, keepalive pinging a dead/nil target every 30s, and the flag surviving restarts via boot reconcile. Nothing required the gateway to have ever answered, and there was no off switch (API-only, IPv4-only).
+
+**Pinned by:** `TestCanaryNeverReachedDoesNotEnterPathDown`, `TestCanaryNilTargetIsSensorFault`, `TestCanaryOffDisables`, `TestCanaryWarmLatchesEverReached`, `TestCanaryBootReconcileNilTargetClearsMute`, `TestCanaryBootReconcileOffClearsMute`, `TestCanaryTargetOffAccepted`, `TestCanaryRunWarmPrecedesSensorLoops`; frontend pin `canary_off_frontend.test.mjs`. Existing entry pins prime `everReached` via the fixture helper before asserting entry.
+
+**Gate:** gofmt, Linux/Windows vet, targeted `-race` pins, six-vector sabotage, and the frontend pin green. Consolidated full two-package `-race` union gate green (`pulsemon 651.611s`, `internal/store 12.881s`); CI remains pending.
 

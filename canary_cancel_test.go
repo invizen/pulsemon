@@ -87,6 +87,7 @@ func TestCanaryWorkerCancelAbortsSingleFlight(t *testing.T) {
 // keepalive from being started after the snapshot fails.
 func TestCanaryShutdownDuringSnapshotDoesNotPersistMute(t *testing.T) {
 	f := newCanaryFixture(t, false)
+	f.primeReached(t)
 	fcSensor(t, f.db, "cancel-snapshot", "cancel-snapshot", "active")
 	runCtx, runCancel := context.WithCancel(context.Background())
 	f.pw.runCtx = runCtx

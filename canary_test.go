@@ -11,6 +11,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -62,6 +63,20 @@ func (f *canaryFixture) setting(t *testing.T) string {
 	return f.db.GetSetting(canarySilentSetting)
 }
 
+// primeReached latches everReached with one successful gateway answer,
+// then drops the gateway again, so the NEXT classify is a post-evidence
+// failure and may enter path-down. The ping counter is reset so entry
+// assertions count only the entry check's pings.
+func (f *canaryFixture) primeReached(t *testing.T) {
+	t.Helper()
+	f.gwUp.Store(true)
+	if !f.pw.canaryClassify(context.Background()) {
+		t.Fatal("prime: gateway answer must classify reachable")
+	}
+	f.gwUp.Store(false)
+	f.pings.Store(0)
+}
+
 func TestCanaryReachableGatewayNoPathDown(t *testing.T) {
 	f := newCanaryFixture(t, true)
 	ctx := context.Background()
@@ -81,6 +96,7 @@ func TestCanaryReachableGatewayNoPathDown(t *testing.T) {
 
 func TestCanaryUnreachableEngagesPathDown(t *testing.T) {
 	f := newCanaryFixture(t, false)
+	f.primeReached(t)
 	fcSensor(t, f.db, "c1", "sensor-one", "active")
 	fcSensor(t, f.db, "c2", "sensor-two", "active")
 	fcSensor(t, f.db, "c3", "sensor-three", "paused") // paused: out of the baseline
@@ -110,6 +126,7 @@ func TestCanaryUnreachableEngagesPathDown(t *testing.T) {
 
 func TestCanaryEntryRetriesThreePings(t *testing.T) {
 	f := newCanaryFixture(t, false)
+	f.primeReached(t)
 	f.pw.canaryClassify(context.Background())
 	if got := f.pings.Load(); got != canaryRetries {
 		t.Fatalf("entry pings = %d, want %d (one lost ping must not reclassify)", got, canaryRetries)
@@ -118,6 +135,7 @@ func TestCanaryEntryRetriesThreePings(t *testing.T) {
 
 func TestCanarySingleFlight(t *testing.T) {
 	f := newCanaryFixture(t, false)
+	f.primeReached(t)
 	ctx := context.Background()
 	var wg sync.WaitGroup
 	results := make([]bool, 2)
@@ -150,6 +168,7 @@ func TestCanarySingleFlight(t *testing.T) {
 // for both shapes (unreachable), so elapsed is the only observable.
 func TestCanarySingleFlightBroadcast(t *testing.T) {
 	f := newCanaryFixture(t, false)
+	f.primeReached(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 	const n = 4
@@ -198,7 +217,7 @@ func TestCanaryCheckOnTransitionGuard(t *testing.T) {
 	}
 	pw.reloadAlertSettings()
 	// Already down: the keepalive owns the cadence, checks are skipped.
-	f.gwUp.Store(false)
+	f.primeReached(t)
 	pw.canaryClassify(context.Background()) // engages path-down
 	if !pw.canaryDown() {
 		t.Fatal("setup: path-down must be engaged")
@@ -242,6 +261,7 @@ func TestCanaryExitSendsOneDigestCard(t *testing.T) {
 		}
 
 		ctx := context.Background()
+		f.primeReached(t)
 		f.pw.canaryClassify(ctx) // gateway down -> path-down ON, baseline d1..d3
 		if !f.pw.canaryDown() {
 			t.Fatal("setup: path-down must be engaged")
@@ -300,6 +320,7 @@ func TestCanaryDigestFallsBackToStatusWithoutFreshResult(t *testing.T) {
 		}
 
 		ctx := context.Background()
+		f.primeReached(t)
 		f.pw.canaryClassify(ctx) // path-down ON, baseline s1+s2
 		f.gwUp.Store(true)
 		f.pw.canaryExit(ctx)
@@ -319,6 +340,7 @@ func TestCanaryDigestFallsBackToStatusWithoutFreshResult(t *testing.T) {
 func TestCanaryKeepaliveExitsOnFirstSuccess(t *testing.T) {
 	f := newCanaryFixture(t, false)
 	fcSensor(t, f.db, "k1", "keepalive-one", "active")
+	f.primeReached(t)
 	ctx := context.Background()
 	f.pw.canaryClassify(ctx) // engage; keepalive goroutine starts
 	if !f.pw.canaryDown() {
@@ -383,6 +405,7 @@ func TestCanaryBootReconcile(t *testing.T) {
 func TestCanaryManualUnmuteKeepsCanaryEngaged(t *testing.T) {
 	f := newCanaryFixture(t, false)
 	fcSensor(t, f.db, "m1", "manual-one", "active")
+	f.primeReached(t)
 	ctx := context.Background()
 	f.pw.canaryClassify(ctx) // path-down ON
 	// Operator clears the mute manually while the gateway is still down:
@@ -417,6 +440,9 @@ func TestCanaryOverlayInSensorsAPI(t *testing.T) {
 	pw.canaryPing = func(ctx context.Context, ip net.IP) bool { return false }
 	pw.canaryRetryGapOverride = time.Millisecond
 	pw.canaryKeepEveryOverride = 20 * time.Millisecond
+	pw.canary.mu.Lock()
+	pw.canary.everReached = true // gateway answered earlier this process
+	pw.canary.mu.Unlock()
 	srv := NewServer(db, pw)
 	httpSrv := httptest.NewServer(srv.authGate())
 	defer httpSrv.Close()
@@ -507,6 +533,34 @@ func TestCanaryTargetSettingPut(t *testing.T) {
 	}
 }
 
+// TestCanaryTargetOffAccepted: "off" (any case, padded) is a valid
+// canary_target and stores normalized as "off".
+func TestCanaryTargetOffAccepted(t *testing.T) {
+	db := fcDB(t)
+	if err := db.SetSetting("auth_bootstrapped", "1"); err != nil {
+		t.Fatal(err)
+	}
+	srv := NewServer(db, NewProbeWorker(db))
+	httpSrv := httptest.NewServer(srv.authGate())
+	defer httpSrv.Close()
+	for _, raw := range []string{"off", " OFF ", "Off"} {
+		req, _ := http.NewRequest(http.MethodPut, httpSrv.URL+"/api/settings",
+			strings.NewReader(`{"canary_target":`+strconv.Quote(raw)+`}`))
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("canary_target=%q: status = %d, want 200", raw, resp.StatusCode)
+		}
+		if got := db.GetSetting("canary_target"); got != "off" {
+			t.Fatalf("canary_target=%q: stored = %q, want off", raw, got)
+		}
+	}
+}
+
 func TestCanaryDigestRender(t *testing.T) {
 	since := time.Now().Add(-45 * time.Minute)
 	names := make([]canarySensorRef, 10)
@@ -548,6 +602,7 @@ func TestCanaryDigestRender(t *testing.T) {
 // meant a second keepalive overwriting since/entry.
 func TestCanaryEntryTransitionUnderSingleFlightLock(t *testing.T) {
 	f := newCanaryFixture(t, false)
+	f.primeReached(t)
 	var downAtHook bool
 	var reprobe bool
 	canaryEntryGapHook = func() {
@@ -575,6 +630,7 @@ func TestCanaryEntryTransitionUnderSingleFlightLock(t *testing.T) {
 // is no longer its own.
 func TestCanaryStaleExitCannotClobberReentry(t *testing.T) {
 	f := newCanaryFixture(t, false)
+	f.primeReached(t)
 	fcSensor(t, f.db, "x1", "stale-one", "active")
 	f.db.Exec(`UPDATE sensors SET status = 'error'`)
 	// Slow digest: the exit's async flow is still mid-round when the
@@ -617,6 +673,7 @@ func TestCanaryStaleExitCannotClobberReentry(t *testing.T) {
 // boot — clearing it mid-shutdown erases the flag the next boot needs.
 func TestCanaryExitSkipsUnmuteOnShutdown(t *testing.T) {
 	f := newCanaryFixture(t, false)
+	f.primeReached(t)
 	fcSensor(t, f.db, "y1", "shutdown-one", "active")
 	ctx := context.Background()
 	if f.pw.canaryClassify(ctx) {
@@ -641,6 +698,7 @@ func TestCanaryExitSkipsUnmuteOnShutdown(t *testing.T) {
 // alertWG.Wait) and outlives Run into db.Close.
 func TestCanaryKeepaliveRidesRunCtx(t *testing.T) {
 	f := newCanaryFixture(t, false)
+	f.primeReached(t)
 	runCtx, runCancel := context.WithCancel(context.Background())
 	t.Cleanup(runCancel)
 	f.pw.runCtx = runCtx
@@ -676,6 +734,7 @@ func TestCanaryKeepaliveRidesRunCtx(t *testing.T) {
 // must not stall behind it.
 func TestCanarySnapshotOutsideCanaryLock(t *testing.T) {
 	f := newCanaryFixture(t, false)
+	f.primeReached(t)
 	inSnapshot := make(chan struct{})
 	release := make(chan struct{})
 	canarySnapshotSeam = func() {
@@ -743,13 +802,18 @@ func TestCanaryRetryKeepsConfiguredTarget(t *testing.T) {
 	}
 }
 
-// TestCanaryBootReconcileNilTargetKeepsMute: boot reconcile must not ping
-// a nil target (no canary_target, derivation failed). "Unreachable" is
-// the only honest verdict then: the mute stays and path-down re-engages.
-func TestCanaryBootReconcileNilTargetKeepsMute(t *testing.T) {
+// TestCanaryBootReconcileNilTargetClearsMute: boot reconcile must not
+// ping a nil target (no canary_target, derivation failed). With no
+// derivable gateway there is no evidence of path-down, so the stale
+// mute is cleared instead of re-engaging path-down forever.
+func TestCanaryBootReconcileNilTargetClearsMute(t *testing.T) {
 	f := newCanaryFixture(t, false)
 	f.pw.canaryGw = func() (net.IP, error) { return nil, nil }
 	if err := f.db.SetSetting(canarySilentSetting, "1"); err != nil {
+		t.Fatal(err)
+	}
+	// A stale mute must not survive a boot with no derivable gateway.
+	if err := f.db.SetSetting(canaryTargetSetting, ""); err != nil {
 		t.Fatal(err)
 	}
 	pinged := 0
@@ -761,11 +825,122 @@ func TestCanaryBootReconcileNilTargetKeepsMute(t *testing.T) {
 	if pinged != 0 {
 		t.Fatal("boot reconcile pinged an unnameable target (nil IP)")
 	}
-	if got := f.setting(t); got != "1" {
-		t.Fatalf("canary_silent = %q: an unverifiable boot must keep the mute for the next reconcile", got)
+	if got := f.setting(t); got != "0" {
+		t.Fatalf("canary_silent = %q: a nil-target boot must clear the stale mute", got)
+	}
+	if f.pw.canaryDown() {
+		t.Fatal("nil-target boot must not re-engage path-down")
+	}
+}
+
+// TestCanaryNeverReachedDoesNotEnterPathDown: a gateway that never
+// answers ICMP (firewalled router) must not engage path-down on the
+// first sensor error. Only after the gateway has answered once in this
+// process does a later failure prove path-down.
+func TestCanaryNeverReachedDoesNotEnterPathDown(t *testing.T) {
+	f := newCanaryFixture(t, false)
+	if f.pw.canaryClassify(context.Background()) {
+		t.Fatal("setup: unreachable gateway must report unreachable")
+	}
+	if f.pw.canaryDown() {
+		t.Fatal("never-reached gateway: first failure must not engage path-down")
+	}
+	if got := f.setting(t); got == "1" {
+		t.Fatal("never-reached gateway: canary_silent must not be set")
+	}
+	// The gateway answers once: everReached latches.
+	f.gwUp.Store(true)
+	if !f.pw.canaryClassify(context.Background()) {
+		t.Fatal("gateway answer must classify reachable")
+	}
+	// Now a failure is evidence: path-down engages.
+	f.gwUp.Store(false)
+	if f.pw.canaryClassify(context.Background()) {
+		t.Fatal("post-evidence failure must report unreachable")
 	}
 	if !f.pw.canaryDown() {
-		t.Fatal("unverifiable boot must re-engage path-down")
+		t.Fatal("post-evidence failure must engage path-down")
+	}
+}
+
+// TestCanaryNilTargetIsSensorFault: no derivable gateway classifies as
+// reachable (sensor fault), never as path-down, and pings nothing.
+func TestCanaryNilTargetIsSensorFault(t *testing.T) {
+	f := newCanaryFixture(t, false)
+	f.pw.canaryGw = func() (net.IP, error) { return nil, nil }
+	if !f.pw.canaryClassify(context.Background()) {
+		t.Fatal("nil target must classify as sensor fault (reachable verdict)")
+	}
+	if f.pw.canaryDown() {
+		t.Fatal("nil target must not engage path-down")
+	}
+	if got := f.pings.Load(); got != 0 {
+		t.Fatalf("nil target pinged %d times, want 0", got)
+	}
+}
+
+// TestCanaryOffDisables: canary_target="off" disables the canary —
+// classify reports sensor faults and no path-down engages.
+func TestCanaryOffDisables(t *testing.T) {
+	f := newCanaryFixture(t, false)
+	if err := f.db.SetSetting(canaryTargetSetting, "off"); err != nil {
+		t.Fatal(err)
+	}
+	if !f.pw.canaryDisabled(context.Background()) {
+		t.Fatal("canary_target=off must report disabled")
+	}
+	if f.pw.canaryTarget(context.Background()) != nil {
+		t.Fatal("disabled canary must have no target")
+	}
+	if !f.pw.canaryClassify(context.Background()) {
+		t.Fatal("disabled canary must classify as sensor fault")
+	}
+	if f.pw.canaryDown() {
+		t.Fatal("disabled canary must not engage path-down")
+	}
+}
+
+// TestCanaryWarmLatchesEverReached: the Run warm ping lets the first
+// sensor error after a reachable boot engage path-down on failure.
+func TestCanaryWarmLatchesEverReached(t *testing.T) {
+	f := newCanaryFixture(t, true)
+	f.pw.canaryWarm(context.Background())
+	f.pw.canary.mu.Lock()
+	latched := f.pw.canary.everReached
+	f.pw.canary.mu.Unlock()
+	if !latched {
+		t.Fatal("canaryWarm with a reachable gateway must latch everReached")
+	}
+	f.gwUp.Store(false)
+	if f.pw.canaryClassify(context.Background()) {
+		t.Fatal("post-warm failure must report unreachable")
+	}
+	if !f.pw.canaryDown() {
+		t.Fatal("post-warm failure must engage path-down")
+	}
+}
+
+// TestCanaryBootReconcileOffClearsMute: canary_target="off" at boot
+// clears a stale mute without pinging.
+func TestCanaryBootReconcileOffClearsMute(t *testing.T) {
+	f := newCanaryFixture(t, false)
+	if err := f.db.SetSetting(canarySilentSetting, "1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.db.SetSetting(canaryTargetSetting, "off"); err != nil {
+		t.Fatal(err)
+	}
+	pinged := 0
+	f.pw.canaryPing = func(ctx context.Context, ip net.IP) bool { pinged++; return false }
+	f.pw.canaryBootReconcile(context.Background())
+	if pinged != 0 {
+		t.Fatal("disabled canary must not ping at boot")
+	}
+	if got := f.setting(t); got != "0" {
+		t.Fatalf("canary_silent = %q, want 0 after disabled boot", got)
+	}
+	if f.pw.canaryDown() {
+		t.Fatal("disabled boot must not engage path-down")
 	}
 }
 
@@ -798,6 +973,7 @@ func TestCanaryDigestRespectsAlertsGate(t *testing.T) {
 		fcProviders(t, f.db, map[string]string{"discord": srv.URL})
 		f.pw.reloadAlertSettings()
 		ctx := context.Background()
+		f.primeReached(t)
 		if f.pw.canaryClassify(ctx) {
 			t.Fatal("setup: unreachable gateway must report unreachable")
 		}
@@ -861,6 +1037,7 @@ func TestCanaryProbeRoundSkipsInactive(t *testing.T) {
 	f.db.Exec(`UPDATE sensors SET target = '10.0.0.1' WHERE id = 'p1'`)
 	f.db.Exec(`UPDATE sensors SET target = '10.0.0.2' WHERE id = 'p2'`)
 	ctx := context.Background()
+	f.primeReached(t)
 	if f.pw.canaryClassify(ctx) {
 		t.Fatal("setup: unreachable gateway must report unreachable")
 	}

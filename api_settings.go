@@ -162,7 +162,7 @@ type settingsPutReq struct {
 	AllowUnauth *bool                 `json:"allow_unauth_update"`
 	// CanaryTarget overrides the gateway canary's auto-derived default
 	// route (v1.5.2): nil = keep, "" = clear (back to auto-derive),
-	// else a valid IPv4.
+	// "off" = disable the canary, else a valid IPv4.
 	CanaryTarget *string `json:"canary_target"`
 }
 
@@ -207,12 +207,17 @@ func (s *Server) validateSettingsPut(w http.ResponseWriter, r *http.Request, req
 		// "::ffff:10.0.0.1" through, which is an IPv6 literal the
 		// canary would then dial as a mapped address. netip.Is4() is
 		// false for the mapped form (Is4In6), the strict IPv4 answer.
+		// "off" (case-insensitive) disables the canary outright.
+		// History: docs/DECISIONS.md → canary-ever-reached-gate
 		ct := strings.TrimSpace(*req.CanaryTarget)
-		if addr, err := netip.ParseAddr(ct); err != nil || !addr.Is4() {
-			respondWithError(w, http.StatusBadRequest, "canary_target must be an IPv4 address (empty = auto-derive)")
+		if canaryDisabledValue(ct) {
+			*req.CanaryTarget = "off"
+		} else if addr, err := netip.ParseAddr(ct); err != nil || !addr.Is4() {
+			respondWithError(w, http.StatusBadRequest, "canary_target must be an IPv4 address, \"off\", or empty (empty = auto-derive)")
 			return nil, nil, false
+		} else {
+			*req.CanaryTarget = ct // validation and the in-tx write agree
 		}
-		*req.CanaryTarget = ct // validation and the in-tx write agree
 	}
 	// alert_filter items are tag names (scope=tags) or sensor ids
 	// (scope=sensors): bound and validate them like every other field in

@@ -277,6 +277,21 @@ its most recent probes, checked in this order:
   afterwards. Recurring maintenance windows drive this automatically —
   see **Scheduled windows & Do Not Disturb** below.
 
+### Gateway canary (path-down)
+
+When a sensor errors, pulsemon first pings its own default gateway. A
+reachable gateway means the sensor itself is at fault (normal alerting);
+an unreachable gateway means pulsemon's own path is down, so delivery
+mutes fleet-wide, active sensors display **warning** (unknown, not
+up/down), and recovery sends one digest card instead of a per-sensor
+wave. The gateway is auto-derived from the default route; **Settings →
+Gateway canary** (`canary_target`) can pin it to an IPv4 address, or set
+it to `off` to disable the canary entirely. Path-down only engages
+after the gateway has answered at least once in the current process, so
+a gateway that never answers ICMP or a host with no derivable default
+route never wedges the install in path-down — sensor errors stay sensor
+faults.
+
 ### Scheduled windows & Do Not Disturb
 
 Two schedulers, both configured in the Alerts modal:

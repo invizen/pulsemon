@@ -77,6 +77,12 @@ type canaryState struct {
 	// carries the epoch it left under and refuses to unmute once the
 	// counter has moved: a newer entry owns the mute now.
 	epoch uint64
+	// everReached records that the gateway answered at least once this
+	// process. An unreachable verdict before any answer proves nothing:
+	// a gateway that never answers ICMP (firewalled router, VPC router)
+	// or no derivable gateway at all must not wedge path-down on the
+	// first sensor error. History: docs/DECISIONS.md → canary-ever-reached-gate
+	everReached bool
 }
 
 // canaryCall is one in-flight single-flight check. Waiters close over the
@@ -197,7 +203,11 @@ func (pw *ProbeWorker) canaryClassify(ctx context.Context) bool {
 	cw.checking = false
 	cw.active = nil
 	wasDown := cw.down
-	entering := !ok && !wasDown
+	// Only a gateway that has answered at least once this process can
+	// prove path-down: before that, an unreachable verdict is
+	// indistinguishable from a gateway that never answers ICMP or a
+	// host with no derivable default route (see canaryProbe).
+	entering := !ok && !wasDown && cw.everReached
 	var myEpoch uint64
 	if entering {
 		// The entry transition commits UNDER the single-flight lock, in
@@ -235,14 +245,21 @@ func (pw *ProbeWorker) canaryClassify(ctx context.Context) bool {
 // re-derives the target via canaryTarget (the configured canary_target
 // when set, else the default route): a NIC rename (the zenpve outage)
 // moves the gateway, and pinging the old IP would read "path down" forever
-// after the new path is live.
+// after the new path is live. A disabled canary or a nil target is
+// canary-unavailable, not unreachable: the sensor error stays a sensor
+// fault, exactly like a dead ICMP engine.
+// History: docs/DECISIONS.md → canary-ever-reached-gate
 func (pw *ProbeWorker) canaryProbe(ctx context.Context) bool {
-	if EngineDead() {
-		// The ICMP engine itself is broken — that is not a path failure.
-		// Sensor errors classify as sensor faults (pre-canary behavior).
+	if EngineDead() || pw.canaryDisabled(ctx) {
+		// The ICMP engine itself is broken, or the operator disabled the
+		// canary — neither is a path failure. Sensor errors classify as
+		// sensor faults (pre-canary behavior).
 		return true
 	}
 	target := pw.canaryTarget(ctx)
+	if target == nil {
+		return true // canary unavailable: sensor errors stay sensor errors
+	}
 	for i := 0; i < canaryRetries; i++ {
 		if i > 0 {
 			select {
@@ -252,7 +269,7 @@ func (pw *ProbeWorker) canaryProbe(ctx context.Context) bool {
 			}
 		}
 		if target == nil {
-			return false // no gateway derivable: treat as unreachable
+			return true // re-derivation lost the gateway: unavailable, not unreachable
 		}
 		if pw.canaryPingOnce(ctx, target) {
 			return true
@@ -268,27 +285,61 @@ func (pw *ProbeWorker) canaryProbe(ctx context.Context) bool {
 // whole engine leg in tests; production pings through the shared ICMP
 // engine. A Broken engine result counts as unreachable only when the engine
 // is not already reported dead (EngineDead guards that at canaryProbe).
+// Any success latches everReached: it is the only evidence that an
+// unreachable verdict later means path-down rather than a gateway that
+// never answers ICMP.
+// History: docs/DECISIONS.md → canary-ever-reached-gate
 func (pw *ProbeWorker) canaryPingOnce(ctx context.Context, ip net.IP) bool {
+	var ok bool
 	if pw.canaryPing != nil {
-		return pw.canaryPing(ctx, ip)
+		ok = pw.canaryPing(ctx, ip)
+	} else {
+		e, err := SharedEngine(ctx)
+		if err != nil {
+			return false
+		}
+		c, cancel := context.WithTimeout(ctx, canaryPingTimeout)
+		defer cancel()
+		res := e.Ping(c, ip, canaryPingTimeout)
+		ok = !res.Lost
 	}
-	e, err := SharedEngine(ctx)
-	if err != nil {
+	if ok {
+		cw := &pw.canary
+		cw.mu.Lock()
+		cw.everReached = true
+		cw.mu.Unlock()
+	}
+	return ok
+}
+
+// canaryDisabled reports whether the operator set canary_target to "off":
+// the canary is disabled fleet-wide and sensor errors stay sensor faults.
+// History: docs/DECISIONS.md → canary-ever-reached-gate
+func (pw *ProbeWorker) canaryDisabled(ctx context.Context) bool {
+	if pw.db == nil {
 		return false
 	}
-	c, cancel := context.WithTimeout(ctx, canaryPingTimeout)
-	defer cancel()
-	res := e.Ping(c, ip, canaryPingTimeout)
-	return !res.Lost
+	return canaryDisabledValue(pw.db.GetSettingCtx(ctx, canaryTargetSetting))
+}
+
+// canaryDisabledValue is the pure form of canaryDisabled (trimmed,
+// case-insensitive "off").
+func canaryDisabledValue(v string) bool {
+	return strings.EqualFold(strings.TrimSpace(v), "off")
 }
 
 // canaryTarget resolves the canary target: the canary_target setting when
 // it is a strict IPv4 address (IPv4-mapped IPv6 is rejected), else the
-// derived default gateway.
+// derived default gateway. "off" disables the canary and yields nil
+// (unavailable, never unreachable).
 // History: docs/DECISIONS.md → n3-protocol-parsing-edges
+// History: docs/DECISIONS.md → canary-ever-reached-gate
 func (pw *ProbeWorker) canaryTarget(ctx context.Context) net.IP {
 	if pw.db != nil {
 		if v := pw.db.GetSettingCtx(ctx, canaryTargetSetting); v != "" {
+			if canaryDisabledValue(v) {
+				return nil
+			}
 			if addr, err := netip.ParseAddr(v); err == nil && addr.Is4() {
 				ip := addr.As4()
 				return net.IP(ip[:])
@@ -317,6 +368,11 @@ func (pw *ProbeWorker) deriveGateway(ctx context.Context) net.IP {
 // re-engage path-down (fresh baseline, keepalive) so the flag is never
 // orphaned. A stale mute with no one to clear it would silence the fleet
 // forever. Called from Run before the first sensor errors arrive.
+// A disabled canary or a nil target (no canary_target set, derivation
+// failed) cannot prove path-down: the stale flag is cleared instead of
+// re-engaged, so a host with no derivable gateway does not wedge muted
+// for the life of the install.
+// History: docs/DECISIONS.md → canary-ever-reached-gate
 func (pw *ProbeWorker) canaryBootReconcile(ctx context.Context) {
 	if pw.db == nil {
 		return
@@ -327,11 +383,20 @@ func (pw *ProbeWorker) canaryBootReconcile(ctx context.Context) {
 	if pw.canaryDown() {
 		return // already engaged this process
 	}
-	// A nil target (no canary_target set, derivation failed) cannot be
-	// pinged: "unreachable" is the only honest verdict, so the mute stays
-	// and path-down re-engages for the next reconcile.
+	if pw.canaryDisabled(ctx) {
+		pw.clearCanarySilent(ctx, "canary disabled (canary_target=off)")
+		return
+	}
 	target := pw.canaryTarget(ctx)
-	reachable := target != nil && pw.canaryPingOnce(ctx, target)
+	if target == nil {
+		// No gateway derivable: there is no evidence of path-down, so
+		// re-engaging would mute the fleet on a guess. Clear the stale
+		// flag; sensor errors stay sensor faults until a target exists
+		// and has answered.
+		pw.clearCanarySilent(ctx, "no gateway derivable")
+		return
+	}
+	reachable := pw.canaryPingOnce(ctx, target)
 	// A sensor entry may have won the race while the boot ping was in
 	// flight. Its newer path-down owns the mute and must not be cleared.
 	// History: docs/DECISIONS.md → canary-entry-epoch-guard.
@@ -339,12 +404,7 @@ func (pw *ProbeWorker) canaryBootReconcile(ctx context.Context) {
 		return
 	}
 	if reachable {
-		if err := pw.db.SetSetting(canarySilentSetting, "0"); err != nil {
-			log.Printf("canary: boot reconcile failed to clear %s: %v", canarySilentSetting, err)
-			return
-		}
-		pw.reloadAlertSettings()
-		log.Printf("canary: cleared stale %s at boot (gateway reachable)", canarySilentSetting)
+		pw.clearCanarySilent(ctx, "gateway reachable")
 		return
 	}
 	cw := &pw.canary
@@ -361,6 +421,34 @@ func (pw *ProbeWorker) canaryBootReconcile(ctx context.Context) {
 	cw.mu.Unlock()
 	pw.startCanaryKeepalive()
 	log.Printf("canary: boot mid-outage — path-down re-engaged; keepalive running")
+}
+
+// clearCanarySilent unmutes a stale canary_silent flag and reloads the
+// alert snapshot. A write failure leaves the flag in place for the next
+// reconcile rather than claiming the mute cleared.
+// History: docs/DECISIONS.md → canary-ever-reached-gate
+func (pw *ProbeWorker) clearCanarySilent(ctx context.Context, why string) {
+	if err := pw.db.SetSetting(canarySilentSetting, "0"); err != nil {
+		log.Printf("canary: boot reconcile failed to clear %s (%s): %v", canarySilentSetting, why, err)
+		return
+	}
+	pw.reloadAlertSettings()
+	log.Printf("canary: cleared stale %s at boot (%s)", canarySilentSetting, why)
+}
+
+// canaryWarm pings the gateway once at Run startup so everReached is
+// learned before the first sensor error can classify. One ping, not the
+// 3-retry classify probe: a dead gateway must not delay the first sensor
+// sync by the full retry budget. A success latches everReached through
+// canaryPingOnce; a failure leaves the gate closed until some ping lands.
+// History: docs/DECISIONS.md → canary-ever-reached-gate
+func (pw *ProbeWorker) canaryWarm(ctx context.Context) {
+	if pw.db == nil || pw.canaryDisabled(ctx) {
+		return
+	}
+	if target := pw.canaryTarget(ctx); target != nil {
+		pw.canaryPingOnce(ctx, target)
+	}
 }
 
 // canaryEnter completes the path-down entry canaryClassify committed
@@ -443,6 +531,12 @@ func (pw *ProbeWorker) canaryKeepalive(ctx context.Context) {
 			return
 		case <-t.C:
 			if !pw.canaryDown() {
+				return
+			}
+			// Operator disabled the canary mid-outage: end path-down
+			// instead of pinging nothing forever.
+			if pw.canaryDisabled(ctx) {
+				pw.canaryExit(ctx)
 				return
 			}
 			target := pw.canaryTarget(ctx)

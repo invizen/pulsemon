@@ -61,7 +61,7 @@ const ACT = {
   undismissUpdate, dismissUpdate, copyCmd, removeAuthUser, toggleScopeItem,
   toggleProvider, testWebhook, clearFilters, setType,
   schedFormToggle, schedToggle, schedDelete,
-  silentFormToggle, silentToggle, silentDelete
+  silentFormToggle, silentToggle, silentDelete, saveCanaryTarget
 };
 document.addEventListener('click', e => {
   const el = e.target.closest ? e.target.closest('[data-act]') : null;
@@ -97,7 +97,7 @@ let authState = null;
 let meIsAdmin = true;
 function applyAdminVisibility() {
   const hide = !meIsAdmin;
-  for (const id of ['alerts-btn', 'settings-btn', 'update-pill', 'tls-panel', 'maint-section', 'new-sensor-btn', 'empty-add-btn', 'clear-hist-btn', 'clear-activity-btn', 'unauth-update-row']) {
+  for (const id of ['alerts-btn', 'settings-btn', 'update-pill', 'tls-panel', 'maint-section', 'canary-section', 'new-sensor-btn', 'empty-add-btn', 'clear-hist-btn', 'clear-activity-btn', 'unauth-update-row']) {
     const el = $(id);
     if (el) el.classList.toggle('hidden', hide);
   }
@@ -1452,6 +1452,8 @@ async function openSettings() {
     const s = await api('/api/settings');
     SETTINGS = s;
     setMaintUI(SETTINGS.maintenance_mode === true);
+    const canaryEl = $('f-canary-target');
+    if (canaryEl) canaryEl.value = s.canary_target || '';
     loadSchedWindows();
     renderTLSStatus(s.tls);
     renderAuthPanel();
@@ -1463,6 +1465,18 @@ async function openSettings() {
   checkUpdate(false);  // keep the Version row current when Settings opens
 }
 function closeSettings() { $('settings-backdrop').classList.add('hidden'); }
+
+// Gateway canary target: empty = auto-derive, IPv4 = pin, "off" = disable.
+async function saveCanaryTarget() {
+  const el = $('f-canary-target');
+  if (!el) return;
+  try {
+    const r = await api('/api/settings', { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ canary_target: el.value.trim() }) });
+    SETTINGS = r;
+    el.value = r.canary_target || '';
+    setMsg('gateway canary saved', 'ok');
+  } catch (e) { setMsg(e.message, 'bad'); }
+}
 
 async function openAlerts() {
   // A cancelled (or prior-session) scope draft must not overwrite fresh
