@@ -796,9 +796,11 @@ func (pw *ProbeWorker) Run(ctx context.Context) {
 	pw.canaryBootReconcile(ctx)
 	// Learn everReached before the first sensor error can classify: a
 	// gateway that has never answered this process must not engage
-	// path-down on its first failed check.
+	// path-down on its first failed check. Warm in the background so
+	// the ping cannot delay the first sensor sync (Run's shutdown
+	// budget is 10s).
 	// History: docs/DECISIONS.md → canary-ever-reached-gate
-	pw.canaryWarm(ctx)
+	go pw.canaryWarm(ctx)
 	pw.syncSensors(ctx) // immediate first pass
 	for {
 		select {

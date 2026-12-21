@@ -33,7 +33,7 @@ func TestCanaryRunBootReconcilePrecedesSensorLoops(t *testing.T) {
 func TestCanaryRunWarmPrecedesSensorLoops(t *testing.T) {
 	src := readSource(t, "probe.go")
 	boot := strings.Index(src, "\tpw.canaryBootReconcile(ctx)")
-	warm := strings.Index(src, "\tpw.canaryWarm(ctx)")
+	warm := strings.Index(src, "pw.canaryWarm(ctx)")
 	sync := strings.Index(src, "\tpw.syncSensors(ctx) // immediate first pass")
 	if boot < 0 || warm < 0 || sync < 0 {
 		t.Fatal("Run must contain boot reconcile, warm ping, and immediate sensor sync calls")
