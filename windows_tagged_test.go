@@ -63,6 +63,28 @@ func TestM12_WindowsBrokenSendErr(t *testing.T) {
 	}
 }
 
+// TestM6WindowsTransientRecvErrors pins the platform classifier used by
+// both Windows receive loops, including the raw reader in ping.go.
+func TestM6WindowsTransientRecvErrors(t *testing.T) {
+	for _, err := range []error{
+		windows.WSAECONNRESET,
+		windows.WSAEMSGSIZE,
+		windows.WSAENOBUFS,
+		windows.WSAEINTR,
+		windows.WSAEWOULDBLOCK,
+		&os.SyscallError{Syscall: "recvfrom", Err: windows.WSAECONNRESET},
+	} {
+		if !isPlatformTransientRecvErr(err) {
+			t.Errorf("%v should be transient and retryable", err)
+		}
+	}
+	for _, err := range []error{windows.WSAENOTSOCK, windows.WSAETIMEDOUT, net.ErrClosed} {
+		if isPlatformTransientRecvErr(err) {
+			t.Errorf("%v must not be treated as a retryable receive error", err)
+		}
+	}
+}
+
 // ---- consolidated from windows_service_win_test.go ----
 
 // These pins exercise the Windows restart seams. They COMPILE on the Linux

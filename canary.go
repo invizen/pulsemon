@@ -623,50 +623,71 @@ func (pw *ProbeWorker) canaryProbeRound(ctx context.Context, entry []canarySenso
 	roundCtx, cancel := context.WithTimeout(ctx, pw.canaryRoundDeadline())
 	defer cancel()
 	out := make(map[string]bool, len(entry))
+	ids := make([]string, len(entry))
+	for i, e := range entry {
+		ids[i] = e.id
+	}
+	configs, err := pw.db.SensorProbeConfigsFor(roundCtx, ids)
+	if err != nil {
+		log.Printf("canary: digest config batch failed: %v", err)
+		return out
+	}
+	type canaryProbeTarget struct {
+		id, target, probeType string
+		timeout               time.Duration
+	}
+	targets := make([]canaryProbeTarget, 0, len(entry))
+	for _, e := range entry {
+		cfg, ok := configs[e.id]
+		if !ok {
+			continue // deleted, paused, or unreadable: no fresh result
+		}
+		timeout := time.Duration(cfg.TimeoutMS) * time.Millisecond
+		if timeout <= 0 {
+			timeout = pingNowTimeout
+		}
+		targets = append(targets, canaryProbeTarget{id: e.id, target: cfg.Target, probeType: cfg.Type, timeout: timeout})
+	}
+	workers := min(len(targets), canaryRoundConcurrency)
+	if workers == 0 {
+		return out
+	}
+	jobs := make(chan canaryProbeTarget, len(targets))
+	for _, target := range targets {
+		jobs <- target
+	}
+	close(jobs)
+
 	var mu sync.Mutex
 	var wg sync.WaitGroup
-	sem := make(chan struct{}, canaryRoundConcurrency)
-	for _, e := range entry {
-		wg.Add(1)
-		go func(e canarySensorRef) {
+	wg.Add(workers)
+	for i := 0; i < workers; i++ {
+		go func() {
 			defer wg.Done()
-			// A panic in one sensor's probe must not take the process
-			// down: recover, log, leave the sensor without a fresh
-			// result (the caller falls back to derived status).
-			defer func() {
-				if r := recover(); r != nil {
-					log.Printf("canary: digest round panic on sensor %s: %v", e.id, r)
+			for target := range jobs {
+				if roundCtx.Err() != nil {
+					continue
 				}
-			}()
-			select {
-			case sem <- struct{}{}:
-			case <-roundCtx.Done():
-				return // deadline: queued behind the bound; no fresh result
+				func() {
+					// A panic in one sensor's probe must not take the
+					// process down or stop the other workers.
+					defer func() {
+						if r := recover(); r != nil {
+							log.Printf("canary: digest round panic on sensor %s: %v", target.id, r)
+						}
+					}()
+					o := pw.runProbe(roundCtx, target.probeType, target.target, target.timeout)
+					if roundCtx.Err() != nil {
+						return // a cancelled result is an artifact, not a measurement
+					}
+					mu.Lock()
+					out[target.id] = o.lost
+					mu.Unlock()
+				}()
 			}
-			defer func() { <-sem }()
-			var target, probeType string
-			var timeoutMS int
-			// Active only: a sensor paused mid-outage is not being
-			// monitored; probing it would spend the round's budget on
-			// a verdict nobody reads (the caller falls back to status).
-			if err := pw.db.QueryRowContext(roundCtx,
-				`SELECT target, type, timeout_ms FROM sensors WHERE id = ? AND state = 'active'`, e.id).Scan(&target, &probeType, &timeoutMS); err != nil {
-				return // deleted, paused, or unreadable: no fresh result
-			}
-			timeout := time.Duration(timeoutMS) * time.Millisecond
-			if timeout <= 0 {
-				timeout = pingNowTimeout
-			}
-			o := pw.runProbe(roundCtx, probeType, target, timeout)
-			if roundCtx.Err() != nil {
-				return // a cancelled result is an artifact, not a measurement
-			}
-			mu.Lock()
-			out[e.id] = o.lost
-			mu.Unlock()
-		}(e)
+		}()
 	}
-	wg.Wait() // every goroutine is bounded by roundCtx; writes finish before return
+	wg.Wait()
 	return out
 }
 

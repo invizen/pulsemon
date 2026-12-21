@@ -26,6 +26,13 @@ func isPlatformBrokenSendErr(err error) bool {
 	return errors.Is(err, syscall.EBADF) || errors.Is(err, syscall.ENOTSOCK)
 }
 
+// isPlatformTransientRecvErr reports Linux receive errors that can be
+// retried without treating the socket as broken. Both raw and datagram
+// readers use this same classifier.
+func isPlatformTransientRecvErr(err error) bool {
+	return errors.Is(err, syscall.EINTR) || errors.Is(err, syscall.EAGAIN) || errors.Is(err, syscall.ENOBUFS)
+}
+
 // dgramBootAttempts / dgramBootRetryBase cap the boot retry loop in
 // retryOpenDgram (ping.go). They live per-platform: Windows defines them in
 // ping_windows.go (the boot-retry path is Windows-only; Linux carries them
@@ -100,7 +107,7 @@ func (t *linuxDgram) run(e *Engine) {
 	// immediate-failure cap — a permanently dead socket restarted the reader
 	// once per readerRestartDelay forever, spamming the log. The raw reader
 	// already had the cap; now all three share it.
-	runReaderSupervisor(e, "linux dgram", func() { t.readDgram(e) })
+	runReaderSupervisor(e, "linux dgram", func(backoff time.Duration) { t.readDgram(e, backoff) })
 }
 
 // stop closes the socket, which unblocks the reader's pending ReadFrom
@@ -118,7 +125,7 @@ func (t *linuxDgram) stop() { _ = t.conn.Close() }
 // retried internally (the v0.1.21 SIGURG bug is gone — the netpoller
 // handles it), and Close() (called by stop) returns net.ErrClosed, so the
 // reader always terminates.
-func (t *linuxDgram) readDgram(e *Engine) {
+func (t *linuxDgram) readDgram(e *Engine, backoff time.Duration) {
 	atomic.StoreInt32(&e.readerAlive, 1)
 	defer atomic.StoreInt32(&e.readerAlive, 0)
 	buf := make([]byte, 1500)
@@ -139,13 +146,13 @@ func (t *linuxDgram) readDgram(e *Engine) {
 			// not feed the supervisor's give-up streak).
 			// History: docs/DECISIONS.md ->
 			// m-batch-20261214-m9-transient-recv-errors.
-			if errors.Is(err, syscall.EINTR) || errors.Is(err, syscall.EAGAIN) || errors.Is(err, syscall.ENOBUFS) {
+			if isPlatformTransientRecvErr(err) {
 				// m-3: brief backoff — a SUSTAINED ENOBUFS/EAGAIN must not
 				// tight-spin a core; the select keeps shutdown immediate.
 				select {
 				case <-e.done:
 					return
-				case <-time.After(transientReadBackoff):
+				case <-time.After(backoff):
 				}
 				continue
 			}

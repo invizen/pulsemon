@@ -14,7 +14,6 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
-	"syscall"
 	"time"
 
 	"golang.org/x/net/icmp"
@@ -454,17 +453,19 @@ const readerGiveUpStreak = 5
 // it to healthz: an unsupervised dead reader is the silent failure mode —
 // server up, healthz "ok", no pings.
 //
-// The restart delay is captured BEFORE spawning: the repo's -race rule
-// forbids reading a package var (tests swap it) inside a spawned goroutine.
-func runReaderSupervisor(e *Engine, name string, read func()) {
+// The restart delay and transient backoff are captured BEFORE spawning: the
+// repo's -race rule forbids reading package vars (tests swap them) inside a
+// spawned goroutine. The backoff is passed into each reader invocation.
+func runReaderSupervisor(e *Engine, name string, read func(time.Duration)) {
 	e.wg.Add(1)
 	delay := readerRestartDelay
+	backoff := transientReadBackoff
 	go func() {
 		defer e.wg.Done()
 		immStreak := 0
 		for {
 			start := time.Now()
-			read()
+			read(backoff)
 			select { // read returns on done (clean) or an unexpected error
 			case <-e.done:
 				return
@@ -513,7 +514,7 @@ var transientReadBackoff = 5 * time.Millisecond
 // waiting for this reader) precisely because that is what makes the pending
 // ReadFrom return net.ErrClosed — so this reader always terminates. The done
 // check also gives a fast exit between reads.
-func (e *Engine) readRaw() {
+func (e *Engine) readRaw(backoff time.Duration) {
 	atomic.StoreInt32(&e.readerAlive, 1)
 	defer atomic.StoreInt32(&e.readerAlive, 0)
 	buf := make([]byte, 1500)
@@ -531,13 +532,13 @@ func (e *Engine) readRaw() {
 			// quick succession bricked ICMP until restart).
 			// History: docs/DECISIONS.md ->
 			// m-batch-20261214-m9-transient-recv-errors.
-			if errors.Is(err, syscall.EINTR) || errors.Is(err, syscall.EAGAIN) || errors.Is(err, syscall.ENOBUFS) {
+			if isPlatformTransientRecvErr(err) {
 				// m-3: brief backoff — a SUSTAINED ENOBUFS/EAGAIN must not
 				// tight-spin a core; the select keeps shutdown immediate.
 				select {
 				case <-e.done:
 					return
-				case <-time.After(transientReadBackoff):
+				case <-time.After(backoff):
 				}
 				continue
 			}

@@ -118,6 +118,17 @@ func isPlatformBrokenSendErr(err error) bool {
 		errors.Is(err, windows.WSANOTINITIALISED)
 }
 
+// isPlatformTransientRecvErr reports Windows receive errors that can be
+// retried without treating the socket as broken. The raw reader in ping.go
+// uses this Winsock classifier too, rather than POSIX errno sentinels.
+func isPlatformTransientRecvErr(err error) bool {
+	return errors.Is(err, windows.WSAECONNRESET) ||
+		errors.Is(err, windows.WSAEMSGSIZE) ||
+		errors.Is(err, windows.WSAENOBUFS) ||
+		errors.Is(err, windows.WSAEINTR) ||
+		errors.Is(err, windows.WSAEWOULDBLOCK)
+}
+
 // run starts the reader goroutine, tracked by the Engine's wg so Close() can
 // block until it has stopped.
 func (t *winDgram) run(e *Engine) {
@@ -127,7 +138,7 @@ func (t *winDgram) run(e *Engine) {
 	// ...); the supervisor gives up after readerGiveUpStreak immediate
 	// failures and records it (readerGaveUp → EngineDead), so a dead reader
 	// is healthz-visible instead of a silent false-loss machine.
-	runReaderSupervisor(e, "win dgram", func() { t.readDgram(e) })
+	runReaderSupervisor(e, "win dgram", func(backoff time.Duration) { t.readDgram(e, backoff) })
 }
 
 // stop closes the socket, which unblocks the reader's pending Recvfrom
@@ -140,7 +151,7 @@ func (t *winDgram) stop() { _ = t.close() }
 // Recvfrom loop. A ready reply returns immediately (no RTT impact); the done
 // channel gives a fast exit between reads; and Close() (via stop) closes the
 // handle to unblock a pending receive, so the reader always terminates.
-func (t *winDgram) readDgram(e *Engine) {
+func (t *winDgram) readDgram(e *Engine, backoff time.Duration) {
 	atomic.StoreInt32(&e.readerAlive, 1)
 	defer atomic.StoreInt32(&e.readerAlive, 0)
 	buf := make([]byte, 1500)
@@ -164,13 +175,13 @@ func (t *winDgram) readDgram(e *Engine) {
 			// fine. A burst of them must not feed the supervisor's
 			// give-up streak. History: docs/DECISIONS.md ->
 			// m-batch-20261214-m9-transient-recv-errors.
-			if errors.Is(err, windows.WSAECONNRESET) || errors.Is(err, windows.WSAEMSGSIZE) || errors.Is(err, windows.WSAENOBUFS) {
+			if isPlatformTransientRecvErr(err) {
 				// m-3: brief backoff — a SUSTAINED WSAENOBUFS must not
 				// tight-spin a core; the select keeps shutdown immediate.
 				select {
 				case <-e.done:
 					return
-				case <-time.After(transientReadBackoff):
+				case <-time.After(backoff):
 				}
 				continue
 			}

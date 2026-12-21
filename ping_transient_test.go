@@ -51,17 +51,90 @@ func TestReaderContinuesOnTransientErrors(t *testing.T) {
 }
 
 // TestTransientRecvErrorsWiredInAllReaders: all three reader loops carry
-// the transient-continue (the Windows path is compile-verified only —
-// the gate box has no Windows host).
+// the platform classifier and the captured backoff argument. The Windows
+// path is compile-verified only — the gate box has no Windows host.
 func TestTransientRecvErrorsWiredInAllReaders(t *testing.T) {
-	for _, f := range []struct{ name, needle string }{
-		{"ping.go", "errors.Is(err, syscall.ENOBUFS)"},
-		{"ping_linux.go", "errors.Is(err, syscall.ENOBUFS)"},
-		{"ping_windows.go", "windows.WSAENOBUFS"},
-	} {
-		src := readSource(t, f.name)
-		if !strings.Contains(src, f.needle) {
-			t.Fatalf("%s: transient-recv-error continue missing (%q)", f.name, f.needle)
+	for _, f := range []string{"ping.go", "ping_linux.go", "ping_windows.go"} {
+		src := readSource(t, f)
+		if !strings.Contains(src, "if isPlatformTransientRecvErr(err) {") {
+			t.Fatalf("%s: platform transient-recv classifier missing", f)
+		}
+		if !strings.Contains(src, "time.After(backoff)") {
+			t.Fatalf("%s: reader does not use the captured backoff argument", f)
 		}
 	}
+	linuxSrc := readSource(t, "ping_linux.go")
+	if !strings.Contains(linuxSrc, "syscall.ENOBUFS") {
+		t.Fatal("Linux transient classifier missing ENOBUFS")
+	}
+	windowsSrc := readSource(t, "ping_windows.go")
+	for _, want := range []string{"windows.WSAECONNRESET", "windows.WSAEMSGSIZE", "windows.WSAENOBUFS", "windows.WSAEINTR", "windows.WSAEWOULDBLOCK"} {
+		if !strings.Contains(windowsSrc, want) {
+			t.Fatalf("Windows transient classifier missing %s", want)
+		}
+	}
+}
+
+// TestReaderSupervisorCapturesTransientBackoff proves the supervisor passes
+// the value captured before spawn, even if tests change the package var right
+// after starting the reader.
+func TestReaderSupervisorCapturesTransientBackoff(t *testing.T) {
+	old := transientReadBackoff
+	transientReadBackoff = 7 * time.Millisecond
+	e := &Engine{done: make(chan struct{})}
+	got := make(chan time.Duration, 1)
+	runReaderSupervisor(e, "test", func(backoff time.Duration) {
+		got <- backoff
+		close(e.done)
+	})
+	transientReadBackoff = time.Hour
+	defer func() { transientReadBackoff = old }()
+	select {
+	case backoff := <-got:
+		if backoff != 7*time.Millisecond {
+			t.Fatalf("reader backoff = %v, want captured 7ms", backoff)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("supervised reader did not run")
+	}
+	e.wg.Wait()
+}
+
+// TestReaderUsesCapturedTransientBackoff exercises the real Linux reader:
+// changing the package var after run must not affect an active reader. The
+// old package-var read also trips the race detector here.
+func TestReaderUsesCapturedTransientBackoff(t *testing.T) {
+	old := transientReadBackoff
+	transientReadBackoff = time.Millisecond
+	e := &Engine{done: make(chan struct{})}
+	var calls int32
+	d := &linuxDgram{readFn: func(buf []byte) (int, net.Addr, error) {
+		atomic.AddInt32(&calls, 1)
+		return 0, nil, syscall.ENOBUFS
+	}}
+	e.dgram = d
+	e.isDgram = true
+	stopped := false
+	stop := func() {
+		if !stopped {
+			close(e.done)
+			stopped = true
+		}
+	}
+	defer func() {
+		stop()
+		e.wg.Wait()
+		transientReadBackoff = old
+	}()
+	e.run()
+	transientReadBackoff = time.Hour
+	deadline := time.Now().Add(200 * time.Millisecond)
+	for atomic.LoadInt32(&calls) < 3 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	if got := atomic.LoadInt32(&calls); got < 3 {
+		t.Fatalf("reader calls = %d, want continued retries with captured 1ms backoff", got)
+	}
+	stop()
+	e.wg.Wait()
 }

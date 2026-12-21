@@ -781,17 +781,25 @@ func (pw *ProbeWorker) statsForSeries(s *probeSeries, nowUnix int64) *SensorStat
 	// mutates them.
 	cutoff := nowUnix - retentionSeconds
 	d24, l24 := s.total24, s.lost24
-	for i := s.bucketStart; i < len(s.buckets) && s.buckets[i].minute < cutoff; i++ {
-		d24 -= int(s.buckets[i].total)
-		l24 -= int(s.buckets[i].lost)
-	}
-	for i := s.raw24Start; i < len(s.raw) && s.raw[i].ts < cutoff; i++ {
-		if s.raw[i].manual {
-			continue
+	// The live raw tail is ts-sorted and every live bucket is older than
+	// every live raw entry. If the newest raw entry is already beyond the
+	// cutoff, both decay walks are empty; skip them for paused sensors.
+	allExpired := len(s.raw) > 0 && s.raw[len(s.raw)-1].ts < cutoff
+	if allExpired {
+		d24, l24 = 0, 0
+	} else {
+		for i := s.bucketStart; i < len(s.buckets) && s.buckets[i].minute < cutoff; i++ {
+			d24 -= int(s.buckets[i].total)
+			l24 -= int(s.buckets[i].lost)
 		}
-		d24--
-		if isLost(s.raw[i].rtt) {
-			l24--
+		for i := s.raw24Start; i < len(s.raw) && s.raw[i].ts < cutoff; i++ {
+			if s.raw[i].manual {
+				continue
+			}
+			d24--
+			if isLost(s.raw[i].rtt) {
+				l24--
+			}
 		}
 	}
 	return computeSensorStats(s.raw[s.rawStart:], nowUnix, d24, l24)

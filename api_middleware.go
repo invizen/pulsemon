@@ -261,6 +261,41 @@ func (s *Server) unauthMutateAllowed(r *http.Request) bool {
 	return s.hostAllowed(r.Host)
 }
 
+// csrfHeadersAllowed validates every CSRF header line, not just the first.
+// Origin must be one absolute origin with no userinfo, path, query, or
+// fragment; the existing scheme and default-port comparison remains the
+// final authority. History: docs/DECISIONS.md → q7-csrf-header-values.
+func (s *Server) csrfHeadersAllowed(r *http.Request) bool {
+	for _, sfs := range r.Header.Values("Sec-Fetch-Site") {
+		if sfs != "" && sfs != "same-origin" && sfs != "none" {
+			return false
+		}
+	}
+	var origin string
+	for _, value := range r.Header.Values("Origin") {
+		if value == "" {
+			continue
+		}
+		if origin != "" {
+			return false
+		}
+		origin = value
+	}
+	if origin == "" {
+		return true
+	}
+	u, err := url.Parse(origin)
+	if err != nil || u.User != nil || u.Path != "" || u.RawQuery != "" ||
+		u.ForceQuery || u.Fragment != "" || strings.Contains(origin, ",") {
+		return false
+	}
+	scheme := s.requestScheme(r)
+	return u.Host != "" && r.Host != "" &&
+		strings.EqualFold(stripDefaultPort(u.Host, scheme),
+			stripDefaultPort(r.Host, scheme)) &&
+		strings.EqualFold(u.Scheme, scheme)
+}
+
 // authGate wraps the mux with a per-request auth check. The enabled state
 // (at least one user in the users table) is memoized in AuthState for
 // enabledTTL, so the 5s dashboard poll doesn't pay a SELECT COUNT(*) on the
@@ -374,49 +409,9 @@ func (s *Server) authGate() http.Handler {
 		// the same IP is same-site, and that is exactly the cross-port
 		// vector this gate exists for.
 		if r.Method != http.MethodGet && r.Method != http.MethodHead {
-			if sfs := r.Header.Get("Sec-Fetch-Site"); sfs != "" &&
-				sfs != "same-origin" && sfs != "none" {
+			if !s.csrfHeadersAllowed(r) {
 				respondWithError(w, http.StatusForbidden, "cross-origin request blocked")
 				return
-			}
-			if orig := r.Header.Get("Origin"); orig != "" {
-				u, err := url.Parse(orig)
-				// Fail closed on an empty host on EITHER side: Origin: null
-				// parses with u.Host == "", and an HTTP/1.0 request with no
-				// Host header (legal pre-HTTP/1.1) leaves r.Host == "".
-				// Without this, EqualFold("", "") reads the degenerate
-				// both-empty case as a MATCH. No browser sends Host-less
-				// HTTP/1.0, and a non-browser client needs no Origin to
-				// pass (the arm is skipped when Origin is absent), so
-				// rejecting it breaks nothing — the gate must never treat
-				// "no origin host" as equal to "no request host".
-				// Reject a scheme mismatch too: the browser's Origin scheme
-				// must equal the EXTERNAL scheme of the request (https over
-				// direct TLS or a trusted proxy reporting https). Without
-				// this, an http:// page on the same host passes the host
-				// check and CSRFs the https dashboard (scheme is not part of
-				// the host comparison). requestScheme uses the same
-				// trusted-peer rule as cookieSecure, so a direct attacker
-				// can't spoof it.
-				//
-				// Normalize default ports on BOTH sides before the host
-				// comparison: a browser omits :80/:443 in Origin, but a
-				// reverse proxy may forward Host with the explicit port
-				// (host.example:443) — the raw comparison 403'd that
-				// legitimate same-origin request. Only the two default
-				// ports are stripped (see stripDefaultPort); any other
-				// port survives, so the cross-port gate above stays
-				// intact, and the scheme arm below is untouched — it is
-				// what blocks the cross-scheme attack.
-				// History: docs/DECISIONS.md → q7-csrf-default-port
-				scheme := s.requestScheme(r) // bind once: the three compares below must agree on one value
-				if err != nil || u.Host == "" || r.Host == "" ||
-					!strings.EqualFold(stripDefaultPort(u.Host, scheme),
-						stripDefaultPort(r.Host, scheme)) ||
-					!strings.EqualFold(u.Scheme, scheme) {
-					respondWithError(w, http.StatusForbidden, "cross-origin request blocked")
-					return
-				}
 			}
 		}
 		// healthz is the container healthcheck and the external monitoring

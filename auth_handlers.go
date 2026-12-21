@@ -52,6 +52,8 @@ func authUserFromContext(r *http.Request) string {
 // request can feed the session-lock scan paths.
 const maxSessionCookies = 16
 
+const maxAuthBodyBytes = 4 << 10
+
 // sessionCookieValues returns every pulsemon_session cookie value on the
 // request, in the order the client sent them. Callers must iterate and
 // accept through the session store: r.Cookie() returns only the FIRST
@@ -157,7 +159,7 @@ func (s *Server) handleAuthLogin(w http.ResponseWriter, r *http.Request) {
 	// m-7: credential JSON is < 1 KiB — cap the body at 4 KiB BEFORE
 	// decoding. The global authGate cap (1 MiB) let an unauthenticated
 	// caller force full JSON parses (heap churn) before the throttle ran.
-	r.Body = http.MaxBytesReader(w, r.Body, 4<<10)
+	r.Body = http.MaxBytesReader(w, r.Body, maxAuthBodyBytes)
 	var req struct {
 		Username string `json:"username"`
 		Password string `json:"password"`
@@ -346,7 +348,7 @@ func (s *Server) requireAdmin(h http.HandlerFunc) http.HandlerFunc {
 func (s *Server) handleAuthUsers(w http.ResponseWriter, r *http.Request) {
 	// m-7: credential JSON is < 1 KiB — cap the body at 4 KiB BEFORE
 	// decoding (the unauthenticated bootstrap/setup surface included).
-	r.Body = http.MaxBytesReader(w, r.Body, 4<<10)
+	r.Body = http.MaxBytesReader(w, r.Body, maxAuthBodyBytes)
 	switch r.Method {
 	case http.MethodGet:
 		// requireAuth wraps this route (see routes()). The FULL roster
@@ -644,6 +646,7 @@ func (s *Server) handleAuthUserPassword(w http.ResponseWriter, r *http.Request) 
 		respondWithError(w, http.StatusMethodNotAllowed, "method not allowed")
 		return
 	}
+	r.Body = http.MaxBytesReader(w, r.Body, maxAuthBodyBytes)
 	caller := s.sessionFrom(r)
 	user := strings.ToLower(r.PathValue("username"))
 	if user != caller {
@@ -722,10 +725,8 @@ func (s *Server) handleAuthUserPassword(w http.ResponseWriter, r *http.Request) 
 		// session rotating over HTTPS must end up pinned Secure).
 		pin = pin || s.auth.SessionCookieSecure(tok)
 	}
-	// Capture the removal generation BEFORE the password commit: a
-	// delete/disable landing during the rotation aborts the mint.
-	// History: docs/DECISIONS.md -> m-batch-20261214-m4-rotation-generation-gate
-	genBefore := s.auth.removeGenSnapshot()
+	// RotateUserSessions binds to the committed hash and its bounded
+	// per-user rotation state; no process-wide snapshot is needed here.
 	newHash, err := s.auth.SetUserPassword(r.Context(), user, req.Password)
 	if err != nil {
 		// Client gone while queued on bcryptSem:
@@ -756,7 +757,7 @@ func (s *Server) handleAuthUserPassword(w http.ResponseWriter, r *http.Request) 
 	// recreate landing between the commit and the rotation fails the
 	// mint closed instead of minting against the replacement row.
 	// History: docs/DECISIONS.md -> m9-rotation-hash-binding.
-	newTok, err := s.auth.RotateUserSessions(user, pin, genBefore, newHash)
+	newTok, err := s.auth.RotateUserSessions(user, pin, 0, newHash)
 	if err != nil {
 		// RotateUserSessions failed CLOSED (every session of the user is
 		// gone): log it and clear the client's now-dead cookie so the UI
@@ -773,6 +774,7 @@ func (s *Server) handleAuthUserDelete(w http.ResponseWriter, r *http.Request) {
 		respondWithError(w, http.StatusMethodNotAllowed, "method not allowed")
 		return
 	}
+	r.Body = http.MaxBytesReader(w, r.Body, maxAuthBodyBytes)
 	// Removing an account is an admin operation (the UI offers it to
 	// admins only). Self-removal is allowed — the last-user guard in
 	// db.RemoveUser stops it from ever locking the install out, and
@@ -842,6 +844,7 @@ func (s *Server) handleAuthDisable(w http.ResponseWriter, r *http.Request) {
 		respondWithError(w, http.StatusMethodNotAllowed, "method not allowed")
 		return
 	}
+	r.Body = http.MaxBytesReader(w, r.Body, maxAuthBodyBytes)
 	var req struct {
 		Current string `json:"current_password"`
 	}

@@ -82,14 +82,24 @@ func TestProbeTransportHeaderCap(t *testing.T) {
 // ---- m-3: transient read errors back off in all three readers ----
 
 func TestTransientReadBackoffInAllReaders(t *testing.T) {
-	// Every reader's transient branch must carry the backoff select — a
-	// bare continue tight-spins a core under sustained ENOBUFS.
+	// Every reader's transient branch must carry the captured backoff select —
+	// a bare continue tight-spins a core under sustained ENOBUFS.
 	want := map[string]int{"ping.go": 1, "ping_linux.go": 1, "ping_windows.go": 1}
 	for f, n := range want {
 		src := readSource(t, f)
-		if c := strings.Count(src, "time.After(transientReadBackoff)"); c != n {
-			t.Errorf("%s: %d backoff selects, want %d (m-3)", f, c, n)
+		if c := strings.Count(src, "time.After(backoff)"); c != n {
+			t.Errorf("%s: %d captured-backoff selects, want %d (m-3)", f, c, n)
 		}
+	}
+	ping := readSource(t, "ping.go")
+	supervisor := mustFuncBody(t, ping, "func runReaderSupervisor(")
+	capture := strings.Index(supervisor, "backoff := transientReadBackoff")
+	spawn := strings.Index(supervisor, "go func()")
+	if capture < 0 || spawn < 0 || capture > spawn {
+		t.Fatal("runReaderSupervisor must capture transientReadBackoff before spawning")
+	}
+	if !strings.Contains(supervisor, "read(backoff)") {
+		t.Fatal("runReaderSupervisor must pass the captured backoff to each reader")
 	}
 }
 

@@ -817,8 +817,8 @@ func TestCanaryDigestRespectsAlertsGate(t *testing.T) {
 }
 
 // TestCanaryProbeRoundBounded: the digest round must fan out through a
-// concurrency bound — one goroutine per entry sensor fires the whole
-// fleet at once on a large fleet — while still reporting every sensor.
+// fixed worker pool — not one goroutine per entry sensor — while still
+// reporting every sensor.
 func TestCanaryProbeRoundBounded(t *testing.T) {
 	f := newCanaryFixture(t, false)
 	const n = 30

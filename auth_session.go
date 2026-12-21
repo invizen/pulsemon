@@ -295,6 +295,10 @@ func (a *AuthState) SessionUserAndRenewal(ctx context.Context, tok string, renew
 					}
 				}
 				a.removeGen++
+				a.credGenSeq++
+				if st := a.rotations[s.user]; st != nil {
+					st.removedGen = a.credGenSeq
+				}
 				delete(a.userOKCache, s.user)
 				delete(a.credGen, s.user)
 			} else {
@@ -392,6 +396,10 @@ func (a *AuthState) dropUserSessions(username string) {
 		}
 	}
 	a.removeGen++
+	a.credGenSeq++
+	if st := a.rotations[username]; st != nil {
+		st.removedGen = a.credGenSeq
+	}
 	// evict the existence cache and the credential generation so a
 	// zombie session can't ride the cache and a re-created name starts
 	// clean.
@@ -408,39 +416,50 @@ func (a *AuthState) dropUserSessionsExcept(username, keepTok string) {
 		}
 	}
 	// a password change invalidates any in-flight login that verified
-	// the OLD hash. Bump the global removal generation AND this user's
-	// credential generation (CreateSession's post-KDF gate aborts a mint
-	// that raced the change), and evict the existence cache so a zombie
-	// session can't ride it.
-	a.removeGen++
-	a.credGen[username]++
+	// the OLD hash. Advance this user's credential generation and mark
+	// only active rotations for this user; unrelated users keep minting.
+	a.credGenSeq++
+	a.credGen[username] = a.credGenSeq
+	if st := a.rotations[username]; st != nil {
+		st.removedGen = a.credGenSeq
+	}
 	delete(a.userOKCache, username)
 	a.mu.Unlock()
 }
 
 // RotateUserSessions drops ALL of username's sessions — including the
-// caller's own (the old keep-session contract let a stolen copy of the
-// change-password cookie ride for authSessionMaxAge) — and mints one
-// fresh session in the SAME lock pass, returning its token. Generation
-// semantics match the password-change drop: removeGen++ aborts in-flight
-// existence re-verifies, credGen++ aborts logins that verified the OLD
-// hash, and the cache eviction stops a zombie riding it. A token-mint
-// failure fails CLOSED: when the hash already changed, no session of the
-// user may survive.
-//
+// caller's own — and mints one fresh session in the SAME lock pass.
 // expectedHash is the hash SetUserPassword COMMITTED: the mint binds to
-// it, not to whatever the row happens to carry at rotation time. An
-// out-of-band delete+recreate (separate process — invisible to removeGen)
-// landing between the commit and the rotation changes the row's hash;
-// the mismatch fails the mint closed instead of minting a 30-day session
-// bound to the replacement account's identity.
+// it, and an out-of-band delete+recreate fails closed on a hash mismatch.
+// Only active rotations carry a per-user removal generation, so deleting
+// or disabling another user cannot abort this rotation. The legacy
+// genBefore argument is retained for callers but is not used.
 // History: docs/DECISIONS.md → m11-password-change-session-rotation,
-// m-batch-20261214-m4-rotation-generation-gate,
-// m9-rotation-hash-binding
-func (a *AuthState) RotateUserSessions(username string, cookieSecure bool, genBefore uint64, expectedHash string) (string, error) {
-	// The minted session carries the row's CURRENT hash (the renewal
-	// binding compares against it). The query runs BEFORE a.mu (no lock
-	// across I/O) and doubles as the existence gate (fail-closed).
+// m-batch-20261214-m4-rotation-generation-gate, m9-rotation-hash-binding
+func (a *AuthState) RotateUserSessions(username string, cookieSecure bool, _ uint64, expectedHash string) (string, error) {
+	a.mu.Lock()
+	if a.rotations == nil {
+		a.rotations = make(map[string]*rotationState)
+	}
+	st := a.rotations[username]
+	if st == nil {
+		st = &rotationState{}
+		a.rotations[username] = st
+	}
+	st.active++
+	removedGen := st.removedGen
+	a.mu.Unlock()
+	defer func() {
+		a.mu.Lock()
+		st.active--
+		if st.active == 0 && a.rotations[username] == st {
+			delete(a.rotations, username)
+		}
+		a.mu.Unlock()
+	}()
+
+	// The query runs BEFORE a.mu (no lock across I/O) and doubles as the
+	// existence gate (fail-closed).
 	newHash, hashErr := userHashQuery(a, context.Background(), username)
 	tok, err := newSessionTokenFn()
 	if err != nil {
@@ -450,18 +469,15 @@ func (a *AuthState) RotateUserSessions(username string, cookieSecure bool, genBe
 	now := time.Now()
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	// Rotation gate (m-8): a removal-generation change (delete/disable —
-	// rotations no longer bump it), a failed hash re-read, or a mismatched
-	// committed hash drops sessions WITHOUT minting; the abort deletes
-	// credGen (NOT ++) so it cannot resurrect what RemoveUser cleaned.
-	if hashErr != nil || newHash != expectedHash || a.removeGen != genBefore {
+	if hashErr != nil || newHash != expectedHash || st.removedGen != removedGen {
 		for t, s := range a.sessions {
 			if s.user == username {
 				delete(a.sessions, t)
 			}
 		}
-		a.removeGen++
-		delete(a.credGen, username)
+		if errors.Is(hashErr, sql.ErrNoRows) {
+			delete(a.credGen, username)
+		}
 		delete(a.userOKCache, username)
 		return "", errUserChangedMidRotation
 	}
@@ -471,18 +487,15 @@ func (a *AuthState) RotateUserSessions(username string, cookieSecure bool, genBe
 		}
 	}
 	a.sessions[tok] = authSession{user: username, expiry: now.Add(authSessionTTL), created: now, cookieIssued: now, cookieSecure: cookieSecure, passwordHash: newHash}
-	// m-8: removeGen is the REMOVAL generation — a rotation must not bump
-	// it (unrelated rotations cross-abort); the credGen bump below guards
-	// this user. History: docs/DECISIONS.md -> q-rotation-independence.
-	a.credGen[username]++
+	a.credGenSeq++
+	a.credGen[username] = a.credGenSeq
 	delete(a.userOKCache, username)
 	return tok, nil
 }
 
-// removeGenSnapshot captures the removal generation for the rotation
-// gate: the handler reads it BEFORE SetUserPassword commits, so a
-// delete/disable landing during the rotation aborts the mint instead of
-// returning a live session for a user that no longer exists.
+// removeGenSnapshot returns the process-wide removal generation for
+// legacy callers. RotateUserSessions uses its bounded per-user rotation
+// state instead, so this snapshot is not part of its mint gate.
 func (a *AuthState) removeGenSnapshot() uint64 {
 	a.mu.Lock()
 	defer a.mu.Unlock()

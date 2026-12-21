@@ -57,11 +57,14 @@ type Store struct {
 	probeDB *sql.DB
 	// hygieneCancel stops the periodic SQLite hygiene loop NewStore starts
 	// (PRAGMA optimize + wal_checkpoint(TRUNCATE) on a ticker).
-	// nil for NewStoreForTest/NewStoreReadOnly stores — Close
-	// treats nil as "no loop". A CancelFunc rather than a done-channel wait:
-	// Close must not stall behind an in-flight tick — a tick interrupted by
-	// the closing handles fails best-effort (its errors are ignored).
+	// hygieneDone is closed when that loop exits. Close cancels the loop and
+	// waits for this signal (bounded by the shutdown hygiene budget) before
+	// closing the handles, so a checked-out *sql.Conn cannot outlive Close.
+	// nil for NewStoreForTest/NewStoreReadOnly stores — Close treats nil as
+	// "no loop". The wait is bounded because a driver busy handler is not
+	// necessarily preempted by context cancellation.
 	hygieneCancel context.CancelFunc
+	hygieneDone   chan struct{}
 	// hygieneMu serializes the periodic pass and Close's final pass: the
 	// cancel above stops FUTURE ticks, but a tick already running can meet
 	// the final pass — two concurrent wal_checkpoint(TRUNCATE)s on one file.
@@ -76,6 +79,18 @@ type Store struct {
 func (db *Store) Close() error {
 	if db.hygieneCancel != nil {
 		db.hygieneCancel()
+		// Do not let DB.Close race a checked-out hygiene connection. The
+		// bound covers the driver's non-preemptible busy handler; if it
+		// expires, hygiene remains best-effort rather than stalling shutdown
+		// forever. A normally running tick finishes before this wait ends.
+		if db.hygieneDone != nil {
+			timer := time.NewTimer(time.Duration(shutdownHygieneBusyMs)*time.Millisecond + 500*time.Millisecond)
+			select {
+			case <-db.hygieneDone:
+				timer.Stop()
+			case <-timer.C:
+			}
+		}
 		// One last best-effort hygiene pass: the graceful
 		// shutdown ordering in main.go (HTTP drained, probe workers stopped)
 		// makes this a quiet-DB moment for the long-running server, so the
@@ -129,6 +144,9 @@ const hygieneAcquireTimeout = 250 * time.Millisecond
 // runSQLiteHygieneLoop runs the periodic hygiene pass until ctx is
 // done (Store.Close cancels it).
 func (db *Store) runSQLiteHygieneLoop(ctx context.Context) {
+	if db.hygieneDone != nil {
+		defer close(db.hygieneDone)
+	}
 	t := time.NewTicker(sqliteHygieneInterval)
 	defer t.Stop()
 	for {
@@ -354,7 +372,7 @@ func NewStore(dsn string) (*Store, error) {
 		probeDB.Close()
 		return nil, err
 	}
-	s := &Store{DB: db, probeDB: probeDB}
+	s := &Store{DB: db, probeDB: probeDB, hygieneDone: make(chan struct{})}
 	// Start the periodic SQLite hygiene loop for every NewStore
 	// consumer — server, CLI, updater. NewStoreForTest/NewStoreReadOnly do
 	// not start one (they build &Store{...} directly), so unit tests and the
@@ -1161,6 +1179,30 @@ func (db *Store) SensorTags(ctx context.Context, id string) ([]string, error) {
 // from failing outright with "too many SQL variables".
 const InQueryChunk = 500
 
+// AllSensorTags returns every sensor's sorted tags in one static covering
+// scan. Fleet polls want the whole table, so they do not need a dynamic IN
+// list or one query per chunk. History: docs/DECISIONS.md → m5-poll-scaling.
+func (db *Store) AllSensorTags(ctx context.Context) (map[string][]string, error) {
+	out := make(map[string][]string)
+	rows, err := db.QueryContext(ctx, "SELECT sensor_id, tag FROM sensor_tags ORDER BY sensor_id, tag")
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id, tag string
+		if err := rows.Scan(&id, &tag); err != nil {
+			log.Printf("db: sensor tag scan skipping corrupt row: %v", err)
+			continue
+		}
+		out[id] = append(out[id], tag)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // SensorTagsFor fetches the sorted tag lists for a batch of sensors. It runs
 // in InQueryChunk-sized batches so an unbounded id list can't exceed the
 // SQLite host-parameter limit. Batch callers (fetchSensors, syncSensors) must
@@ -1288,6 +1330,58 @@ func (db *Store) SensorStatusesFor(ctx context.Context, ids []string) (map[strin
 // to rebuild storm entries without per-sensor queries.
 func (db *Store) SensorNamesFor(ctx context.Context, ids []string) (map[string]string, error) {
 	return db.sensorColumnFor(ctx, ids, "name")
+}
+
+// SensorProbeConfig is the active probe configuration needed by one canary
+// round. Paused, deleted, and corrupt rows are absent from the result.
+type SensorProbeConfig struct {
+	Target    string
+	Type      string
+	TimeoutMS int
+}
+
+// SensorProbeConfigsFor batch-reads active probe configurations in bounded
+// chunks. It replaces canary's per-sensor point queries without changing the
+// active-only probe contract. History: docs/DECISIONS.md → m5-poll-scaling.
+func (db *Store) SensorProbeConfigsFor(ctx context.Context, ids []string) (map[string]SensorProbeConfig, error) {
+	out := make(map[string]SensorProbeConfig, len(ids))
+	if len(ids) == 0 {
+		return out, nil
+	}
+	fetchChunk := func(chunk []string) error {
+		q := make([]string, len(chunk))
+		args := make([]any, len(chunk))
+		for j, id := range chunk {
+			q[j] = "?"
+			args[j] = id
+		}
+		rows, err := db.QueryContext(ctx, "SELECT id, target, type, timeout_ms FROM sensors WHERE state = 'active' AND id IN ("+
+			strings.Join(q, ",")+")", args...)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var id, target, probeType string
+			var timeoutMS int
+			if err := rows.Scan(&id, &target, &probeType, &timeoutMS); err != nil {
+				log.Printf("db: sensor probe config skipping corrupt row: %v", err)
+				continue
+			}
+			out[id] = SensorProbeConfig{Target: target, Type: probeType, TimeoutMS: timeoutMS}
+		}
+		return rows.Err()
+	}
+	for i := 0; i < len(ids); i += InQueryChunk {
+		end := i + InQueryChunk
+		if end > len(ids) {
+			end = len(ids)
+		}
+		if err := fetchChunk(ids[i:end]); err != nil {
+			return nil, err
+		}
+	}
+	return out, nil
 }
 
 // SensorTargetsFor returns id→target for the given sensors (one batched

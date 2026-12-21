@@ -5880,8 +5880,9 @@ func TestCreateSessionSucceedsWithoutRace(t *testing.T) {
 	}
 }
 
-// dropUserSessionsExcept (the password-change drop) must bump removeGen AND
-// this user's credGen, and evict the existence-cache entry.
+// dropUserSessionsExcept (the password-change drop) must advance only
+// this user's credGen (not the process-wide removal generation), and
+// evict the existence-cache entry.
 func TestDropUserSessionsExceptBumpsGensAndEvictsCache(t *testing.T) {
 	a := m6NewAuth(t)
 	a.mu.Lock()
@@ -5898,11 +5899,11 @@ func TestDropUserSessionsExceptBumpsGensAndEvictsCache(t *testing.T) {
 	_, cacheHit := a.userOKCache["admin"]
 	a.mu.Unlock()
 
-	if genAfter != genBefore+1 {
-		t.Fatalf("removeGen = %d, want %d (a password change must bump it)", genAfter, genBefore+1)
+	if genAfter != genBefore {
+		t.Fatalf("removeGen = %d, want unchanged %d (a password change is per-user)", genAfter, genBefore)
 	}
-	if credAfter != credBefore+1 {
-		t.Fatalf("credGen[admin] = %d, want %d (a password change must bump it)", credAfter, credBefore+1)
+	if credAfter <= credBefore {
+		t.Fatalf("credGen[admin] = %d, want greater than %d", credAfter, credBefore)
 	}
 	if cacheHit {
 		t.Fatal("userOKCache[admin] still present after dropUserSessionsExcept (must be evicted)")

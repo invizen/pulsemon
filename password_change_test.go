@@ -390,7 +390,7 @@ func TestFix_ChangePasswordOversizedRejectedPreKDF(t *testing.T) {
 		t.Fatalf("login: %d", code)
 	}
 	const pwPath = "/api/auth/users/admin/password"
-	big := strings.Repeat("x", 900<<10) // under authGate's 1 MiB cap, far over 72
+	big := strings.Repeat("x", 73) // under the 4 KiB credential cap, over bcrypt's 72-byte limit
 
 	postBody := func(client *http.Client, body string) (int, string) {
 		resp, err := client.Post(httpSrv.URL+pwPath, "application/json", strings.NewReader(body))

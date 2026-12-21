@@ -179,23 +179,47 @@ type ProbeRow struct {
 // deletions would over-report by exactly the sensors mid-deletion.
 // History: docs/DECISIONS.md → nits-sensor-count-deleting-rows
 func (s *Server) cachedSensorCount(ctx context.Context) (int, error) {
-	s.sensorCountMu.Lock()
-	if time.Since(s.sensorCountAt) < 2*time.Second {
-		n := s.sensorCountCache
+	for {
+		if err := ctx.Err(); err != nil {
+			return 0, err
+		}
+		s.sensorCountMu.Lock()
+		if time.Since(s.sensorCountAt) < 2*time.Second {
+			n := s.sensorCountCache
+			s.sensorCountMu.Unlock()
+			return n, nil
+		}
+		gen := s.sensorCountGen
 		s.sensorCountMu.Unlock()
-		return n, nil
-	}
-	s.sensorCountMu.Unlock()
 
-	var n int
-	if err := s.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM sensors WHERE state <> 'deleting'").Scan(&n); err != nil {
-		return 0, err
+		_, err, _ := s.sensorCountFlight.Do("sensor-count", func() (any, error) {
+			var n int
+			if err := s.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM sensors WHERE state <> 'deleting'").Scan(&n); err != nil {
+				return 0, err
+			}
+			s.sensorCountMu.Lock()
+			if s.sensorCountGen == gen {
+				s.sensorCountCache = n
+				s.sensorCountAt = time.Now()
+			}
+			s.sensorCountMu.Unlock()
+			return n, nil
+		})
+		if err != nil {
+			return 0, err
+		}
+
+		// A fleet write may have invalidated the generation while the
+		// shared query was in flight. Retry rather than returning its
+		// pre-write answer to a cap check.
+		s.sensorCountMu.Lock()
+		if s.sensorCountGen == gen && time.Since(s.sensorCountAt) < 2*time.Second {
+			n := s.sensorCountCache
+			s.sensorCountMu.Unlock()
+			return n, nil
+		}
+		s.sensorCountMu.Unlock()
 	}
-	s.sensorCountMu.Lock()
-	s.sensorCountCache = n
-	s.sensorCountAt = time.Now()
-	s.sensorCountMu.Unlock()
-	return n, nil
 }
 
 // invalidateSensorCount drops the cached count after a fleet-changing write
@@ -203,6 +227,7 @@ func (s *Server) cachedSensorCount(ctx context.Context) (int, error) {
 // dashboard polls, and a write-path decision must not ride a stale count.
 func (s *Server) invalidateSensorCount() {
 	s.sensorCountMu.Lock()
+	s.sensorCountGen++
 	s.sensorCountAt = time.Time{}
 	s.sensorCountMu.Unlock()
 }
@@ -277,14 +302,10 @@ func (s *Server) fetchSensors(ctx context.Context) ([]Sensor, error) {
 		return nil, err
 	}
 
-	// ONE batched tag query after the loop — never a per-sensor query inside
-	// rows.Next(): the outer iteration holds a pooled connection, and nested
-	// per-row queries starve the pool (deadlock risk under concurrency).
-	ids := make([]string, len(out))
-	for i := range out {
-		ids[i] = out[i].ID
-	}
-	tagMap, err := s.db.SensorTagsFor(ctx, ids)
+	// One static covering tag scan after the loop — never a per-sensor query
+	// inside rows.Next(): the outer iteration holds a pooled connection, and
+	// nested per-row queries starve the pool (deadlock risk under concurrency).
+	tagMap, err := s.db.AllSensorTags(ctx)
 	if err != nil {
 		// r-fetch-loud: RETURN the error — the handler logs via
 		// respondInternal. Returning the fleet with the tags silently

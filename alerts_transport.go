@@ -533,6 +533,14 @@ var deliverDestinations = func(pw *ProbeWorker) ([]dest, bool) { return pw.resol
 // any failure was transient (the caller may schedule another attempt),
 // deliveryPermanent if all were permanent (it must not).
 func (pw *ProbeWorker) sendWebhookDeliver(id, name, target, oldState, state string, rttMs float64, reAlert bool) deliveryOutcome {
+	// This job may have waited on the sensor's FIFO behind a slow or
+	// retrying delivery. Maintenance, silent time, or canary path-down can
+	// begin in that gap, so re-check before resolving or fanning out.
+	// Silenced means consumed, not retryable: retrying would only deliver
+	// the alert after the silence window has passed.
+	if !pw.alertsEnabled() {
+		return deliveryOK
+	}
 	// Resolve every provider destination from the SNAPSHOT before
 	// delivering anything: a transient DB lock can no longer make every
 	// provider look unset and the alert silently dropped (the old

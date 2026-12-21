@@ -9953,6 +9953,8 @@ restored.
 
 **Gate:** sabotage removes the login cap → pin red; full -race green.
 
+**Update:** the shared 4 KiB cap now covers login, users, password, delete, and disable handlers. `TestAuthCredentialHandlersRejectOverLimitBodies` verifies the 413 path and small-body control; `TestFix_ChangePasswordOversizedRejectedPreKDF` uses a 73-byte body so it still exercises pre-KDF validation below the cap. Targeted race tests, sabotage, and the final consolidated -race suite are green.
+
 ## q-bootstrap-loser-401 — the unauthenticated bootstrap-race loser gets 401
 
 **Decision:** an empty caller on the users endpoint answers 401 `authentication required` — but only when auth is ENABLED (the race-loser surface); an intentionally-disabled (bootstrapped) install keeps its 403 admin-only contract.
@@ -9972,6 +9974,8 @@ restored.
 **Pinned by:** TestRotateUserSessionsIndependentUsers (concurrent rotations of different users both succeed).
 
 **Gate:** sabotage re-adds the bump → pin red; full -race green.
+
+**Update:** active rotations now carry bounded per-user removal state instead of using the process-wide generation as the mint gate. Unrelated-user rotations no longer cross-abort, and abort paths no longer bump the global removal generation. `TestRotateUserSessionsUnrelatedRemovalDoesNotAbort`, `TestRotateUserSessionsTargetRemovalAbortsWithoutExtraBump`, `TestRotateHashMismatchPreservesCredentialGeneration`, and `TestRotateUserSessionsIndependentUsers` pin the behavior; the m1 full race gate passed in 655.731s and sabotage failed on the intended assertions.
 
 ## q-user-not-found-404 — vanished user maps to 404, not 500
 
@@ -10504,3 +10508,63 @@ restored.
 **Pinned by:** `TestCIRunsAllFrontendPins`, `TestCIPinsGovulncheck`, `TestCIWindowsRuntimeTestJob`, and `TestDockerfileGoMatchesToolchain`; YAML parsing, targeted Go/source pins, and all 84 frontend tests pass. Native CI is the end-to-end proof.
 
 **Gate:** gofmt/vet, targeted pins, YAML validation, and frontend tests green.
+
+## m2-sensor-count-generation (api.go, api_sensors.go, sensor_count_concurrency_test.go)
+
+**Decision:** sensor-count caching captures a generation before the shared query, writes only if that generation is unchanged, retries after invalidation, and coalesces expiry queries through `singleflight`.
+
+**Why:** an in-flight count could overwrite a newer invalidated cache with a stale value, and concurrent expiry callers could issue a query stampede.
+
+**Pinned by:** `TestCachedSensorCountInvalidationPreventsStaleWrite` and `TestCachedSensorCountCoalescesExpiryQueries`; removing the generation guard or singleflight fails the intended pin. The m2 full race gate passed in 674.291s.
+
+**Gate:** targeted race tests, full package race gate, and sabotage green.
+
+## q7-csrf-header-values (api_middleware.go)
+
+**Decision:** `csrfHeadersAllowed` validates every `Sec-Fetch-Site` and `Origin` value, rejecting duplicate origins and malformed absolute-origin components before the existing scheme/default-port comparison.
+
+**Why:** first-value header reads could let a second hostile value bypass the CSRF gate.
+
+**Pinned by:** `TestCSRFHeadersAllowedRejectsDuplicateAndMalformedValues` and the existing Origin/CSRF integration set.
+
+**Gate:** targeted race tests, sabotage, and final consolidated -race suite green (pulsemon 637.971s; internal/store 12.182s).
+
+## m5-poll-scaling (api_sensors.go, canary.go, internal/store/store.go, stats.go, sensor_poll_scaling_test.go)
+
+**Decision:** fleet polls use one static all-tags scan, canary rounds batch active probe configurations and use a bounded worker pool, and fully expired series explicitly zero their 24-hour counters before skipping decay walks.
+
+**Why:** nested per-row queries and per-entry goroutines caused pool starvation and query/goroutine explosion; the expired fast path also had to preserve zeroed aggregates.
+
+**Pinned by:** `TestFetchSensorsUsesOneStaticTagScan` and `TestCanaryProbeRoundUsesBatchConfigQuery` assert bounded query ranges; `TestStatsForSeriesExpiredFastPath` pins the zeroing shape. Unchunking, per-sensor reads, and removing the fast path each fail their intended pin.
+
+**Gate:** targeted race tests, sabotage, and final consolidated -race suite green (pulsemon 637.971s; internal/store 12.182s).
+
+## m6-transient-recv-backoff (ping.go, ping_linux.go, ping_windows.go, ping_transient_test.go)
+
+**Decision:** raw, Linux datagram, and Windows datagram readers share platform-specific transient-receive classifiers, and each reader receives the backoff captured before its goroutine starts.
+
+**Why:** transient kernel errors must not feed the fatal-reader streak, and reading the package backoff variable inside the goroutine raced with tests and configuration changes.
+
+**Pinned by:** `TestTransientReadBackoffInAllReaders` (captured-backoff source shape), `TestReaderContinuesOnTransientErrors`, `TestTransientRecvErrorsWiredInAllReaders`, `TestReaderSupervisorCapturesTransientBackoff`, and `TestReaderUsesCapturedTransientBackoff`; Windows cross-vet passes.
+
+**Gate:** targeted race tests, sabotage, and final consolidated -race suite green (pulsemon 637.971s; internal/store 12.182s). Native Windows runtime validation remains with Windows CI.
+
+## m7-queued-webhook-gate (alerts_transport.go, alerts_queue_gate_test.go)
+
+**Decision:** `sendWebhookDeliver` re-checks `alertsEnabled()` after a possible FIFO wait and consumes a silenced delivery without resolving or fanning out provider destinations.
+
+**Why:** maintenance, silent time, or canary path-down can begin while a webhook job waits behind another delivery.
+
+**Pinned by:** `TestSendWebhookDeliverRechecksAlertsEnabledWhenQueued` covers maintenance, silent, and canary-path-down states; removing the re-check makes all three fail.
+
+**Gate:** targeted race tests, sabotage, and final consolidated -race suite green (pulsemon 637.971s; internal/store 12.182s).
+
+## m8-hygiene-close-done (internal/store/store.go, internal/store/hygiene_close_test.go)
+
+**Decision:** the hygiene loop closes `hygieneDone` on exit, and `Close` cancels the loop and performs a bounded wait before the final hygiene pass and handle close.
+
+**Why:** a checked-out hygiene connection could otherwise outlive `Store.Close` and race DB shutdown.
+
+**Pinned by:** `TestCloseWaitsForHygieneDone` and `TestNewStoreHygieneLoopSignalsDone`; removing either the wait or the loop signal fails its intended pin.
+
+**Gate:** targeted race tests, sabotage, and final consolidated -race suite green (pulsemon 637.971s; internal/store 12.182s). Native Windows sharing-violation reproduction remains unverified.

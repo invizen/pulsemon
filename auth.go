@@ -190,6 +190,11 @@ type authSession struct {
 	passwordHash string
 }
 
+type rotationState struct {
+	active     int
+	removedGen uint64
+}
+
 type AuthState struct {
 	db *store.Store
 
@@ -226,11 +231,16 @@ type AuthState struct {
 	// count; entries are deleted on RemoveUser/Disable. Guarded by mu.
 	credGen map[string]uint64
 
-	// credGenSeq: the monotonic source for credGen values — AddUserMode
-	// assigns ++credGenSeq on every create, so a recreated username never
-	// reuses 0 and a pre-recreate capture cannot match. Survives
+	// credGenSeq is the monotonic source for credGen values and the
+	// per-user generation used by in-flight rotations. It survives
 	// Disable's map reset. Guarded by mu.
 	credGenSeq uint64
+
+	// rotations tracks only active rotations. Each entry carries the
+	// per-user removal generation captured at rotation start; entries are
+	// deleted when the last rotation finishes, so deleted users leave no
+	// tombstones behind. Guarded by mu.
+	rotations map[string]*rotationState
 
 	// userOKCache: username → last account-liveness answer (see
 	// userOKEntry and userOKTTL). Guarded by mu. Sessions are in-memory,
@@ -365,6 +375,7 @@ func NewAuthState(db *store.Store) *AuthState {
 		userOKCache: map[string]userOKEntry{},
 		adminCache:  map[string]adminEntry{},
 		credGen:     map[string]uint64{},
+		rotations:   map[string]*rotationState{},
 		// GOMAXPROCS not NumCPU: cgroup-aware, so a CPU-quota'd container
 		// sizes the cap to its quota. History: docs/DECISIONS.md → m2-bcryptsem-cpubudget.
 		bcryptSem: make(chan struct{}, max(1, runtime.GOMAXPROCS(0)-1)),
@@ -776,6 +787,9 @@ func (a *AuthState) AddUserMode(ctx context.Context, username, password string, 
 	a.mu.Lock()
 	a.credGenSeq++
 	a.credGen[username] = a.credGenSeq
+	if st := a.rotations[username]; st != nil {
+		st.removedGen = a.credGenSeq
+	}
 	a.mu.Unlock()
 	a.refreshEnabledNow() // first user enables auth — don't wait for the TTL
 	log.Println("Dashboard user added: " + username)
@@ -991,6 +1005,10 @@ func (a *AuthState) Disable(ctx context.Context) error {
 	// entry so a zombie session can't be minted (or ride the cache) after
 	// auth is disabled.
 	a.removeGen++
+	a.credGenSeq++
+	for _, st := range a.rotations {
+		st.removedGen = a.credGenSeq
+	}
 	for u := range a.userOKCache {
 		delete(a.userOKCache, u)
 	}

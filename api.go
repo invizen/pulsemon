@@ -11,6 +11,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"golang.org/x/sync/singleflight"
 )
 
 // The embed is an EXPLICIT list, not `web/*`: the wildcard pulled
@@ -49,9 +51,11 @@ type Server struct {
 	tlsCert tlsCertMemo
 	// sensorCountCache memoizes the healthz sensor count for a short window
 	// so frequent unauthenticated health checks don't do a DB COUNT per hit.
-	sensorCountMu    sync.Mutex
-	sensorCountCache int
-	sensorCountAt    time.Time
+	sensorCountMu     sync.Mutex
+	sensorCountCache  int
+	sensorCountAt     time.Time
+	sensorCountGen    uint64
+	sensorCountFlight singleflight.Group
 	// schedNoSensorsLogged dedupes the maintenance reconciler's "window
 	// active but no sensors to pause" log: the condition persists across
 	// ticks, so log it once per streak (reset on a successful enter)
