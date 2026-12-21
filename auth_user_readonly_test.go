@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 
 	"pulsemon/internal/store"
@@ -109,6 +110,9 @@ func TestAuthUserListDoesNotWriteDB(t *testing.T) {
 // constructors behaviorally: NewStore rejects '?' in a DB path, while the
 // read-only URI constructor must escape it and still list the existing DB.
 func TestAuthUserListEscapedPathDoesNotUseRWConstructor(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows filenames cannot contain '?', the discriminator used by this escaped-path fixture")
+	}
 	dir := t.TempDir()
 	plain := filepath.Join(dir, "auth.db")
 	db, err := store.NewStore(plain)

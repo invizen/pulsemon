@@ -10484,3 +10484,13 @@ restored.
 **Pinned by:** `TestCanaryDigestMarkdownDiscordEscapesSpoilersWithoutChangingGoogleChat`, which checks the exact escaped Discord name and the unchanged Google Chat form, plus existing canary and storm mention-scope controls. Four compile-green sabotage vectors (mention-only, no pipe escape, no mention neutralization, Discord escaping leaked into Google Chat) each failed on their intended assertion.
 
 **Gate:** gofmt/vet clean; targeted pins and sabotage green; full-package -race green (`pulsemon` 630.814s, `internal/store` 12.196s).
+
+## windows-auth-escaped-path-fixture (auth_user_readonly_test.go, 2026-12-20)
+
+**Decision:** skip only `TestAuthUserListEscapedPathDoesNotUseRWConstructor` on Windows because Windows filenames cannot contain `?`, the discriminator used by that fixture. Linux continues to run the complete escaped-path behavioral test; production code is unchanged.
+
+**Why:** the first Windows CI run failed in `os.Rename` while creating `auth?db` with the Windows filename-syntax error. This is a test-fixture platform contract, not a product regression.
+
+**Pinned by:** the existing Linux behavioral test, `go vet`, `GOOS=windows GOARCH=amd64 go vet`, and `GOOS=windows GOARCH=amd64 go test -c`; native Windows CI is the platform proof.
+
+**Gate:** gofmt/vet and targeted auth tests green; Windows compile/vet green. Native Windows CI is the platform proof.
