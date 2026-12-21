@@ -2587,8 +2587,8 @@ func TestReviewM12RestartingEnvUnsetAfterRead(t *testing.T) {
 // for a port that actually bound, and the lifecycle seams stay in place.
 func TestReviewM12OnReadyGatedOnBound(t *testing.T) {
 	mg := readSource(t, "main.go")
-	if !strings.Contains(mg, "bound := startListener(srv, db, stop)") {
-		t.Error("main.go no longer captures startListener's bound report (review-m12)")
+	if !strings.Contains(mg, "bound := startBoundListener(setup, ln)") {
+		t.Error("main.go no longer captures startBoundListener's bound report (review-m12)")
 	}
 	if !strings.Contains(mg, "if bound && onReady != nil {") {
 		t.Error("main.go no longer gates onReady on a successful bind (review-m12)")

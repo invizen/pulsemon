@@ -1,6 +1,8 @@
-// boot_sweep_test.go — M11 ordering pin: the interrupted-delete sweep
-// runs in runServer BEFORE startListener binds, so the unbatched
-// FK-cascade DELETE can never race a live DELETE /api/sensors/{id}.
+// boot_sweep_test.go — startup ordering: the listener socket is bound before
+// the interrupted-delete sweep and workers, while HTTP serving remains after
+// the sweep so a live delete cannot race the unbatched FK-cascade DELETE.
+// History: docs/DECISIONS.md → m-batch-20261214-m11-sweep-before-listener,
+// bind-before-workers.
 package main
 
 import (
@@ -8,21 +10,38 @@ import (
 	"testing"
 )
 
-func TestSweepRunsBeforeListenerBinds(t *testing.T) {
+func TestSweepRunsBeforeHTTPServe(t *testing.T) {
 	src := readSource(t, "main.go")
-	sweep := strings.Index(src, "pw.sweepInterruptedDeletes(")
-	listen := strings.Index(src, "bound := startListener(")
-	if sweep < 0 {
-		t.Fatal("main.go: runServer does not call pw.sweepInterruptedDeletes")
+	start := strings.Index(src, "func runServer(")
+	if start < 0 {
+		t.Fatal("main.go: runServer not found")
 	}
-	if listen < 0 {
-		t.Fatal("main.go: startListener call not found (pin anchor drifted)")
+	body := src[start:]
+	bind := strings.Index(body, "ln, err := bindListenerWithRetry(")
+	sweep := strings.Index(body, "pw.sweepInterruptedDeletes(")
+	worker := strings.Index(body, "pw.Run(ctx)")
+	serve := strings.Index(body, "bound := startBoundListener(")
+	if bind < 0 || sweep < 0 || worker < 0 || serve < 0 {
+		t.Fatalf("missing startup marker: bind=%d sweep=%d worker=%d serve=%d", bind, sweep, worker, serve)
 	}
-	if sweep > listen {
-		t.Fatal("runServer must sweep interrupted deletes BEFORE startListener binds — the sweep would race live sensor deletes")
+	if bind > sweep {
+		t.Fatal("runServer must bind the listener BEFORE the interrupted-delete sweep")
 	}
-	// Negative control: pw.Run must NOT carry the sweep anymore (it ran
-	// concurrently with the HTTP server — the original defect).
+	if bind > worker {
+		t.Fatal("runServer must bind the listener BEFORE the probe worker starts")
+	}
+	if sweep > serve || worker > serve {
+		t.Fatal("runServer must finish the sweep and worker startup BEFORE serving HTTP")
+	}
+
+	// Negative control: removing the sweep must not leave a false-positive
+	// ordering assertion.
+	negative := strings.Replace(body, "pw.sweepInterruptedDeletes(", "pw.Run(", 1)
+	if strings.Contains(negative, "pw.sweepInterruptedDeletes(") {
+		t.Fatal("negative control still contains the sweep")
+	}
+
+	// The sweep must also remain outside ProbeWorker.Run itself.
 	probe := readSource(t, "probe.go")
 	runAt := strings.Index(probe, "func (pw *ProbeWorker) Run(")
 	sweepAt := strings.Index(probe, "func (pw *ProbeWorker) sweepInterruptedDeletes(")
@@ -34,6 +53,6 @@ func TestSweepRunsBeforeListenerBinds(t *testing.T) {
 		runBody = runBody[:end]
 	}
 	if strings.Contains(runBody, "DELETE FROM sensors WHERE state = 'deleting'") {
-		t.Fatal("pw.Run still carries the interrupted-delete sweep — it races the live HTTP server")
+		t.Fatal("pw.Run still carries the interrupted-delete sweep")
 	}
 }

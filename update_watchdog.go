@@ -325,6 +325,9 @@ var restartSensorWait = func(db *store.Store, timeout time.Duration) (int, bool,
 // staged temp file is complete and synced. The .preupdate backup survives
 // either way.
 func restoreDatabaseFile(backup, live string) error {
+	// Preserve the live DB's owner across the rename. A sudo restore must not
+	// leave the non-root service with a root-owned database it cannot open.
+	wantUID, wantGID, haveOwner := binaryOwner(live)
 	// Stage the copy completely (stream + Chmod + Sync + Close) BEFORE
 	// touching the live -wal/-shm or the live file: a copy/disk-full error
 	// must leave the live WAL data intact, not destroyed by a premature
@@ -355,6 +358,11 @@ func restoreDatabaseFile(backup, live string) error {
 	}
 	if err = tmp.Chmod(0o600); err != nil {
 		return err
+	}
+	if haveOwner {
+		if err = tmp.Chown(int(wantUID), int(wantGID)); err != nil {
+			return fmt.Errorf("chown restored db: %w", err)
+		}
 	}
 	if err = tmp.Sync(); err != nil {
 		return err

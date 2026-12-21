@@ -106,5 +106,7 @@ func runMain() {
 		<-sig
 		close(stop)
 	}()
-	runServer(stop, nil)
+	if err := runServer(stop, nil); err != nil {
+		log.Fatal(err)
+	}
 }

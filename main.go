@@ -423,21 +423,51 @@ func tlsPairFatalMsg(db *store.Store) string {
 // false, and callers (the Windows SCM onReady) must not report a service that
 // never bound its socket.
 func startListener(srv *http.Server, db *store.Store, stop <-chan struct{}) bool {
+	setup, err := prepareListener(srv, db, stop)
+	if err != nil {
+		return false
+	}
+	ln, err := bindListenerWithRetry(setup.retry, stop, func() (net.Listener, error) {
+		return net.Listen("tcp", setup.addr)
+	})
+	if err != nil {
+		bindFatal("Listen (" + setup.label + "): " + err.Error())
+		return false
+	}
+	if ln == nil {
+		return false
+	}
+	return startBoundListener(setup, ln)
+}
+
+// listenerSetup is the validated listener configuration shared by the
+// early-bind and serve phases. Binding and serving are deliberately separate:
+// runServer can hold the socket before starting any database workers.
+// History: docs/DECISIONS.md → bind-before-workers.
+type listenerSetup struct {
+	srv   *http.Server
+	addr  string
+	tlsOn bool
+	retry bool
+	stop  <-chan struct{}
+	label string
+}
+
+// prepareListener validates TLS and configures srv without binding a socket.
+// The caller owns the listener lifecycle after this returns.
+func prepareListener(srv *http.Server, db *store.Store, stop <-chan struct{}) (listenerSetup, error) {
 	cfg := loadListenerCfg(db)
-	retry := os.Getenv("PULSEMON_RESTARTING") == "1"
-	// the env var marks THIS process as a re-exec child; leaving it
-	// set leaks it into every child this process spawns (and accumulates across
-	// further re-execs). Clear it right after reading.
+	setup := listenerSetup{
+		srv:   srv,
+		retry: os.Getenv("PULSEMON_RESTARTING") == "1",
+		stop:  stop,
+	}
+	// The env var marks THIS process as a re-exec child; leaving it set
+	// leaks it into every child this process spawns.
 	os.Unsetenv("PULSEMON_RESTARTING")
 
 	tlsOn := false
 	if cfg.certPath != "" {
-		// A CONFIGURED pair must be servable. Silently serving
-		// plaintext when the operator believes TLS is on is the
-		// worse failure, so an unreadable pair is fatal — unless the
-		// operator opts back into the warn-and-fallback behavior
-		// (an install that stages certs after first boot) with
-		// PULSEMON_ALLOW_PLAINTEXT_FALLBACK=1.
 		var missing string
 		if _, err := os.Stat(cfg.certPath); err != nil {
 			missing = cfg.certPath + ": " + err.Error()
@@ -448,27 +478,19 @@ func startListener(srv *http.Server, db *store.Store, stop <-chan struct{}) bool
 			if os.Getenv("PULSEMON_ALLOW_PLAINTEXT_FALLBACK") == "1" {
 				log.Printf("WARNING: TLS is configured (%s) but %s is not readable; PULSEMON_ALLOW_PLAINTEXT_FALLBACK=1 — serving plain HTTP until it is in place", cfg.source, missing)
 			} else {
-				certFatal("CRITICAL: TLS is configured (" + cfg.source + ") but " + missing + " — fix the files, or set PULSEMON_ALLOW_PLAINTEXT_FALLBACK=1 to serve plain HTTP in the meantime")
-				return false
+				msg := "CRITICAL: TLS is configured (" + cfg.source + ") but " + missing + " — fix the files, or set PULSEMON_ALLOW_PLAINTEXT_FALLBACK=1 to serve plain HTTP in the meantime"
+				certFatal(msg)
+				return setup, errors.New(msg)
 			}
 		} else {
-			// A pair is in place but may be unusable (encrypted key,
-			// corrupt cert, mismatched pair). Fail fast with the
-			// reason instead of looping or serving plaintext.
 			pair, perr := tlsKeyPairOK(cfg.certPath, cfg.keyPath)
 			if perr != nil {
-				certFatal(fmt.Sprintf("TLS: %s + %s are in place but cannot be loaded: %v", cfg.certPath, cfg.keyPath, perr))
-				return false
+				msg := fmt.Sprintf("TLS: %s + %s are in place but cannot be loaded: %v", cfg.certPath, cfg.keyPath, perr)
+				certFatal(msg)
+				return setup, errors.New(msg)
 			}
-			// ServeTLS(ln, "", "") (listenTLS) natively advertises
-			// the h2 + http/1.1 ALPN set; a manual tls.NewListener +
-			// Serve left NextProtos empty, forcing the dashboard's
-			// 5s polls onto multiple HTTP/1.1 connections.
-			// GetCertificate re-reads the pair when its (mtime, size)
-			// fingerprint changes, so a renewal takes effect at
-			// the next handshake without a restart.
-			// seeded with the pair just validated — the first
-			// handshake serves it without re-reading.
+			// ServeTLS natively advertises h2 + http/1.1 ALPN. GetCertificate
+			// re-reads the pair when its fingerprint changes.
 			srv.TLSConfig = &tls.Config{
 				MinVersion:     tls.VersionTLS12,
 				GetCertificate: hotReloadCert(cfg.certPath, cfg.keyPath, pair),
@@ -483,47 +505,88 @@ func startListener(srv *http.Server, db *store.Store, stop <-chan struct{}) bool
 	} else {
 		log.Println("Starting server on " + addr)
 	}
-	srv.Addr = addr // listener is created explicitly below; keep srv.Addr in sync
-	// Record the address this process binds — the TLS test-bind probe
-	// skips a target port equal to it (restart REPLACES the single
-	// listener). History: docs/DECISIONS.md ->
-	// m-batch-20261214-m14-live-listener-probe.
+	srv.Addr = addr
+	// Record the address this process binds for the TLS test-bind probe.
+	// History: docs/DECISIONS.md -> m-batch-20261214-m14-live-listener-probe.
 	boundListenerAddr.Store(addr)
-	// bound signals the FIRST successful bind. startListener waits on it
-	// (or stop) before returning, so the onReady the caller fires right
-	// after startListener reports a LISTENING server: the Windows SCM
-	// gets Running only once the port is actually bound (a Running
-	// service with an unbound socket reads as healthy-but-unreachable).
-	// once: a re-exec retry can bind a second time after a failed serve,
-	// and a second close would panic.
+	setup.addr = addr
+	setup.tlsOn = tlsOn
+	setup.label = addr
+	if tlsOn {
+		setup.label = "TLS: " + addr
+	}
+	return setup, nil
+}
+
+// bindListenerWithRetry binds one socket without serving it. A nil listener
+// and nil error means shutdown landed before the first successful bind.
+// History: docs/DECISIONS.md → bind-before-workers.
+func bindListenerWithRetry(retry bool, stop <-chan struct{}, bind func() (net.Listener, error)) (net.Listener, error) {
+	deadline := time.Now().Add(reexecBindDeadline)
+	for {
+		select {
+		case <-stop:
+			return nil, nil
+		default:
+		}
+		ln, err := bind()
+		if err == nil {
+			return ln, nil
+		}
+		if !retry || time.Now().After(deadline) {
+			select {
+			case <-stop:
+				return nil, nil
+			default:
+			}
+			return nil, err
+		}
+		select {
+		case <-stop:
+			return nil, nil
+		case <-time.After(500 * time.Millisecond):
+		}
+	}
+}
+
+// serveListenerWithRetry serves an already-bound listener. If a later serve
+// fails in re-exec mode, it binds a fresh socket before trying again; the
+// first successful bind is still the onReady signal.
+func serveListenerWithRetry(setup listenerSetup, ln net.Listener, signalBound func()) {
+	first := true
+	bindServeWithRetry(setup.retry, setup.stop, setup.label, func() error {
+		var current net.Listener
+		if first {
+			first = false
+			current = ln
+		} else {
+			var err error
+			current, err = net.Listen("tcp", setup.addr)
+			if err != nil {
+				return err
+			}
+		}
+		signalBound()
+		defer current.Close()
+		if setup.tlsOn {
+			return setup.srv.ServeTLS(current, "", "")
+		}
+		return setup.srv.Serve(current)
+	})
+}
+
+// startBoundListener starts serving a socket that bindListenerWithRetry
+// already owns. It reports whether the first bind completed before stop.
+func startBoundListener(setup listenerSetup, ln net.Listener) bool {
 	bound := make(chan struct{})
 	var boundOnce sync.Once
 	signalBound := func() { boundOnce.Do(func() { close(bound) }) }
-	go func() {
-		if tlsOn {
-			bindServeWithRetry(retry, stop, "TLS: "+addr, func() error {
-				return listenTLS(srv, addr, signalBound)
-			})
-		} else {
-			bindServeWithRetry(retry, stop, addr, func() error {
-				ln, err := net.Listen("tcp", addr)
-				if err != nil {
-					return err
-				}
-				signalBound()    // the socket is bound — the server is reachable
-				defer ln.Close() // no leaked socket on a retry after a failed serve
-				return srv.Serve(ln)
-			})
-		}
-	}()
+	go serveListenerWithRetry(setup, ln, signalBound)
 	select {
 	case <-bound:
 		return true
-	case <-stop:
-		// Shutdown landed before the first bind: the goroutine exits on
-		// its own stop check. Report NOT bound so the caller (the Windows
-		// SCM onReady) doesn't claim a service that never served
-		//
+	case <-setup.stop:
+		_ = ln.Close()
 		return false
 	}
 }
@@ -723,6 +786,51 @@ func runAuthUser(args []string) dispatchKind {
 		fmt.Fprintln(os.Stderr, authUserUsage)
 		return dExit2
 	}
+
+	// Validate the complete invocation before resolving or opening the DB.
+	// History: docs/DECISIONS.md → auth-user-cli-readonly.
+	// In particular, a typo or a missing argument must not create a root-owned
+	// database, run migrations, or start SQLite hygiene for a CLI typo.
+	action := args[0]
+	var addArgs authAddArgs
+	switch action {
+	case "add":
+		addArgs = parseAuthAddArgs(args[1:])
+		if addArgs.err != nil {
+			fmt.Fprintln(os.Stderr, addArgs.err.Error())
+			return dExit2
+		}
+		if addArgs.fromStdin {
+			// A pipe/file stdin (the normal case) is read silently; a TTY
+			// would echo — say so, since there is no echo suppression
+			// (x/term is not a dependency).
+			if fi, serr := os.Stdin.Stat(); serr == nil && fi.Mode()&os.ModeCharDevice != 0 {
+				fmt.Fprintln(os.Stderr, "warning: reading the password from the terminal; it will be echoed")
+			}
+			line, rerr := readPasswordLine(os.Stdin)
+			if rerr != nil {
+				fmt.Fprintln(os.Stderr, "auth-user add: password from stdin:", rerr)
+				return dExit1
+			}
+			addArgs.pass = line
+		} else {
+			fmt.Fprintln(os.Stderr, "warning: the password is visible in `ps` and shell history — prefer `pulsemon auth-user add <username>` (password from stdin) or `--password-stdin`")
+		}
+	case "remove":
+		if len(args) != 2 {
+			fmt.Fprintln(os.Stderr, "usage: pulsemon auth-user remove <username>")
+			return dExit2
+		}
+	case "list":
+		if len(args) != 1 {
+			fmt.Fprintln(os.Stderr, "usage: pulsemon auth-user list")
+			return dExit2
+		}
+	default:
+		fmt.Fprintf(os.Stderr, "unknown auth-user action %q\n%s\n", action, authUserUsage)
+		return dExit2
+	}
+
 	// M19-auth-dbpath: install.sh puts PULSEMON_DB in the systemd unit, not in the
 	// operator's shell — dbPathFromEnv (shell env only, default
 	// /data/pulsemon.db) opened the WRONG store on standard Linux
@@ -737,6 +845,42 @@ func runAuthUser(args []string) dispatchKind {
 		fmt.Fprintf(os.Stderr, "auth-user: PULSEMON_DB must be an absolute path (got %q) — refusing to create the secret-holding store in the working directory\n", dbPath)
 		return dExit1
 	}
+
+	if action == "list" {
+		// list is a pure read: never chmod, create, migrate, or checkpoint the
+		// live database. A missing DB is simply an empty user set.
+		if _, err := os.Stat(dbPath); errors.Is(err, os.ErrNotExist) {
+			fmt.Println("No dashboard users — authentication is disabled.")
+			return dExit0
+		} else if err != nil {
+			log.Printf("auth-user list: stat: %v", err)
+			return dExit1
+		}
+		db, err := store.NewStoreReadOnlyNoSidecars(dbPath)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				fmt.Println("No dashboard users — authentication is disabled.")
+				return dExit0
+			}
+			log.Printf("auth-user list: open: %v", err)
+			return dExit1
+		}
+		defer db.Close()
+		users, err := db.ListUsers()
+		if err != nil {
+			log.Printf("auth-user list: %v", err)
+			return dExit1
+		}
+		if len(users) == 0 {
+			fmt.Println("No dashboard users — authentication is disabled.")
+			return dExit0
+		}
+		for _, u := range users {
+			fmt.Println(u.Username)
+		}
+		return dExit0
+	}
+
 	// The same data-dir hardening the server applies in ensureDataDir:
 	// this CLI path opens (and may CREATE) the secret-holding store before
 	// any server boot, so without the umask + file-tightening pass,
@@ -765,72 +909,29 @@ func runAuthUser(args []string) dispatchKind {
 		log.Printf("auth-user: legacy token migration: %v", err)
 	}
 	a := NewAuthState(db)
-	switch args[0] {
-	case "add":
-		p := parseAuthAddArgs(args[1:])
-		if p.err != nil {
-			fmt.Fprintln(os.Stderr, p.err.Error())
-			return dExit2
-		}
-		if p.fromStdin {
-			// A pipe/file stdin (the normal case) is read silently; a TTY
-			// would echo — say so, since there is no echo suppression
-			// (x/term is not a dependency).
-			if fi, serr := os.Stdin.Stat(); serr == nil && fi.Mode()&os.ModeCharDevice != 0 {
-				fmt.Fprintln(os.Stderr, "warning: reading the password from the terminal; it will be echoed")
-			}
-			line, rerr := readPasswordLine(os.Stdin)
-			if rerr != nil {
-				fmt.Fprintln(os.Stderr, "auth-user add: password from stdin:", rerr)
-				return dExit1
-			}
-			p.pass = line
-		} else {
-			fmt.Fprintln(os.Stderr, "warning: the password is visible in `ps` and shell history — prefer `pulsemon auth-user add <username>` (password from stdin) or `--password-stdin`")
-		}
-		if err := a.AddUser(context.Background(), p.user, p.pass); err != nil {
+	if action == "add" {
+		if err := a.AddUser(context.Background(), addArgs.user, addArgs.pass); err != nil {
 			fmt.Fprintln(os.Stderr, "auth-user add:", err)
 			return dExit1
 		}
 		if n, _ := db.UserCount(); n == 1 {
-			fmt.Println("Dashboard authentication is now ENABLED —", p.user, "can log in at the dashboard URL.")
+			fmt.Println("Dashboard authentication is now ENABLED —", addArgs.user, "can log in at the dashboard URL.")
 		} else {
-			fmt.Println("User added:", p.user)
+			fmt.Println("User added:", addArgs.user)
 		}
 		return dExit0
-	case "remove":
-		if len(args) != 2 {
-			fmt.Fprintln(os.Stderr, "usage: pulsemon auth-user remove <username>")
-			return dExit2
-		}
-		if err := a.RemoveUser(context.Background(), args[1]); err != nil {
-			fmt.Fprintln(os.Stderr, "auth-user remove:", err)
-			return dExit1
-		}
-		if n, _ := db.UserCount(); n == 0 {
-			fmt.Println("Dashboard authentication is now DISABLED — no users remain.")
-		} else {
-			fmt.Println("User removed:", args[1])
-		}
-		return dExit0
-	case "list":
-		users, err := db.ListUsers()
-		if err != nil {
-			log.Printf("auth-user list: %v", err)
-			return dExit1
-		}
-		if len(users) == 0 {
-			fmt.Println("No dashboard users — authentication is disabled.")
-			return dExit0
-		}
-		for _, u := range users {
-			fmt.Println(u.Username)
-		}
-		return dExit0
-	default:
-		fmt.Fprintf(os.Stderr, "unknown auth-user action %q\n%s\n", args[0], authUserUsage)
-		return dExit2
 	}
+
+	if err := a.RemoveUser(context.Background(), args[1]); err != nil {
+		fmt.Fprintln(os.Stderr, "auth-user remove:", err)
+		return dExit1
+	}
+	if n, _ := db.UserCount(); n == 0 {
+		fmt.Println("Dashboard authentication is now DISABLED — no users remain.")
+	} else {
+		fmt.Println("User removed:", args[1])
+	}
+	return dExit0
 }
 
 // startupAuthMigrations is the post-InitSchema auth boot sequence: the
@@ -908,17 +1009,13 @@ func main() {
 	runMain()
 }
 
-// runServer starts the DB, probe worker, and HTTP server, then blocks until
-// stop is closed, then performs the clean shutdown sequence. It is the single
-// server body shared by every runtime: the Linux signal path and the Windows
-// service path both close `stop` to trigger the identical shutdown.
-// runServer starts the probe worker and the HTTP server and blocks until stop
-// is closed. onReady (may be nil) is called once the server is actually
-// listening — after DB open and TLS setup, the moment the dashboard can
-// serve: the Windows service reports Running to the SCM only then, so a
-// DB/TLS init failure is a start failure (StartPending → exit), not a
-// runtime crash after the SCM has already marked the service Running.
-func runServer(stop <-chan struct{}, onReady func()) {
+// runServer starts the DB, binds the HTTP listener before any background
+// worker, serves after the interrupted-delete sweep, then blocks until stop
+// is closed and performs the clean shutdown sequence. Bind failures are
+// returned so the deferred db.Close runs before the platform entry point exits.
+// onReady is called once the listener is bound and serving.
+// History: docs/DECISIONS.md → bind-before-workers.
+func runServer(stop <-chan struct{}, onReady func()) error {
 	// Ensure the platform data dir exists before the DB opens. On Linux this
 	// also refuses a RELATIVE PULSEMON_DB — a hard startup error,
 	// because a relative path would put the DB (and its secrets) in the
@@ -978,20 +1075,44 @@ func runServer(stop <-chan struct{}, onReady func()) {
 	if msg := tlsPairFatalMsg(db); msg != "" {
 		certFatal(msg)
 	}
-	// Finish interrupted sensor deletions BEFORE the worker starts and
-	// before startListener binds: pw.Run and the HTTP server run
-	// concurrently, and the sweep's unbatched FK-cascade DELETE would
-	// race a live DELETE /api/sensors/{id} (write-lock contention with
-	// the handler's batched delete + compensating restore).
-	// History: docs/DECISIONS.md ->
-	// m-batch-20261214-m11-sweep-before-listener.
+	server := NewServer(db, pw)
+	srv, baseCtx, baseCancel := newHTTPServer(server.authGate())
+	// Hand the server-lifetime context to the Server so request cleanup
+	// finishes before the deferred DB close. These defers also make early
+	// bind failures cancel their contexts before db.Close runs.
+	server.shutdownCtx = baseCtx
+	defer baseCancel()
+	defer cancel()
+
+	setup, err := prepareListener(srv, db, stop)
+	if err != nil {
+		return err
+	}
+	// Bind before the delete sweep, probe worker, or maintenance scheduler:
+	// a bind failure must not leave background writers running, and a re-exec
+	// child must wait for the parent's socket before doing any of that work.
+	ln, err := bindListenerWithRetry(setup.retry, stop, func() (net.Listener, error) {
+		return net.Listen("tcp", setup.addr)
+	})
+	if err != nil {
+		return fmt.Errorf("listen (%s): %w", setup.label, err)
+	}
+	if ln == nil {
+		return nil
+	}
+	defer ln.Close()
+
+	// Finish interrupted sensor deletions after the socket is bound but
+	// before any worker or HTTP handler can write. Serving remains gated on
+	// this sweep; binding alone does not expose handlers to a live delete.
+	// History: docs/DECISIONS.md -> m-batch-20261214-m11-sweep-before-listener,
+	// bind-before-workers.
 	pw.sweepInterruptedDeletes(ctx)
 	go func() {
 		defer close(workerDone)
 		pw.Run(ctx)
 	}()
 
-	server := NewServer(db, pw)
 	// Scheduled-maintenance reconciler (maint_sched.go): shares the
 	// worker's ctx — cancel() at shutdown stops it — and schedDone keeps
 	// its in-flight reconcile out of the deferred db.Close(). Started
@@ -1024,15 +1145,13 @@ func runServer(stop <-chan struct{}, onReady func()) {
 	// authGate re-checks the enabled state (user count) per request: a
 	// host `pulsemon auth-user add/remove` must take effect on the very
 	// next request without a restart.
-	srv, baseCtx, baseCancel := newHTTPServer(server.authGate())
-	// hand the server-lifetime context to the Server so the DELETE
-	// cascade runs on it — survives a client disconnect, but baseCancel
-	// (shutdown) aborts it before the deferred db.Close().
-	server.shutdownCtx = baseCtx
-	bound := startListener(srv, db, stop)
+	// Serve only after the interrupted-delete sweep and worker startup.
+	// startBoundListener reports whether the already-bound socket was
+	// serving when stop fired; onReady must remain gated on that result.
+	bound := startBoundListener(setup, ln)
 	if bound && onReady != nil {
 		// report Running only for a port that actually bound — on
-		// the shutdown-before-bind path startListener returns false and the
+		// the shutdown-before-serve path startBoundListener returns false and the
 		// SCM would otherwise claim a service that never served.
 		onReady()
 	}
@@ -1105,4 +1224,5 @@ func runServer(stop <-chan struct{}, onReady func()) {
 	// hung, then a short cleanup drain (see shutdownAlerts — the order is
 	// load-bearing: an aborted final-tick recovery is permanently lost).
 	shutdownAlerts(pw)
+	return nil
 }

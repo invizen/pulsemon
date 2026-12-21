@@ -2095,7 +2095,8 @@ func TestBindServeWithRetryHonorsShutdown(t *testing.T) {
 
 // TestStartListenerConfiguresServerBeforeServeGoroutine is the
 // mutation-race pin (source-shape): srv.Shutdown reads srv.Addr and
-// srv.TLSConfig, so every `srv.* =` assignment in startListener must sit
+// srv.TLSConfig, so every `srv.* =` assignment in prepareListener (the
+// synchronous configuration helper used by startListener) must sit
 // OUTSIDE the serve goroutine's function literal — inside it, the write
 // races the concurrent shutdown read. A behavioral race test cannot see
 // this deterministically (the race only fires on the interleaving), so the
@@ -2108,12 +2109,12 @@ func TestStartListenerConfiguresServerBeforeServeGoroutine(t *testing.T) {
 	}
 	var fn *ast.FuncDecl
 	for _, d := range f.Decls {
-		if fd, ok := d.(*ast.FuncDecl); ok && fd.Name.Name == "startListener" {
+		if fd, ok := d.(*ast.FuncDecl); ok && fd.Name.Name == "prepareListener" {
 			fn = fd
 		}
 	}
 	if fn == nil {
-		t.Fatal("startListener not found in main.go")
+		t.Fatal("prepareListener not found in main.go")
 	}
 	srvAssign := func(n ast.Node) bool {
 		sel, ok := n.(*ast.SelectorExpr)
@@ -2148,7 +2149,7 @@ func TestStartListenerConfiguresServerBeforeServeGoroutine(t *testing.T) {
 		return true
 	})
 	if total == 0 {
-		t.Fatal("no srv.* assignments found in startListener — pin is vacuous")
+		t.Fatal("no srv.* assignments found in prepareListener — pin is vacuous")
 	}
 	if inFuncLit > 0 {
 		t.Fatalf("%d srv.* assignment(s) inside the serve goroutine — they race srv.Shutdown", inFuncLit)

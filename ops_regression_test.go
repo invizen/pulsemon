@@ -685,11 +685,11 @@ func TestMainGoServeWrappersRemoved(t *testing.T) {
 	if strings.Contains(src, "errCh := make(chan error, 1)") {
 		t.Fatal("main.go still carries the vestigial serve goroutine+channel wrapper (N1)")
 	}
-	if !strings.Contains(src, "return srv.Serve(ln)") {
-		t.Fatal("the non-TLS serve path does not return srv.Serve(ln) directly (N1)")
+	if !strings.Contains(src, "return setup.srv.Serve(current)") {
+		t.Fatal("the non-TLS serve path does not return setup.srv.Serve(current) directly (N1)")
 	}
-	if !strings.Contains(src, `return srv.ServeTLS(ln, "", "")`) {
-		t.Fatal("the TLS serve path does not return srv.ServeTLS directly (N1)")
+	if !strings.Contains(src, `return setup.srv.ServeTLS(current, "", "")`) {
+		t.Fatal("the TLS serve path does not return setup.srv.ServeTLS(current, \"\", \"\") directly (N1)")
 	}
 }
 

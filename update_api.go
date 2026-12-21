@@ -194,6 +194,12 @@ func (s *Server) handleUpdate(w http.ResponseWriter, r *http.Request) {
 		}
 	}()
 
+	if s.stagedUpdateVersion != "" {
+		respondWithError(w, http.StatusConflict,
+			"restart pending: "+s.stagedUpdateVersion+" is staged; restart the service before starting another update")
+		return
+	}
+
 	version := "latest"
 	var body struct {
 		Version        string `json:"version"`
@@ -321,6 +327,11 @@ func (s *Server) handleUpdate(w http.ResponseWriter, r *http.Request) {
 		respondInternal(w, "install", err)
 		return
 	}
+
+	// The new bytes are on disk but the old process is still running. Keep
+	// this sticky until a restart succeeds (or the process exits), so a
+	// second POST cannot rotate the unverified .prev during the restart gap.
+	s.stagedUpdateVersion = rel.TagName
 
 	// Refresh the write deadline: the entry-level 90s budget can lapse
 	// during fetch(30s)+download(90s)+verify+install+VACUUM-into backup,

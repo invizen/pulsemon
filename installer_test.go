@@ -689,8 +689,8 @@ func TestServiceDetectionUsesSvcHelper(t *testing.T) {
 
 // TestServiceReportsRunningOnlyWhenListening pins the SCM report
 // ordering: Execute must report svc.Running to the SCM only after
-// the server is actually listening (the onReady closure fires post-
-// startListener). Posting Running before runServer began would make a
+// the server is actually listening (the onReady closure fires after
+// startBoundListener). Posting Running before runServer began would make a
 // DB/TLS init fatal read as a RUNTIME crash, tripping the SCM
 // failure loop, while the startup config error is masked.
 func TestServiceReportsRunningOnlyWhenListening(t *testing.T) {
@@ -717,12 +717,12 @@ func TestServiceReportsRunningOnlyWhenListening(t *testing.T) {
 	if !strings.Contains(body, "runServer(stop, ") {
 		t.Error("Execute must start runServer with the ready callback (runServer(stop, func() { close(ready) }))")
 	}
-	// main.go must fire the callback AFTER the listener is up.
+	// main.go must fire the callback AFTER the already-bound listener serves.
 	mg := stripGoComments(readSource(t, "main.go"))
-	si := strings.Index(mg, "startListener(srv, db, stop)")
+	si := strings.Index(mg, "bound := startBoundListener(setup, ln)")
 	oi := strings.Index(mg, "onReady()")
 	if si < 0 || oi < 0 || oi < si {
-		t.Errorf("main.go must call onReady() (idx %d) AFTER startListener (idx %d)", oi, si)
+		t.Errorf("main.go must call onReady() (idx %d) AFTER startBoundListener (idx %d)", oi, si)
 	}
 }
 

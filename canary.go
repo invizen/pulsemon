@@ -767,7 +767,7 @@ func canaryDigestMarkdown(dg canaryDigest, discord bool) string {
 	}
 	name := func(s string) string {
 		if discord {
-			return discordMentionSafe(s)
+			return discordEscape(discordMentionSafe(s))
 		}
 		return mdEscape(s)
 	}

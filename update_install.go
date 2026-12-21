@@ -128,8 +128,24 @@ func installBinary(src, dst, wantSHA string) error {
 	if _, err := os.Lstat(dst); err != nil {
 		hadDst = false
 		uWarn("no previous binary to keep at " + prev + " (nothing to roll back to later)")
-	} else if err := backupBinary(dst, prev); err != nil {
-		return err
+	} else {
+		// A repeated install of the same verified bytes must not rotate an
+		// existing .prev: after a failed restart, .prev is still the rollback
+		// artifact the watchdog needs. Hash the destination once and skip only
+		// the backup; the verified staged file still completes the swap.
+		sameBytes := false
+		if wantSHA != "" {
+			currentSHA, err := fileSHA256(dst)
+			if err != nil {
+				return fmt.Errorf("hash existing binary before backup: %w", err)
+			}
+			sameBytes = currentSHA == wantSHA
+		}
+		if sameBytes {
+			uInfo("installed binary already matches the verified download; preserving " + prev)
+		} else if err := backupBinary(dst, prev); err != nil {
+			return err
+		}
 	}
 	if err := swapBinary(tmpName, dst); err != nil {
 		// The previous binary was already moved to .prev; put it back so
@@ -535,9 +551,21 @@ func backupDatabasePreUpdate(live *store.Store) error {
 	backup := preUpdateBackupPath()
 	st := live
 	owned := false
+	wantUID, wantGID, haveOwner := binaryOwner(dbPath)
 	if st == nil {
+		if _, err := os.Stat(dbPath); errors.Is(err, os.ErrNotExist) {
+			// No live DB means there is no snapshot to make. Remove any stale
+			// baseline so the watchdog cannot restore an old DB over a fresh one.
+			removeStalePreUpdateBackup()
+			return nil
+		} else if err != nil {
+			return err
+		}
 		var err error
-		st, err = store.NewStore(dbPath)
+		// The CLI has no in-process store. Open the source read-only (with the
+		// no-sidecar variant for closed WAL DBs) instead of creating RW pools,
+		// WAL files, or a new root-owned database under sudo.
+		st, err = store.NewStoreReadOnlyNoSidecars(dbPath)
 		if err != nil {
 			uWarn("pre-update DB backup skipped: " + err.Error())
 			return err
@@ -550,6 +578,14 @@ func backupDatabasePreUpdate(live *store.Store) error {
 	if err := st.BackupTo(backup); err != nil {
 		uWarn("pre-update DB backup failed: " + err.Error())
 		return err
+	}
+	if haveOwner {
+		// VACUUM INTO creates the snapshot as the invoking user. Under sudo,
+		// preserve the live DB's owner so the non-root service can restore it.
+		if err := os.Chown(backup, int(wantUID), int(wantGID)); err != nil {
+			_ = os.Remove(backup)
+			return fmt.Errorf("chown pre-update backup to live DB owner: %w", err)
+		}
 	}
 	return nil
 }

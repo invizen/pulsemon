@@ -165,7 +165,9 @@ func runMain() {
 			<-sig
 			close(stop)
 		}()
-		runServer(stop, nil)
+		if err := runServer(stop, nil); err != nil {
+			log.Fatal(err)
+		}
 		return
 	}
 	if err := svc.Run(serviceName, &pulsemonHandler{}); err != nil {
@@ -201,7 +203,9 @@ func (h *pulsemonHandler) Execute(args []string, r <-chan svc.ChangeRequest, s c
 	// runtime crashes).
 	go func() {
 		defer close(done)
-		runServer(stop, func() { close(ready) })
+		if err := runServer(stop, func() { close(ready) }); err != nil {
+			log.Fatal(err)
+		}
 	}()
 	// the startup wait consumes SCM change requests and emits
 	// CheckPoints. Pre-fix this was a bare two-case select: a Stop/Shutdown
@@ -210,73 +214,11 @@ func (h *pulsemonHandler) Execute(args []string, r <-chan svc.ChangeRequest, s c
 	tick := time.NewTicker(5 * time.Second)
 	defer tick.Stop()
 	checkpoint := uint32(0)
-	stopRequested := false
 	readyFired := false
-	for !readyFired {
-		select {
-		case <-ready:
-			if stopRequested {
-				// Stop landed during startup: runServer is draining with
-				// stop closed — wait for it instead of posting Running.
-				<-done
-				s <- svc.Status{State: svc.Stopped}
-				return false, 0
-			}
-			readyFired = true
-		case <-done:
-			// The server returned before it ever listened (an init fatal
-			// os.Exit's first; a clean return here is the only survivor).
-			s <- svc.Status{State: svc.Stopped}
-			return false, 0
-		case req, ok := <-r:
-			if !ok {
-				// SCM closed the control channel during startup: tear
-				// down cleanly (same shape as the Running-loop path).
-				s <- svc.Status{State: svc.StopPending, WaitHint: 40000}
-				if !stopRequested {
-					close(stop)
-					stopRequested = true
-				}
-				<-done
-				s <- svc.Status{State: svc.Stopped}
-				return false, 0
-			}
-			switch req.Cmd {
-			case svc.Stop, svc.Shutdown:
-				// Consume the request and ask runServer to stop: it
-				// finishes (or aborts) startup and drains; StopPending +
-				// hint while that runs, Stopped when done. Running is
-				// NEVER posted after a stop request.
-				if !stopRequested {
-					close(stop)
-					stopRequested = true
-				}
-				s <- svc.Status{State: svc.StopPending, WaitHint: 40000}
-			}
-			// Interrogate and the rest: the SCM answers from the last
-			// Status posted (same policy as the Running loop).
-		case <-tick.C:
-			if !stopRequested {
-				checkpoint++
-				// the checkpoint tick must RE-ARM
-				// the wait hint, not reset it — x/sys/svc copies
-				// WaitHint verbatim, so a bare status here wrote 0
-				// over the 30000 hint after the first tick and the
-				// SCM's default window then killed a slow-but-
-				// progressing startup (Error 1053 — the exact
-				// failure, one tick late).
-				s <- svc.Status{State: svc.StartPending, WaitHint: 30000, CheckPoint: checkpoint}
-			}
-		}
-	}
-	s <- svc.Status{State: svc.Running, Accepts: svc.AcceptStop | svc.AcceptShutdown}
-
-	// r-scm-stop-checkpoint: the drain (25s) + finalSQLiteHygiene (30s)
-	// can reach 55s — past the 40s WaitHint, and an un-ticked hint lets
-	// the SCM kill the process mid-checkpoint (Error 1053, the exact
-	// failure the startup path already documents). Tick CheckPoint while
-	// draining, same as the Running loop does for startup — and RE-ARM
-	// the hint with every tick (WaitHint rides along, verbatim copy).
+	// Startup stop branches and the Running loop share the same checkpointed
+	// drain: a Stop/Shutdown can land before ready, and the drain can outlive
+	// one WaitHint. Declare it before the startup loop so those branches can
+	// tick CheckPoint while they wait for runServer to finish.
 	waitDrain := func() {
 		t := time.NewTicker(5 * time.Second)
 		defer t.Stop()
@@ -291,6 +233,51 @@ func (h *pulsemonHandler) Execute(args []string, r <-chan svc.ChangeRequest, s c
 			}
 		}
 	}
+	for !readyFired {
+		select {
+		case <-ready:
+			readyFired = true
+		case <-done:
+			// The server returned before it ever listened (an init fatal
+			// os.Exit's first; a clean return here is the only survivor).
+			s <- svc.Status{State: svc.Stopped}
+			return false, 0
+		case req, ok := <-r:
+			if !ok {
+				// SCM closed the control channel during startup: tear
+				// down cleanly (same shape as the Running-loop path).
+				s <- svc.Status{State: svc.StopPending, WaitHint: 40000}
+				close(stop)
+				waitDrain()
+				s <- svc.Status{State: svc.Stopped}
+				return false, 0
+			}
+			switch req.Cmd {
+			case svc.Stop, svc.Shutdown:
+				// A stop during startup drains here, not through a later
+				// ready/Running transition: Running is never posted after
+				// a stop request, and CheckPoint keeps the SCM alive.
+				s <- svc.Status{State: svc.StopPending, WaitHint: 40000}
+				close(stop)
+				waitDrain()
+				s <- svc.Status{State: svc.Stopped}
+				return false, 0
+			}
+			// Interrogate and the rest: the SCM answers from the last
+			// Status posted (same policy as the Running loop).
+		case <-tick.C:
+			checkpoint++
+			// the checkpoint tick must RE-ARM
+			// the wait hint, not reset it — x/sys/svc copies
+			// WaitHint verbatim, so a bare status here wrote 0
+			// over the 30000 hint after the first tick and the
+			// SCM's default window then killed a slow-but-
+			// progressing startup (Error 1053 — the exact
+			// failure, one tick late).
+			s <- svc.Status{State: svc.StartPending, WaitHint: 30000, CheckPoint: checkpoint}
+		}
+	}
+	s <- svc.Status{State: svc.Running, Accepts: svc.AcceptStop | svc.AcceptShutdown}
 
 	for {
 		select {

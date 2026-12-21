@@ -57,6 +57,9 @@ type Server struct {
 	// ticks, so log it once per streak (reset on a successful enter)
 	// instead of every 30s. Single-goroutine writer (StartMaintScheduler).
 	schedNoSensorsLogged bool
+	// stagedUpdateVersion is the release installed by this server but still
+	// awaiting its restart. handleUpdate accesses it under updateMu.
+	stagedUpdateVersion string
 	// clock is the wall-clock source for settings-tx timestamps the
 	// maintenance scheduler reads back (the manual-leave dismissal
 	// marker). NewServer defaults it to time.Now; tests pin it so the

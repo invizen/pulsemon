@@ -346,19 +346,30 @@ func TestWatchdogStopperReapsChild(t *testing.T) {
 	}
 }
 
-// TestScmStopDrainCheckpoints: both drain arms wait through waitDrain,
-// which ticks CheckPoint with the hint re-armed — the drain (25s) + final
-// hygiene (30s) can reach 55s, past a single 40s hint (Error 1053).
+// TestScmStopDrainCheckpoints: startup and Running drain arms wait through
+// waitDrain, which ticks CheckPoint with the hint re-armed — the drain (25s)
+// + final hygiene (30s) can reach 55s, past a single 40s hint (Error 1053).
 // main_windows.go is //go:build windows; pinned at SOURCE level (the
 // house pattern for the Windows service pins).
 func TestScmStopDrainCheckpoints(t *testing.T) {
 	src := readSource(t, "main_windows.go")
-	if n := strings.Count(src, "waitDrain()"); n != 2 {
-		t.Fatalf("waitDrain() call sites = %d, want 2 (SCM-channel-close arm + Stop/Shutdown arm)", n)
+	if n := strings.Count(src, "waitDrain()"); n != 4 {
+		t.Fatalf("waitDrain() call sites = %d, want 4 (two startup stop arms + two Running arms)", n)
 	}
 	i := strings.Index(src, "waitDrain := func()")
 	if i < 0 {
 		t.Fatal("waitDrain closure not found")
+	}
+	startup := strings.Index(src, "for !readyFired")
+	running := strings.Index(src, "s <- svc.Status{State: svc.Running")
+	if startup < 0 || running < 0 || running < startup || i > startup {
+		t.Fatal("waitDrain must be declared before the startup loop")
+	}
+	if strings.Contains(src, "stopRequested") {
+		t.Fatal("startup stop branches must drain directly; stopRequested is obsolete")
+	}
+	if n := strings.Count(src[startup:running], "waitDrain()"); n != 2 {
+		t.Fatalf("startup waitDrain() call sites = %d, want 2 (Stop/Shutdown and SCM-channel-close)", n)
 	}
 	seg := src[i:min(len(src), i+500)]
 	if !strings.Contains(seg, "CheckPoint: cp") || !strings.Contains(seg, "WaitHint: 40000") {

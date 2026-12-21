@@ -2347,6 +2347,33 @@ func (s *Store) BackupTo(dst string) error {
 // may not have. History:
 // docs/DECISIONS.md → m10-healthz-db-read-only.
 func NewStoreReadOnly(path string) (*Store, error) {
+	return newStoreReadOnly(path, false)
+}
+
+// NewStoreReadOnlyNoSidecars is the CLI-safe read-only variant. When no WAL
+// file exists, immutable=1 reads the standalone DB without creating -wal or
+// -shm. If a WAL exists but its SHM is missing, it refuses the open rather
+// than letting SQLite create the missing file; a complete live WAL/SHM pair
+// uses the normal read-only path.
+func NewStoreReadOnlyNoSidecars(path string) (*Store, error) {
+	_, walErr := os.Stat(path + "-wal")
+	_, shmErr := os.Stat(path + "-shm")
+	if walErr != nil && !os.IsNotExist(walErr) {
+		return nil, walErr
+	}
+	if shmErr != nil && !os.IsNotExist(shmErr) {
+		return nil, shmErr
+	}
+	if os.IsNotExist(walErr) {
+		return newStoreReadOnly(path, true)
+	}
+	if os.IsNotExist(shmErr) {
+		return nil, fmt.Errorf("cannot open %s read-only without creating the missing -shm sidecar", path)
+	}
+	return newStoreReadOnly(path, false)
+}
+
+func newStoreReadOnly(path string, immutable bool) (*Store, error) {
 	// The path is a URI component: escape it, or a raw '?' in the path
 	// splits the DSN query — "file:/d?a/pulsemon.db?mode=ro" parses as
 	// path "/d" with query "a/pulsemon.db?mode=ro" and the open lands on
@@ -2363,7 +2390,13 @@ func NewStoreReadOnly(path string) (*Store, error) {
 	// ToSlash FIRST (converts Windows \ to /), THEN PathEscape —
 	// the old order escaped \ to %5C before ToSlash ran, making ToSlash
 	// dead code on Windows (a backslash path would open as %5C).
-	dsn := "file:" + url.PathEscape(filepath.ToSlash(path)) + "?mode=ro&_pragma=busy_timeout(5000)&_pragma=temp_store(MEMORY)"
+	dsn := "file:" + url.PathEscape(filepath.ToSlash(path)) + "?mode=ro"
+	if immutable {
+		// immutable is safe here only because the caller established that no
+		// WAL file exists; there are no WAL frames to read or sidecars to make.
+		dsn += "&immutable=1"
+	}
+	dsn += "&_pragma=busy_timeout(5000)&_pragma=temp_store(MEMORY)"
 	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, err
