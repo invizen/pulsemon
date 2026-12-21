@@ -104,10 +104,12 @@ var isContainerInstall = func() bool {
 func (s *Server) handleUpdate(w http.ResponseWriter, r *http.Request) {
 	// The self-update can run ~60s (download + verify + install), longer than
 	// the server-level WriteTimeout (30s): extend THIS connection's write
-	// deadline to 90s so it is not cut off mid-install. A client that never
-	// reads the response is bounded by this 90s, not the 30s server default.
+	// deadline to 210s so it is not cut off mid-install. Fetch(30s)+download
+	// (90s)+verify+install can exceed the old 90s entry budget before an error
+	// response is written. A client that never reads the response is bounded by
+	// this 210s, not the 30s server default.
 	// Best-effort: the controller is never nil; a dropped error just leaves the server default write deadline standing.
-	_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(90 * time.Second))
+	_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(210 * time.Second))
 	if r.Method != http.MethodPost {
 		respondWithError(w, http.StatusMethodNotAllowed, "use POST /api/update")
 		return
@@ -315,7 +317,7 @@ func (s *Server) handleUpdate(w http.ResponseWriter, r *http.Request) {
 	// a full DB copy on disk and a stale baseline for a later
 	// update's watchdog.
 	if err := installBinary(tmp, exe, digest); err != nil {
-		// M17-5: the previous staged .prev is locked by the
+		// m16-update-deadline-windows-errno: the previous staged .prev is locked by the
 		// still-running old service image (a staged update from a
 		// previous round awaits its restart — apiAutoRestart=false).
 		// Rotating the locked .prev aside would fail the same way, so
@@ -333,7 +335,7 @@ func (s *Server) handleUpdate(w http.ResponseWriter, r *http.Request) {
 	// second POST cannot rotate the unverified .prev during the restart gap.
 	s.stagedUpdateVersion = rel.TagName
 
-	// Refresh the write deadline: the entry-level 90s budget can lapse
+	// Refresh the write deadline: the entry-level 210s budget can lapse
 	// during fetch(30s)+download(90s)+verify+install+VACUUM-into backup,
 	// and the 202/installed answer below MUST reach the client before the
 	// restart SIGTERMs us. Give the final writes a fresh 90s.

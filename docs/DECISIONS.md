@@ -10645,14 +10645,26 @@ restored.
 
 **Gate:** gofmt, vet, targeted race/doc pins, sabotage (`SABOTAGE_M15=PASS`), independent review PASS, and full two-package -race green (author revised: pulsemon 634.636s, internal/store 12.397s; reviewer: pulsemon 610.298s, internal/store 13.284s).
 
-## m16-alert-transport-hardening (alerts_transport.go, smtp.go, 2026-12-21)
+## n4-alert-transport-hardening (alerts_transport.go, smtp.go, 2026-12-21)
 
 **Decision:** `alertEnv` trims every alert-provider environment fallback and treats whitespace-only values as unset across destination resolution, provider status, and test delivery. `postJSON` honors `Retry-After` for both 429 and 503 (retaining the Telegram body fallback only for 429), and classifies 408 Request Timeout as retryable. SMTP derives the Message-ID domain directly from the already-normalized envelope sender instead of parsing it again.
 
 **Why:** whitespace in environment URLs produced invalid destinations or phantom providers; 503 backoff was ignored and 408 was incorrectly permanent; the second SMTP parse was redundant with `smtpEnvelopeAddr`.
 
-**Pinned by:** `TestResolveDestsGetTrimsEnvFallback`, `TestResolveDestsGetIgnoresWhitespaceEnvFallback`, `TestProviderStatusesFromTrimsEnvFallback`, `TestAlertEnvReadsUseTrimmedHelper`, `TestPostJSON503HonorsRetryAfter`, `TestPostJSON408IsRetryable`, and `TestSMTPMessageIDUsesNormalizedEnvelope`; existing 429/body-retry, transient-retry, and SMTP control-char pins remain controls. Sabotage of env helper, env call sites, 503, 408, and SMTP parsing each fails its intended assertion (`SABOTAGE_M16=PASS`).
+**Pinned by:** `TestResolveDestsGetTrimsEnvFallback`, `TestResolveDestsGetIgnoresWhitespaceEnvFallback`, `TestProviderStatusesFromTrimsEnvFallback`, `TestAlertEnvReadsUseTrimmedHelper`, `TestPostJSON503HonorsRetryAfter`, `TestPostJSON408IsRetryable`, and `TestSMTPMessageIDUsesNormalizedEnvelope`; existing 429/body-retry, transient-retry, and SMTP control-char pins remain controls. Sabotage of env helper, env call sites, 503, 408, and SMTP parsing each fails its intended assertion (the original driver was labeled `SABOTAGE_M16=PASS`; the finding is `n4`).
 
-**Gate:** gofmt, vet, targeted race/doc pins and five-vector sabotage green; independent review PASS (`t_9b1038a4`); full two-package -race green (author: pulsemon 644.507s, internal/store 12.420s; reviewer: pulsemon 616.201s, internal/store 13.207s).
+**Gate:** gofmt, vet, targeted race/doc pins and five-vector sabotage green; independent review PASS (`t_9b1038a4`); full two-package -race green (author: pulsemon 644.507s, internal/store 12.420s; reviewer: pulsemon 616.201s, internal/store 13.207s); CI run `50810039181` green (all four jobs).
 
-**Deferred (report-only):** the reviewer noted a pre-existing, display-only raw `GOOGLE_CHAT_WEBHOOK_URL` read in `api_settings.go` for the legacy settings payload. It is outside this m16 diff's file scope and does not affect delivery trimming; it remains deferred rather than being silently folded into this batch.
+**Deferred (report-only):** the reviewer noted a pre-existing, display-only raw `GOOGLE_CHAT_WEBHOOK_URL` read in `api_settings.go` for the legacy settings payload. It is outside this n4 diff's file scope and does not affect delivery trimming; it remains deferred rather than being silently folded into this batch.
+
+## m16-update-deadline-windows-errno (update_api.go, update_windows.go, update_m16_update_test.go, 2026-12-21)
+
+**Decision:** The update handler starts with a 210s response write deadline so fetch, download, verification, and install failures can still produce an error response after the old 90s entry budget would have expired. Windows `backupBinary` now maps `ERROR_SHARING_VIOLATION` and `ERROR_USER_MAPPED_FILE`, in addition to `ERROR_ACCESS_DENIED`/EACCES, to `errUpdateRestartPending`; `handleUpdate` therefore returns the existing 409 restart-pending response instead of a generic 500.
+
+**Why:** a long updater failure could lose its response when the entry deadline lapsed. A locked `.prev` can also surface through the sharing-violation and user-mapped-file errno paths, which the previous condition did not recognize.
+
+**Pinned by:** `TestM16UpdateDeadlineEntryBudget` (entry deadline remains above 200s) and `TestM16WindowsLockedPrevErrnoMapping` (both additional errno paths map to the restart-pending sentinel). The pre-fix repro failed both intended assertions; existing `TestM17WindowsLockedPrevIsRestartPending` and `TestResponseControllerSitesKeepDeadlineExtension` remain controls.
+
+**Gate:** gofmt, Linux/Windows vet, Windows build, targeted race/doc pins, three-vector sabotage (`SABOTAGE_M16_UPDATE=PASS`), independent review PASS (`t_146678fe`), and full two-package -race green (author: pulsemon 635.190s, internal/store 12.794s; reviewer: pulsemon 637.212s, internal/store 12.678s).
+
+**Report-only follow-up for the n6 comment cleanup:** the n4 heading rename left three `History:` pointers citing the old `m16-alert-transport-hardening` slug (`alerts_transport.go` twice and `smtp.go` once). The resolver accepts slug-form references, so this does not block m16; update those pointers with the n6 stale-comment corrections.

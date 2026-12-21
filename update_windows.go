@@ -32,14 +32,18 @@ func binaryOwner(dst string) (uid, gid uint32, ok bool) {
 func backupBinary(dst, prev string) error {
 	_ = os.Remove(prev)
 	if rerr := os.Rename(dst, prev); rerr != nil && !os.IsNotExist(rerr) {
-		// M17-5: the rename target .prev is locked by the still-running
-		// old service image — a staged update from a previous round is
-		// awaiting its restart (apiAutoRestart=false keeps the service on
-		// the old binary until the operator restarts it). Rotating the
-		// locked .prev aside would hit the same lock, so the honest
-		// answer is "restart pending" (handleUpdate maps the sentinel to
-		// 409), not a generic 500.
-		if errors.Is(rerr, syscall.ERROR_ACCESS_DENIED) || errors.Is(rerr, syscall.EACCES) {
+		// m16-update-deadline-windows-errno: the rename target .prev is locked
+		// by the still-running old service image — a staged update from a
+		// previous round is awaiting its restart (apiAutoRestart=false keeps
+		// the service on the old binary until the operator restarts it).
+		// Rotating the locked .prev aside would hit the same lock, so the
+		// honest answer is "restart pending" (handleUpdate maps the sentinel
+		// to 409), not a generic 500. Sharing and user-mapped-file locks are
+		// distinct Windows errno paths for the same condition.
+		if errors.Is(rerr, syscall.ERROR_ACCESS_DENIED) ||
+			errors.Is(rerr, syscall.EACCES) ||
+			errors.Is(rerr, windows.ERROR_SHARING_VIOLATION) ||
+			errors.Is(rerr, windows.ERROR_USER_MAPPED_FILE) {
 			return errUpdateRestartPending
 		}
 		return fmt.Errorf("save previous binary as %s: %w", prev, rerr)
