@@ -60,24 +60,61 @@ const maxWebhookURLLen = 2048
 // already-expired context — DialContext checks ctx.Err() first, so no
 // SYN ever left for the address that would have worked, and all three
 // alert retries failed. Each attempt now gets remaining/(attempts
-// left), capped at 3s per attempt EXCEPT the last address, which keeps
-// the uncapped remainder so the full budget stays usable on the final
-// chance. A single IP — or a ctx with no deadline — dials on the parent
-// ctx unchanged.
+// left), with a 1s floor (clamped to the remaining budget), a 3s cap, and
+// a half-budget fallback reserve for non-final attempts. The last address
+// keeps the uncapped remainder so the full budget stays usable on the final
+// chance. Only the first eight checked addresses are tried. A single IP
+// — or a ctx with no deadline — dials on the parent ctx unchanged.
 //
 // Pinning contract untouched: callers blocklist-CHECK every ip BEFORE
 // calling this (checkWebhookIP, plus the cleartext privacy gate), and
 // only checked addresses are ever dialed — the DNS-rebinding defense
 // does not depend on the deadline shape.
-// History: docs/DECISIONS.md → m13-dial-deadline-slicing
+// History: docs/DECISIONS.md → m13-dial-deadline-slicing, m15-webhook-dial-budget-bounds
 func dialIPsSliced(ctx context.Context, network, port string, ips []net.IP) (net.Conn, error) {
 	return dialIPsSlicedWith(ctx, webhookDialer, network, port, ips)
+}
+
+const (
+	webhookMaxDialIPs   = 8
+	webhookMinDialSlice = time.Second
+	webhookMaxDialSlice = 3 * time.Second
+)
+
+// dialAttemptSlice returns one attempt's share of a positive remaining budget.
+// Non-final attempts have a 1s floor and 3s cap, and reserve at least half the
+// remaining budget for fallback; the final attempt keeps the remainder. The
+// floor never extends beyond rem.
+// History: docs/DECISIONS.md -> m15-webhook-dial-budget-bounds.
+func dialAttemptSlice(rem time.Duration, remaining, index int) time.Duration {
+	slice := rem / time.Duration(remaining-index)
+	if slice < webhookMinDialSlice {
+		slice = webhookMinDialSlice
+	}
+	if slice > rem {
+		slice = rem
+	}
+	if index < remaining-1 {
+		// A blackholed early address must not consume the fallback's budget.
+		if slice > rem/2 {
+			slice = rem / 2
+		}
+		if slice > webhookMaxDialSlice {
+			slice = webhookMaxDialSlice
+		}
+	}
+	return slice
 }
 
 // dialIPsSlicedWith is dialIPsSliced over an explicit dialer: the probe
 // client's pinned redirect hops reuse the same slicing with the
 // probeDialer seam instead of the webhook one.
 func dialIPsSlicedWith(ctx context.Context, dialer tcpDialer, network, port string, ips []net.IP) (net.Conn, error) {
+	// A resolver can return hundreds of records; only the first eight checked
+	// addresses are candidates. History: docs/DECISIONS.md -> m15-webhook-dial-budget-bounds.
+	if len(ips) > webhookMaxDialIPs {
+		ips = ips[:webhookMaxDialIPs]
+	}
 	var lastErr error
 	for i, ip := range ips {
 		attemptCtx := ctx
@@ -85,10 +122,7 @@ func dialIPsSlicedWith(ctx context.Context, dialer tcpDialer, network, port stri
 		if len(ips) > 1 {
 			if dl, ok := ctx.Deadline(); ok {
 				if rem := time.Until(dl); rem > 0 {
-					slice := rem / time.Duration(len(ips)-i)
-					if slice > 3*time.Second && i < len(ips)-1 {
-						slice = 3 * time.Second
-					}
+					slice := dialAttemptSlice(rem, len(ips), i)
 					attemptCtx, cancel = context.WithTimeout(ctx, slice)
 				}
 			}

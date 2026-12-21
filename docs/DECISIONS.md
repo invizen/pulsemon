@@ -5779,6 +5779,8 @@ an https" message. Full -race gate green on esthero-zentest, 532.8s.
 
 ## m13-dial-deadline-slicing (webhook.go, 2026-12-04)
 
+**Superseded:** by m15-webhook-dial-budget-bounds (2026-12-21), for attempt-count and per-attempt floor/clamp bounds; checked-IP pinning, deadline slicing, and the final-address remainder remain.
+
 **Decision:** M13 — VALID, fixed. The multi-IP dial fallback never
 reached secondary IPs: webhookDialer has Timeout: 0 and
 dialChecked/dialCheckedCleartext passed the FULL parent ctx to every
@@ -10632,3 +10634,13 @@ restored.
 **Pinned by:** `TestWindowsDefaultRouteParseSelectsLowestMetric` (multi-NIC plus invalid/zero/persistent/non-default controls), `TestWindowsRouteExecutablePathUsesSystemRoot`, and `TestWindowsRouteExecutableRefusesMissingSystemRoot`; existing `TestWindowsRouteDerivationLocaleIndependent` and `TestLinuxDefaultRouteParseFilters` remain controls. Sabotage of metric selection, path resolution, and the empty-root guard each fails its intended assertion (`SABOTAGE_M14=PASS`).
 
 **Gate:** gofmt, Linux/Windows vet, Windows build, targeted race/doc pins, sabotage (`SABOTAGE_M14=PASS`), independent review PASS, and full-package -race green (author: pulsemon 632.669s; reviewer: pulsemon 624.109s).
+
+## m15-webhook-dial-budget-bounds (webhook.go, 2026-12-21)
+
+**Decision:** `dialIPsSlicedWith` tries at most the first eight checked IPs. `dialAttemptSlice` gives non-final attempts a 1s floor, clamps that floor to the remaining budget, reserves at least half the remaining budget for fallback, and caps the slice at 3s; the final attempt keeps the uncapped remainder. Single-IP and no-deadline behavior is unchanged.
+
+**Why:** a resolver returning dozens or hundreds of A/AAAA records made every attempt a few milliseconds, so a slow but reachable address could never complete. Bounding fan-out and each slice preserves fallback without letting a large DNS answer starve the dial. The half-budget reserve is required by the existing M13 fallback contract: an unreserved 1s floor consumed a 1s parent budget and broke `TestM13DialFallsBackPastBlackholedIP`.
+
+**Pinned by:** `TestDialAttemptSliceFloor`, `TestDialAttemptSliceClamp` (half-budget fallback reserve), `TestDialAttemptSliceCap`, `TestDialAttemptSliceFinalRemainder`, and `TestDialIPsSlicedWithCapsAddressList` (12 addresses become 8, with a no-parent-deadline control); existing `TestM13DialFallsBackPastBlackholedIP`, `TestM13PerAttemptDeadlineCapped`, `TestDialCheckedCleartextDialsOnLiveContext`, and `TestPinnedRedirectDialFallsThroughToSecondIP` remain controls. Sabotage of count, floor, clamp/reserve, cap, and final remainder each fails its intended assertion (`SABOTAGE_M15=PASS`).
+
+**Gate:** gofmt, vet, targeted race/doc pins, sabotage (`SABOTAGE_M15=PASS`), independent review PASS, and full two-package -race green (author revised: pulsemon 634.636s, internal/store 12.397s; reviewer: pulsemon 610.298s, internal/store 13.284s).
