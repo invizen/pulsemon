@@ -19,6 +19,12 @@ on:
 permissions:
   contents: read
 
+# A newer push or PR on the same ref supersedes the older run. This avoids
+# spending runners on redundant CI while leaving different refs independent.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   test:
     runs-on: ubuntu-latest
@@ -39,6 +45,8 @@ jobs:
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: '1.27.5'
+          cache: true
+          cache-dependency-path: go.sum
 
       - name: go vet
         run: go vet ./...
@@ -59,17 +67,19 @@ jobs:
         # fatal with headroom for runner variance.
         run: go test -race -count=1 -timeout 25m ./...
 
-      # Frontend regression pins (web/test/*.test.mjs): the Go gate
-      # above never sees web/, so a JS-only push (no Go build needed) would
-      # otherwise ship with zero automated coverage. The pins load the REAL
-      # app.js into a node:vm sandbox — no npm, no package.json, no
-      # third-party action — so the trust chain gains nothing. Node 22
-      # matches the gate box (v22.23.5); the test files take explicit
-      # paths because Node 22's --test rejects a directory argument.
-      # EVERY suite in web/test/ is listed (2026-11-25 external review
-      # MINOR-24: 3 of 4 suites were invisible to PRs) — a new .test.mjs
-      # that is not added here is untested in CI (pinned by
-      # TestCIRunsAllFrontendPins).
+  # Independent jobs: no `needs` edges, so GitHub runs frontend and
+  # govulncheck alongside the Linux and Windows test gates.
+  frontend:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      # The pins load the REAL app.js into a node:vm sandbox — no npm, no
+      # package.json, no third-party action. Node 22 matches the gate box;
+      # explicit paths are required because Node 22 rejects a directory.
+      # EVERY suite in web/test/ is listed (pinned by TestCIRunsAllFrontendPins).
       - name: Set up Node
         uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
@@ -78,16 +88,28 @@ jobs:
       - name: Frontend regression pins
         run: node --test web/test/frontend.test.mjs web/test/auth_reauth.test.mjs web/test/conn_banner.test.mjs web/test/poll_layout.test.mjs web/test/auth_gate.test.mjs web/test/type_seg.test.mjs web/test/dead_class.test.mjs web/test/frontend_robustness.test.mjs web/test/m20_frontend_regressions.test.mjs web/test/m23_frontend_contract.test.mjs web/test/m35_poll_scalability.test.mjs web/test/n7_frontend.test.mjs web/test/silent_frontend.test.mjs web/test/batch_r_frontend.test.mjs
 
+  govulncheck:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: '1.27.5'
+          cache: true
+          cache-dependency-path: go.sum
+
       # Vulnerability scan of the module graph against the public OSV.dev
-      # database (stdlib + deps). No third-party action: plain tool install,
-      # so the pinned-action trust chain stays two entries deep. A
-      # known-vuln hit fails the job — triage = bump the dep, or record an
-      # accepted-risk entry in docs/DECISIONS.md and pin the ignore.
+      # database. No third-party action: plain tool install. A known-vuln hit
+      # fails the job — triage = bump the dep, or record an accepted-risk entry
+      # in docs/DECISIONS.md and pin the ignore.
       - name: Install govulncheck
-        # Pinned, matching release.sh's GOVULNCHECK: @latest silently
-        # changes the scanner (and its database) between runs, so two
-        # "identical" CI runs can disagree (2026-11-25 external review
-        # MINOR-24). Bump deliberately in BOTH places.
+        # Pinned, matching release.sh's GOVULNCHECK: @latest silently changes
+        # the scanner (and its database) between runs. Bump deliberately in
+        # BOTH places.
         run: go install golang.org/x/vuln/cmd/govulncheck@v1.10.0
 
       - name: govulncheck
@@ -116,6 +138,8 @@ jobs:
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: '1.27.5'
+          cache: true
+          cache-dependency-path: go.sum
 
       - name: go test
         run: go test -count=1 -timeout 25m ./...

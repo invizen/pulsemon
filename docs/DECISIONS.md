@@ -10494,3 +10494,13 @@ restored.
 **Pinned by:** the existing Linux behavioral test, `go vet`, `GOOS=windows GOARCH=amd64 go vet`, and `GOOS=windows GOARCH=amd64 go test -c`; native Windows CI is the platform proof.
 
 **Gate:** gofmt/vet and targeted auth tests green; Windows compile/vet green. Native Windows CI is the platform proof.
+
+## ci-cache-cancel-parallel (.github/workflows/ci.yml, pins_test.go, 2026-12-20)
+
+**Decision:** enable `actions/setup-go` dependency caching with `go.sum`, add ref-scoped `concurrency` with `cancel-in-progress: true`, and move the frontend and govulncheck steps into independent jobs with no `needs` edges. The existing Linux and Windows test gates and all frontend suites remain in CI.
+
+**Why:** the Linux job serialized frontend tests and vulnerability scanning behind the 8–12 minute race suite, while superseded runs could consume runners. The three changes reduce queued work without dropping coverage.
+
+**Pinned by:** `TestCIRunsAllFrontendPins`, `TestCIPinsGovulncheck`, `TestCIWindowsRuntimeTestJob`, and `TestDockerfileGoMatchesToolchain`; YAML parsing, targeted Go/source pins, and all 84 frontend tests pass. Native CI is the end-to-end proof.
+
+**Gate:** gofmt/vet, targeted pins, YAML validation, and frontend tests green.

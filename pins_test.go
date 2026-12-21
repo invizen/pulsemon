@@ -648,8 +648,8 @@ func TestDockerfileGoMatchesToolchain(t *testing.T) {
 			t.Errorf("%s: no go-version pin found", wf)
 			continue
 		}
-		// EVERY go-version line must match: ci.yml pins the version in two
-		// jobs, and a Contains check would pass while one job lags.
+		// EVERY go-version line must match: ci.yml pins the version in every
+		// job, and a Contains check would pass while one job lags.
 		for _, g := range got {
 			if g[1] != m[1] {
 				t.Errorf("%s: go-version '%s' does not match go.mod toolchain go%s", wf, g[1], m[1])
