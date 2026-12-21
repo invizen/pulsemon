@@ -98,19 +98,19 @@ func TestTLSRollbackPairAtomicRestore(t *testing.T) {
 // defeat the atomicity the behavior pin cannot observe.
 func TestTLSRollbackPairNoInPlaceWriteSourceShape(t *testing.T) {
 	src := readSource(t, "tls_settings.go")
-	i := strings.Index(src, "func tlsRollbackPair(")
+	i := strings.Index(src, "func tlsRollbackFile(")
 	if i < 0 {
-		t.Fatal("tlsRollbackPair not found")
+		t.Fatal("tlsRollbackFile not found")
 	}
 	body := src[i:]
 	if j := strings.Index(body[:len(body)-1], "\nfunc "); j >= 0 {
 		body = body[:j]
 	}
 	if strings.Contains(body, "os.WriteFile") {
-		t.Fatal("tlsRollbackPair restores via in-place os.WriteFile — not atomic")
+		t.Fatal("tlsRollbackFile restores via in-place os.WriteFile — not atomic")
 	}
 	if !strings.Contains(body, "tlsCreateTemp") || !strings.Contains(body, ".Sync()") || !strings.Contains(body, "os.Rename") {
-		t.Fatal("tlsRollbackPair restore is not temp+Sync+rename")
+		t.Fatal("tlsRollbackFile restore is not temp+Sync+rename")
 	}
 }
 

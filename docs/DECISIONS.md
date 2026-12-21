@@ -10588,3 +10588,15 @@ restored.
 **Pinned by:** `TestPingNowThrottlesBeforeSensorQuery`, `TestPingNowInFlightPulseThrottlesConcurrentRequest`, `TestPingNowRemoveDuringReadDoesNotResurrectLastPulse`, and `TestRemoveSensorStateClearsSuppressedAndResetMaps`. The nil-by-default `pingNowReadHook` makes the read/remove and concurrent-read windows deterministic. Sabotage of the early query guard, in-flight guard, token guard, and both cleanup deletes each fails its intended assertion.
 
 **Gate:** targeted race tests, related pulse/delete tests, vet, doc pins, sabotage, and full-package -race green (pulsemon 640.603s).
+
+## m11-tls-pem-bundle-and-key-rollback (tls_settings.go, 2026-12-21)
+
+**Decision:** `tlsX509Cert` scans PEM blocks until the first CERTIFICATE and reads at most 1 MiB. The cert-rename failure path restores only `key.pem` through `tlsRollbackFile`; the intact `cert.pem` is left untouched. `tlsRollbackPair` uses the same atomic helper for post-install port-save failures.
+
+**Why:** leading EC PARAMETERS or private-key blocks previously hid the certificate, malformed files could be read without a bound, and whole-pair rollback rewrote a certificate that had never been replaced.
+
+**Pinned by:** `TestTLSCertScansPastLeadingPEMBlocks`, `TestTLSCertReadIsCapped`, `TestTLSCertRenameFailureOnlyRollsBackKey`, plus the updated `TestM23CertRenameFailureRollsBackKey` and `TestTLSRollbackPairNoInPlaceWriteSourceShape` source pins.
+
+**Sabotage-verified:** the old single-block parser, uncapped read, whole-pair cert rollback, and in-place restore each failed its intended pin in an isolated copy; the gate tree remained unchanged (`SABOTAGE_M11=PASS`).
+
+**Gate:** gofmt, go vet . ./internal/store, targeted race tests and doc pins, sabotage, and full-package -race green (pulsemon 642.498s).

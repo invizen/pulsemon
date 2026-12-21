@@ -12,6 +12,7 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"net"
 	"net/http"
@@ -138,17 +139,31 @@ func (s *Server) invalidateTLSCertCache() {
 	s.tlsCert.mu.Unlock()
 }
 
-// tlsX509Cert parses one PEM cert file.
+// tlsX509Cert parses the first CERTIFICATE block in a PEM file, skipping
+// leading non-certificate blocks such as EC PARAMETERS and private keys.
+// The 1 MiB read cap keeps malformed files from forcing an unbounded read.
+// History: docs/DECISIONS.md → m11-tls-pem-bundle-and-key-rollback.
 func tlsX509Cert(path string) (*x509.Certificate, error) {
-	data, err := os.ReadFile(path)
+	f, err := os.Open(path)
 	if err != nil {
 		return nil, err
 	}
-	block, _ := pem.Decode(data)
-	if block == nil || block.Type != "CERTIFICATE" {
-		return nil, errors.New("no PEM CERTIFICATE block found")
+	defer f.Close()
+	data, err := io.ReadAll(io.LimitReader(f, 1<<20))
+	if err != nil {
+		return nil, err
 	}
-	return x509.ParseCertificate(block.Bytes)
+	for {
+		block, rest := pem.Decode(data)
+		if block == nil {
+			break
+		}
+		if block.Type == "CERTIFICATE" {
+			return x509.ParseCertificate(block.Bytes)
+		}
+		data = rest
+	}
+	return nil, errors.New("no PEM CERTIFICATE block found")
 }
 
 var keyPEMTypes = []string{"PRIVATE KEY", "RSA PRIVATE KEY", "EC PRIVATE KEY"}
@@ -346,6 +361,10 @@ var tlsRemoveTemp = os.Remove
 // state that tlsSettingsMu forbids).
 var tlsInstallBetweenRenames func()
 
+// tlsCertRename is the install-time certificate rename seam for deterministic
+// failure tests; production uses os.Rename unchanged.
+var tlsCertRename = os.Rename
+
 // tlsTestBind is the pre-install port probe (net.Listen + Close; tests
 // inject a simulated failure — a real privileged-port bind in a test is
 // environment-dependent).
@@ -494,6 +513,46 @@ var tlsSetListenerPort = func(ctx context.Context, db *store.Store, port int) er
 	return db.SetSettingCtx(ctx, "listener_https_port", fmt.Sprintf("%d", port))
 }
 
+// tlsRollbackFile restores one file to its pre-install bytes (or removes
+// it when this request installed the first file) using temp + Sync + rename.
+// History: docs/DECISIONS.md → r-tls-rollback-atomic,
+// m11-tls-pem-bundle-and-key-rollback.
+func tlsRollbackFile(dir, name string, data []byte, had bool) {
+	path := filepath.Join(dir, name)
+	if !had {
+		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+			log.Printf("TLS: ROLLBACK failed to remove %s — disk pair diverged from DB: %v", name, err)
+		}
+		return
+	}
+	tmp, err := tlsCreateTemp(dir, "."+name+".rollback.tmp*")
+	if err != nil {
+		log.Printf("TLS: ROLLBACK failed to stage %s — disk pair diverged from DB: %v", name, err)
+		return
+	}
+	tmpName := tmp.Name()
+	fail := func(op string, err error) {
+		_ = tmp.Close() // Close twice is a harmless ErrClosed (install-path rule)
+		_ = tlsRemoveTemp(tmpName)
+		log.Printf("TLS: ROLLBACK failed to restore %s (%s) — disk pair diverged from DB: %v", name, op, err)
+	}
+	if _, err := tmp.Write(data); err != nil {
+		fail("write", err)
+		return
+	}
+	if err := tmp.Sync(); err != nil { // durable before rename
+		fail("sync", err)
+		return
+	}
+	if err := tmp.Close(); err != nil {
+		fail("close", err)
+		return
+	}
+	if err := os.Rename(tmpName, path); err != nil {
+		fail("rename", err)
+	}
+}
+
 // tlsRollbackPair restores the pair to its pre-install bytes (or removes
 // it when this request installed the first pair) after a post-rename
 // failure — a port save that fails AFTER install() renamed the new
@@ -503,48 +562,10 @@ var tlsSetListenerPort = func(ctx context.Context, db *store.Store, port int) er
 // a failed rollback leaves the divergence for the operator (re-install
 // the certificate, or set the port again). Key-first order matches the
 // DELETE contract — a partial rollback stays retryable.
+// History: docs/DECISIONS.md → r-tls-rollback-atomic.
 func tlsRollbackPair(dir string, oldCert []byte, hadCert bool, oldKey []byte, hadKey bool) {
-	// r-tls-rollback-atomic: restore via temp + Sync + rename, matching
-	// the install path's own write shape — an in-place write can leave
-	// a half-written cert/key on crash or ENOSPC, which is exactly the
-	// diverged-disk state rollback exists to undo.
-	restore := func(name string, data []byte, had bool) {
-		path := filepath.Join(dir, name)
-		if !had {
-			if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
-				log.Printf("TLS: ROLLBACK failed to remove %s — disk pair diverged from DB: %v", name, err)
-			}
-			return
-		}
-		tmp, err := tlsCreateTemp(dir, "."+name+".rollback.tmp*")
-		if err != nil {
-			log.Printf("TLS: ROLLBACK failed to stage %s — disk pair diverged from DB: %v", name, err)
-			return
-		}
-		tmpName := tmp.Name()
-		fail := func(op string, err error) {
-			_ = tmp.Close() // Close twice is a harmless ErrClosed (install-path rule)
-			_ = tlsRemoveTemp(tmpName)
-			log.Printf("TLS: ROLLBACK failed to restore %s (%s) — disk pair diverged from DB: %v", name, op, err)
-		}
-		if _, err := tmp.Write(data); err != nil {
-			fail("write", err)
-			return
-		}
-		if err := tmp.Sync(); err != nil { // durable before rename
-			fail("sync", err)
-			return
-		}
-		if err := tmp.Close(); err != nil {
-			fail("close", err)
-			return
-		}
-		if err := os.Rename(tmpName, path); err != nil {
-			fail("rename", err)
-		}
-	}
-	restore("key.pem", oldKey, hadKey)
-	restore("cert.pem", oldCert, hadCert)
+	tlsRollbackFile(dir, "key.pem", oldKey, hadKey)
+	tlsRollbackFile(dir, "cert.pem", oldCert, hadCert)
 }
 
 // tlsBindConflictMsg builds the 409 message for a failed target-port
@@ -849,17 +870,14 @@ func (s *Server) handleTLSSettingsPut(w http.ResponseWriter, r *http.Request) {
 				if tlsInstallBetweenRenames != nil {
 					tlsInstallBetweenRenames()
 				}
-				if err := os.Rename(certName, certPath); err != nil {
-					// The key rename already landed: the on-disk pair is now
-					// NEW key + OLD cert — mismatched (guaranteed certFatal on
-					// the next boot). Roll the key back to its pre-install
-					// state (restore oldKey, or remove when this install put
-					// the FIRST key there) so the pair stays consistent, then
-					// say so loudly. Best effort: a failed rollback leaves the
-					// mismatch for the operator (re-install the certificate).
+				if err := tlsCertRename(certName, certPath); err != nil {
+					// The key rename already landed, but the cert rename failed
+					// before cert.pem changed. Restore only the key; rewriting
+					// the intact certificate would touch an untouched file.
 					// History: docs/DECISIONS.md ->
-					// m-batch-20261214-m23-tlsrollback.
-					tlsRollbackPair(tlsDir(s.db), oldCert, hadCert, oldKey, hadKey)
+					// m-batch-20261214-m23-tlsrollback,
+					// m11-tls-pem-bundle-and-key-rollback.
+					tlsRollbackFile(tlsDir(s.db), "key.pem", oldKey, hadKey)
 					s.invalidateTLSCertCache()
 					log.Printf("TLS: certificate install FAILED after the key was swapped — key rolled back to its pre-install state; re-install the certificate: %v", err)
 					return err

@@ -3191,13 +3191,16 @@ func TestProbeHTTPCertEvictAnyChangeOutsideLock(t *testing.T) {
 
 func TestM23CertRenameFailureRollsBackKey(t *testing.T) {
 	src := readSource(t, "tls_settings.go")
-	iBranch := strings.Index(src, "if err := os.Rename(certName, certPath); err != nil {")
+	iBranch := strings.Index(src, "if err := tlsCertRename(certName, certPath); err != nil {")
 	if iBranch < 0 {
 		t.Fatal("cert-rename failure branch not found — update this pin")
 	}
 	branch := src[iBranch : iBranch+900]
-	if !strings.Contains(branch, "tlsRollbackPair(") {
-		t.Error("the cert-rename failure branch no longer rolls the key back — a failed cert rename after a successful key rename leaves a mismatched pair (m23)")
+	if !strings.Contains(branch, `tlsRollbackFile(tlsDir(s.db), "key.pem"`) {
+		t.Error("the cert-rename failure branch no longer restores only the key — the intact cert.pem must not be rewritten")
+	}
+	if strings.Contains(branch, "tlsRollbackPair(") {
+		t.Error("the cert-rename failure branch rolled back the whole pair, rewriting the intact cert.pem")
 	}
 	if !strings.Contains(branch, "s.invalidateTLSCertCache()") {
 		t.Error("the cert-rename failure branch no longer invalidates the cert memo (m23)")
