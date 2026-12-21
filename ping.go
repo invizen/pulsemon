@@ -46,10 +46,12 @@ const (
 
 // rawEchoID is the ICMP echo ID used ONLY by the raw transport: a per-process random value so two raw instances in the same
 // netns can't cross-accept each other's replies (a fixed 0x5a11 would be
-// a shared, guessable filter key). The DATAGRAM transports keep the fixed
-// probeID on purpose: the kernel (Linux) and the IP driver (Windows) demux
-// datagram replies to the socket by that ID, so it is a socket-binding key
-// there, not an application-level filter.
+// a shared, guessable filter key). Windows datagram (winDgram) also uses
+// a per-engine random ID (newRawEchoID) and filters replies on it.
+// Only Linux datagram relies on the kernel-assigned ID: it keeps the
+// fixed probeID because the kernel demuxes datagram replies to the
+// socket by that ID, so there it is a socket-binding key, not an
+// application-level filter.
 var rawEchoID = newRawEchoID()
 
 func newRawEchoID() uint16 {

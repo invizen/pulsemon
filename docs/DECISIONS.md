@@ -6674,7 +6674,7 @@ kept) → red on body-write persistence (n=1). Tree MD5-verified restored.
 
 **Finding:** N4 — datagram ICMP reader supervisor and Windows `readDgram` parity (three sub-items; one requested check adjudicated NOT added).
 
-**Decision:** (1) Extracted `runReaderSupervisor(e, name, read)` in ping.go; all three readers (raw, `linuxDgram`, `winDgram`) now share it: restart after an unexpected stop, back off on a streak of immediate (<100ms) failures, give up for good after `readerGiveUpStreak` (5) of them, and record the give-up on the engine (`readerGaveUp`). `EngineDead()` now also returns true when the shared engine's reader gave up — a dead reader is the same silent failure mode as a failed open (server up, healthz "ok", no pings). The two dgram loops had NO immediate-failure cap: a permanently dead socket restarted the reader once per `readerRestartDelay` forever, spamming the log — exactly the pattern the raw reader's comment described as eliminated. (2) Windows parity: `WSAESOCKTNOSUPPORT` added to `isFatalWinsockErr` (socket type not supported — retrying fails identically; its sibling `WSAEPROTONOSUPPORT` was already there); `winDgram.send` guards `dst.To4() == nil` (previously a nil copy left `addr.Addr` zeroed → silent sends to 0.0.0.0; the Linux send path is inherently guarded by the net.UDPAddr family mismatch); `winDgram.readDgram` validates echo-reply type + **code** (`buf[1] == 0`) + **probeID** (`buf[4:6]`) so foreign or spoofed echo replies are not delivered as probe successes. (3) `NewEngine` checks `ctx.Err()` after a failed dgram open and BEFORE the raw fallback — a cancelled ctx (shutdown racing the boot retry) no longer spins up a raw socket; the shared warm-up already treats ctx-cancel errors as non-cacheable, so this composes cleanly.
+**Decision:** (1) Extracted `runReaderSupervisor(e, name, read)` in ping.go; all three readers (raw, `linuxDgram`, `winDgram`) now share it: restart after an unexpected stop, back off on a streak of immediate (<100ms) failures, give up for good after `readerGiveUpStreak` (5) of them, and record the give-up on the engine (`readerGaveUp`). `EngineDead()` now also returns true when the shared engine's reader gave up — a dead reader is the same silent failure mode as a failed open (server up, healthz "ok", no pings). The two dgram loops had NO immediate-failure cap: a permanently dead socket restarted the reader once per `readerRestartDelay` forever, spamming the log — exactly the pattern the raw reader's comment described as eliminated. (2) Windows parity: `WSAESOCKTNOSUPPORT` added to `isFatalWinsockErr` (socket type not supported — retrying fails identically; its sibling `WSAEPROTONOSUPPORT` was already there); `winDgram.send` guards `dst.To4() == nil` (previously a nil copy left `addr.Addr` zeroed → silent sends to 0.0.0.0; the Linux send path is inherently guarded by the net.UDPAddr family mismatch); `winDgram.readDgram` validates echo-reply type + **code** (`buf[1] == 0`) + the engine's per-engine random echo ID (`t.id`, from `newRawEchoID()`) (`buf[4:6]`) so foreign or spoofed echo replies are not delivered as probe successes. (3) `NewEngine` checks `ctx.Err()` after a failed dgram open and BEFORE the raw fallback — a cancelled ctx (shutdown racing the boot retry) no longer spins up a raw socket; the shared warm-up already treats ctx-cancel errors as non-cacheable, so this composes cleanly.
 
 **Why (incl. the partial adjudication):** the finding's line numbers were stale (supervisor logic lives at ping.go:414-472; the dgram loops at ping_linux.go:96 / ping_windows.go:80). The **payload-prefix** check the finding requested for `readDgram` is adjudicated NOT added: every probe sends the identical constant `probePayload`, so a prefix cannot distinguish one probe from another; the ID+code checks already exclude foreign packets; a spoofed packet would simply copy the (public, constant) payload; and a driver that clips the payload would turn the check into a false-loss machine — unverifiable without a Windows host. Code+ID give the real protection. Latent issue spotted for N8 (CI hardening): `GOOS=windows go vet ./...` is ALREADY broken at HEAD — `tls_restart_state_test.go` (untagged) calls `newTLSTestServer`, which lives in the `//go:build linux` `tls_race_test.go`; N8's proposed windows vet check must tag/fix that file first.
 
@@ -10784,3 +10784,33 @@ restored.
 **Pinned by:** `TestInsertMaintWindowCapEnforced` (seed to 99, two racing inserts: exactly one success and one `ErrTooManyMaintWindows`, 100 rows stored, further sequential insert refused).
 
 **Gate:** gofmt, Linux/Windows vet, targeted `-race` pins, three-vector sabotage green. Consolidated full two-package `-race` union gate green (`pulsemon 640.740s`, `internal/store 12.724s`); CI remains pending.
+
+## nit-rawecho-id-comment-transports (ping.go, docs/DECISIONS.md, 2026-12-21)
+
+**Decision:** The `rawEchoID` doc now states the truth: raw uses a per-process random ID, Windows datagram (`winDgram`) uses a per-engine random ID (`newRawEchoID`, filtered on `t.id`), and only Linux datagram keeps the fixed `probeID` because the kernel demuxes datagram replies to the socket by it. The n4 entry's stale `probeID` claim about `winDgram.readDgram` is corrected the same way.
+
+**Why:** the old comment claimed the IP driver (Windows) demuxes datagram replies by the fixed `probeID` too, contradicting `ping_windows.go` (`id: newRawEchoID()`, `readDgram` filters on `t.id`) and the M4 pin that forbids `probeID` in that file.
+
+**Pinned by:** `TestNitRawEchoIDCommentMatchesTransports` (comment must mention `winDgram` / `Only Linux` / kernel demux and must not claim Windows-driver demux by `probeID`); behavior already pinned by `TestM4_WinDgramSynchronizesFdAndUsesPerEngineEchoID`.
+
+**Gate:** gofmt, Linux/Windows vet, targeted `-race` pins, three-vector sabotage green. Union full two-package `-race` gate green (`pulsemon 640.323s`, `internal/store 12.828s`); CI remains pending.
+
+## nit-warmstats-index-name (stats.go, 2026-12-21)
+
+**Decision:** The `warmStats` Phase-1 comment cites `idx_probes_cov` (the covering index migration 14 built, `(sk, ts_ms, rtt_ms, manual)`), matching the query comment at the Phase-1 fetch. The pre-migration name `idx_probes_sensor_ts_cov` is gone from `stats.go`.
+
+**Why:** the comment named a dropped index, sending readers to a name that no longer exists in the schema (the migration tests assert the old names are dead).
+
+**Pinned by:** `TestNitWarmStatsUsesCurrentIndexName`.
+
+**Gate:** gofmt, Linux/Windows vet, targeted `-race` pins, three-vector sabotage green. Union full two-package `-race` gate green (`pulsemon 640.323s`, `internal/store 12.828s`); CI remains pending.
+
+## nit-downgrade-backstop-sentinel (http.go, http_test.go, 2026-12-21)
+
+**Decision:** The `probeHTTP` downgrade backstop returns the shared `errHTTPSDowngrade` sentinel instead of a fresh `errors.New` with identical text, matching the CheckRedirect pre-dial refusal path.
+
+**Why:** text-identical but distinct error values made `errors.Is(err, errHTTPSDowngrade)` path-dependent: true via CheckRedirect, false via the backstop.
+
+**Pinned by:** `TestHTTPSDowngradeRefusedBeforeDial` now asserts `errors.Is(res.Err, errHTTPSDowngrade)`; `TestNitHTTPSDowngradeBackstopUsesSentinel` asserts the message literal appears exactly once (the sentinel definition) and both return sites use the sentinel.
+
+**Gate:** gofmt, Linux/Windows vet, targeted `-race` pins, three-vector sabotage green. Union full two-package `-race` gate green (`pulsemon 640.323s`, `internal/store 12.828s`); CI remains pending.

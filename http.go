@@ -1445,7 +1445,7 @@ func probeHTTP(ctx context.Context, target string, timeout time.Duration, cert *
 			Status:     &code,
 			IP:         ip,
 			CertExpiry: certExp,
-			Err:        errors.New("https target redirected to plain http (TLS endpoint not healthy)"),
+			Err:        errHTTPSDowngrade,
 		}
 	}
 

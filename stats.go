@@ -285,7 +285,7 @@ func (pw *ProbeWorker) warmStats(ctx context.Context) {
 	// holds (the 24h window + the last-60 inspector tail):
 	//
 	//   Phase 1: the full 24h window for every sensor — a plain index
-	//   range scan on idx_probes_sensor_ts_cov (covering: the SELECT list
+	//   range scan on idx_probes_cov (covering: the SELECT list
 	//   is the index itself, no table lookups). The bulk of the data, and it
 	//   gives correct 24h counters for EVERY sensor.
 	//

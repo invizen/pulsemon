@@ -1618,6 +1618,9 @@ func TestHTTPSDowngradeRefusedBeforeDial(t *testing.T) {
 	if res.Err == nil || !strings.Contains(res.Err.Error(), "redirected to plain http") {
 		t.Fatalf("err = %v, want the downgrade refusal", res.Err)
 	}
+	if !errors.Is(res.Err, errHTTPSDowngrade) {
+		t.Fatalf("err = %v, want errors.Is(err, errHTTPSDowngrade) — the backstop path must return the same sentinel", res.Err)
+	}
 	if res.CertExpiry == nil {
 		t.Fatal("cert expiry missing — the presented cert must still be reported on the card")
 	}

@@ -1200,3 +1200,56 @@ var docRefAllowlist = map[string]bool{
 	"TestWindowsRecoveryRestart":                           true,
 	"TestWindowsSelfRestartHelper":                         true,
 }
+
+// ---- NIT comment/sentinel pins (2026-12-21) ----
+
+// TestNitRawEchoIDCommentMatchesTransports pins the rawEchoID doc:
+// Windows datagram uses a per-engine random ID (winDgram.id), only
+// Linux datagram keeps the fixed probeID via kernel demux. The old
+// comment claimed the IP driver (Windows) demuxes by probeID too,
+// contradicting ping_windows.go.
+func TestNitRawEchoIDCommentMatchesTransports(t *testing.T) {
+	src := readSource(t, "ping.go")
+	i := strings.Index(src, "var rawEchoID = newRawEchoID()")
+	if i < 0 {
+		t.Fatal("var rawEchoID not found in ping.go")
+	}
+	comment := src[max(0, i-900):i]
+	for _, want := range []string{"winDgram", "Only Linux", "kernel demuxes"} {
+		if !strings.Contains(comment, want) {
+			t.Errorf("rawEchoID comment missing %q: %s", want, comment)
+		}
+	}
+	for _, bad := range []string{"IP driver (Windows)", "DATAGRAM transports keep the fixed"} {
+		if strings.Contains(comment, bad) {
+			t.Errorf("rawEchoID comment still claims the false Windows demux: %q", bad)
+		}
+	}
+}
+
+// TestNitWarmStatsUsesCurrentIndexName pins the warmStats Phase-1
+// comment at the index migration 14 actually built (idx_probes_cov);
+// the pre-migration name idx_probes_sensor_ts_cov must not return.
+func TestNitWarmStatsUsesCurrentIndexName(t *testing.T) {
+	src := readSource(t, "stats.go")
+	if strings.Contains(src, "idx_probes_sensor_ts_cov") {
+		t.Error("stats.go still cites the pre-migration index idx_probes_sensor_ts_cov")
+	}
+	if !strings.Contains(src, "idx_probes_cov") {
+		t.Error("stats.go warmStats comment must cite idx_probes_cov")
+	}
+}
+
+// TestNitHTTPSDowngradeBackstopUsesSentinel pins that both downgrade
+// loss paths (CheckRedirect pre-dial refusal and the probeHTTP
+// backstop) return the shared errHTTPSDowngrade sentinel, so
+// errors.Is behaves the same on either path.
+func TestNitHTTPSDowngradeBackstopUsesSentinel(t *testing.T) {
+	src := readSource(t, "http.go")
+	if n := strings.Count(src, "https target redirected to plain http (TLS endpoint not healthy)"); n != 1 {
+		t.Errorf("downgrade message literal appears %d times in http.go, want exactly 1 (the sentinel definition)", n)
+	}
+	if n := strings.Count(src, "errHTTPSDowngrade"); n < 3 {
+		t.Errorf("errHTTPSDowngrade referenced %d times, want definition + 2 return sites", n)
+	}
+}
