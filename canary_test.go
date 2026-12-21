@@ -5,9 +5,11 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
+	"log"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -1089,5 +1091,46 @@ func TestCanaryProbeRoundRecoversPanics(t *testing.T) {
 	}
 	if _, ok := out["g2"]; ok {
 		t.Fatal("panicked sensor must be absent (recover -> no fresh result)")
+	}
+}
+
+// TestContainerBridgeGatewayWarning pins the Docker-bridge detection:
+// 172.16.0.0/12 derived gateways inside a container warn exactly once,
+// other addresses and non-container hosts never warn.
+func TestContainerBridgeGatewayWarning(t *testing.T) {
+	for _, tc := range []struct {
+		ip   string
+		want bool
+	}{
+		{"172.17.0.1", true},
+		{"172.18.0.1", true},
+		{"172.31.255.254", true},
+		{"172.15.0.1", false},
+		{"172.32.0.1", false},
+		{"192.168.1.1", false},
+		{"10.0.0.1", false},
+	} {
+		if got := isContainerBridgeGateway(net.ParseIP(tc.ip)); got != tc.want {
+			t.Errorf("isContainerBridgeGateway(%s) = %v, want %v", tc.ip, got, tc.want)
+		}
+	}
+	var buf bytes.Buffer
+	oldOut, oldFlags := log.Writer(), log.Flags()
+	log.SetOutput(&buf)
+	log.SetFlags(0)
+	canaryBridgeWarnOnce = sync.Once{}
+	t.Cleanup(func() { log.SetOutput(oldOut); log.SetFlags(oldFlags) })
+	warnContainerBridgeGateway(net.ParseIP("192.168.1.1"), true)
+	warnContainerBridgeGateway(net.ParseIP("172.17.0.1"), false) // host, not container
+	if buf.Len() != 0 {
+		t.Fatalf("unexpected warning: %s", buf.String())
+	}
+	warnContainerBridgeGateway(net.ParseIP("172.17.0.1"), true)
+	warnContainerBridgeGateway(net.ParseIP("172.18.0.1"), true) // once only
+	if n := strings.Count(buf.String(), "Docker bridge address"); n != 1 {
+		t.Fatalf("bridge warnings = %d, want exactly 1: %s", n, buf.String())
+	}
+	if !strings.Contains(buf.String(), "canary_target") {
+		t.Fatalf("warning must point at canary_target: %s", buf.String())
 	}
 }

@@ -10765,3 +10765,13 @@ restored.
 
 **Gate:** gofmt, Linux/Windows vet, targeted `-race` pins, three-vector sabotage green. Consolidated full two-package `-race` union gate green (`pulsemon 640.740s`, `internal/store 12.724s`); CI remains pending.
 
+## canary-docker-bridge-gateway (canary.go, README.md, compose.yaml, 2026-12-21)
+
+**Decision:** When the canary derives its gateway (not a configured `canary_target`) inside a container (`/.dockerenv` present) and the derived address is in `172.16.0.0/12`, `deriveGateway` logs a one-per-process warning telling the operator to pin `canary_target` to the LAN router. The predicate `isContainerBridgeGateway` is the 172.16.0.0/12 membership test; `warnContainerBridgeGateway` gates on both container presence and the range. README and compose.yaml document the same guidance.
+
+**Why:** on the default Docker bridge network the derived gateway is the bridge's host-side address (172.17.0.1 class), which answers while the host kernel is up — a host-NIC failure reads "reachable" and path-down never engages for the zenpve outage class. The canary cannot detect that from inside the container; the operator must point it at the router, and the warning makes the blind spot visible at boot. Host-network deployments are unaffected.
+
+**Pinned by:** `TestContainerBridgeGatewayWarning` (range boundaries 172.15/172.32 excluded, 172.17/172.18/172.31 included; no warning on host or non-bridge address; exactly one warning across repeated derivations).
+
+**Gate:** gofmt, Linux/Windows vet, targeted `-race` pins, three-vector sabotage green. Consolidated full two-package `-race` union gate green (`pulsemon 640.740s`, `internal/store 12.724s`); CI remains pending.
+

@@ -18,6 +18,7 @@ import (
 	"log"
 	"net"
 	"net/netip"
+	"os"
 	"strings"
 	"sync"
 	"time"
@@ -360,7 +361,35 @@ func (pw *ProbeWorker) deriveGateway(ctx context.Context) net.IP {
 		log.Printf("canary: default-route derivation failed: %v", err)
 		return nil
 	}
+	_, inContainer := os.Stat("/.dockerenv")
+	warnContainerBridgeGateway(ip, inContainer == nil)
 	return ip
+}
+
+// canaryBridgeWarnOnce bounds the container-bridge warning to one line
+// per process: deriveGateway runs on every failed ping.
+var canaryBridgeWarnOnce sync.Once
+
+// isContainerBridgeGateway reports whether ip is in 172.16.0.0/12, the
+// Docker default-bridge range: a bridge's host-side address (172.17.0.1
+// class) answers while the host kernel is up, so pinging it cannot see
+// a host-NIC failure — the zenpve outage class the canary exists for.
+// History: docs/DECISIONS.md → canary-docker-bridge-gateway
+func isContainerBridgeGateway(ip net.IP) bool {
+	addr, err := netip.ParseAddr(ip.String())
+	return err == nil && addr.Is4() && netip.PrefixFrom(netip.AddrFrom4([4]byte{172, 16, 0, 0}), 12).Contains(addr.Unmap())
+}
+
+// warnContainerBridgeGateway logs (once) when a container's derived
+// gateway looks like a Docker bridge address, so the operator knows to
+// pin canary_target to the LAN router instead of trusting derivation.
+func warnContainerBridgeGateway(ip net.IP, inContainer bool) {
+	if !inContainer || !isContainerBridgeGateway(ip) {
+		return
+	}
+	canaryBridgeWarnOnce.Do(func() {
+		log.Printf("canary: derived gateway %s looks like a Docker bridge address — it stays reachable when the host NIC fails, so path-down will not engage for host-path outages. Set canary_target (Settings → Gateway canary) to the LAN router address.", ip)
+	})
 }
 
 // canaryBootReconcile resolves a canary_silent flag left by a shutdown

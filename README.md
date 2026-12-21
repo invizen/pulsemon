@@ -285,12 +285,20 @@ an unreachable gateway means pulsemon's own path is down, so delivery
 mutes fleet-wide, active sensors display **warning** (unknown, not
 up/down), and recovery sends one digest card instead of a per-sensor
 wave. The gateway is auto-derived from the default route; **Settings →
-Gateway canary** (`canary_target`) can pin it to an IPv4 address, or set
-it to `off` to disable the canary entirely. Path-down only engages
+Gateway canary** (`canary_target`) can pin it to an IPv4 address, or set it to `off` to disable the canary entirely. Path-down only engages
 after the gateway has answered at least once in the current process, so
 a gateway that never answers ICMP or a host with no derivable default
 route never wedges the install in path-down — sensor errors stay sensor
 faults.
+
+**Docker (default bridge network):** inside the container the derived
+gateway is the bridge's host-side address (`172.17.0.1`, `172.18.0.1`,
+…). That address answers while the host kernel is up, so a host-NIC
+failure still reads "reachable" and path-down never engages for that
+outage class. Set **Settings → Gateway canary** (`canary_target`) to
+your LAN router's address instead; pulsemon logs a warning at startup
+when it derives a `172.16.0.0/12` gateway inside a container.
+Host-network deployments are unaffected.
 
 ### Scheduled windows & Do Not Disturb
 

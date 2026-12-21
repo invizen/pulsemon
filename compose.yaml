@@ -1,4 +1,10 @@
 services:
+  # Default bridge networking: the gateway canary derives the bridge's
+  # host-side address (172.17.0.1 class), which answers even when the
+  # host NIC fails, so path-down cannot see host-path outages. Set
+  # canary_target (Settings → Gateway canary) to the LAN router's
+  # address; pulsemon warns at startup when it derives a 172.16.0.0/12
+  # gateway. See README "Gateway canary (path-down)".
   pulsemon:
     build: .
     container_name: pulsemon
