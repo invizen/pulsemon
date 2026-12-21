@@ -282,6 +282,24 @@ func TestHealthzIcmpMode(t *testing.T) {
 		}
 	})
 
+	t.Run("reader gave up: degraded despite live mode", func(t *testing.T) {
+		resetSharedEngine(t, "unprivileged-datagram", nil)
+		sharedEngineMu.Lock()
+		sharedEngineInst.readerGaveUp.Store(true)
+		sharedEngineMu.Unlock()
+		hz := runHealthz(t, t.TempDir()+"/z.db")
+		if hz["status"] != "degraded" {
+			t.Fatalf("status = %v, want degraded (reader gave up)", hz["status"])
+		}
+		if hz["icmp_mode"] != "unprivileged-datagram" {
+			t.Fatalf("icmp_mode = %v, want the live mode, not unavailable", hz["icmp_mode"])
+		}
+		hint, _ := hz["icmp_hint"].(string)
+		if hint == "" {
+			t.Fatal("icmp_hint missing for a dead reader")
+		}
+	})
+
 	// Leave a clean state for any other test that warms the engine.
 	resetSharedEngine(t, "", nil)
 }

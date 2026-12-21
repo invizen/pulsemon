@@ -243,13 +243,26 @@ func (s *Server) handleHealthz(w http.ResponseWriter, r *http.Request) {
 	// (e.g. RHEL 8's default ping_group_range excludes the uid and there is
 	// no CAP_NET_RAW), the server would start and report "ok" with no
 	// pings; it reports "degraded" + an explicit remediation hint.
+	// EngineDead() is checked FIRST: once the shared engine exists its
+	// mode is non-empty even when the reply reader has given up, so
+	// testing the mode first masked a dead reader behind status "ok"
+	// (only a probe_error string). A dead engine is degraded whatever
+	// the last-known mode says.
+	// History: docs/DECISIONS.md → healthz-degraded-on-engine-dead
 	switch m := EngineMode(); {
-	case m != "":
-		hz["icmp_mode"] = m
 	case EngineDead():
 		hz["status"] = "degraded"
-		hz["icmp_mode"] = "unavailable"
-		hz["icmp_hint"] = icmpHint()
+		if m == "" {
+			hz["icmp_mode"] = "unavailable"
+			hz["icmp_hint"] = icmpHint()
+		} else {
+			// Engine opened but the reply reader gave up: the mode
+			// is live, the pings are not.
+			hz["icmp_mode"] = m
+			hz["icmp_hint"] = "ICMP reply reader stopped (socket broken): ICMP sensors report warning until pulsemon restarts."
+		}
+	case m != "":
+		hz["icmp_mode"] = m
 	}
 	if e := LastProbeError(); e != "" {
 		hz["probe_error"] = e

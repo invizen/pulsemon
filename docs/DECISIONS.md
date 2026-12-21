@@ -10754,3 +10754,14 @@ restored.
 **Pinned by:** `TestRedirectSameHostCrossPortIPLiteralsPinned` (loopback and link-local literals pinned, localhost all-loopback pinned, localhost mixed-answer refused, hostname cross-port to loopback refused, cross-host literal refused).
 
 **Gate:** gofmt, Linux/Windows vet, targeted `-race` pins, six-vector sabotage, and the frontend pin green. Consolidated full two-package `-race` union gate green (`pulsemon 651.611s`, `internal/store 12.881s`); CI remains pending.
+
+## healthz-degraded-on-engine-dead (api.go, healthz_test.go, 2026-12-21)
+
+**Decision:** `handleHealthz` tests `EngineDead()` before `EngineMode() != ""`. A dead engine reports `status:"degraded"` whatever the last-known mode says: with no mode it reports `icmp_mode:"unavailable"` plus `icmpHint()`; with a live mode (reply reader gave up post-open) it keeps that mode plus a reader-stopped hint. Only a live engine reports `icmp_mode` alone with `status:"ok"`.
+
+**Why:** the mode-first switch meant a reader give-up after a successful open never reached the `EngineDead()` arm — healthz stayed `"ok"` with only a `probe_error` string, the exact silent mode `n4-reader-supervisor-and-windows-parity` wired `EngineDead()` into healthz to close.
+
+**Pinned by:** `TestHealthzIcmpMode`, including the new "reader gave up: degraded despite live mode" subtest (positive controls: open failure, datagram, and raw keep their existing shapes).
+
+**Gate:** gofmt, Linux/Windows vet, targeted `-race` pins, three-vector sabotage green. Consolidated full two-package `-race` union gate green (`pulsemon 640.740s`, `internal/store 12.724s`); CI remains pending.
+
