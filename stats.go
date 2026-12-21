@@ -537,6 +537,14 @@ func (pw *ProbeWorker) warmStats(ctx context.Context) {
 		rows, err := pw.db.QueryContext(ctx,
 			`SELECT id FROM sensors WHERE id IN (`+strings.Join(q, ",")+`) AND state IN ('active','paused')`, args...)
 		if err != nil {
+			if ctx.Err() != nil {
+				// Cancellation is shutdown, not a query failure: do not enter
+				// the fail-open publish path while the process is exiting.
+				// History: docs/DECISIONS.md -> m9-warm-publish-query-cancel.
+				log.Printf("stats warm: aborted during publish query (shutdown)")
+				pw.statsMu.Unlock()
+				return
+			}
 			log.Printf("stats warm: publish existence re-check failed: %v (publishing unfiltered)", err)
 			aliveAll = true
 			break

@@ -10568,3 +10568,13 @@ restored.
 **Pinned by:** `TestCloseWaitsForHygieneDone` and `TestNewStoreHygieneLoopSignalsDone`; removing either the wait or the loop signal fails its intended pin.
 
 **Gate:** targeted race tests, sabotage, and final consolidated -race suite green (pulsemon 637.971s; internal/store 12.182s). Native Windows sharing-violation reproduction remains unverified.
+
+## m9-warm-publish-query-cancel (stats.go, stats_cancel_test.go)
+
+**Decision:** when the warmStats publish existence QueryContext returns because its context was cancelled, unlock statsMu and return without logging a query failure or entering the fail-open unfiltered publish path. Genuine query errors with a live context retain the existing fail-open behavior.
+
+**Why:** shutdown cancellation during that query previously logged a spurious warning, set aliveAll, and ran the full publish merge while the process was exiting.
+
+**Pinned by:** `TestWarmStatsCancelledDuringPublishQueryPublishesNothing`; sabotage restoring the old error branch fails with the intended published-series assertion. A live-context control still publishes normally.
+
+**Gate:** targeted race test, vet, sabotage, and full-package -race green (pulsemon 641.985s).
