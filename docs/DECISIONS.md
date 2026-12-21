@@ -9597,6 +9597,8 @@ assertion; tree MD5-verified restored.
 **Gate:** gofmt/vet clean; full-package -race green.
 ## m2-platform-route-derivation (canary.go, canary_linux.go, canary_windows.go, 2026-12-19)
 
+**Superseded:** by m14-windows-route-metric-and-path (2026-12-21), for the Windows first-default-row rule only; the Linux lowest-metric rule and locale/context hardening remain.
+
 **Decision:** Default-route derivation is locale-independent and strictly
 filtered on both platforms. The Windows leg stops matching English section
 headers — route print's active table precedes the persistent one, so the
@@ -10620,3 +10622,13 @@ restored.
 **Pinned by:** `TestInsertMaintWindowRejectsInvalidSchedule` (eight invalid shapes plus valid daily/weekly controls; existing `TestMaintWindowCRUDRoundTrip` retains the lenient-read control) and `TestActiveOccurrenceRejectsUnknownRepeat` (unknown plus daily/weekly controls). Sabotage of the repeat, start, duration, days, and activeOccurrence guards each fails its intended assertion (`SABOTAGE_M13=PASS`).
 
 **Gate:** gofmt, vet . ./internal/store, targeted race/doc pins, sabotage, independent review PASS, and full two-package -race green (author: pulsemon 631.939s, internal/store 12.601s; reviewer: pulsemon 621.300s, internal/store 13.354s).
+
+## m14-windows-route-metric-and-path (canary_windows.go, canary_windows_parse.go, 2026-12-21)
+
+**Decision:** `parseWindowsDefaultRoute` selects the lowest numeric Metric among valid five-column default rows, skipping malformed metrics, zero gateways, non-default rows, and persistent three-column rows. `deriveGatewayIP` invokes `filepath.Join(SystemRoot, "System32", "route.exe")` and refuses an unset SystemRoot rather than using PATH.
+
+**Why:** the first default row can belong to a secondary NIC, and a bare `route.exe` permits PATH binary hijack.
+
+**Pinned by:** `TestWindowsDefaultRouteParseSelectsLowestMetric` (multi-NIC plus invalid/zero/persistent/non-default controls), `TestWindowsRouteExecutablePathUsesSystemRoot`, and `TestWindowsRouteExecutableRefusesMissingSystemRoot`; existing `TestWindowsRouteDerivationLocaleIndependent` and `TestLinuxDefaultRouteParseFilters` remain controls. Sabotage of metric selection, path resolution, and the empty-root guard each fails its intended assertion (`SABOTAGE_M14=PASS`).
+
+**Gate:** gofmt, Linux/Windows vet, Windows build, targeted race/doc pins, sabotage (`SABOTAGE_M14=PASS`), independent review PASS, and full-package -race green (author: pulsemon 632.669s; reviewer: pulsemon 624.109s).

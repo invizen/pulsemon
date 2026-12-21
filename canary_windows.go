@@ -6,38 +6,32 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"net"
+	"os"
 	"os/exec"
-	"strings"
+	"path/filepath"
 	"time"
 )
 
-// deriveGatewayIP runs `route print -4 0.0.0.0` and returns the active
-// default route's gateway. The section headers are LOCALIZED — matching
-// the English ones wedged the canary into a permanent path-down on every
-// non-English locale. The active table precedes the persistent one in
-// route print output, so the first default-shaped row (Network
-// Destination 0.0.0.0, Netmask 0.0.0.0, a real gateway) is the active
-// default route; the column values are IPs in every locale. A
-// persistent-only default (no active route) is indistinguishable from no
-// default route here — both leave the path unverifiable, which the
-// canary already treats as unreachable.
-// History: docs/DECISIONS.md -> m2-platform-route-derivation
+// deriveGatewayIP runs `route print -4 0.0.0.0` and returns the lowest-metric
+// default route's gateway. Section headers are LOCALIZED, so matching English
+// headers wedged the canary into permanent path-down on non-English locales.
+// Only five-column rows are considered: persistent-route entries lack the
+// interface/metric columns. Column values are IPs in every locale.
+// History: docs/DECISIONS.md -> m2-platform-route-derivation, m14-windows-route-metric-and-path
 func deriveGatewayIP(ctx context.Context) (net.IP, error) {
+	systemRoot := os.Getenv("SystemRoot")
+	if systemRoot == "" {
+		// An empty root must not turn into a relative PATH lookup.
+		return nil, fmt.Errorf("SystemRoot is not set; refusing PATH lookup for route.exe")
+	}
+	routeExe := filepath.Join(systemRoot, "System32", "route.exe")
 	cctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	out, err := exec.CommandContext(cctx, "route.exe", "print", "-4", "0.0.0.0").Output()
+	out, err := exec.CommandContext(cctx, routeExe, "print", "-4", "0.0.0.0").Output()
 	if err != nil {
 		return nil, err
 	}
-	for _, line := range strings.Split(string(out), "\n") {
-		f := strings.Fields(line)
-		if len(f) < 5 || f[0] != "0.0.0.0" || f[1] != "0.0.0.0" {
-			continue
-		}
-		if ip := net.ParseIP(f[2]); ip != nil && ip.To4() != nil && !ip.Equal(net.IPv4zero) {
-			return ip.To4(), nil
-		}
-	}
-	return nil, errNoDefaultRoute
+	return parseWindowsDefaultRoute(out)
 }
