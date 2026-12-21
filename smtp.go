@@ -516,11 +516,9 @@ func (pw *ProbeWorker) sendSMTPWith(ctx context.Context, cfg smtpConfig, subject
 	if err != nil {
 		return fmt.Errorf("smtp DATA: %w", err)
 	}
-	fromAddr := from
-	if a, err := mail.ParseAddress(from); err == nil {
-		fromAddr = a.Address
-	}
-	domain := smtpMsgIDDomain(fromAddr, cfg.Host)
+	// from is already normalized by smtpEnvelopeAddr; parsing it again is
+	// redundant and can disagree with the envelope. History: docs/DECISIONS.md -> m16-alert-transport-hardening.
+	domain := smtpMsgIDDomain(from, cfg.Host)
 
 	msgIDBytes := make([]byte, 16)
 	if _, err := rand.Read(msgIDBytes); err != nil {

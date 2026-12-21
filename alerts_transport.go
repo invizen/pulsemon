@@ -48,7 +48,7 @@ func resolveDestsGet(get settingGet) ([]dest, error) {
 			return nil, err
 		}
 		if url == "" && p.EnvFallback != "" {
-			url = os.Getenv(p.EnvFallback)
+			url = alertEnv(p.EnvFallback)
 		}
 		if url == "" {
 			continue
@@ -121,6 +121,13 @@ var getAllSettings = func(db *store.Store) (map[string]string, error) { return d
 // History: docs/DECISIONS.md -> m-batch-20261214-m19-testwebhook-snapshot.
 var getAllSettingsCtx = func(db *store.Store, ctx context.Context) (map[string]string, error) {
 	return db.GetAllSettingsCtx(ctx)
+}
+
+// alertEnv reads an alert-provider environment fallback without allowing
+// surrounding whitespace to become part of a URL or make a blank value look
+// configured. History: docs/DECISIONS.md -> m16-alert-transport-hardening.
+func alertEnv(key string) string {
+	return strings.TrimSpace(os.Getenv(key))
 }
 
 var providerList = []providerMeta{
@@ -196,7 +203,7 @@ func chatHasURLGet(get settingGet) (bool, error) {
 	if v != "" {
 		return true, nil
 	}
-	return os.Getenv("GOOGLE_CHAT_WEBHOOK_URL") != "", nil
+	return alertEnv("GOOGLE_CHAT_WEBHOOK_URL") != "", nil
 }
 
 // flagEnabledGet / flagHasURLGet: a generic provider — explicit "1" flag
@@ -315,8 +322,8 @@ func providerStatusesFrom(m map[string]string) ([]providerStatus, error) {
 		source := "none"
 		if url != "" {
 			source = "dashboard"
-		} else if p.EnvFallback != "" && os.Getenv(p.EnvFallback) != "" {
-			url = os.Getenv(p.EnvFallback)
+		} else if p.EnvFallback != "" && alertEnv(p.EnvFallback) != "" {
+			url = alertEnv(p.EnvFallback)
 			source = "env"
 		}
 		en, err := p.enabledGet(get)
@@ -688,7 +695,7 @@ func (pw *ProbeWorker) TestWebhook(ctx context.Context, kind string) (bool, stri
 	get := func(k string) (string, error) { return m[k], nil }
 	url := m[p.URLField]
 	if url == "" && p.EnvFallback != "" {
-		url = os.Getenv(p.EnvFallback)
+		url = alertEnv(p.EnvFallback)
 	}
 	var smtpCfg smtpConfig
 	if p.Kind == "smtp" {
@@ -908,12 +915,15 @@ func (pw *ProbeWorker) postJSON(url string, payload map[string]any) error {
 		switch {
 		case code >= 300 && code < 400:
 			return false, 0, &permanentDeliveryError{errors.New("endpoint redirected (refused to follow — possible misconfiguration)")}
-		case code == http.StatusTooManyRequests:
-			// Honor the provider's Retry-After: the HTTP header first,
-			// the JSON body's parameters.retry_after as fallback
-			// (Telegram sends the flood-wait in the body, not a header).
+		case code == http.StatusRequestTimeout:
+			// A timeout is transient: retry it like a network failure rather
+			// than misclassifying it as a permanent 4xx. History: docs/DECISIONS.md -> m16-alert-transport-hardening.
+			return true, 0, fmt.Errorf("endpoint returned %d", code)
+		case code == http.StatusTooManyRequests || code == http.StatusServiceUnavailable:
+			// Honor the provider's Retry-After header for 429 and 503. The
+			// Telegram JSON body remains a 429-only fallback.
 			retryAfter := parseRetryAfter(header.Get("Retry-After"), time.Now())
-			if retryAfter == 0 {
+			if retryAfter == 0 && code == http.StatusTooManyRequests {
 				if secs, _ := webhookBodyDiag(respBody); secs > 0 {
 					// cap the provider-supplied flood-wait before the
 					// Duration multiply — a huge retry_after (e.g. 3e10) would

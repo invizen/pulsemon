@@ -10644,3 +10644,15 @@ restored.
 **Pinned by:** `TestDialAttemptSliceFloor`, `TestDialAttemptSliceClamp` (half-budget fallback reserve), `TestDialAttemptSliceCap`, `TestDialAttemptSliceFinalRemainder`, and `TestDialIPsSlicedWithCapsAddressList` (12 addresses become 8, with a no-parent-deadline control); existing `TestM13DialFallsBackPastBlackholedIP`, `TestM13PerAttemptDeadlineCapped`, `TestDialCheckedCleartextDialsOnLiveContext`, and `TestPinnedRedirectDialFallsThroughToSecondIP` remain controls. Sabotage of count, floor, clamp/reserve, cap, and final remainder each fails its intended assertion (`SABOTAGE_M15=PASS`).
 
 **Gate:** gofmt, vet, targeted race/doc pins, sabotage (`SABOTAGE_M15=PASS`), independent review PASS, and full two-package -race green (author revised: pulsemon 634.636s, internal/store 12.397s; reviewer: pulsemon 610.298s, internal/store 13.284s).
+
+## m16-alert-transport-hardening (alerts_transport.go, smtp.go, 2026-12-21)
+
+**Decision:** `alertEnv` trims every alert-provider environment fallback and treats whitespace-only values as unset across destination resolution, provider status, and test delivery. `postJSON` honors `Retry-After` for both 429 and 503 (retaining the Telegram body fallback only for 429), and classifies 408 Request Timeout as retryable. SMTP derives the Message-ID domain directly from the already-normalized envelope sender instead of parsing it again.
+
+**Why:** whitespace in environment URLs produced invalid destinations or phantom providers; 503 backoff was ignored and 408 was incorrectly permanent; the second SMTP parse was redundant with `smtpEnvelopeAddr`.
+
+**Pinned by:** `TestResolveDestsGetTrimsEnvFallback`, `TestResolveDestsGetIgnoresWhitespaceEnvFallback`, `TestProviderStatusesFromTrimsEnvFallback`, `TestAlertEnvReadsUseTrimmedHelper`, `TestPostJSON503HonorsRetryAfter`, `TestPostJSON408IsRetryable`, and `TestSMTPMessageIDUsesNormalizedEnvelope`; existing 429/body-retry, transient-retry, and SMTP control-char pins remain controls. Sabotage of env helper, env call sites, 503, 408, and SMTP parsing each fails its intended assertion (`SABOTAGE_M16=PASS`).
+
+**Gate:** gofmt, vet, targeted race/doc pins and five-vector sabotage green; independent review PASS (`t_9b1038a4`); full two-package -race green (author: pulsemon 644.507s, internal/store 12.420s; reviewer: pulsemon 616.201s, internal/store 13.207s).
+
+**Deferred (report-only):** the reviewer noted a pre-existing, display-only raw `GOOGLE_CHAT_WEBHOOK_URL` read in `api_settings.go` for the legacy settings payload. It is outside this m16 diff's file scope and does not affect delivery trimming; it remains deferred rather than being silently folded into this batch.
