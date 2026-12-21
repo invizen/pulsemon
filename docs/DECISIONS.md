@@ -10578,3 +10578,13 @@ restored.
 **Pinned by:** `TestWarmStatsCancelledDuringPublishQueryPublishesNothing`; sabotage restoring the old error branch fails with the intended published-series assertion. A live-context control still publishes normally.
 
 **Gate:** targeted race test, vet, sabotage, and full-package -race green (pulsemon 641.985s).
+
+## m10-pingnow-throttle-cleanup (probe.go, ping_now_throttle_test.go)
+
+**Decision:** PingNow acquires the fleet semaphore and checks the per-sensor cooldown plus an in-flight pulse token before reading SQLite. The token is stamped only after the sensor row is confirmed live; Remove and the vanished pass delete it so a removal during the read cannot recreate lastPulse. Sensor removal also clears silentSuppressed and statsResetPerID.
+
+**Why:** throttled viewer requests previously hit SQLite, concurrent same-sensor pulses could both pass the cooldown, and a remove/read race or sensor churn could leave per-sensor map entries behind.
+
+**Pinned by:** `TestPingNowThrottlesBeforeSensorQuery`, `TestPingNowInFlightPulseThrottlesConcurrentRequest`, `TestPingNowRemoveDuringReadDoesNotResurrectLastPulse`, and `TestRemoveSensorStateClearsSuppressedAndResetMaps`. The nil-by-default `pingNowReadHook` makes the read/remove and concurrent-read windows deterministic. Sabotage of the early query guard, in-flight guard, token guard, and both cleanup deletes each fails its intended assertion.
+
+**Gate:** targeted race tests, related pulse/delete tests, vet, doc pins, sabotage, and full-package -race green (pulsemon 640.603s).

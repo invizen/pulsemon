@@ -555,6 +555,12 @@ type ProbeWorker struct {
 	// can't starve the probe queue. Guarded by mu; cleaned up in Remove.
 	lastPulse map[string]time.Time
 
+	// pulseActive marks an in-flight PingNow with a token. removeSensorState
+	// deletes it, so a Remove during the sensor read prevents lastPulse from
+	// being recreated. Guarded by mu; entries are removed on return or Remove.
+	pulseActive map[string]uint64
+	pulseSeq    uint64
+
 	// pulseSem is a fleet-wide in-flight cap for manual pulses: a bounded
 	// semaphore (capacity pulseMaxInFlight) that PingNow acquires (non-
 	// blocking) before probing. The per-sensor cooldown only bounds one
@@ -695,6 +701,7 @@ func NewProbeWorker(db *store.Store) *ProbeWorker {
 		syncReq:         make(chan struct{}, 1),
 		statsCache:      make(map[string]*probeSeries),
 		lastPulse:       make(map[string]time.Time),
+		pulseActive:     make(map[string]uint64),
 		pulseSem:        make(chan struct{}, pulseMaxInFlight),
 		alertOrderGates: make(map[string]chan func()),
 		alertGateIdle:   10 * time.Minute,
@@ -1253,10 +1260,12 @@ func (pw *ProbeWorker) removeSensorState(id string) {
 	delete(pw.wasPaused, id)  // nil-map delete is a safe no-op
 	delete(pw.gens, id)       // nil-map delete is a safe no-op
 	delete(pw.lastPulse, id)
+	delete(pw.pulseActive, id)
 	// Drop the cached stats series too, or a deleted sensor's 24h history
 	// stays pinned in memory for the process lifetime.
 	pw.statsMu.Lock()
 	delete(pw.statsCache, id)
+	delete(pw.statsResetPerID, id)
 	pw.statsMu.Unlock()
 	// Same for the per-sensor alert gate: drop the
 	// map entry so the channel isn't pinned by the map. The consumer is
@@ -1268,6 +1277,7 @@ func (pw *ProbeWorker) removeSensorState(id string) {
 	pw.alertMu.Unlock()
 	pw.alertMemMu.Lock()
 	delete(pw.alertMem, id)
+	delete(pw.silentSuppressed, id)
 	pw.alertMemMu.Unlock()
 }
 
@@ -1559,6 +1569,10 @@ const pulseNowCooldown = 2 * time.Second
 // the sensor's timeout) and stamp the probe table.
 const pulseMaxInFlight = 8
 
+// pingNowReadHook is a test-only seam immediately after the PingNow sensor
+// read; production leaves it nil.
+var pingNowReadHook func()
+
 // PingNow performs one immediate "Pulse Now" probe and RECORDS it: the row
 // lands in probes (history + dashboard sparkline) and the in-memory stats
 // cache, exactly as a scheduled tick would — but it deliberately does NOT
@@ -1573,6 +1587,45 @@ const pulseMaxInFlight = 8
 // Works while paused (SPEC §2). Dispatches by sensor type, so an HTTP
 // sensor's manual pulse makes an HTTP request.
 func (pw *ProbeWorker) PingNow(ctx context.Context, id string) (probeOutcome, error) {
+	// Fleet-wide in-flight cap: the per-sensor cooldown below only bounds one
+	// sensor, so a viewer with N sensors could otherwise fan out ~N/2
+	// concurrent outbound probes. A small shared semaphore caps the total;
+	// when it's full the pulse is refused (429) rather than queued — a manual
+	// pulse is a quick diagnostic, and "try again" is better than waiting.
+	select {
+	case pw.pulseSem <- struct{}{}:
+		defer func() { <-pw.pulseSem }()
+	default:
+		return probeOutcome{}, errPulseBusy
+	}
+	// Check both the cooldown and an in-flight marker before SQLite. The
+	// marker also keeps concurrent same-sensor pulses from both passing the
+	// cooldown while the first sensor read is in flight.
+	now := time.Now()
+	pw.mu.Lock()
+	if last, ok := pw.lastPulse[id]; ok && now.Sub(last) < pulseNowCooldown {
+		pw.mu.Unlock()
+		return probeOutcome{}, errPulseCoolingDown
+	}
+	if _, ok := pw.pulseActive[id]; ok {
+		pw.mu.Unlock()
+		return probeOutcome{}, errPulseCoolingDown
+	}
+	if pw.pulseActive == nil {
+		pw.pulseActive = make(map[string]uint64)
+	}
+	pw.pulseSeq++
+	pulseToken := pw.pulseSeq
+	pw.pulseActive[id] = pulseToken
+	pw.mu.Unlock()
+	defer func() {
+		pw.mu.Lock()
+		if pw.pulseActive[id] == pulseToken {
+			delete(pw.pulseActive, id)
+		}
+		pw.mu.Unlock()
+	}()
+
 	var target, probeType, state string
 	var timeoutMS int
 	var sk int64
@@ -1587,27 +1640,18 @@ func (pw *ProbeWorker) PingNow(ctx context.Context, id string) (probeOutcome, er
 		// vanished sensor). Reject it.
 		return probeOutcome{}, errSensorDeleting
 	}
-	// Fleet-wide in-flight cap: the per-sensor cooldown below only bounds one
-	// sensor, so a viewer with N sensors could otherwise fan out ~N/2
-	// concurrent outbound probes. A small shared semaphore caps the total;
-	// when it's full the pulse is refused (429) rather than queued — a manual
-	// pulse is a quick diagnostic, and "try again" is better than waiting.
-	select {
-	case pw.pulseSem <- struct{}{}:
-		defer func() { <-pw.pulseSem }()
-	default:
-		return probeOutcome{}, errPulseBusy
+	if pingNowReadHook != nil {
+		pingNowReadHook()
 	}
-	// Per-sensor cooldown: a manual pulse is a quick diagnostic, and an
-	// unthrottled stream of them would starve the probe queue. 2s is well
-	// above a human's click rate.
-	now := time.Now()
+	// Stamp the cooldown only after the sensor read confirms the row is live.
+	// Remove and the vanished pass delete pulseActive under mu; a changed or
+	// missing token means this pulse no longer belongs to a live sensor.
 	pw.mu.Lock()
-	if last, ok := pw.lastPulse[id]; ok && now.Sub(last) < pulseNowCooldown {
+	if pw.pulseActive[id] != pulseToken {
 		pw.mu.Unlock()
-		return probeOutcome{}, errPulseCoolingDown
+		return probeOutcome{}, errSensorDeleting
 	}
-	pw.lastPulse[id] = now
+	pw.lastPulse[id] = time.Now()
 	pw.mu.Unlock()
 
 	// The sensor's own configured timeout: // the pulse is the same probe the sensor runs on schedule, so a
