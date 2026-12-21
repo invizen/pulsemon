@@ -83,8 +83,9 @@ func certHostKey(u *url.URL) string {
 // never-reachable ranges. Same-host-AND-same-port hops pass untouched:
 // router.local/ → router.local/login is the shape of most real web UIs, and
 // the operator configured that host anyway (a cross-port move on the same
-// hostname is judged — see the bypass's comment below). A cross-host hop is
-// resolved and refused
+// hostname is judged — see the bypass's comment below, except for IP-literal
+// and localhost origins, where a cross-port hop is pinned to the origin
+// address itself). A cross-host hop is resolved and refused
 // if ANY resolved address is loopback, link-local (incl. cloud metadata),
 // unspecified, multicast, or a webhook blockedSubnets range — the CGNAT
 // 100.64/10 entry skipped under the PULSEMON_ALLOW_CGNAT opt-out (a
@@ -125,6 +126,39 @@ func redirectTargetAllowed(ctx context.Context, reqURL, origURL *url.URL) ([]net
 		strings.EqualFold(host, origURL.Hostname()) &&
 		effectivePort(reqURL) == effectivePort(origURL) {
 		return nil, nil // same-host same-port hop: the operator's own target, no rewrite
+	}
+	// Same-host CROSS-port hops from an IP-literal origin are pinned to
+	// that literal: there is no DNS to rebind, and the redirecting
+	// server is that address, so judging it against the loopback /
+	// link-local blocklist would false-down the operator's own
+	// 127.0.0.1 / 169.254.x device on its usual http→https upgrade.
+	// A "localhost" origin gets the same trust only when every resolved
+	// address is loopback; any other answer is refused outright (a
+	// rebinding answer must not fall through to the public-allow
+	// branch below). Hostname origins keep the judged path: a
+	// cross-port move on a name can rebind to loopback or metadata.
+	// History: docs/DECISIONS.md → redirect-same-host-ip-literal-port
+	if origURL != nil && strings.EqualFold(host, origURL.Hostname()) {
+		if addr, err := netip.ParseAddr(host); err == nil && addr.Zone() == "" {
+			return []net.IP{addr.Unmap().AsSlice()}, nil // pinned; CheckRedirect strips credentials
+		}
+		if strings.EqualFold(host, "localhost") {
+			addrs, err := redirectLookup(ctx, host)
+			if err != nil {
+				return nil, fmt.Errorf("redirect target %q cannot be resolved: %v", host, err)
+			}
+			if len(addrs) == 0 {
+				return nil, fmt.Errorf("redirect target %q resolved to no addresses", host)
+			}
+			ips := make([]net.IP, len(addrs))
+			for i, a := range addrs {
+				if !a.IP.IsLoopback() {
+					return nil, fmt.Errorf("redirect target %q resolved to a non-loopback address %s", host, a.IP)
+				}
+				ips[i] = a.IP
+			}
+			return ips, nil
+		}
 	}
 	// Address judging delegates to checkWebhookIP — the single canonical
 	// implementation: a hand-copied judge would drift from it, and the

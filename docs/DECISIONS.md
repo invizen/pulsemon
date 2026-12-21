@@ -9883,6 +9883,8 @@ restored.
 
 ## q-redirect-port-bypass — redirect same-host trust requires host AND port
 
+**Superseded (2026-12-21) in part:** by `redirect-same-host-ip-literal-port` — same-host cross-port hops from IP-literal and all-loopback localhost origins are pinned to the origin address; hostname origins keep this entry's judged path.
+
 **Decision:** `redirectTargetAllowed` bypasses IP validation + pinning only when the redirect target's hostname AND effective port (explicit, else the scheme default) both match the original request; a cross-port same-host hop is resolved and judged through `checkWebhookIP` like any other.
 
 **Why:** the old `strings.EqualFold(host, origHost)` skip let a compromised monitored hostname on one port redirect to another port (or a rebinding answer on it) while skipping every SSRF check — review m1. A LAN RFC1918 cross-port redirect still passes `checkWebhookIP` (judged, not trusted).
@@ -10743,3 +10745,12 @@ restored.
 
 **Gate:** gofmt, Linux/Windows vet, targeted `-race` pins, six-vector sabotage, and the frontend pin green. Consolidated full two-package `-race` union gate green (`pulsemon 651.611s`, `internal/store 12.881s`); CI remains pending.
 
+## redirect-same-host-ip-literal-port (http.go, batch_q_test.go, 2026-12-21)
+
+**Decision:** In `redirectTargetAllowed`, a same-host cross-port hop from an IP-literal origin returns the literal pinned (unmapped, unzoned only) with no lookup and no blocklist judgement, and a `localhost` origin returns pinned addresses only when every `redirectLookup` answer is loopback (a non-loopback or failed answer is refused outright, never falling through to the judged path). Hostname origins keep the judged `checkWebhookIP` path, and cross-host literal hops stay refused.
+
+**Why:** the same-host trust required host AND effective port, so the operator's own `127.0.0.1` / `169.254.x` device upgrading `http://127.0.0.1:8080/` to `https://127.0.0.1:8443/` was judged and refused, making every probe a deterministic false-down. An IP literal has no DNS to rebind and the redirecting server is that address; `localhost` is safe only while every answer is loopback.
+
+**Pinned by:** `TestRedirectSameHostCrossPortIPLiteralsPinned` (loopback and link-local literals pinned, localhost all-loopback pinned, localhost mixed-answer refused, hostname cross-port to loopback refused, cross-host literal refused).
+
+**Gate:** gofmt, Linux/Windows vet, targeted `-race` pins, six-vector sabotage, and the frontend pin green. Consolidated full two-package `-race` union gate green (`pulsemon 651.611s`, `internal/store 12.881s`); CI remains pending.

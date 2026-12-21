@@ -66,6 +66,79 @@ func TestRedirectSameHostCrossPortIsJudged(t *testing.T) {
 	}
 }
 
+// TestRedirectSameHostCrossPortIPLiteralsPinned: a same-host cross-port
+// hop from an IP-literal origin is pinned to that literal (no DNS to
+// rebind), and a localhost origin is pinned only when every resolved
+// address is loopback. Hostname origins keep the judged path.
+func TestRedirectSameHostCrossPortIPLiteralsPinned(t *testing.T) {
+	origLookup := redirectLookup
+	t.Cleanup(func() { redirectLookup = origLookup })
+
+	// IP literal, cross-port (http:8080 -> https:8443, UniFi-style):
+	// pinned, no lookup, no blocklist refusal despite loopback.
+	redirectLookup = func(ctx context.Context, host string) ([]net.IPAddr, error) {
+		t.Fatal("IP-literal cross-port hop must not resolve")
+		return nil, nil
+	}
+	ips, err := redirectTargetAllowed(context.Background(),
+		&url.URL{Scheme: "https", Host: "127.0.0.1:8443"},
+		&url.URL{Scheme: "http", Host: "127.0.0.1:8080"})
+	if err != nil {
+		t.Fatalf("loopback literal cross-port hop refused: %v", err)
+	}
+	if len(ips) != 1 || !ips[0].Equal(net.ParseIP("127.0.0.1")) {
+		t.Fatalf("want 127.0.0.1 pinned, got %v", ips)
+	}
+	// Link-local literal likewise.
+	ips, err = redirectTargetAllowed(context.Background(),
+		&url.URL{Scheme: "https", Host: "169.254.10.20:8443"},
+		&url.URL{Scheme: "http", Host: "169.254.10.20"})
+	if err != nil {
+		t.Fatalf("link-local literal cross-port hop refused: %v", err)
+	}
+	if len(ips) != 1 || !ips[0].Equal(net.ParseIP("169.254.10.20")) {
+		t.Fatalf("want 169.254.10.20 pinned, got %v", ips)
+	}
+
+	// localhost, cross-port, all-loopback answers: pinned.
+	redirectLookup = func(ctx context.Context, host string) ([]net.IPAddr, error) {
+		return []net.IPAddr{{IP: net.ParseIP("127.0.0.1")}, {IP: net.ParseIP("::1")}}, nil
+	}
+	ips, err = redirectTargetAllowed(context.Background(),
+		&url.URL{Scheme: "https", Host: "localhost"},
+		&url.URL{Scheme: "http", Host: "localhost"})
+	if err != nil {
+		t.Fatalf("localhost all-loopback cross-port hop refused: %v", err)
+	}
+	if len(ips) != 2 {
+		t.Fatalf("want 2 loopback IPs pinned, got %v", ips)
+	}
+	// localhost answering with a non-loopback address: refused outright.
+	redirectLookup = func(ctx context.Context, host string) ([]net.IPAddr, error) {
+		return []net.IPAddr{{IP: net.ParseIP("127.0.0.1")}, {IP: net.ParseIP("203.0.113.9")}}, nil
+	}
+	if _, err = redirectTargetAllowed(context.Background(),
+		&url.URL{Scheme: "https", Host: "localhost"},
+		&url.URL{Scheme: "http", Host: "localhost"}); err == nil {
+		t.Fatal("localhost hop with a non-loopback answer was accepted")
+	}
+	// Hostname origin, cross-port, loopback answer: still judged/refused.
+	redirectLookup = func(ctx context.Context, host string) ([]net.IPAddr, error) {
+		return []net.IPAddr{{IP: net.ParseIP("127.0.0.1")}}, nil
+	}
+	if _, err = redirectTargetAllowed(context.Background(),
+		&url.URL{Scheme: "https", Host: "example.com:443"},
+		&url.URL{Scheme: "https", Host: "example.com:8443"}); err == nil {
+		t.Fatal("hostname cross-port hop to loopback was not refused")
+	}
+	// Cross-host IP literal: no same-host trust, blocklist still applies.
+	if _, err = redirectTargetAllowed(context.Background(),
+		&url.URL{Scheme: "https", Host: "127.0.0.1:8443"},
+		&url.URL{Scheme: "http", Host: "example.com"}); err == nil {
+		t.Fatal("cross-host redirect to a loopback literal was not refused")
+	}
+}
+
 // ---- m-2: probe transports cap response headers at 64 KiB ----
 
 func TestProbeTransportHeaderCap(t *testing.T) {
