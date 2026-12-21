@@ -169,6 +169,9 @@ func runWatchdog(prev, dst, bus string, timeout time.Duration, oldPid int) int {
 			// may refuse a forward-migrated schema and this is
 			// then the only artifact that matches it.
 			uErr("watchdog: cannot confirm the service is stopped (" + why + ") — KEPT the pre-update backup " + bkp + " (0600) as the manual-restore anchor instead of restoring under a live writer; if the rolled-back binary refuses the database schema, stop the service and restore " + bkp + " over the data DB manually")
+			// The owed DB restore could not be completed safely.
+			// History: docs/DECISIONS.md → m17-watchdog-restore-exit-contract
+			restoreIncomplete = true
 			if cerr := os.Chmod(bkp, 0o600); cerr != nil {
 				uWarn("watchdog: could not tighten the kept pre-update backup " + bkp + " to 0600: " + cerr.Error())
 			}

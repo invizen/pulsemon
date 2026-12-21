@@ -1461,7 +1461,8 @@ func TestM11UnhealthyPathRestoresPreUpdateDB(t *testing.T) {
 // cannot be confirmed stopped (stop denied — the Windows VSA shape) —
 // the backup must be KEPT (tightened to 0600) as the manual-restore
 // anchor, the live DB untouched, and the binary rollback + restart still
-// run.
+// run. The incomplete DB restore exits 1 so the supervisor reports that
+// manual recovery is required.
 //
 // R1 follow-up (2026-12-10) inverted this pin's contract (was DROPPED):
 // dropping interacted with M14's refuse-newer-schema guard — the binary
@@ -1499,8 +1500,8 @@ func TestM11UnhealthyPathKeepsBackupWhenRestoreImpossible(t *testing.T) {
 	})
 
 	code := runWatchdog(prev, dst, "user", time.Second, 0)
-	if code != 0 {
-		t.Fatalf("exit = %d, want 0 (the binary rollback + restart still run; only the DB restore was impossible)", code)
+	if code != 1 {
+		t.Fatalf("exit = %d, want 1 (the DB restore was impossible; the binary rollback + restart still run)", code)
 	}
 	st, err := os.Stat(bkp)
 	if err != nil {
