@@ -10898,6 +10898,30 @@ tree; full `-race` suite green on zentest (`pulsemon 645.217s`, 0 FAIL/RACE
 lines); sabotage: retry disabled → discriminator red on its own assertion
 (canary_silent stays "1"), superseded control green; CI remains pending.
 
+## redirect-absolute-userinfo
+
+**Status:** built (MAJ-7, 2026-12-22).
+**Context:** for a `user:pass@host` target, net/http keeps userinfo only when the
+redirect Location is RELATIVE (resolved against the base URL). An ABSOLUTE
+Location (`http://nas/ui/` — common for "add a trailing slash") carries only its
+own authority, so the next hop goes out without credentials: a permanent 401
+false-down the sensor gives no hint about.
+**Decision:** in CheckRedirect, re-attach the OPERATOR'S OWN userinfo
+(`req.URL.User = origURL.User`) on unjudged hops only (`len(checkedIPs) == 0`,
+same host:port — the fast path), guarded by `req.URL.User == nil` so relative
+resolution's userinfo is never overwritten. Judged hops (other host/port) keep
+the credential strip from redirect-sensitive-headers — they must not get
+credentials back. Trade-off accepted: none beyond the judged-hop boundary, which
+is the existing credential policy.
+**Pins:** `TestRedirectAbsoluteLocationKeepsTargetUserinfo` (absolute same-host
+hop re-attaches; judged cross-host hop stays nil; relative-resolved control
+untouched).
+**Gate:** gofmt + `go vet .` clean; targeted pins green (absolute hop
+re-attaches, judged strip holds, relative control untouched); full `-race`
+suite green on zentest (`pulsemon 661.459s`, 0 FAIL/RACE lines); sabotage:
+re-attach block disabled → discriminator red on its own assertion (userinfo
+empty on the absolute hop), judged/relative controls green; CI remains pending.
+
 ## probe-write-fail-alert
 
 **Status:** built (deferred from probe-write-fail-visibility; operator approved 2026-12-22).

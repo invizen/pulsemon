@@ -698,6 +698,18 @@ var httpClient = &http.Client{
 		if err != nil {
 			return err
 		}
+		// An absolute same-host Location arrives WITHOUT the target's
+		// userinfo: net/http resolves a RELATIVE Location against the
+		// base (keeping user:pass@), but an absolute one (http://nas/ui/)
+		// carries only its own authority — the next hop would go out
+		// without credentials, a permanent 401 false-down for servers
+		// that add a trailing slash. Re-attach the OPERATOR'S OWN
+		// userinfo on unjudged hops only; judged hops (other host/port)
+		// strip credentials below and must not get them back.
+		// History: docs/DECISIONS.md → redirect-absolute-userinfo
+		if len(checkedIPs) == 0 && origURL != nil && req.URL.User == nil {
+			req.URL.User = origURL.User
+		}
 		if len(checkedIPs) > 0 {
 			// A judged hop is not the operator's exact same-(host, port)
 			// target: do not forward credentials copied by net/http's
