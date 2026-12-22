@@ -11150,3 +11150,24 @@ doc pin green; sabotage (guard disabled) → pin red on its own assertion
 (`broken probe inserted 1 probe rows`), control green; full `-race`
 suite green on zentest (`pulsemon 661.286s`, 0 FAIL/RACE);
 CI remains pending.
+
+## pause-drops-inflight-probe
+
+**Status:** built (MIN-1, 2026-12-22).
+**Context:** `SetPaused` set the flag and bumped the syncSensors
+generation, but never `ps.gen` — the generation the probe's post-probe
+checks key on. A probe already in flight when the sensor was paused
+passed `stateUnchanged`, wrote status (leaving a paused sensor at
+`error`), and could alert for a host the operator had just paused.
+**Decision:** pausing bumps `ps.gen` under `pw.mu`, invalidating any
+in-flight probe's captured generation — the same invalidation a history
+clear uses. `SetPausedMany` routes through `SetPaused`, so the batch
+path inherits it. Resume does not bump: the pause bump already dropped
+everything in flight at pause time, and no probe starts while paused.
+**Pins:** `TestPauseDropsInflightProbe` (probe held in flight, pause
+lands mid-flight → 0 rows, status stays up; unpaused control → 1 row).
+**Gate:** gofmt + `go vet .` clean; targeted pin + SetPaused control +
+doc pin green; sabotage (bump removed) → pin red on its own assertion
+(`paused sensor recorded 1 probe rows`), control green; full `-race`
+suite green on zentest (`pulsemon 659.621s`, 0 FAIL/RACE);
+CI remains pending.

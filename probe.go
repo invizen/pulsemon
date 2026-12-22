@@ -1151,6 +1151,14 @@ func (pw *ProbeWorker) SetPaused(id string, paused bool) {
 	ps, ok := pw.sensors[id]
 	if ok {
 		ps.isPaused = paused
+		if paused {
+			// Drop the result of a probe already in flight: the post-probe
+			// checks key on ps.gen, so a pause invalidates the stale
+			// result instead of letting it write status and alert for a
+			// paused sensor. (pw.gens above only invalidates syncSensors.)
+			// History: docs/DECISIONS.md → pause-drops-inflight-probe
+			ps.gen++
+		}
 	}
 	// bump UNCONDITIONALLY. A resume of a sensor with no live state
 	// (created paused, never active — the common POST + resume flow) used
