@@ -10867,3 +10867,33 @@ full `-race` suite green on zentest (`pulsemon 644.146s`, 0 FAIL/RACE
 lines); sabotage: guard disabled → discriminator red on its own assertion
 (mask arm: "host change with mask => 200, want 400"), all four control
 arms green; CI remains pending.
+
+## canary-unmute-retry (canary.go, canary_unmute_retry_test.go, 2026-12-22)
+
+**Decision:** canaryExit's unmute now retries the canary_silent clear +
+settings reload at the keepalive cadence until the live snapshot shows the
+mute gone, bounded by shutdown (retrySleepCtx) and by a newer path-down
+entry (epoch/down rechecked each iteration). New test seam
+canaryClearSilentSeam (same discipline as the getAllSettingsCtx seam:
+testability, not behavior).
+
+**Why:** a single transient store error at recovery — or a reload that
+does not take — left the fleet muted until a restart, a settings save, or
+the next path-down cycle, while healthz reads the in-memory flag and the
+dashboard looks normal. The DND scheduler had the same wedge class
+(m5-silent-reconcile-wedge). Deviation from the one-shot precedent
+(scheduleRecoveryRetry): that guards a lost notification with correct
+state rows; this guards persistent state corruption (every delivery
+muted), so the self-terminating loop wins. A persistently failing store
+keeps this FIFO job busy — the lesser evil against a wedged mute.
+
+**Pinned by:** TestCanaryUnmuteRetriesAfterFailedClear (seam fails the
+first attempt → loop retries → mute cleared, alerts re-enabled),
+TestCanaryUnmuteRetryStopsWhenSuperseded (re-entry during the retry sleep
+→ loop stops after one attempt, mute preserved for the newer entry). The
+existing exit tests run the seam=nil path.
+
+**Gate:** gofmt + `go vet .` clean; TestCanary family green on the fixed
+tree; full `-race` suite green on zentest (`pulsemon 645.217s`, 0 FAIL/RACE
+lines); sabotage: retry disabled → discriminator red on its own assertion
+(canary_silent stays "1"), superseded control green; CI remains pending.

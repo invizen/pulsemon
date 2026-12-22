@@ -110,6 +110,11 @@ var (
 	// canaryEntrySnapshotDoneHook fires after the baseline read and before
 	// the entry lock is reacquired, for deterministic epoch-race pins.
 	canaryEntrySnapshotDoneHook func()
+	// canaryClearSilentSeam replaces the canary_silent clear inside
+	// canaryExit's unmute retry loop so a pin can fail the first attempts
+	// (same discipline as the getAllSettingsCtx seam: testability, not
+	// behavior). Production: nil.
+	canaryClearSilentSeam func(pw *ProbeWorker) error
 )
 
 // canaryPingFunc is the test seam for one gateway ping.
@@ -631,12 +636,39 @@ func (pw *ProbeWorker) canaryExit(ctx context.Context) {
 			return
 		}
 		// Unmute now: the digest is the first delivery of the restored path.
-		if pw.db != nil {
-			if err := pw.db.SetSetting(canarySilentSetting, "0"); err != nil {
-				log.Printf("canary: failed to clear %s: %v", canarySilentSetting, err)
+		// A failed clear or a reload that does not take would leave the
+		// fleet muted until a restart — healthz reads the in-memory flag
+		// and looks normal — so retry at the keepalive cadence until the
+		// snapshot shows the mute gone. Bounded by shutdown and by a newer
+		// path-down entry owning the mute; a persistently failing store
+		// keeps this FIFO job busy, the lesser evil against a wedged mute
+		// (same wedge class as the DND scheduler's reconcile fix).
+		// History: docs/DECISIONS.md → canary-unmute-retry
+		for pw.db != nil {
+			var err error
+			if canaryClearSilentSeam != nil {
+				err = canaryClearSilentSeam(pw)
+			} else {
+				err = pw.db.SetSetting(canarySilentSetting, "0")
+			}
+			pw.reloadAlertSettings()
+			if err == nil && !pw.alertSettings().canarySilent {
+				break
+			}
+			log.Printf("canary: unmute did not take effect (%v); retrying", err)
+			select {
+			case <-time.After(pw.canaryKeepEvery()):
+			case <-pw.retrySleepCtx.Done():
+				return
+			}
+			cw.mu.Lock()
+			superseded := cw.epoch != myEpoch || cw.down
+			cw.mu.Unlock()
+			if superseded {
+				log.Printf("canary: exit superseded during unmute retry; mute left to the newer entry")
+				return
 			}
 		}
-		pw.reloadAlertSettings()
 		pw.deliverCanaryDigest(dg)
 		log.Printf("canary: gateway reachable — path-down OFF; digest: %d recovered, %d still down", dg.recovered, len(dg.stillDown))
 	})
