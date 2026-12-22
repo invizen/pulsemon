@@ -208,7 +208,7 @@ func (s *Server) handleHealthz(w http.ResponseWriter, r *http.Request) {
 	// real outage, not a blip: 503 so the container health check goes
 	// red with the fleet.
 	// History: docs/DECISIONS.md → probe-write-fail-visibility
-	if t := s.probeWorker.probeWriteFailSince.Load(); t != 0 && time.Now().Unix()-t >= 120 {
+	if t := s.probeWorker.probeWriteFailSince.Load(); t != 0 && time.Now().Unix()-t >= probeWriteFailThresholdSec {
 		respondWithError(w, http.StatusServiceUnavailable, "probe results cannot be stored")
 		return
 	}

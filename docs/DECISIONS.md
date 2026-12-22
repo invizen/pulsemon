@@ -10898,6 +10898,30 @@ tree; full `-race` suite green on zentest (`pulsemon 645.217s`, 0 FAIL/RACE
 lines); sabotage: retry disabled → discriminator red on its own assertion
 (canary_silent stays "1"), superseded control green; CI remains pending.
 
+## probe-write-fail-alert
+
+**Status:** built (deferred from probe-write-fail-visibility; operator approved 2026-12-22).
+**Context:** the MAJ-4 fix made probe-write failures visible to healthz pollers only. The
+alert channel — the push path an operator actually watches — stayed silent for a disk that
+fills up. The deferral existed because the finding marked the alert piece untested and it
+was a design addition (new alert path + dedup semantics).
+**Decision:** one alert per failure episode, fired once the failure persists as long as the
+healthz threshold (`probeWriteFailThresholdSec`, shared constant so healthz and the alert
+never disagree about what "stuck" means). `probeWriteFailAlerted` (atomic CAS) is the
+episode latch; recovery (rows land) clears the marker AND re-arms the latch. Age is checked
+BEFORE the latch so a too-fresh marker never consumes the one-shot. Delivery rides the
+existing `sendAlert` rails with a synthetic sensor identity ("pulsemon" / "probe storage" /
+error) — the rails are sensor-status shaped, and a custom-message path would be a second
+transport (the finding's own untested caveat); the "since" detail lives in healthz + logs.
+Deliberately NOT gated by the canary mute: a storage failure is a different failure class
+than sensor flake — DND mutes the latter, not the former.
+**Pins:** `probe_write_fail_alert_test.go` (blip silent; sustained failure fires exactly one;
+episode latch holds; recovery re-arms and a later sustained failure fires again).
+**Gate:** gofmt + `go vet .` clean; targeted pins green; full `-race` suite
+green on zentest (`pulsemon 663.778s`, 0 FAIL/RACE lines); sabotage: age
+check removed → discriminator red on its own assertion (blip fired the
+alert, want 0), controls green; CI remains pending.
+
 ## probe-write-fail-visibility (probe.go, api.go, probe_write_fail_test.go, 2026-12-22)
 
 **Decision:** doProbe marks probeWriteFailSince (unix seconds, first

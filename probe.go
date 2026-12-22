@@ -451,6 +451,13 @@ type ProbeWorker struct {
 	// History: docs/DECISIONS.md → probe-write-fail-visibility
 	probeWriteFailSince atomic.Int64
 
+	// probeWriteFailAlerted latches the one-shot write-fail alert: one
+	// notification per failure episode, re-armed when rows land again.
+	// The threshold shared with healthz (probeWriteFailThresholdSec)
+	// keeps a single busy_timeout blip from paging the operator.
+	// History: docs/DECISIONS.md → probe-write-fail-alert
+	probeWriteFailAlerted atomic.Bool
+
 	// wasPaused records ids the sync passes SAW with state='paused', so
 	// their FIRST spawn is also treated as a respawn (first tick capped at
 	// respawnFirstTickCap). Without it the cap missed one resume path: a
@@ -1895,6 +1902,33 @@ func execRetryBusy(ctx context.Context, fn func() error) error {
 // testability, not behavior). Production: nil = real write.
 var probeInsertSeam func() error
 
+// probeWriteFailThresholdSec is how long the probe INSERT must fail
+// before the condition surfaces: healthz flips to 503 at this age, and
+// the one-shot write-fail alert fires once the failure persists this
+// long. Shared by api.go (healthz) and probe.go (alert latch) so the
+// two surfaces never disagree about what "stuck" means.
+// History: docs/DECISIONS.md → probe-write-fail-alert
+const probeWriteFailThresholdSec = 120
+
+// probeWriteFailAlertSeam replaces the write-fail alert delivery so a pin
+// can count firings without a provider. Production: nil = sendAlert with
+// a synthetic sensor identity. The delivery rails are sensor-status shaped
+// (id/name/target/state cards); a worker-level condition rides them as a
+// pseudo-sensor card rather than growing a second transport — the
+// "since" detail lives in healthz + logs.
+// History: docs/DECISIONS.md → probe-write-fail-alert
+var probeWriteFailAlertSeam func()
+
+func (pw *ProbeWorker) fireProbeWriteFailAlert() {
+	if probeWriteFailAlertSeam != nil {
+		probeWriteFailAlertSeam()
+		return
+	}
+	// Synthetic identity: oldState == state (not a transition — the
+	// condition IS the alert). Delivery gates/retry come from the rails.
+	pw.sendAlert("pulsemon", "pulsemon", "probe storage", "error", "error", 0)
+}
+
 func (pw *ProbeWorker) doProbe(ctx context.Context, c sensorConfig) {
 	// capture the sensor's generation AND state pointer BEFORE the probe
 	// (up to 30s). A history clear (ResetStatsFor/All) bumps gen; a
@@ -1986,11 +2020,25 @@ func (pw *ProbeWorker) doProbe(ctx context.Context, c sensorConfig) {
 		// healthz surfaces this once it persists (two minutes). The CAS
 		// keeps the FIRST failure's timestamp — the stuck-for duration.
 		pw.probeWriteFailSince.CompareAndSwap(0, time.Now().Unix())
+		// One alert per episode, and only once the failure persists as
+		// long as the healthz threshold: a single busy_timeout blip must
+		// not page. Age is checked BEFORE the latch so a too-fresh marker
+		// never consumes the one-shot. Recovery re-arms (success arm).
+		// Not gated by the canary mute: a storage failure is a different
+		// failure class than sensor flake — DND mutes the latter, not the
+		// former.
+		// History: docs/DECISIONS.md → probe-write-fail-alert
+		if time.Now().Unix()-pw.probeWriteFailSince.Load() >= probeWriteFailThresholdSec &&
+			pw.probeWriteFailAlerted.CompareAndSwap(false, true) {
+			pw.launchAlert(pw.fireProbeWriteFailAlert)
+		}
 		log.Printf("ProbeWorker: failed to insert probe for %s: %v", c.id, err)
 		return
 	}
-	// Rows are landing again: clear the stuck-since marker.
+	// Rows are landing again: clear the stuck-since marker and re-arm the
+	// episode latch.
 	pw.probeWriteFailSince.Store(0)
+	pw.probeWriteFailAlerted.Store(false)
 	// Keep the in-memory stats cache in lockstep with the DB row so the
 	// dashboard read path stays O(1) (no per-poll SQLite queries).
 	rtt := float32(math.NaN())
