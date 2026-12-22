@@ -900,6 +900,18 @@ func (pw *ProbeWorker) deliverCanaryDigest(dg canaryDigest) {
 	// inline): re-check so the card never lands in a chat silenced in
 	// the gap — same contract as deliverStormSummary.
 	if !pw.alertsEnabled() {
+		// A DND window that outlasts path-down must not swallow the outage
+		// report: errors seen during path-down were canary-blind, so no
+		// silent-suppressed mark was taken at transition time. Mark the
+		// still-down ids here so the DND-exit edge replays them; the
+		// replay re-checks scope and status at fire time. Maintenance is
+		// excluded — its exit path handles its own reporting.
+		// History: docs/DECISIONS.md → pathdown-digest-dnd-mark
+		if s := pw.alertSettings(); s.silent && !s.maintenance {
+			for _, e := range dg.stillDown {
+				pw.markSilentSuppressed(e.id)
+			}
+		}
 		log.Printf("canary: digest not delivered — alerts silenced in the gap")
 		return
 	}

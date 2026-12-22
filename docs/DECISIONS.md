@@ -11171,3 +11171,25 @@ doc pin green; sabotage (bump removed) → pin red on its own assertion
 (`paused sensor recorded 1 probe rows`), control green; full `-race`
 suite green on zentest (`pulsemon 659.621s`, 0 FAIL/RACE);
 CI remains pending.
+
+## pathdown-digest-dnd-mark
+
+**Status:** built (MIN-2, 2026-12-22).
+**Context:** when path-down ended inside a DND window, the "path
+restored" digest was suppressed by `alertsEnabled`, and errors seen
+during path-down were canary-blind — they took no silent-suppressed mark
+at transition time. Nothing was left for the DND-exit edge to replay,
+so a sensor still down after both windows was never reported
+(`realert_min=0`; re-alert cadence masked it otherwise).
+**Decision:** in `deliverCanaryDigest`'s silenced branch, when
+`silent && !maintenance`, mark each `stillDown` id with
+`markSilentSuppressed` so the DND-exit edge replays them. The replay
+re-checks scope and current status at fire time; maintenance is
+excluded because its exit path reports its own sensors.
+**Pins:** `TestDigestSilentMarksStillDownForReplay` (silent marks both
+still-down ids; maintenance and non-silent controls mark nothing).
+**Gate:** gofmt + `go vet .` clean; targeted pin + digest family +
+doc pin green; sabotage (marking block removed) → pin red on its own
+assertion (`silent digest did not mark still-down ids`), control green;
+full `-race` suite green on zentest (`pulsemon 658.168s`, 0 FAIL/RACE);
+CI remains pending.
