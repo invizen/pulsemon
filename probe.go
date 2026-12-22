@@ -2071,18 +2071,26 @@ func (pw *ProbeWorker) doProbe(ctx context.Context, c sensorConfig) {
 	// warning -> up gate leaves the chat's last word at "partial
 	// recovery" on a sensor that is fully up.
 	// Gateway canary (v1.5.2): an error transition triggers the gateway
-	// check before the card fires. Gateway unreachable = pulsemon's own
-	// path is down: path-down engages and this card is swallowed into the
-	// blind-window digest. Manual maintenance keeps the canary dormant
-	// (manual always wins). An already-down check is skipped: the
-	// keepalive owns the ping cadence then.
+	// check before the card fires. Gateway unreachable WITH EVIDENCE (it
+	// answered once this process) engages path-down and this card is
+	// swallowed into the blind-window digest; a gateway that never answered
+	// declines to engage, and its card fires as a sensor fault. Manual
+	// maintenance keeps the canary dormant (manual always wins). An
+	// already-down check is skipped: the keepalive owns the ping cadence
+	// then.
 	// Init from the live state: an error transition arriving while
 	// path-down is ALREADY engaged skips the check (canaryCheckOnTransition
 	// false) — a false init would fire individual cards into the mute
 	// window before the reload lands.
 	canaryBlind := pw.canaryDown()
 	if pw.canaryCheckOnTransition(newStatus) {
-		canaryBlind = !pw.canaryClassify(ctx)
+		// The blind verdict is the LATCHED path-down state, never the raw
+		// reachability verdict: a never-answered gateway's "unreachable"
+		// means sensor fault, not blind. The ctx arm skips the card when
+		// the probe context dies during the check window.
+		// History: docs/DECISIONS.md → canary-blind-latched-state
+		pw.canaryClassify(ctx)
+		canaryBlind = pw.canaryDown() || ctx.Err() != nil
 	}
 	// MAJOR-1: the silent (DND) gate mutes delivery while probes keep
 	// running — a swallowed error transition has no transition to fall

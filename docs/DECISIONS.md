@@ -10814,3 +10814,42 @@ restored.
 **Pinned by:** `TestHTTPSDowngradeRefusedBeforeDial` now asserts `errors.Is(res.Err, errHTTPSDowngrade)`; `TestNitHTTPSDowngradeBackstopUsesSentinel` asserts the message literal appears exactly once (the sentinel definition) and both return sites use the sentinel.
 
 **Gate:** gofmt, Linux/Windows vet, targeted `-race` pins, three-vector sabotage green. Union full two-package `-race` gate green (`pulsemon 640.323s`, `internal/store 12.828s`); CI remains pending.
+
+## canary-blind-latched-state (probe.go, canary_blind_test.go, 2026-12-22)
+
+**Decision:** doProbe derives `canaryBlind` from the latched path-down
+state (`pw.canaryDown()`, plus a probe-ctx-cancellation arm), never from
+`canaryClassify`'s raw reachability verdict. A gateway that never answered
+ICMP (firewalled router, cloud VPC router) correctly declines to engage
+path-down through the ever-reached gate (`canary-ever-reached-gate`), so
+its "unreachable" verdict must not read as "blind": that case is a sensor
+fault with normal alerting. Reachability still governs path-down ENTRY
+inside canaryClassify; only the card decision changed. The
+`ctx.Err() != nil` arm is the reviewer-proposed addition — it skips the
+card when the probe context dies during the check window (doProbe's
+pre-existing ctx guards make this a narrow shutdown-time arm).
+
+**Why:** with default settings on an install whose gateway ignores ICMP,
+every outage's first card was silently dropped (`canaryBlind =
+!canaryClassify()` → skip, no log): `realert_min=0` never reported the
+outage at all, and the default 30 surfaced it only via the re-alert path
+~30 minutes late — or a lone "recovered" card. The same inversion also
+excluded the transition from the DND replay mark
+(shouldMarkSilentSuppressed takes canaryBlind), a second silent loss. The
+ever-reached fix gated path-down ENTRY on evidence but left the
+verdict-to-blind inversion at the call site.
+
+**Pinned by:** `TestDoProbeNeverReachedGatewayAlertsSensorFault` — a full
+doProbe up→error transition against a never-answering gateway; asserts the
+card fires while path-down stays off (the discriminator: the old shape
+drops the card on its own assertion). `TestDoProbePathDownSwallowsCard` —
+positive control: evidence latched via `primeReached`, gateway then fails,
+path-down engages, the card is swallowed (guards over-correction).
+Sabotage-verified on a throwaway `-sab` copy (the gate tree was never
+mutated): reverting the decision line to `canaryBlind =
+!pw.canaryClassify(ctx)` reds the discriminator on its own assertion
+(canary_blind_test.go:54); the over-correction control stays green.
+
+**Gate:** gofmt + `go vet . ./internal/store` clean; targeted pins green on
+the fixed tree; full `-race` suite green on zentest (`pulsemon 642.858s`,
+0 FAIL/RACE lines); CI remains pending.
