@@ -11086,3 +11086,24 @@ doc pins green; sabotage (query back on the first caller's ctx) → pin red
 on its own assertion (`first caller = 0, interrupted (9)`), controls green;
 full `-race` suite green on zentest (`pulsemon 661.763s`, 0 FAIL/RACE);
 CI remains pending.
+
+## sensor-count-excludes-deleting
+
+**Status:** built (MIN-6, 2026-12-22).
+**Context:** `Store.SensorCount` counted every row, including `state =
+'deleting'`, while the post-update verifier's live side polls healthz —
+which excludes 'deleting' rows. A sensor delete in flight when the
+pre-update backup was taken made the backup count one higher than the
+live count after boot swept the interrupted delete, and the watchdog
+restored the old database and binary over a healthy install.
+**Decision:** `SensorCount` excludes `state = 'deleting'`, the same filter
+healthz and the sensor list apply. The only production caller is the
+watchdog's backup count; test callers seed 'active' rows and are
+unaffected.
+**Pins:** `TestSensorCountExcludesDeletingRows` (2 active + 1 deleting →
+count 2).
+**Gate:** gofmt + `go vet ./internal/store/` clean; targeted pin +
+backup-snapshot + restore-decision tests green; sabotage (filter dropped)
+→ pin red on its own assertion (`SensorCount = 3, want 2`), control green;
+full `./internal/store` `-race` suite green on zentest (12.616s);
+CI remains pending.

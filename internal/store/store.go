@@ -2519,9 +2519,12 @@ func newStoreReadOnly(path string, immutable bool) (*Store, error) {
 
 // SensorCount returns the number of configured sensors. The post-restart
 // verifier (Windows restart-helper) compares it against the pre-update
-// backup's count to detect a data-losing update.
+// backup's count to detect a data-losing update. 'deleting' rows are
+// excluded, matching the healthz count: a delete in flight at backup time
+// would otherwise look like a lost sensor and trigger a spurious restore.
+// History: docs/DECISIONS.md → sensor-count-excludes-deleting
 func (s *Store) SensorCount() (int, error) {
 	var n int
-	err := s.QueryRow("SELECT COUNT(*) FROM sensors").Scan(&n)
+	err := s.QueryRow("SELECT COUNT(*) FROM sensors WHERE state <> 'deleting'").Scan(&n)
 	return n, err
 }
