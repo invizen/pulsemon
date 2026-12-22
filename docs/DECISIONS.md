@@ -11193,3 +11193,21 @@ doc pin green; sabotage (marking block removed) → pin red on its own
 assertion (`silent digest did not mark still-down ids`), control green;
 full `-race` suite green on zentest (`pulsemon 658.168s`, 0 FAIL/RACE);
 CI remains pending.
+
+## settings-payload-trimmed-env
+
+**Status:** built (NIT-2, 2026-12-22).
+**Context:** `settingsPayload` judged the `GOOGLE_CHAT_WEBHOOK_URL` env
+fallback with raw `os.Getenv`, while delivery uses `alertEnv`, which
+trims. A whitespace-only env value reported `webhook_configured=true`
+but sent nothing.
+**Decision:** the payload reads the env fallback through `alertEnv`,
+the same trimmed view delivery uses.
+**Pins:** `TestSettingsPayloadBlankEnvWebhookNotConfigured`
+(whitespace-only → unconfigured/none; padded real URL → configured/env,
+masked from the trimmed URL).
+**Gate:** gofmt + `go vet .` clean; targeted pin + single-snapshot +
+doc pins green; sabotage (back to raw `os.Getenv`) → pin red on its own
+assertion (`webhook_configured = true, want false`), control green;
+full `-race` suite green on zentest (`pulsemon 659.642s`, 0 FAIL/RACE);
+CI remains pending.

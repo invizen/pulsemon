@@ -10,7 +10,6 @@ import (
 	"net/http"
 	"net/netip"
 	"net/url"
-	"os"
 	"pulsemon/internal/store"
 	"strconv"
 	"strings"
@@ -76,9 +75,11 @@ func (s *Server) settingsPayload(ctx context.Context) (map[string]any, error) {
 	chatSource := "none"
 	if chatURL != "" {
 		chatSource = "dashboard"
-	} else if os.Getenv("GOOGLE_CHAT_WEBHOOK_URL") != "" {
-		chatURL = os.Getenv("GOOGLE_CHAT_WEBHOOK_URL")
-		chatSource = "env"
+	} else if v := alertEnv("GOOGLE_CHAT_WEBHOOK_URL"); v != "" {
+		// alertEnv trims: a whitespace-only env value is unconfigured,
+		// matching what delivery sees (raw os.Getenv here would report
+		// webhook_configured=true for a value that sends nothing).
+		chatURL, chatSource = v, "env"
 	}
 	maint := settings["maintenance_mode"]
 	unauth := settings["allow_unauth_update"]

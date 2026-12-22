@@ -1438,3 +1438,40 @@ func TestN7SettingsPutRejectsBothGoogleChatForms(t *testing.T) {
 		}
 	})
 }
+
+// TestSettingsPayloadBlankEnvWebhookNotConfigured pins that a
+// whitespace-only GOOGLE_CHAT_WEBHOOK_URL reports as unconfigured: the
+// payload must judge the env value the way delivery does (alertEnv
+// trims), not by raw os.Getenv presence — a blank value that sends
+// nothing must not show as configured. History:
+// docs/DECISIONS.md → settings-payload-trimmed-env
+func TestSettingsPayloadBlankEnvWebhookNotConfigured(t *testing.T) {
+	d := newTestDB(t)
+	srv := NewServer(d, NewProbeWorker(d))
+
+	t.Setenv("GOOGLE_CHAT_WEBHOOK_URL", "  \t\n ")
+	payload, err := srv.settingsPayload(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if payload["webhook_configured"] != false {
+		t.Fatalf("webhook_configured = %v, want false for a whitespace-only env value", payload["webhook_configured"])
+	}
+	if payload["source"] != "none" {
+		t.Fatalf("source = %v, want none", payload["source"])
+	}
+
+	// Control: a real (padded) URL reports configured, source env, and
+	// the masked form of the TRIMMED URL.
+	t.Setenv("GOOGLE_CHAT_WEBHOOK_URL", "  https://chat.googleapis.com/hook  ")
+	payload, err = srv.settingsPayload(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if payload["webhook_configured"] != true || payload["source"] != "env" {
+		t.Fatalf("webhook_configured=%v source=%v, want true/env", payload["webhook_configured"], payload["source"])
+	}
+	if payload["webhook_url"] != "https://chat.googleapis.com/***" {
+		t.Fatalf("webhook_url = %v, want the masked form of the trimmed URL", payload["webhook_url"])
+	}
+}
