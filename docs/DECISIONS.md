@@ -11129,3 +11129,24 @@ green; sabotage (in-tx arbiter disabled in create) → pin red on its own
 assertion (`2 created, 0 conflicts`), delete-then-create control green;
 full `-race` suite green on zentest (`pulsemon 659.552s`, 0 FAIL/RACE);
 CI remains pending.
+
+## broken-probe-not-a-sample
+
+**Status:** built (MIN-3, 2026-12-22).
+**Context:** when the ICMP engine is dead, every skipped probe was still
+INSERTed as a lost row and recorded into the stats series. After the
+engine recovered, one genuine loss reached `down_after` on top of the
+phantom losses and alerted — and 24h uptime dropped for an outage that
+never happened.
+**Decision:** `doProbe` skips the INSERT and `recordProbe` when
+`o.broken`. The status path still runs: `deriveStatus` handles
+`probeBroken` before reading any history, so the sensor reads warning
+while broken. The probe-write-fail marker handling rides inside the
+guarded block — a broken probe is not a write failure.
+**Pins:** `TestDoProbeBrokenIsNotASample` (broken → 0 rows, no series,
+status warning; genuine loss control → 1 row).
+**Gate:** gofmt + `go vet .` clean; targeted pin + write-cap control +
+doc pin green; sabotage (guard disabled) → pin red on its own assertion
+(`broken probe inserted 1 probe rows`), control green; full `-race`
+suite green on zentest (`pulsemon 661.286s`, 0 FAIL/RACE);
+CI remains pending.

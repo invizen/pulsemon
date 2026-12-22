@@ -2021,43 +2021,50 @@ func (pw *ProbeWorker) doProbe(ctx context.Context, c sensorConfig) {
 	// and saves the sample (Windows runners under -race load hit this; without
 	// the retry the row is silently dropped). Non-busy errors and a cancelled
 	// ctx return immediately — worst case is one extra busy_timeout park.
-	if err := execRetryBusy(ctx, func() error {
-		if probeInsertSeam != nil {
-			return probeInsertSeam()
+	// A broken engine never attempted the target: not a sample. Recording
+	// it as a loss pollutes the loss history — one genuine loss after the
+	// engine recovers would then trip down_after. deriveStatus handles
+	// probeBroken without reading history, so the status path still runs.
+	// History: docs/DECISIONS.md → broken-probe-not-a-sample
+	if !o.broken {
+		if err := execRetryBusy(ctx, func() error {
+			if probeInsertSeam != nil {
+				return probeInsertSeam()
+			}
+			_, err := pw.db.ProbeExecContext(ctx, "INSERT INTO probes (sk, ts_ms, rtt_ms, resolved_ip, http_status, dns_error) VALUES (?, ?, ?, ?, ?, ?)", c.sk, now.UnixMilli(), rttVal, o.ip, o.httpCode, dnsErrVal)
+			return err
+		}); err != nil {
+			// A store that cannot take rows must not read as a healthy fleet:
+			// healthz surfaces this once it persists (two minutes). The CAS
+			// keeps the FIRST failure's timestamp — the stuck-for duration.
+			pw.probeWriteFailSince.CompareAndSwap(0, time.Now().Unix())
+			// One alert per episode, and only once the failure persists as
+			// long as the healthz threshold: a single busy_timeout blip must
+			// not page. Age is checked BEFORE the latch so a too-fresh marker
+			// never consumes the one-shot. Recovery re-arms (success arm).
+			// Not gated by the canary mute: a storage failure is a different
+			// failure class than sensor flake — DND mutes the latter, not the
+			// former.
+			// History: docs/DECISIONS.md → probe-write-fail-alert
+			if time.Now().Unix()-pw.probeWriteFailSince.Load() >= probeWriteFailThresholdSec &&
+				pw.probeWriteFailAlerted.CompareAndSwap(false, true) {
+				pw.launchAlert(pw.fireProbeWriteFailAlert)
+			}
+			log.Printf("ProbeWorker: failed to insert probe for %s: %v", c.id, err)
+			return
 		}
-		_, err := pw.db.ProbeExecContext(ctx, "INSERT INTO probes (sk, ts_ms, rtt_ms, resolved_ip, http_status, dns_error) VALUES (?, ?, ?, ?, ?, ?)", c.sk, now.UnixMilli(), rttVal, o.ip, o.httpCode, dnsErrVal)
-		return err
-	}); err != nil {
-		// A store that cannot take rows must not read as a healthy fleet:
-		// healthz surfaces this once it persists (two minutes). The CAS
-		// keeps the FIRST failure's timestamp — the stuck-for duration.
-		pw.probeWriteFailSince.CompareAndSwap(0, time.Now().Unix())
-		// One alert per episode, and only once the failure persists as
-		// long as the healthz threshold: a single busy_timeout blip must
-		// not page. Age is checked BEFORE the latch so a too-fresh marker
-		// never consumes the one-shot. Recovery re-arms (success arm).
-		// Not gated by the canary mute: a storage failure is a different
-		// failure class than sensor flake — DND mutes the latter, not the
-		// former.
-		// History: docs/DECISIONS.md → probe-write-fail-alert
-		if time.Now().Unix()-pw.probeWriteFailSince.Load() >= probeWriteFailThresholdSec &&
-			pw.probeWriteFailAlerted.CompareAndSwap(false, true) {
-			pw.launchAlert(pw.fireProbeWriteFailAlert)
+		// Rows are landing again: clear the stuck-since marker and re-arm the
+		// episode latch.
+		pw.probeWriteFailSince.Store(0)
+		pw.probeWriteFailAlerted.Store(false)
+		// Keep the in-memory stats cache in lockstep with the DB row so the
+		// dashboard read path stays O(1) (no per-poll SQLite queries).
+		rtt := float32(math.NaN())
+		if !o.lost {
+			rtt = float32(rttMs)
 		}
-		log.Printf("ProbeWorker: failed to insert probe for %s: %v", c.id, err)
-		return
+		pw.recordProbe(c.id, probeEntry{ts: now.Unix(), tsMS: now.UnixMilli(), rtt: rtt})
 	}
-	// Rows are landing again: clear the stuck-since marker and re-arm the
-	// episode latch.
-	pw.probeWriteFailSince.Store(0)
-	pw.probeWriteFailAlerted.Store(false)
-	// Keep the in-memory stats cache in lockstep with the DB row so the
-	// dashboard read path stays O(1) (no per-poll SQLite queries).
-	rtt := float32(math.NaN())
-	if !o.lost {
-		rtt = float32(rttMs)
-	}
-	pw.recordProbe(c.id, probeEntry{ts: now.Unix(), tsMS: now.UnixMilli(), rtt: rtt})
 
 	// The previous status feeds deriveStatus's fast-recovery rule (a sensor
 	// recovering from ERROR flips to up on one good probe). Memory is
