@@ -341,6 +341,21 @@ func (s *Server) validateSettingsPut(w http.ResponseWriter, r *http.Request, req
 			respondWithError(w, http.StatusBadRequest, err.Error())
 			return nil, nil, false
 		}
+		// A host change must carry a re-entered password: the stored
+		// credential would otherwise ride the AUTH exchange to the NEW
+		// host (the mask means "keep stored", and GET never reveals it).
+		// Clearing ("") is not a host change — no new destination. The
+		// mask compares RAW, matching the write path.
+		// History: docs/DECISIONS.md → smtp-host-change-password-reentry
+		if prov.Kind == "smtp" && prov.URL != nil && strings.TrimSpace(*prov.URL) != "" &&
+			pre["smtp_password"] != "" &&
+			!strings.EqualFold(strings.TrimSpace(*prov.URL), pre["smtp_host"]) {
+			if p, sent := prov.Extra["password"]; !sent || p == "••••••••" {
+				respondWithError(w, http.StatusBadRequest,
+					"changing the SMTP host requires re-entering the SMTP password")
+				return nil, nil, false
+			}
+		}
 	}
 	if req.WebhookURL != nil {
 		if err := validateProviderUpdate(r.Context(), "google_chat", req.WebhookURL, nil, nil, nil); err != nil {

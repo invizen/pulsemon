@@ -10853,3 +10853,17 @@ mutated): reverting the decision line to `canaryBlind =
 **Gate:** gofmt + `go vet . ./internal/store` clean; targeted pins green on
 the fixed tree; full `-race` suite green on zentest (`pulsemon 642.858s`,
 0 FAIL/RACE lines); CI remains pending.
+
+## smtp-host-change-password-reentry (api_settings.go, smtp_host_change_test.go, 2026-12-22)
+
+**Decision:** a settings PUT that changes the SMTP host must carry a re-entered password: the host-change arm of validateSettingsPut refuses (400) when a password is stored and the incoming password is absent or the exact mask ("••••••••" = keep stored). Clearing the host ("") is not a host change — no new destination, no leak. The mask compares RAW, matching the write path (a padded mask is a literal password, pinned by TestSMTPMaskComparedRaw); the host compare trims both sides and is case-insensitive.
+
+**Why:** the API masks the password precisely because it is a secret, but the mask's keep-stored semantics let a host-only PUT carry the old credential to a new server silently, and POST /api/settings/test hands it over in the AUTH exchange — plaintext recovery of the relay password for anyone who can change settings. With auth off that is any LAN client (Critical); with auth on, a stolen or unattended admin session (Major). The Q4 adjudication (account ops only; settings are session-trusted) is not re-litigated — the guard asks for the password, not for re-auth. The 400 message is itself the re-entry prompt; a UI-side auto-prompt is an optional follow-up.
+
+**Pinned by:** TestSMTPHostChangeRequiresPasswordReentry (mask + omitted arms → 400, store untouched), TestSMTPHostChangeWithReenteredPasswordOK (legitimate host change → 200, both fields updated), TestSMTPHostUnchangedMaskKeepsPassword (same host + mask → 200, credential preserved; padded-host arm pins trim-before-compare), TestSMTPHostChangeWithoutStoredPasswordOK (nothing stored → guard silent), TestSMTPHostClearIsNotAHostChange ("" clears the host, guard silent). Sabotage-verified: removing the guard reddens the discriminator arms on their own assertions.
+
+**Gate:** gofmt + `go vet . ./internal/store` clean; 5 targeted pins green;
+full `-race` suite green on zentest (`pulsemon 644.146s`, 0 FAIL/RACE
+lines); sabotage: guard disabled → discriminator red on its own assertion
+(mask arm: "host change with mask => 200, want 400"), all four control
+arms green; CI remains pending.
