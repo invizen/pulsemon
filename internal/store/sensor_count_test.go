@@ -15,6 +15,7 @@ func TestSensorCountExcludesDeletingRows(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewStore: %v", err)
 	}
+	defer s.Close() // Windows TempDir cleanup cannot unlink an open DB file
 	if err := s.InitSchema(); err != nil {
 		t.Fatalf("InitSchema: %v", err)
 	}
