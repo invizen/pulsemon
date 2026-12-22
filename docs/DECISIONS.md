@@ -11107,3 +11107,25 @@ backup-snapshot + restore-decision tests green; sabotage (filter dropped)
 → pin red on its own assertion (`SensorCount = 3, want 2`), control green;
 full `./internal/store` `-race` suite green on zentest (12.616s);
 CI remains pending.
+
+## sensor-cap-in-tx
+
+**Status:** built (MIN-5, 2026-12-22).
+**Context:** the sensor cap was checked against a 2s-cached count, outside
+the create/clone ImmediateTx — parallel creates all read the same stale
+count and overrun the cap (10 parallel creates at cap 2 made 8 sensors).
+The maintenance-window cap had this exact bug and was made atomic in
+`maintwin-cap-atomic`.
+**Decision:** the COUNT (`state <> 'deleting'`) and the INSERT run inside
+one `BEGIN IMMEDIATE` transaction in both create and clone; the tx's
+write lock serializes concurrent creates. A breach returns the
+`errSensorCap` sentinel, mapped to 409 "sensor limit reached". The
+pre-tx cached `checkSensorCap` is removed — one arbiter.
+**Pins:** `TestSensorCapConcurrentCreates` (two racing POSTs at cap-1 →
+exactly one 201, one 409, final count 2); existing sequential
+`TestSensorCapAtLimit` unchanged.
+**Gate:** gofmt + `go vet .` clean; sensor-cap family + diet + doc pins
+green; sabotage (in-tx arbiter disabled in create) → pin red on its own
+assertion (`2 created, 0 conflicts`), delete-then-create control green;
+full `-race` suite green on zentest (`pulsemon 659.552s`, 0 FAIL/RACE);
+CI remains pending.

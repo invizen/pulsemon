@@ -176,6 +176,56 @@ func TestSensorCapEnvOverrideWidens(t *testing.T) {
 	}
 }
 
+// TestSensorCapConcurrentCreates pins that the cap is arbitrated inside
+// the create ImmediateTx: two racing POSTs at cap-1 admit exactly one. A
+// pre-tx check on the 2s-cached count lets both through, overrunning the
+// cap. History: docs/DECISIONS.md → sensor-cap-in-tx
+func TestSensorCapConcurrentCreates(t *testing.T) {
+	t.Setenv("PULSEMON_MAX_SENSORS", "2")
+	d := newTestDB(t)
+	mux := NewServer(d, NewProbeWorker(d)).Mux()
+
+	rr := httptest.NewRecorder()
+	mux.ServeHTTP(rr, httptest.NewRequest("POST", "/api/sensors", strings.NewReader(`{"name":"race-seed","target":"10.0.0.1"}`)))
+	if rr.Code != http.StatusCreated {
+		t.Fatalf("seed create: %d %s, want 201", rr.Code, rr.Body.String())
+	}
+
+	start := make(chan struct{})
+	codes := make(chan int, 2)
+	for _, name := range []string{"race-a", "race-b"} {
+		go func() {
+			<-start
+			rr := httptest.NewRecorder()
+			mux.ServeHTTP(rr, httptest.NewRequest("POST", "/api/sensors", strings.NewReader(`{"name":"`+name+`","target":"10.0.0.1"}`)))
+			codes <- rr.Code
+		}()
+	}
+	close(start)
+
+	created, conflicts := 0, 0
+	for range 2 {
+		switch <-codes {
+		case http.StatusCreated:
+			created++
+		case http.StatusConflict:
+			conflicts++
+		default:
+			t.Fatalf("unexpected status in racing creates (want one 201, one 409)")
+		}
+	}
+	if created != 1 || conflicts != 1 {
+		t.Fatalf("racing creates: %d created, %d conflicts; want exactly one each (cap overrun)", created, conflicts)
+	}
+	var n int
+	if err := d.QueryRow("SELECT COUNT(*) FROM sensors WHERE state <> 'deleting'").Scan(&n); err != nil {
+		t.Fatalf("final count: %v", err)
+	}
+	if n != 2 {
+		t.Fatalf("final sensor count = %d, want 2 (cap)", n)
+	}
+}
+
 // TestSensorCapDefault pins the default at the documented scale ceiling and
 // the env parser's reject-invalid shape (garbage or zero falls back).
 func TestSensorCapDefault(t *testing.T) {

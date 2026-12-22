@@ -243,10 +243,13 @@ func (s *Server) invalidateSensorCount() {
 // probe-write connection, and a share of every sync pass and dashboard
 // poll (DECISIONS scale-ceiling — beyond it the per-tick costs need
 // batched writes). PULSEMON_MAX_SENSORS raises the cap for operators who
-// measured their setup. COUNT-then-INSERT is not atomic: the cap is a DoS
-// guardrail, not a strict invariant (same trade as maxMaintWindows).
-// History: docs/DECISIONS.md -> sensor-count-cap.
+// measured their setup. The cap is enforced inside the create/clone
+// ImmediateTx (write lock serializes concurrent creates), so it is a
+// strict invariant, not a guardrail.
+// History: docs/DECISIONS.md -> sensor-count-cap, sensor-cap-in-tx
 const defaultMaxSensors = 1000
+
+var errSensorCap = errors.New("sensor limit reached")
 
 func maxSensorsCap() int {
 	if v := os.Getenv("PULSEMON_MAX_SENSORS"); v != "" {
@@ -255,21 +258,6 @@ func maxSensorsCap() int {
 		}
 	}
 	return defaultMaxSensors
-}
-
-// checkSensorCap answers 409 at the cap and reports whether the caller may
-// proceed; a count-read failure is a 500 — the cap fails closed, never open.
-func (s *Server) checkSensorCap(ctx context.Context, w http.ResponseWriter) bool {
-	n, err := s.cachedSensorCount(ctx)
-	if err != nil {
-		respondInternal(w, "sensor count for cap check", err)
-		return false
-	}
-	if limit := maxSensorsCap(); n >= limit {
-		respondWithError(w, http.StatusConflict, fmt.Sprintf("sensor limit reached (%d)", limit))
-		return false
-	}
-	return true
 }
 
 func (s *Server) fetchSensors(ctx context.Context) ([]Sensor, error) {
@@ -499,10 +487,6 @@ func (s *Server) handleSensors(w http.ResponseWriter, r *http.Request) {
 			respondWithError(w, http.StatusBadRequest, err.Error())
 			return
 		}
-		if !s.checkSensorCap(r.Context(), w) {
-			return
-		}
-
 		id := store.NewID()
 		now := store.Now()
 		// New sensors start PAUSED (no probing) so a freshly-added, possibly
@@ -514,6 +498,15 @@ func (s *Server) handleSensors(w http.ResponseWriter, r *http.Request) {
 		// tags the DB never had) left the UI and the store disagreeing, and with
 		// alert_scope='tags' the sensor would route no alerts once resumed.
 		err := s.db.ImmediateTx(r.Context(), func(c *sql.Conn) error {
+			// Cap check inside the tx: the write lock serializes concurrent
+			// creates, so racing POSTs cannot both slip under the cap.
+			var n int
+			if err := c.QueryRowContext(r.Context(), "SELECT COUNT(*) FROM sensors WHERE state <> 'deleting'").Scan(&n); err != nil {
+				return err
+			}
+			if n >= maxSensorsCap() {
+				return errSensorCap
+			}
 			if _, err := c.ExecContext(r.Context(), `INSERT INTO sensors (id, name, target, type, interval_s, timeout_ms, loss_warn, down_after, spike_mult, state, created_at, status)
 				VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'paused', ?, 'up')`,
 				id, spec.Name, spec.Target, spec.Type, spec.IntervalS, spec.TimeoutMS, spec.LossWarn, spec.DownAfter, spec.SpikeMult, now); err != nil {
@@ -525,6 +518,10 @@ func (s *Server) handleSensors(w http.ResponseWriter, r *http.Request) {
 			return nil
 		})
 		if err != nil {
+			if errors.Is(err, errSensorCap) {
+				respondWithError(w, http.StatusConflict, fmt.Sprintf("sensor limit reached (%d)", maxSensorsCap()))
+				return
+			}
 			// A UNIQUE-constraint violation (by result code) is a name
 			// collision → 409; any other failure is a 500.
 			if isUniqueConstraintErr(err) {
@@ -1523,9 +1520,6 @@ func (s *Server) handleSensorClone(w http.ResponseWriter, r *http.Request) {
 		SpikeMult: src.SpikeMult,
 	}
 	spec.clamp()
-	if !s.checkSensorCap(r.Context(), w) {
-		return
-	}
 
 	// Pick the first free name and insert it. The existing clone names are
 	// fetched in ONE query and the first free suffix is picked in memory
@@ -1614,6 +1608,14 @@ func (s *Server) handleSensorClone(w http.ResponseWriter, r *http.Request) {
 		// once resumed. The INSERT rolls back and the request fails
 		// instead of half-committing.
 		err = s.db.ImmediateTx(r.Context(), func(c *sql.Conn) error {
+			// Cap check inside the tx (same arbiter as create).
+			var n int
+			if err := c.QueryRowContext(r.Context(), "SELECT COUNT(*) FROM sensors WHERE state <> 'deleting'").Scan(&n); err != nil {
+				return err
+			}
+			if n >= maxSensorsCap() {
+				return errSensorCap
+			}
 			if _, err := c.ExecContext(r.Context(), `INSERT INTO sensors (id, name, target, type, interval_s, timeout_ms, loss_warn, down_after, spike_mult, state, created_at, status)
 				VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'paused', ?, 'up')`,
 				cloneID, name, spec.Target, spec.Type, spec.IntervalS, spec.TimeoutMS, spec.LossWarn, spec.DownAfter, spec.SpikeMult, now); err != nil {
@@ -1628,6 +1630,10 @@ func (s *Server) handleSensorClone(w http.ResponseWriter, r *http.Request) {
 			created = true
 			s.invalidateSensorCount()
 			break
+		}
+		if errors.Is(err, errSensorCap) {
+			respondWithError(w, http.StatusConflict, fmt.Sprintf("sensor limit reached (%d)", maxSensorsCap()))
+			return
 		}
 		// Only a name collision (UNIQUE-constraint violation, by result
 		// code) is retryable; anything else is a real failure.
