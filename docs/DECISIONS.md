@@ -10893,7 +10893,39 @@ TestCanaryUnmuteRetryStopsWhenSuperseded (re-entry during the retry sleep
 → loop stops after one attempt, mute preserved for the newer entry). The
 existing exit tests run the seam=nil path.
 
-**Gate:** gofmt + `go vet .` clean; TestCanary family green on the fixed
+**Gate:** gofmt + `go vet .` clean; canary test family green on the fixed
 tree; full `-race` suite green on zentest (`pulsemon 645.217s`, 0 FAIL/RACE
 lines); sabotage: retry disabled → discriminator red on its own assertion
 (canary_silent stays "1"), superseded control green; CI remains pending.
+
+## probe-write-fail-visibility (probe.go, api.go, probe_write_fail_test.go, 2026-12-22)
+
+**Decision:** doProbe marks probeWriteFailSince (unix seconds, first
+failure via CAS) when a probe-row INSERT fails, and clears it when a row
+lands; handleHealthz answers 503 "probe results cannot be stored" once the
+marker is >= 120s old. New test seam probeInsertSeam (same discipline as
+the canary seams: testability, not behavior).
+
+**Why:** a full or read-only store fails every INSERT; doProbe returns
+before status derivation, fast retry, and alerting, so the fleet freezes
+at its last status (false-up) with zero cards — while healthz's only DB
+check is a COUNT, which succeeds on a read-only disk. Container health
+checks stay green through a real outage. The 120s threshold keeps a
+single busy_timeout blip from flipping the health check.
+
+**Deferred:** the finding also proposes a one-shot "pulsemon cannot store
+results" alert when the marker trips — a design addition (the finding
+itself marks it untested; delivery from the in-memory snapshot needs no
+database). Deferred for the operator's call rather than folded in.
+
+**Pinned by:** TestHealthzProbeWriteFail (healthy 200 / fresh 200 / stuck
+503 / recovered 200), TestDoProbeWriteFailSetsAndClearsMarker (seam error
+→ marker set; seam nil → marker cleared).
+
+**Gate:** gofmt + `go vet .` clean; targeted pins green; full `-race`
+suite green on zentest (`pulsemon 649.057s`, 0 FAIL/RACE lines);
+sabotage: healthz arm disabled → discriminator red on its own assertion
+(stuck write failure => 200, want 503), doProbe control green. Also
+carries the doc-reference wording fix (a bare test-name token in the
+previous commit's gate line) that reddened that commit's CI pin; CI
+remains pending.

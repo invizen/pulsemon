@@ -443,6 +443,14 @@ type ProbeWorker struct {
 	// observable to tests without a lock.
 	purgeRunning atomic.Bool
 
+	// probeWriteFailSince is the unix time (s) of the first probe INSERT
+	// that could not be stored (0 = healthy). A full or read-only store
+	// keeps every row out while healthz's COUNT-based DB check still
+	// passes — the fleet freezes at its last status. healthz turns this
+	// into a 503 once it has been stuck for two minutes.
+	// History: docs/DECISIONS.md → probe-write-fail-visibility
+	probeWriteFailSince atomic.Int64
+
 	// wasPaused records ids the sync passes SAW with state='paused', so
 	// their FIRST spawn is also treated as a respawn (first tick capped at
 	// respawnFirstTickCap). Without it the cap missed one resume path: a
@@ -1882,6 +1890,11 @@ func execRetryBusy(ctx context.Context, fn func() error) error {
 	return fn()
 }
 
+// probeInsertSeam replaces the probe-row INSERT in doProbe so a pin can
+// force a store failure (same discipline as the canary seams:
+// testability, not behavior). Production: nil = real write.
+var probeInsertSeam func() error
+
 func (pw *ProbeWorker) doProbe(ctx context.Context, c sensorConfig) {
 	// capture the sensor's generation AND state pointer BEFORE the probe
 	// (up to 30s). A history clear (ResetStatsFor/All) bumps gen; a
@@ -1963,12 +1976,21 @@ func (pw *ProbeWorker) doProbe(ctx context.Context, c sensorConfig) {
 	// the retry the row is silently dropped). Non-busy errors and a cancelled
 	// ctx return immediately — worst case is one extra busy_timeout park.
 	if err := execRetryBusy(ctx, func() error {
+		if probeInsertSeam != nil {
+			return probeInsertSeam()
+		}
 		_, err := pw.db.ProbeExecContext(ctx, "INSERT INTO probes (sk, ts_ms, rtt_ms, resolved_ip, http_status, dns_error) VALUES (?, ?, ?, ?, ?, ?)", c.sk, now.UnixMilli(), rttVal, o.ip, o.httpCode, dnsErrVal)
 		return err
 	}); err != nil {
+		// A store that cannot take rows must not read as a healthy fleet:
+		// healthz surfaces this once it persists (two minutes). The CAS
+		// keeps the FIRST failure's timestamp — the stuck-for duration.
+		pw.probeWriteFailSince.CompareAndSwap(0, time.Now().Unix())
 		log.Printf("ProbeWorker: failed to insert probe for %s: %v", c.id, err)
 		return
 	}
+	// Rows are landing again: clear the stuck-since marker.
+	pw.probeWriteFailSince.Store(0)
 	// Keep the in-memory stats cache in lockstep with the DB row so the
 	// dashboard read path stays O(1) (no per-poll SQLite queries).
 	rtt := float32(math.NaN())

@@ -202,6 +202,16 @@ func (s *Server) handleHealthz(w http.ResponseWriter, r *http.Request) {
 		respondWithError(w, http.StatusServiceUnavailable, "db unreachable")
 		return
 	}
+	// A store that cannot take probe rows freezes every sensor at its
+	// last status while the COUNT check above still passes (reads work
+	// on a full or read-only disk). Two minutes of failed writes is a
+	// real outage, not a blip: 503 so the container health check goes
+	// red with the fleet.
+	// History: docs/DECISIONS.md → probe-write-fail-visibility
+	if t := s.probeWorker.probeWriteFailSince.Load(); t != 0 && time.Now().Unix()-t >= 120 {
+		respondWithError(w, http.StatusServiceUnavailable, "probe results cannot be stored")
+		return
+	}
 	hz := map[string]any{
 		"status":  "ok",
 		"sensors": n,
