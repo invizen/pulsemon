@@ -802,9 +802,9 @@ func (pw *ProbeWorker) Run(ctx context.Context) {
 	// the live gateway BEFORE the first sensor errors can spawn loops.
 	// History: docs/DECISIONS.md → canary-entry-epoch-guard.
 	pw.canaryBootReconcile(ctx)
-	// Learn everReached before the first sensor error can classify: a
-	// gateway that has never answered this process must not engage
-	// path-down on its first failed check. Warm in the background so
+	// Learn which gateway answered before the first sensor error can
+	// classify: a gateway that has never answered this process must not
+	// engage path-down on its first failed check. Warm in the background so
 	// the ping cannot delay the first sensor sync (Run's shutdown
 	// budget is 10s).
 	// History: docs/DECISIONS.md → canary-ever-reached-gate

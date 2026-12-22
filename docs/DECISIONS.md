@@ -10929,3 +10929,34 @@ sabotage: healthz arm disabled → discriminator red on its own assertion
 carries the doc-reference wording fix (a bare test-name token in the
 previous commit's gate line) that reddened that commit's CI pin; CI
 remains pending.
+
+## canary-reached-ip-binding (canary.go, canary_reached_ip_test.go, 2026-12-22)
+
+**Decision:** the "gateway has answered" gate is per gateway: canaryState
+keeps reached map[string]bool + lastIP (the most recent attempt's target)
+instead of the process-wide everReached latch, and the entry gate reads
+reached[lastIP]. canaryEnter persists the answered IP under the new
+canary_reached_ip key; boot reconcile re-engages the mute only while that
+IP equals the current derivable target (mismatch — route change — or
+legacy install with no stored IP: clear); clearCanarySilent clears the
+binding key best-effort.
+
+**Why:** everReached was not tied to a gateway. A route change (NIC
+rename, new subnet) let the old gateway's answer gate entry for a new,
+unproven gateway — muting the fleet on a path nobody proved — and boot
+reconcile re-engaged the mute against whatever target existed, so stuck
+installs (v1.5.2-v1.5.5, never-answered gateways) stayed muted after the
+upgrade the release notes said would fix them.
+
+**Pinned by:** TestCanaryTargetSwapToUnansweredGatewayDeclinesEntry
+(discriminator: A answered, target swaps to B that never answers → no
+entry; the old process-wide latch would enter),
+TestCanaryBootReconcileBindsToAnsweredIP (stored IP mismatch and legacy
+empty both clear), TestCanaryBootReconcile's arms re-seeded with the
+binding key (reachable-clear and unreachable-re-engage unchanged).
+
+**Gate:** gofmt + `go vet .` clean; canary family + doc pin green; full
+`-race` suite green on zentest (`pulsemon 653.241s`, 0 FAIL/RACE lines);
+sabotage: entry gate reverted to process-wide (`len(cw.reached) > 0`) →
+discriminator red on its own assertion (unanswered new gateway must not
+inherit the reached gate), boot-binding control green; CI remains pending.

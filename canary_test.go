@@ -65,9 +65,10 @@ func (f *canaryFixture) setting(t *testing.T) string {
 	return f.db.GetSetting(canarySilentSetting)
 }
 
-// primeReached latches everReached with one successful gateway answer,
-// then drops the gateway again, so the NEXT classify is a post-evidence
-// failure and may enter path-down. The ping counter is reset so entry
+// primeReached marks the gateway reached with one successful gateway
+// answer, then drops the gateway again, so the NEXT classify is a
+// post-evidence failure and may enter path-down. The ping counter is
+// reset so entry
 // assertions count only the entry check's pings.
 func (f *canaryFixture) primeReached(t *testing.T) {
 	t.Helper()
@@ -375,6 +376,12 @@ func TestCanaryBootReconcile(t *testing.T) {
 	if err := f.db.SetSetting(canarySilentSetting, "1"); err != nil {
 		t.Fatal(err)
 	}
+	// The binding key must match the derivable target for reconcile to
+	// reach the ping verdict at all (boot binds the mute to the
+	// answered gateway's IP).
+	if err := f.db.SetSetting(canaryReachedIPSetting, "192.168.1.1"); err != nil {
+		t.Fatal(err)
+	}
 	f.pw.reloadAlertSettings()
 	if f.pw.alertsEnabled() {
 		t.Fatal("setup: stale flag must mute before reconcile")
@@ -394,6 +401,11 @@ func TestCanaryBootReconcile(t *testing.T) {
 	f2 := newCanaryFixture(t, false)
 	fcSensor(t, f2.db, "b1", "boot-one", "active")
 	if err := f2.db.SetSetting(canarySilentSetting, "1"); err != nil {
+		t.Fatal(err)
+	}
+	// Binding key matches the derivable target: reconcile proceeds to
+	// the ping verdict and re-engages.
+	if err := f2.db.SetSetting(canaryReachedIPSetting, "192.168.1.1"); err != nil {
 		t.Fatal(err)
 	}
 	f2.pw.reloadAlertSettings()
@@ -443,7 +455,8 @@ func TestCanaryOverlayInSensorsAPI(t *testing.T) {
 	pw.canaryRetryGapOverride = time.Millisecond
 	pw.canaryKeepEveryOverride = 20 * time.Millisecond
 	pw.canary.mu.Lock()
-	pw.canary.everReached = true // gateway answered earlier this process
+	pw.canary.reached = map[string]bool{"192.168.1.1": true} // gateway answered earlier this process
+	pw.canary.lastIP = "192.168.1.1"
 	pw.canary.mu.Unlock()
 	srv := NewServer(db, pw)
 	httpSrv := httptest.NewServer(srv.authGate())
@@ -850,7 +863,7 @@ func TestCanaryNeverReachedDoesNotEnterPathDown(t *testing.T) {
 	if got := f.setting(t); got == "1" {
 		t.Fatal("never-reached gateway: canary_silent must not be set")
 	}
-	// The gateway answers once: everReached latches.
+	// The gateway answers once: it is marked reached for that IP.
 	f.gwUp.Store(true)
 	if !f.pw.canaryClassify(context.Background()) {
 		t.Fatal("gateway answer must classify reachable")
@@ -904,14 +917,15 @@ func TestCanaryOffDisables(t *testing.T) {
 
 // TestCanaryWarmLatchesEverReached: the Run warm ping lets the first
 // sensor error after a reachable boot engage path-down on failure.
+// (Name predates the per-IP reached map; it now checks the map.)
 func TestCanaryWarmLatchesEverReached(t *testing.T) {
 	f := newCanaryFixture(t, true)
 	f.pw.canaryWarm(context.Background())
 	f.pw.canary.mu.Lock()
-	latched := f.pw.canary.everReached
+	reached := f.pw.canary.reached["192.168.1.1"]
 	f.pw.canary.mu.Unlock()
-	if !latched {
-		t.Fatal("canaryWarm with a reachable gateway must latch everReached")
+	if !reached {
+		t.Fatal("canaryWarm with a reachable gateway must mark it reached")
 	}
 	f.gwUp.Store(false)
 	if f.pw.canaryClassify(context.Background()) {

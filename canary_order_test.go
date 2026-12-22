@@ -48,6 +48,12 @@ func TestCanaryBootReconcileRechecksDownAfterPing(t *testing.T) {
 	if err := f.db.SetSetting(canarySilentSetting, "1"); err != nil {
 		t.Fatal(err)
 	}
+	// The binding key must match the derivable target for reconcile to
+	// reach the boot ping at all (boot binds the mute to the answered
+	// gateway's IP).
+	if err := f.db.SetSetting(canaryReachedIPSetting, "192.168.1.1"); err != nil {
+		t.Fatal(err)
+	}
 	started := make(chan struct{})
 	release := make(chan struct{})
 	f.pw.canaryPing = func(ctx context.Context, _ net.IP) bool {

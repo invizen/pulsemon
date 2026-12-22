@@ -39,13 +39,13 @@ func canaryBlindProbe(t *testing.T, f *canaryFixture) int64 {
 }
 
 // TestDoProbeNeverReachedGatewayAlertsSensorFault: the discriminator. A
-// gateway that never answered (everReached never latched) declines to
+// gateway that never answered (reached[lastIP] unset) declines to
 // engage path-down, so its "unreachable" verdict must not read as blind —
 // the outage card fires as a sensor fault. The old shape
 // (canaryBlind = !canaryClassify) dropped this card with no record.
 func TestDoProbeNeverReachedGatewayAlertsSensorFault(t *testing.T) {
 	withPlainTransport(t, func() {
-		f := newCanaryFixture(t, false) // never answers: everReached never latches
+		f := newCanaryFixture(t, false) // never answers: reached[lastIP] stays unset
 		hits := canaryBlindProbe(t, f)
 		if f.pw.canaryDown() {
 			t.Fatal("never-answered gateway engaged path-down")
