@@ -1,6 +1,7 @@
 package store
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -146,6 +147,88 @@ func TestStoreBackupToConcurrentBackups(t *testing.T) {
 	for _, e := range entries {
 		if strings.HasPrefix(e.Name(), filepath.Base(backup)+".tmp.") {
 			t.Errorf("a tmp orphan survived the concurrent backups: %s", e.Name())
+		}
+	}
+}
+
+// On Windows a concurrent BackupTo's rename onto the same dst fails
+// transiently with "Access is denied" (MoveFileEx replace-existing
+// while the destination is momentarily locked). The lock clears in
+// milliseconds, so BackupTo must RETRY the rename — a single attempt
+// turns a self-clearing lock into a missed pre-update snapshot. The
+// seam forces the transient failures deterministically, so the pin
+// does not depend on a real Windows lock to reproduce.
+func TestStoreBackupToRetriesTransientRenameFailure(t *testing.T) {
+	dir := t.TempDir()
+	src := filepath.Join(dir, "pulsemon.db")
+	s, err := NewStore(src)
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	defer s.Close()
+	if err := s.InitSchema(); err != nil {
+		t.Fatalf("InitSchema: %v", err)
+	}
+	for _, name := range []string{"a", "b", "c"} {
+		id := NewID()
+		if _, err := s.Exec(`INSERT INTO sensors (id, name, target, interval_s, timeout_ms, loss_warn, down_after, state, status, created_at)
+			VALUES (?, ?, ?, 60, 1000, 25, 2, 'paused', 'up', ?)`, id, name, "127.0.0.1", Now()); err != nil {
+			t.Fatalf("seed %s: %v", name, err)
+		}
+	}
+	backup := filepath.Join(dir, "pulsemon.db.preupdate")
+
+	orig := renameBackupFile
+	defer func() { renameBackupFile = orig }()
+
+	// Transient arm: two access-denied failures, then the real rename.
+	calls := 0
+	renameBackupFile = func(old, new string) error {
+		calls++
+		if calls <= 2 {
+			return errors.New("Access is denied.")
+		}
+		return orig(old, new)
+	}
+	if err := s.BackupTo(backup); err != nil {
+		t.Fatalf("BackupTo with transient rename failures: %v (the retry must ride out the lock)", err)
+	}
+	if calls != 3 {
+		t.Fatalf("rename called %d times, want 3 (2 transient failures + 1 success)", calls)
+	}
+	b, err := NewStore(backup)
+	if err != nil {
+		t.Fatalf("NewStore(backup): %v", err)
+	}
+	got, err := b.SensorCount()
+	b.Close()
+	if err != nil {
+		t.Fatalf("backup SensorCount: %v", err)
+	}
+	if got != 3 {
+		t.Fatalf("backup SensorCount = %d, want 3", got)
+	}
+
+	// Exhaustion arm: a permanent failure must stop after the bound,
+	// return the error, and leave no stage dir behind.
+	calls = 0
+	renameBackupFile = func(old, new string) error {
+		calls++
+		return errors.New("Access is denied.")
+	}
+	if err := s.BackupTo(backup); err == nil {
+		t.Fatal("BackupTo with a permanent rename failure: expected an error")
+	}
+	if calls != backupRenameAttempts {
+		t.Fatalf("rename called %d times on permanent failure, want %d (the retry bound)", calls, backupRenameAttempts)
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range entries {
+		if strings.HasPrefix(e.Name(), ".pulsemon-backup-") {
+			t.Errorf("a stage dir survived the exhausted backup: %s", e.Name())
 		}
 	}
 }

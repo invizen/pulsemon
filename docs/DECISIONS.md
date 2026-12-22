@@ -11211,3 +11211,33 @@ doc pins green; sabotage (back to raw `os.Getenv`) → pin red on its own
 assertion (`webhook_configured = true, want false`), control green;
 full `-race` suite green on zentest (`pulsemon 659.642s`, 0 FAIL/RACE);
 CI remains pending.
+
+## backupto-rename-retry (internal/store/store.go, internal/store/store_backup_replace_test.go, 2026-12-22)
+
+**Decision:** `BackupTo`'s final rename is retried with a bounded backoff
+(10 attempts, 25ms apart) through the `renameBackupFile` seam. The
+unique-tmp shape from `backup-to-unique-tmp` fixed the VACUUM INTO
+collision, but all concurrent backups still rename distinct tmps onto
+the same dst — and on Windows `MoveFileEx` replace-existing fails with
+"Access is denied" when a concurrent rename has the destination
+momentarily locked. The lock clears in milliseconds, so a single
+attempt turned a self-clearing lock into a missed pre-update snapshot
+(CI run 51187083316, `TestStoreBackupToConcurrentBackups`, Windows
+only; the identical commit passed on the duplicate run). The retry
+only fires on error, so POSIX behavior is unchanged; a permanent
+failure (e.g. dst is a directory) exhausts the bound, returns the
+error, and still removes the tmp — no orphan, no unbounded loop.
+
+**Pinned by:** `TestStoreBackupToRetriesTransientRenameFailure`
+(seam forces two "Access is denied" failures then the real rename:
+BackupTo succeeds, rename called exactly 3 times, snapshot carries
+the 3-sensor state; exhaustion arm: permanent failure stops at
+exactly `backupRenameAttempts` calls, errors, and leaves no stage
+dir), plus the existing `TestStoreBackupToConcurrentBackups` and
+`TestStoreBackupToRenameFailureLeavesNoOrphan` controls.
+Sabotage-verified: single-attempt `os.Rename` restore → pin reds on
+its own assertion (rename called 0 times, want 3).
+
+**Gate:** gofmt + `go vet ./internal/store` clean; targeted
+BackupTo pins green; full `-race` suite green on zentest
+(`pulsemon/internal/store 13.396s`, 0 FAIL/RACE); CI remains pending.

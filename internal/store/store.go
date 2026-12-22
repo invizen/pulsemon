@@ -2355,6 +2355,20 @@ func (db *Store) SeedSensors() error {
 	})
 }
 
+// renameBackupFile is the seam for the final rename: tests stub it to
+// fail transiently, proving the retry below instead of depending on a
+// real Windows file lock.
+var renameBackupFile = os.Rename
+
+// backupRenameAttempts bounds the rename retry. On Windows, replacing
+// an existing dst via MoveFileEx fails with "Access is denied" when a
+// concurrent BackupTo's rename has the destination momentarily
+// locked; the lock clears in milliseconds, so re-trying the same
+// (unique) tmp is safe. POSIX rename is atomic and never takes the
+// retry path in practice — the loop only fires on error.
+const backupRenameAttempts = 10
+const backupRenameBackoff = 25 * time.Millisecond
+
 // BackupTo writes a consistent, self-contained snapshot of the database
 // to dst via `VACUUM INTO` (SQLite 3.27+; the bundled modernc sqlite is
 // 3.4x). Unlike a plain file copy, the snapshot is valid while this store
@@ -2405,14 +2419,20 @@ func (s *Store) BackupTo(dst string) error {
 		_ = os.Remove(tmp)
 		return fmt.Errorf("chmod backup %s: %w", tmp, err)
 	}
-	if err := os.Rename(tmp, dst); err != nil {
-		// Never leave a full DB copy (secrets included) orphaned at the
-		// temp name: the rename is the last step, and a failed rename
-		// would otherwise strand the snapshot on disk.
-		_ = os.Remove(tmp)
-		return err
+	var renameErr error
+	for attempt := 0; attempt < backupRenameAttempts; attempt++ {
+		if attempt > 0 {
+			time.Sleep(backupRenameBackoff)
+		}
+		if renameErr = renameBackupFile(tmp, dst); renameErr == nil {
+			return nil
+		}
 	}
-	return nil
+	// Never leave a full DB copy (secrets included) orphaned at the
+	// temp name: the rename is the last step, and a failed rename
+	// would otherwise strand the snapshot on disk.
+	_ = os.Remove(tmp)
+	return renameErr
 }
 
 // NewStoreReadOnly opens a VACUUM INTO snapshot strictly read-only, for
