@@ -1,3 +1,29 @@
+# pulsemon v1.5.7
+
+## What's new
+
+### DND and alert delivery
+- A recovery inside a DND window now still reports when the outage was alerted before the window started, instead of leaving the chat saying "error" for a healthy host.
+- Path-down ending inside a DND window no longer swallows the outage report: still-down sensors are marked for replay at DND exit.
+- Canary exit retries the unmute until it takes effect, instead of dropping it on a single transient failure.
+- A one-shot alert now fires when probe writes stay stuck past the healthz threshold, and stuck probe writes surface in `/api/healthz` as `503` instead of looking healthy.
+
+### Probe correctness
+- A dead ICMP engine no longer records phantom packet loss: probes that were never attempted write no row and no stats entry, so one genuine loss after recovery can't trip `down_after`.
+- Pausing a sensor now drops the result of any probe already in flight, instead of letting it write status and alert for a paused sensor.
+- HTTP sensors get the stale-DNS fallback when the resolver dies, the same as ICMP and TCP sensors.
+- Absolute same-host redirects keep the target's URL userinfo, so `user:pass@host` probes no longer turn into 401 false-downs after a trailing-slash redirect.
+
+### Store and caps
+- The sensor cap is now arbitrated inside the create/clone transaction, so parallel creates cannot overrun it.
+- The post-update verifier's backup sensor count excludes `state='deleting'` rows, matching healthz — a delete in flight at backup time no longer looks like data loss.
+- The shared healthz sensor-count query no longer rides the first caller's request context, so one client disconnect can't cancel the count for everyone.
+- Changing an SMTP provider's host now requires re-entering the password, so a host edit can't silently reuse stale credentials.
+
+### Cleanup
+- Removed four unused symbols flagged by staticcheck, and the settings payload now judges a blank `GOOGLE_CHAT_WEBHOOK_URL` the same way delivery does (trimmed), instead of reporting a whitespace-only value as configured.
+
+Seventeen commits of alerting, probe, and store hardening — the fleet keeps its pulse.
 # pulsemon v1.5.6
 
 ## What's new
