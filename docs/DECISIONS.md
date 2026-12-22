@@ -10898,6 +10898,32 @@ tree; full `-race` suite green on zentest (`pulsemon 645.217s`, 0 FAIL/RACE
 lines); sabotage: retry disabled → discriminator red on its own assertion
 (canary_silent stays "1"), superseded control green; CI remains pending.
 
+## http-stale-dns-fallback
+
+**Status:** built (MAJ-6, 2026-12-22).
+**Context:** ICMP/TCP probes resolve through defaultDNS, which serves the last
+good address (within staleMax) when lookups fail. HTTP sensors dialed the
+system resolver on every new connection — a dead LAN resolver would false-down
+every hostname sensor on the next idle-connection recycle (many servers close
+idle connections before a 60s interval ends). This is the false-down storm the
+ICMP fallback was added to prevent; the dns-stale-cache rationale still holds —
+HTTP was simply left out.
+**Decision:** dialProbeAddr serves the same fallback: on a failed lookup with no
+pinned IP and a non-literal host, use defaultDNS.resolveICMP's last good
+address (bounded by probeDialBudget). Single IPv4 — the shape TCP sensors
+already dial; multi-address/IPv6 failover is deliberately NOT added (trade-off:
+a name with an A record dials that one address on the stale path; a stale single
+address still beats a dead resolver). resolveICMP refuses to fall back on a
+cancelled ctx — shutdown/remove must abort, not probe a stale address.
+**Pins:** `TestDialProbeAddrStaleDNSFallback` (resolver down + young stale entry
+→ dial lands on the cached IP; no entry + resolver down → no fallback; IP
+literal bypasses the resolver).
+**Gate:** gofmt + `go vet .` clean; targeted pins green; full `-race` suite
+green on zentest (`pulsemon 661.960s`, 0 FAIL/RACE lines); sabotage: fallback
+block disabled → discriminator red on its own assertion (stale-dial falls
+through to the dead resolver), no-fallback/literal controls green; CI remains
+pending.
+
 ## redirect-absolute-userinfo
 
 **Status:** built (MAJ-7, 2026-12-22).

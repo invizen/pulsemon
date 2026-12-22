@@ -390,6 +390,28 @@ func dialProbeAddr(ctx context.Context, addr string) (host string, conn net.Conn
 	if err != nil {
 		return "", nil, err
 	}
+	// Stale-DNS fallback for HTTP: ICMP/TCP probes resolve through
+	// defaultDNS, which serves the last good address (within staleMax)
+	// when lookups fail; HTTP sensors dialed the system resolver on every
+	// new connection — a dead LAN resolver would false-down every
+	// hostname sensor on the next idle-connection recycle. Serve the same
+	// fallback here: on a failed lookup with no pinned IP and a
+	// non-literal host, use the resolver's last good address (single
+	// IPv4 — the same shape TCP sensors dial; multi-address/IPv6 failover
+	// is deliberately not added on this path). resolveICMP itself refuses
+	// to fall back on a cancelled ctx (shutdown/remove must abort).
+	// History: docs/DECISIONS.md → http-stale-dns-fallback
+	if len(ips) == 0 && net.ParseIP(host) == nil {
+		budget, berr := probeDialBudget(ctx)
+		if berr != nil {
+			return "", nil, berr
+		}
+		rctx, cancel := context.WithTimeout(ctx, budget)
+		if ip, rerr := defaultDNS.resolveICMP(rctx, host); rerr == nil && ip != nil {
+			ips = []net.IP{ip}
+		}
+		cancel()
+	}
 	if len(ips) > 0 {
 		conn, err = dialPinnedIPs(ctx, port, ips)
 	} else {
