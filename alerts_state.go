@@ -65,13 +65,15 @@ func (pw *ProbeWorker) markSilentSuppressed(id string) {
 	pw.silentSuppressed[id] = true
 }
 
-// hasSilentSuppressed reports whether a DND-exit replay is still owed.
+// hasSilentSuppressed reports whether a DND-exit replay is still owed —
+// EITHER mark family counts (swallowed outages and pre-window recoveries),
+// or recovery-only marks would strand past the scheduler's early return.
 // The scheduler uses it to avoid stranding marks after a failed replay read.
-// History: docs/DECISIONS.md → silent-replay-retry-batch.
+// History: docs/DECISIONS.md → silent-replay-retry-batch
 func (pw *ProbeWorker) hasSilentSuppressed() bool {
 	pw.alertMemMu.Lock()
 	defer pw.alertMemMu.Unlock()
-	return len(pw.silentSuppressed) > 0
+	return len(pw.silentSuppressed) > 0 || len(pw.silentRecovered) > 0
 }
 
 // shouldMarkSilentSuppressed reports whether a swallowed error transition
@@ -91,16 +93,59 @@ func (pw *ProbeWorker) shouldMarkSilentSuppressed(c sensorConfig, oldStatus, new
 	return pw.shouldAlert(c.id, c.tags)
 }
 
+// markSilentRecovered records a recovery inside a silent window for an
+// outage that had ALREADY alerted before the window opened (MAJ-5): the
+// operator's last card says "error" for a host that is now healthy, and
+// the window-exit edge owes them one "recovered" card — the README
+// promises the recovered alert still fires. A NO-OP when the outage
+// transition itself was swallowed (silentSuppressed set): nobody was told
+// about that outage, and a lone "recovered" card is the exact confusion
+// m4-silent-replay-gating exists to prevent.
+// History: docs/DECISIONS.md → silent-recovered-replay
+func (pw *ProbeWorker) markSilentRecovered(id string) {
+	pw.alertMemMu.Lock()
+	defer pw.alertMemMu.Unlock()
+	if pw.silentSuppressed[id] {
+		return
+	}
+	if pw.silentRecovered == nil {
+		pw.silentRecovered = map[string]bool{}
+	}
+	pw.silentRecovered[id] = true
+}
+
+// shouldMarkSilentRecovered reports whether an up transition inside a
+// silent window owes a recovery replay: error→up (or the final
+// warning→up leg of error→warning→up), not path-down-blind, silent window
+// the only gate, in scope. Whether the outage itself was alerted is
+// markSilentRecovered's no-op — a swallowed outage owes nothing.
+// History: docs/DECISIONS.md → silent-recovered-replay
+func (pw *ProbeWorker) shouldMarkSilentRecovered(ctx context.Context, c sensorConfig, oldStatus, newStatus string, canaryBlind bool) bool {
+	if newStatus != "up" || canaryBlind {
+		return false
+	}
+	if oldStatus != "error" && !pw.finalRecoveryFromWarning(ctx, c.id, oldStatus, newStatus) {
+		return false
+	}
+	s := pw.alertSettings()
+	if !s.silent || s.maintenance {
+		return false
+	}
+	return pw.shouldAlert(c.id, c.tags)
+}
+
 // replaySilentSuppressed replays the error transitions the silent gate
 // swallowed when a DND window ends (MAJOR-1): with realert_min=0 there is
 // no cadence to fall back on, and the transition already happened, so the
 // window-exit edge (schedReconcileSilent) is the only honest place left.
 // Sensors still in error are re-offered through the normal sendAlert path
 // (stormAdmit inside sendWebhook coalesces overflow into a summary);
-// sensors that recovered during the window get nothing — a lone "recovered"
-// card for an outage nobody was told about is the exact confusion this
-// fixes in reverse. Marks drain on replay: a second exit edge (window
-// flapping) must not re-offer the same outage.
+// sensors that recovered during the window get nothing UNLESS their outage
+// alerted before the window opened (MAJ-5: the silentRecovered family owes
+// one "recovered" card — the chat must not say "error" for a healthy host
+// indefinitely) — a lone "recovered" card for a SWALLOWED outage is the
+// exact confusion this fixes in reverse. Marks drain on replay: a second
+// exit edge (window flapping) must not re-offer the same outage.
 //
 // The reads run FIRST and the marks drain only after they succeed: a
 // failed read must not lose the marks (the outage alerts would never
@@ -123,9 +168,21 @@ func (pw *ProbeWorker) replaySilentSuppressed(ctx context.Context) {
 		return
 	}
 	pw.alertMemMu.Lock()
-	ids := make([]string, 0, len(pw.silentSuppressed))
+	seen := map[string]bool{}
+	ids := make([]string, 0, len(pw.silentSuppressed)+len(pw.silentRecovered))
 	for id := range pw.silentSuppressed {
 		ids = append(ids, id)
+		seen[id] = true
+	}
+	for id := range pw.silentRecovered {
+		if !seen[id] {
+			ids = append(ids, id)
+			seen[id] = true
+		}
+	}
+	recoveredMarked := make(map[string]bool, len(pw.silentRecovered))
+	for id := range pw.silentRecovered {
+		recoveredMarked[id] = true
 	}
 	pw.alertMemMu.Unlock()
 	if len(ids) == 0 {
@@ -162,13 +219,14 @@ func (pw *ProbeWorker) replaySilentSuppressed(ctx context.Context) {
 	pw.alertMemMu.Lock()
 	for _, id := range ids {
 		delete(pw.silentSuppressed, id)
+		delete(pw.silentRecovered, id)
 	}
 	pw.alertMemMu.Unlock()
 	n := 0
 	for _, id := range ids {
 		st, ok := statuses[id]
-		if !ok || st != "error" {
-			continue // recovered (or deleted) during the window: nothing owed
+		if !ok {
+			continue // deleted during the window: nothing owed
 		}
 		// Fire-time gate from the batched snapshots: paused / mid-delete,
 		// maintenance-silenced, or out-of-scope sensors get nothing.
@@ -181,26 +239,53 @@ func (pw *ProbeWorker) replaySilentSuppressed(ctx context.Context) {
 			continue
 		}
 		name, target := names[id], targets[id]
-		// oldState "up": the card reads as a fresh outage alert, which is
-		// what the operator never got. The real pre-outage status is not
-		// recoverable from the marks, and the direction (error) is what
-		// the card renders. Stamp BEFORE sending (m4-realert-persist-
-		// before-send): a failed write leaves last_ts stale, so sending
-		// anyway double-alerts on the next tick.
-		if !pw.setAlertState(ctx, id, "error", time.Now().UTC()) {
-			continue // deleted or write failed: no stamp, no send
+		if st == "error" {
+			// Swallowed outage (or a re-error after a recovery mark):
+			// oldState "up" — the card reads as a fresh outage alert,
+			// which is what the operator never got. The real pre-outage
+			// status is not recoverable from the marks, and the direction
+			// (error) is what the card renders. Stamp BEFORE sending
+			// (m4-realert-persist-before-send): a failed write leaves
+			// last_ts stale, so sending anyway double-alerts on the next
+			// tick.
+			if !pw.setAlertState(ctx, id, "error", time.Now().UTC()) {
+				continue // deleted or write failed: no stamp, no send
+			}
+			pw.launchAlert(func() {
+				out := pw.sendAlert(id, name, target, "up", "error", 0)
+				if out == deliveryPermanent {
+					log.Printf("silent-replay: sensor %s alert failed permanently on every provider; not retrying", logSafe(id))
+				}
+				if !pw.shouldRetryDelivery(out) {
+					return
+				}
+				pw.scheduleErrorRetry(id, name, target, "up", "error", 0)
+			})
+			n++
+			continue
 		}
-		pw.launchAlert(func() {
-			out := pw.sendAlert(id, name, target, "up", "error", 0)
-			if out == deliveryPermanent {
-				log.Printf("silent-replay: sensor %s alert failed permanently on every provider; not retrying", logSafe(id))
+		if st == "up" && recoveredMarked[id] {
+			// MAJ-5: the outage alerted before the window and the sensor
+			// recovered inside it — the chat owes one "recovered" card
+			// (README's promise). Stamp BEFORE sending — same discipline
+			// as the outage replay.
+			if !pw.setAlertState(ctx, id, "up", time.Now().UTC()) {
+				continue // deleted or write failed: no stamp, no send
 			}
-			if !pw.shouldRetryDelivery(out) {
-				return
-			}
-			pw.scheduleErrorRetry(id, name, target, "up", "error", 0)
-		})
-		n++
+			pw.launchAlert(func() {
+				out := pw.sendAlert(id, name, target, "error", "up", 0)
+				if out == deliveryPermanent {
+					log.Printf("silent-replay: sensor %s recovery alert failed permanently on every provider; not retrying", logSafe(id))
+				}
+				if !pw.shouldRetryDelivery(out) {
+					return
+				}
+				pw.scheduleRecoveryRetry(id, name, target, "error", "up", 0)
+			})
+			n++
+		}
+		// Recovered without a mark (the outage was swallowed — nobody was
+		// told), or now in warning: nothing owed.
 	}
 	if n > 0 {
 		log.Printf("silent-replay: replayed %d DND-suppressed outage alert(s)", n)

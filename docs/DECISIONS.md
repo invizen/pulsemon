@@ -10898,6 +10898,38 @@ tree; full `-race` suite green on zentest (`pulsemon 645.217s`, 0 FAIL/RACE
 lines); sabotage: retry disabled → discriminator red on its own assertion
 (canary_silent stays "1"), superseded control green; CI remains pending.
 
+## silent-recovered-replay
+
+**Status:** built (MAJ-5, 2026-12-22).
+**Context:** the MAJOR-1 replay dropped EVERY in-window recovery ("sensors
+that recovered during the window get nothing"). That rationale holds for
+outages that BEGAN in the window (swallowed — nobody was told about them),
+but not for outages that alerted BEFORE the window: the operator's last card
+says "error" for a host that is now healthy, and the README (recovered alert
+still fires) is broken. Reproduced through schedReconcile: one "error" card,
+status up, nothing after.
+**Decision:** a second mark family, `silentRecovered` (alertMemMu, deleted on
+sensor removal alongside `silentSuppressed`). doProbe marks an in-window
+error→up (or the final warning→up leg of error→warning→up) recovery via
+`shouldMarkSilentRecovered` (alertable shape, not blind, silent-only gate, in
+scope); `markSilentRecovered` is a NO-OP when `silentSuppressed[id]` is set —
+the conflict-tag narrowing: a swallowed outage still owes nothing. The exit
+edge reads the UNION of both maps, gates fire-time state first, then:
+`st == "error"` → the outage card (unchanged); `st == "up" && recovered` →
+`sendAlert(id, name, target, "error", "up", 0)` stamped BEFORE sending, with
+`scheduleRecoveryRetry` on transient failure. Both maps drain after successful
+reads. `hasSilentSuppressed` counts both — otherwise recovery-only marks
+strand past the scheduler's early return. An id in both maps (error→recovery→
+error inside the window) replays the OUTAGE card (st == "error" wins) — no
+double-send.
+**Pins:** `silent_recovered_test.go` (pre-window outage + in-window recovery →
+exactly one recovered card; mark gating shapes; the suppressed no-op).
+**Gate:** gofmt + `go vet .` clean; targeted pins green (new pins + MAJ-1
+replay regression controls + doc pin); full `-race` suite green on zentest
+(`pulsemon 663.448s`, 0 FAIL/RACE lines); sabotage: recovery branch
+disabled → discriminator red on its own assertion (0 hits, want 1),
+gating/no-op/suppressed-inverse controls green; CI remains pending.
+
 ## http-stale-dns-fallback
 
 **Status:** built (MAJ-6, 2026-12-22).

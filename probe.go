@@ -696,6 +696,17 @@ type ProbeWorker struct {
 	// window loses the marks (narrow: windows are nightly, and the
 	// alert_state rows stay correct regardless).
 	silentSuppressed map[string]bool
+
+	// silentRecovered records recoveries that happened inside a silent
+	// window for outages that had ALREADY alerted before the window
+	// opened (MAJ-5): the operator's last card says "error" for a host
+	// that is now healthy, and the window-exit edge owes them one
+	// "recovered" card. A recovery whose outage transition was swallowed
+	// is NOT recorded — markSilentRecovered no-ops when silentSuppressed
+	// is set (nobody was told about that outage). Guarded by alertMemMu,
+	// same family as silentSuppressed.
+	// History: docs/DECISIONS.md → silent-recovered-replay
+	silentRecovered map[string]bool
 }
 
 // retentionSeconds is how long of a probe history the in-memory series keeps.
@@ -1300,6 +1311,7 @@ func (pw *ProbeWorker) removeSensorState(id string) {
 	pw.alertMemMu.Lock()
 	delete(pw.alertMem, id)
 	delete(pw.silentSuppressed, id)
+	delete(pw.silentRecovered, id)
 	pw.alertMemMu.Unlock()
 }
 
@@ -2171,6 +2183,15 @@ func (pw *ProbeWorker) doProbe(ctx context.Context, c sensorConfig) {
 	// silent window is owed a replay (shouldMarkSilentSuppressed).
 	if pw.shouldMarkSilentSuppressed(c, oldStatus, newStatus, canaryBlind) {
 		pw.markSilentSuppressed(c.id)
+	}
+	// MAJ-5: a recovery inside a silent window for an outage that was
+	// already alerted before the window owes one "recovered" card at the
+	// exit edge — otherwise the chat says "error" for a healthy host
+	// indefinitely (the README's promise). markSilentRecovered no-ops
+	// when the outage itself was swallowed (nobody was told about it).
+	// History: docs/DECISIONS.md → silent-recovered-replay
+	if pw.shouldMarkSilentRecovered(ctx, c, oldStatus, newStatus, canaryBlind) {
+		pw.markSilentRecovered(c.id)
 	}
 	if !canaryBlind && pw.alertGates(c) && (alertableTransition(oldStatus, newStatus) || pw.finalRecoveryFromWarning(ctx, c.id, oldStatus, newStatus)) {
 		pw.launchAlert(func() {
