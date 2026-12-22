@@ -300,14 +300,6 @@ var serviceStateFn = func(bus string) (string, error) {
 	}
 }
 
-// restartSensorWaitTimeout bounds the post-restart healthz sensor-count
-// poll in the watchdog verifier. The watchdog ALREADY waited for the
-// service to become healthy (waitHealthyWithTimeout passed) — the count
-// poll is the same endpoint one probe later, so 30s is generous headroom
-// (the 90s the retired helper used covered the service START, which the
-// watchdog does not re-wait for). A var so a test can shrink it.
-var restartSensorWaitTimeout = 30 * time.Second
-
 // restartSensorWait is a seam over waitSensorCount so the verifier's test
 // can stub it (a unit test must not poll a real port).
 var restartSensorWait = func(db *store.Store, timeout time.Duration) (int, bool, string) {

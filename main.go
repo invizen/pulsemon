@@ -597,22 +597,6 @@ func startBoundListener(setup listenerSetup, ln net.Listener) bool {
 	}
 }
 
-// listenTLS binds and serves TLS on a fresh listener; returns when the
-// server is shut down. ServeTLS(ln, "", "") uses srv.TLSConfig (set
-// synchronously by startListener) and natively advertises h2 + http/1.1
-// ALPN. signalBound marks the first successful bind (startListener's
-// onReady gate waits on it). The listener is always closed so a retry
-// after a failed serve does not leak a socket.
-func listenTLS(srv *http.Server, addr string, signalBound func()) error {
-	ln, err := net.Listen("tcp", addr)
-	if err != nil {
-		return err
-	}
-	signalBound() // the socket is bound — the server is reachable
-	defer ln.Close()
-	return srv.ServeTLS(ln, "", "")
-}
-
 // certFingerprint is the change-detector fingerprint for the cert/key pair.
 // mtime alone is NOT enough: an in-place writer (acme.sh deploy, cp >) can
 // finish writing within the SAME coarse mtime tick (the kernel stamps mtime

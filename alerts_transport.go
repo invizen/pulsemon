@@ -110,8 +110,8 @@ type providerMeta struct {
 // (the fail-loud settings-read contract).
 type settingGet = func(key string) (string, error)
 
-// getAllSettings is the bulk-load seam (test seam, mirroring
-// getSettingErr): the snapshot load and the settings GET payload evaluate
+// getAllSettings is the bulk-load seam (test seam): the snapshot load
+// and the settings GET payload evaluate
 // every provider key from ONE consistent settings-table read.
 var getAllSettings = func(db *store.Store) (map[string]string, error) { return db.GetAllSettings() }
 
@@ -505,12 +505,6 @@ type dest struct {
 	chatID string      // telegram only; "" for every other kind
 	smtp   *smtpConfig // smtp kind only, resolved at snapshot load; nil elsewhere
 }
-
-// getSettingErr is the settings read resolveDestinations uses for the
-// provider URLs and the Telegram chat_id. A var so tests can simulate a
-// transient read failure on a specific key (same seam idiom as smtpDial);
-// production is a plain DB read.
-var getSettingErr = func(db *store.Store, key string) (string, error) { return db.GetSettingErr(key) }
 
 // resolveDestinations returns the active, configured providers with their
 // URLs (and, for telegram, the chat_id) from the settings SNAPSHOT. It is

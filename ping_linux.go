@@ -96,8 +96,6 @@ func (t *linuxDgram) send(dst net.IP, seq uint16) error {
 	return err
 }
 
-func (t *linuxDgram) close() error { return t.conn.Close() }
-
 // run starts the reader goroutine, tracked by the Engine's wg so Close()
 // can block until it has stopped.
 func (t *linuxDgram) run(e *Engine) {
