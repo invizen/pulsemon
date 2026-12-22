@@ -15,10 +15,11 @@ import (
 )
 
 type sensorCountTestConnector struct {
-	d     driver.Driver
-	dsn   string
-	onRow func()
-	count *atomic.Int64
+	d        driver.Driver
+	dsn      string
+	onRow    func()
+	preQuery func()
+	count    *atomic.Int64
 }
 
 func (c *sensorCountTestConnector) Connect(context.Context) (driver.Conn, error) {
@@ -26,15 +27,16 @@ func (c *sensorCountTestConnector) Connect(context.Context) (driver.Conn, error)
 	if err != nil {
 		return nil, err
 	}
-	return &sensorCountTestConn{Conn: conn, onRow: c.onRow, count: c.count}, nil
+	return &sensorCountTestConn{Conn: conn, onRow: c.onRow, preQuery: c.preQuery, count: c.count}, nil
 }
 
 func (c *sensorCountTestConnector) Driver() driver.Driver { return c.d }
 
 type sensorCountTestConn struct {
 	driver.Conn
-	onRow func()
-	count *atomic.Int64
+	onRow    func()
+	preQuery func()
+	count    *atomic.Int64
 }
 
 func (c *sensorCountTestConn) BeginTx(ctx context.Context, opts driver.TxOptions) (driver.Tx, error) {
@@ -59,6 +61,9 @@ func (c *sensorCountTestConn) QueryContext(ctx context.Context, q string, args [
 	isCount := strings.Contains(q, "SELECT COUNT(*) FROM sensors")
 	if isCount {
 		c.count.Add(1)
+		if c.preQuery != nil {
+			c.preQuery()
+		}
 	}
 	rows, err := qc.QueryContext(ctx, q, args)
 	if err != nil || !isCount {
@@ -80,7 +85,7 @@ func (r *sensorCountTestRows) Next(dest []driver.Value) error {
 	return err
 }
 
-func newSensorCountTestServer(t *testing.T, onRow func()) (*Server, *store.Store, *atomic.Int64) {
+func newSensorCountTestServer(t *testing.T, onRow, preQuery func()) (*Server, *store.Store, *atomic.Int64) {
 	t.Helper()
 	dsn := filepath.Join(t.TempDir(), "sensor-count.db")
 	realDB, err := sql.Open("sqlite", dsn)
@@ -88,7 +93,7 @@ func newSensorCountTestServer(t *testing.T, onRow func()) (*Server, *store.Store
 		t.Fatal(err)
 	}
 	count := &atomic.Int64{}
-	sqlDB := sql.OpenDB(&sensorCountTestConnector{d: realDB.Driver(), dsn: dsn, onRow: onRow, count: count})
+	sqlDB := sql.OpenDB(&sensorCountTestConnector{d: realDB.Driver(), dsn: dsn, onRow: onRow, preQuery: preQuery, count: count})
 	db := store.NewStoreForTest(sqlDB, sqlDB)
 	if err := db.InitSchema(); err != nil {
 		t.Fatal(err)
@@ -113,7 +118,7 @@ func TestCachedSensorCountInvalidationPreventsStaleWrite(t *testing.T) {
 		}
 		once.Do(func() { close(started) })
 		<-release
-	})
+	}, nil)
 	fcSensor(t, db, "s1", "s1", "active")
 	if _, err := db.Exec(`PRAGMA journal_mode=WAL`); err != nil {
 		t.Fatal(err)
@@ -154,7 +159,7 @@ func TestCachedSensorCountInvalidationPreventsStaleWrite(t *testing.T) {
 }
 
 func TestCachedSensorCountCoalescesExpiryQueries(t *testing.T) {
-	srv, db, count := newSensorCountTestServer(t, nil)
+	srv, db, count := newSensorCountTestServer(t, nil, nil)
 	fcSensor(t, db, "s1", "s1", "active")
 	ctx := context.Background()
 	if _, err := srv.cachedSensorCount(ctx); err != nil {
@@ -191,5 +196,61 @@ func TestCachedSensorCountCoalescesExpiryQueries(t *testing.T) {
 	}
 	if got := count.Load(); got != 1 {
 		t.Fatalf("expiry queries = %d, want 1 shared query", got)
+	}
+}
+
+// TestCachedSensorCountFirstCallerCancelKeepsSharedQuery pins that the
+// shared sensor-count query does not ride the first caller's request
+// context: one client disconnecting must not turn every other caller's
+// healthz/cap check into a spurious "canceled". The pre-query hook holds
+// the COUNT inside the flight while the first caller is cancelled; the
+// second caller joins the same flight and both must still get the count.
+// History: docs/DECISIONS.md → sensor-count-detached-query
+func TestCachedSensorCountFirstCallerCancelKeepsSharedQuery(t *testing.T) {
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var once sync.Once
+	srv, db, _ := newSensorCountTestServer(t, nil, func() {
+		once.Do(func() { close(started) })
+		<-release
+	})
+	fcSensor(t, db, "s1", "s1", "active")
+
+	type result struct {
+		n   int
+		err error
+	}
+	first := make(chan result, 1)
+	ctx1, cancel1 := context.WithCancel(context.Background())
+	go func() {
+		n, err := srv.cachedSensorCount(ctx1)
+		first <- result{n: n, err: err}
+	}()
+	<-started // first caller is inside the shared flight, query held
+	second := make(chan result, 1)
+	go func() {
+		n, err := srv.cachedSensorCount(context.Background())
+		second <- result{n: n, err: err}
+	}()
+	// Let the second caller join the flight before cancelling the first.
+	time.Sleep(100 * time.Millisecond)
+	cancel1()
+	close(release)
+
+	select {
+	case got := <-first:
+		if got.err != nil || got.n != 1 {
+			t.Fatalf("first caller = %d, %v; want 1, nil (query must survive its cancellation)", got.n, got.err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("first caller did not finish")
+	}
+	select {
+	case got := <-second:
+		if got.err != nil || got.n != 1 {
+			t.Fatalf("second caller = %d, %v; want 1, nil (shared query must not ride the first caller's ctx)", got.n, got.err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("second caller did not finish")
 	}
 }

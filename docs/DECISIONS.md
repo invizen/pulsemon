@@ -11066,3 +11066,23 @@ binding key (reachable-clear and unreachable-re-engage unchanged).
 sabotage: entry gate reverted to process-wide (`len(cw.reached) > 0`) →
 discriminator red on its own assertion (unanswered new gateway must not
 inherit the reached gate), boot-binding control green; CI remains pending.
+
+## sensor-count-detached-query
+
+**Status:** built (MIN-4, 2026-12-22).
+**Context:** `cachedSensorCount` shares one COUNT query through a
+singleflight, but the query ran on the first caller's request context. If
+that caller disconnected while the query was in flight, every waiter got
+"canceled" — a spurious healthz 503 ("db unreachable") or a 500 on sensor
+creation, from a healthy database.
+**Decision:** the shared query runs on a detached, bounded context
+(`context.WithTimeout(context.WithoutCancel(ctx), 5s)`); the caller's own
+ctx still governs the cache fast path and retry loop. The 5s bound keeps a
+stalled query from parking every waiter past the healthz budget.
+**Pins:** `TestCachedSensorCountFirstCallerCancelKeepsSharedQuery` (first
+caller cancelled mid-flight; both callers still get the count).
+**Gate:** gofmt + `go vet .` clean; targeted sensor-count family + diet +
+doc pins green; sabotage (query back on the first caller's ctx) → pin red
+on its own assertion (`first caller = 0, interrupted (9)`), controls green;
+full `-race` suite green on zentest (`pulsemon 661.763s`, 0 FAIL/RACE);
+CI remains pending.

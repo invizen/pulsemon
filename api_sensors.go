@@ -193,8 +193,14 @@ func (s *Server) cachedSensorCount(ctx context.Context) (int, error) {
 		s.sensorCountMu.Unlock()
 
 		_, err, _ := s.sensorCountFlight.Do("sensor-count", func() (any, error) {
+			// The flight is shared: every waiter gets the first caller's
+			// result, so the COUNT must not ride that caller's ctx — a
+			// disconnect would cancel the query for all of them.
+			// History: docs/DECISIONS.md → sensor-count-detached-query
+			qctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+			defer cancel()
 			var n int
-			if err := s.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM sensors WHERE state <> 'deleting'").Scan(&n); err != nil {
+			if err := s.db.QueryRowContext(qctx, "SELECT COUNT(*) FROM sensors WHERE state <> 'deleting'").Scan(&n); err != nil {
 				return 0, err
 			}
 			s.sensorCountMu.Lock()
