@@ -842,7 +842,16 @@ func (pw *ProbeWorker) Run(ctx context.Context) {
 	// the ping cannot delay the first sensor sync (Run's shutdown
 	// budget is 10s).
 	// History: docs/DECISIONS.md → canary-ever-reached-gate
-	go pw.canaryWarm(ctx)
+	// Track the warm in Run's wg: canaryWarm queries pw.db (canaryTarget /
+	// canaryPingOnce), so an untracked goroutine could outlive Run's
+	// wg.Wait() and hit a closed DB when the caller shuts down right after
+	// startup. Run's shutdown budget (10s) absorbs the one-shot ping.
+	// History: docs/DECISIONS.md → canary-warm-run-wg-tracked
+	pw.wg.Add(1)
+	go func() {
+		defer pw.wg.Done()
+		pw.canaryWarm(ctx)
+	}()
 	pw.syncSensors(ctx) // immediate first pass
 	for {
 		select {

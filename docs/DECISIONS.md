@@ -11752,3 +11752,19 @@ narrow (ProbeWriteTimeout + serialized writes, low sensor count) and
 affects only realert_min=0 sensors.
 **Pins:** none -- comment-only note at the site.
 **Gate:** gofmt + `go vet` clean; comment-only, no behavior change.
+
+## canary-warm-run-wg-tracked
+
+**Status:** built (MIN-5, 2026-12-23).
+**Context:** Run launched canaryWarm as a bare `go pw.canaryWarm(ctx)`.
+canaryWarm queries pw.db (canaryTarget / canaryPingOnce), so the untracked
+goroutine could outlive Run's wg.Wait() and hit a closed DB when the caller
+shut down right after startup.
+**Decision:** launch the warm inside Run's wg (pw.wg.Add(1) + defer
+pw.wg.Done()); Run's 10s shutdown budget absorbs the one-shot ping.
+**Pins:** `TestCanaryWarmTrackedInRunWg` (source-shape: no bare go launch;
+the call sits inside a wg-tracked goroutine).
+**Gate:** gofmt + `go vet .` clean; targeted pin green; sabotage (bare go
+launch restored) -> pin red on its own assertion (`bare untracked
+goroutine`), restore md5-verified; full `-race` on zentest: only failure
+was the MIN-1 doc-pin (fixed; see dns-target-bound-underscore-labels).
