@@ -1,3 +1,20 @@
+# pulsemon v1.6.0
+
+## What's new
+
+### DNS sensor type
+- A new **DNS / RESOLVER** sensor type queries a specific resolver directly and judges the answer — a host can be pingable while its DNS service is dead or returning the wrong address. A/AAAA/TXT queries over plain UDP/TCP 53, with an optional "answer must contain" check; NXDOMAIN, SERVFAIL, timeout, and no-records all count as a lost probe.
+- The sensor form is dynamic per type: DNS sensors show only the fields that define the probe (server, query name, record type, expected answer), and the stored target is derived from the resolver address.
+
+### HTTP status and content checks
+- HTTP sensors gain an optional **expected-status allowlist** (empty keeps the current final-2xx rule) plus case-insensitive **body must contain** / **body must not contain** checks over the first 64 KiB of the response — a `200` with an error page, login wall, or empty shell now counts as down instead of passing silently.
+- A failed check is a lost probe, so status derivation, alerts, and `down_after` behave exactly as before.
+
+### Store
+- `BackupTo`'s final rename now retries with a bounded backoff, so a transient Windows file lock on a concurrent backup can no longer drop a pre-update snapshot.
+
+Two new ways to see what a green checkmark used to hide — the fleet keeps its pulse.
+
 # pulsemon v1.5.7
 
 ## What's new
