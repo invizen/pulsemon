@@ -6,6 +6,7 @@ import (
 	"net"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 )
 
 // sensorSpec is the validated, default-applied form of a sensor's tunable
@@ -159,6 +160,16 @@ func (s *sensorSpec) validateCrossField() error {
 		if !validDNSName(s.DNSName) {
 			return &crossFieldError{"dns_name must be a DNS name (e.g. example.com or zendc1)", errPatchCheckInvalid}
 		}
+		// A dns sensor keeps Target as a display label (it is never probed --
+		// the query goes to DNSName via DNSServer), but it is stored and
+		// echoed on every poll response and alert body, so bound it exactly
+		// like the http/tcp/icmp targets are. Empty stays allowed (the label
+		// is optional); oversized, invalid-UTF-8, or control-character
+		// targets are rejected at write time.
+		// History: docs/DECISIONS.md → dns-target-bound-underscore-labels
+		if len(s.Target) > 253 || !utf8.ValidString(s.Target) || hasControlChars(s.Target) {
+			return &crossFieldError{"target must be at most 253 printable characters", errPatchTargetInvalid}
+		}
 		s.DNSType = strings.ToUpper(strings.TrimSpace(s.DNSType))
 		if s.DNSType != "A" && s.DNSType != "AAAA" && s.DNSType != "TXT" {
 			return &crossFieldError{"dns_type must be A, AAAA or TXT", errPatchCheckInvalid}
@@ -308,9 +319,11 @@ func validDNSServer(s string) bool {
 }
 
 // validDNSName reports whether s is a usable DNS query name: dot-separated
-// labels of letters, digits and hyphens (no leading/trailing hyphen),
+// labels of letters, digits, hyphens and underscores (no leading/trailing hyphen),
 // total ≤ 253, one trailing dot allowed. Single-label LAN names
-// ("zendc1") are valid.
+// ("zendc1") are valid. Underscores are accepted because standard TXT owner
+// names carry them (_dmarc, _acme-challenge, selector._domainkey -- RFC 4343
+// and friends), and dns_type=TXT is a supported sensor type.
 func validDNSName(s string) bool {
 	s = strings.TrimSuffix(strings.TrimSpace(s), ".")
 	if s == "" || len(s) > 253 {
@@ -321,12 +334,25 @@ func validDNSName(s string) bool {
 			return false
 		}
 		for _, r := range label {
-			if !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '-') {
+			if !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '-' || r == '_') {
 				return false
 			}
 		}
 	}
 	return true
+}
+
+// hasControlChars reports whether s carries a control byte (0x00-0x1f) or
+// DEL -- the same range validSensorName rejects. A stored sensor target must
+// not smuggle CR/LF/NUL/ANSI-escape bytes into every poll response and
+// alert body.
+func hasControlChars(s string) bool {
+	for _, r := range s {
+		if r < 0x20 || r == 0x7f {
+			return true
+		}
+	}
+	return false
 }
 
 // validateSensorRange checks a single numeric field's range (the PATCH

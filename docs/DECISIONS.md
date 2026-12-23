@@ -11676,3 +11676,27 @@ succeeds and never consults the cache); TestDialProbeAddrStaleDNSFallback
 still passes (the failed-lookup fallback is intact).
 **Gate:** (pending — full-package `-race` on zentest; sabotage reverts to the
 pre-dial consult -> discriminator pin reds.)
+
+## dns-target-bound-underscore-labels
+
+**Status:** built (MIN-1, 2026-12-23).
+**Context:** the dns case of validateCrossField never validated s.Target --
+a display label (the query goes to DNSName via DNSServer) that is stored and
+echoed on every poll response and alert body, unbounded in length and bytes
+(control characters included), while http/tcp/icmp targets are bounded.
+validDNSName also rejected '_', so standard TXT owner names (_dmarc,
+_acme-challenge -- RFC 4343) were unmonitorable.
+**Decision:** bound the dns Target exactly like the probed targets: >253
+bytes, invalid UTF-8, or control characters -> errPatchTargetInvalid. Empty
+stays allowed (the label is optional). validDNSName accepts '_' at any label
+position; leading/trailing hyphens stay rejected.
+**Pins:** `TestSensorSpecDNSTargetBound` (oversized + control-char rejected;
+normal target validates; _dmarc/_acme-challenge accepted; hyphen
+regressions).
+**Gate:** gofmt + `go vet .` clean; targeted pins green; sabotage (bound
+threshold 253 -> 999999) -> pin red on its own assertion (`oversized dns
+target`), restore md5-verified; full `-race` on zentest (`pulsemon
+677.246s`): sole FAIL = TestDocCommentRefsResolve -- the bare `C0` in this
+fix's hasControlChars comment; rephrased to the explicit byte range, light
+gate after fix (both doc pins + all 6 batch pins) green. Sabotage RED_ALL
+6/6.
