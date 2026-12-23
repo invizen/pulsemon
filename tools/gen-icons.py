@@ -53,9 +53,10 @@ def render_favicon(size):
     img = Image.new("RGBA", (s, s), (0, 0, 0, 0))
     d = ImageDraw.Draw(img)
     k = s / 32.0  # viewBox 32 -> pixels
-    # left run 1.7->6 = 4.3, right run 17.4->21.7 = 4.3 (equalized)
-    pts = [(1.7 * k, 17 * k), (6 * k, 17 * k), (9.4 * k, 6 * k),
-           (14 * k, 26 * k), (17.4 * k, 17 * k), (21.7 * k, 17 * k)]
+    # left run 1.7->6 = 4.3, right run 17.4->21.7 = 4.3 (equalized);
+    # baseline 16 == arc center height 16 (pulse centered on the arc, as in the master logo)
+    pts = [(1.7 * k, 16 * k), (6 * k, 16 * k), (9.4 * k, 6 * k),
+           (14 * k, 26 * k), (17.4 * k, 16 * k), (21.7 * k, 16 * k)]
     draw_polyline(d, pts, 3.2 * k, 2 * k, 30 * k)
     # arc: chord (24.9,6.1)->(24.9,25.9), r=14, center (15,16), -45deg -> +45deg
     draw_arc(d, 15 * k, 16 * k, 14 * k, -45, 45, 3.2 * k, 2 * k, 30 * k)
