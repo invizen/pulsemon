@@ -11651,3 +11651,28 @@ the gate's presence + canaryExit pairing + pre-ping order are pinned, and the
 bootReconcile behavioral pin proves the EngineDead pattern end-to-end).
 **Gate:** (pending — full-package `-race` on zentest; sabotage removes each
 gate -> pin reds.)
+
+## http-stale-dns-dial-first — HTTP probes dial first and consult stale DNS only on a failed lookup (MAJ-12, 2026-12-23)
+
+**Status:** built. Corrects the implementation of http-stale-dns-fallback
+(the decision says "on a failed lookup"; dialProbeAddr consulted the stale
+cache pre-dial).
+**Context:** dialProbeAddr consulted defaultDNS.resolveICMP BEFORE dialing
+for every non-literal host with no pinned IP. With a fresh entry that pinned
+EVERY non-literal hostname to one cached IPv4 — breaking multi-A /
+dual-stack / IPv6 Happy Eyeballs failover on the normal path — and an
+AAAA-only host burned its dial budget on the cached v4 before the system
+resolver could try v6. http-stale-dns-fallback says the last good address is
+used "on a failed lookup"; the pre-dial consult did it unconditionally.
+**Decision:** dial the hostname normally first (dialWithProbeTimeout ->
+probeDialer / system resolver, preserving multi-A / IPv6 failover); consult
+the resolver's last good address (single IPv4, the TCP shape) and dial it
+ONLY when the dial fails with a *net.DNSError (non-literal host, ctx not
+cancelled). The pinned-IP path is unchanged (dialPinnedIPs, early return).
+**Pinned by:** TestDialProbeAddrDialsBeforeStaleDNSFallback (discriminator:
+localhost resolves to the listener via /etc/hosts while the stale entry
+points at a dead 127.0.0.2 — a pre-dial consult dials .2 and fails; dial-first
+succeeds and never consults the cache); TestDialProbeAddrStaleDNSFallback
+still passes (the failed-lookup fallback is intact).
+**Gate:** (pending — full-package `-race` on zentest; sabotage reverts to the
+pre-dial consult -> discriminator pin reds.)

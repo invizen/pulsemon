@@ -75,3 +75,53 @@ func TestDialProbeAddrStaleDNSFallback(t *testing.T) {
 		conn.Close()
 	}
 }
+
+// TestDialProbeAddrDialsBeforeStaleDNSFallback pins the MAJ-12 ordering: the
+// normal dial is tried FIRST and the stale cache is consulted only on a DNS
+// failure. "localhost" resolves through the system resolver to the listener
+// (127.0.0.1 via /etc/hosts — no external DNS), while the stale entry points
+// at 127.0.0.2 (nothing listening). A pre-dial cache consult would serve
+// 127.0.0.2 and the dial would fail; dial-first succeeds and never consults
+// the cache. This is the discriminator TestDialProbeAddrStaleDNSFallback's
+// cached-IP arm cannot be: it passes under both orderings.
+func TestDialProbeAddrDialsBeforeStaleDNSFallback(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	port := ln.Addr().(*net.TCPAddr).Port
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			c.Close()
+		}
+	}()
+	defer ln.Close()
+
+	oldResolve := defaultDNS.resolve
+	defaultDNS.resolve = func(context.Context, string, time.Duration) (*net.IPAddr, error) {
+		return nil, errors.New("injected: resolver down")
+	}
+	t.Cleanup(func() { defaultDNS.resolve = oldResolve })
+
+	defaultDNS.mu.Lock()
+	defaultDNS.cache["localhost"] = dnsCacheEntry{
+		ip:      net.ParseIP("127.0.0.2"),
+		expires: time.Now().Add(-time.Minute), // expired but within staleMax
+	}
+	defaultDNS.mu.Unlock()
+	t.Cleanup(func() {
+		defaultDNS.mu.Lock()
+		delete(defaultDNS.cache, "localhost")
+		defaultDNS.mu.Unlock()
+	})
+
+	_, conn, err := dialProbeAddr(context.Background(), "localhost:"+strconv.Itoa(port))
+	if err != nil {
+		t.Fatalf("dial-before-fallback: %v (a pre-dial cache consult would dial 127.0.0.2 and fail here)", err)
+	}
+	conn.Close()
+}
