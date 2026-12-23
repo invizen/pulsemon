@@ -154,3 +154,62 @@ func TestProbeHTTPCheckedBodyChecks(t *testing.T) {
 		t.Fatal("allowlist miss must be lost even when the body matches")
 	}
 }
+
+// TestProbeHTTPCheckedBodyReadFailureFails pins MAJ-5: a body read that
+// fails mid-stream (Content-Length promised, connection closed early) must
+// fail the probe — the discarded read error let body_not_contains judge a
+// truncated sample as a false-UP.
+func TestProbeHTTPCheckedBodyReadFailureFails(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hj, ok := w.(http.Hijacker)
+		if !ok {
+			return
+		}
+		conn, _, err := hj.Hijack()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		// Promise 100 bytes, send 2, hang up: the client's body reader
+		// hits an unexpected EOF mid-body.
+		_, _ = conn.Write([]byte("HTTP/1.1 200 OK\r\nContent-Length: 100\r\nConnection: close\r\n\r\nok"))
+	}))
+	defer srv.Close()
+
+	r := probeHTTPChecked(context.Background(), srv.URL, 5*time.Second, newCertTracker(),
+		httpChecks{BodyNotContains: "error"})
+	if !r.Lost {
+		t.Fatal("reset mid-body with body_not_contains: want lost (false-UP on discarded read error)")
+	}
+	if r.Err == nil {
+		t.Fatal("body read failure should be named in the probe error")
+	}
+}
+
+// TestProbeHTTPCheckedSlowBodyWithinTimeout pins MAJ-5: a body that streams
+// slower than the old 250 ms drain bound but within the sensor's configured
+// timeout must still be judged in full — the drain bound truncated it,
+// reading body_contains false-DOWN and body_not_contains false-UP (the
+// forbidden string arrived after the cancel).
+func TestProbeHTTPCheckedSlowBodyWithinTimeout(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("start-"))
+		if f, ok := w.(http.Flusher); ok {
+			f.Flush()
+		}
+		time.Sleep(400 * time.Millisecond)
+		_, _ = w.Write([]byte("forbidden"))
+	}))
+	defer srv.Close()
+
+	notContains := probeHTTPChecked(context.Background(), srv.URL, 5*time.Second, newCertTracker(),
+		httpChecks{BodyNotContains: "forbidden"})
+	if !notContains.Lost {
+		t.Fatal("slow body within timeout, forbidden string arrives late: want lost (false-UP past the 250 ms drain bound)")
+	}
+	contains := probeHTTPChecked(context.Background(), srv.URL, 5*time.Second, newCertTracker(),
+		httpChecks{BodyContains: "forbidden"})
+	if contains.Lost {
+		t.Fatalf("slow body within timeout, needle arriving late: want up, got lost (err=%v)", contains.Err)
+	}
+}

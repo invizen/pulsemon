@@ -1450,16 +1450,18 @@ func probeHTTPChecked(ctx context.Context, target string, timeout time.Duration,
 	// docs/DECISIONS.md → n3-protocol-parsing-edges.
 	//
 	// When the sensor carries body checks the read is CAPTURED instead
-	// of discarded — up to drainBodyCap+1 bytes, same 250 ms bound, and
-	// regardless of resp.Request.Close / ContentLength: the checks need
-	// the first drainBodyCap bytes of the final body, so an over-cap or
-	// closing response is still sampled (a needle past the cap is
-	// invisible to the check — by design, not by accident).
+	// of discarded — up to drainBodyCap+1 bytes, and regardless of
+	// resp.Request.Close / ContentLength: the checks need the first
+	// drainBodyCap bytes of the final body, so an over-cap or closing
+	// response is still sampled (a needle past the cap is invisible to
+	// the check — by design, not by accident). The capture carries the
+	// probe's configured ctx timeout instead of the 250 ms drain bound,
+	// and a read failure fails the probe rather than judging a truncated
+	// sample.
 	var bodySample []byte
+	var bodyErr error
 	if checks.wantsBody() {
-		bound := time.AfterFunc(250*time.Millisecond, cancel)
-		bodySample, _ = io.ReadAll(io.LimitReader(resp.Body, drainBodyCap+1))
-		bound.Stop()
+		bodySample, bodyErr = io.ReadAll(io.LimitReader(resp.Body, drainBodyCap+1))
 	} else if (resp.Request == nil || !resp.Request.Close) && resp.ContentLength <= drainBodyCap {
 		// Abort via the request context's cancel — net/http's
 		// concurrency-safe body-cancel path — NOT a concurrent
@@ -1520,6 +1522,20 @@ func probeHTTPChecked(ctx context.Context, target string, timeout time.Duration,
 
 	code := resp.StatusCode
 	up := httpStatusUp(code, checks.ExpectedStatuses)
+	if up && checks.wantsBody() && bodyErr != nil {
+		// A failed body read fails the probe: judging the checks on a
+		// truncated sample read false-UP for body_not_contains (the
+		// forbidden string may have followed the failure point) and
+		// false-DOWN for body_contains.
+		return httpProbeResult{
+			Elapsed:    rtt,
+			Lost:       true,
+			Status:     &code,
+			IP:         ip,
+			CertExpiry: certExp,
+			Err:        fmt.Errorf("body read: %w", bodyErr),
+		}
+	}
 	if up && checks.wantsBody() {
 		up = httpBodyChecksPass(bodySample, checks)
 	}

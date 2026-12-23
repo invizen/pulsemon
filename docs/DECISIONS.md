@@ -11461,3 +11461,31 @@ and reddens if the fallback branch is removed).
 re-added → hosts + no-short-circuit pins red; duplicate wire query →
 one-query pin reds ("queries received = [1 1]"); TC branch disabled →
 TCP-fallback pin reds; restores md5-verified (RED_ALL).
+
+## http-body-read-governed — active body checks ride the sensor timeout, and a failed read fails the probe (MAJ-5, 2026-12-23)
+
+**Decision:** the body capture for active HTTP body checks reads under the
+probe's configured ctx timeout (no 250 ms drain bound) and captures the
+read error; a non-nil body error fails the probe with the error named.
+The keep-alive discard branch keeps its 250 ms bound (reuse attempt only).
+
+**Why:** the capture borrowed the opportunistic keep-alive drain's 250 ms
+cancel and discarded the read error: a body streaming slower than 250 ms
+but within timeout_ms (up to 30 s) was truncated — body_contains read
+false-DOWN — and a mid-stream failure (reset, unexpected EOF, bad framing)
+left a truncated sample for body_not_contains to judge, which read
+false-UP. Resolves the [CONFLICTS: http-status-content-checks] tag: the
+content-check decision stands; reusing the drain timer for active checks
+did not.
+
+**Pinned by:** TestProbeHTTPCheckedBodyReadFailureFails (hijacked
+mid-body reset), TestProbeHTTPCheckedSlowBodyWithinTimeout (400 ms needle
+within a 5 s budget, both check directions), plus
+TestProbeHTTPCheckedBodyChecks and TestProbeHTTPCheckedStatusAllowlist
+(re-run green).
+
+**Gate:** full-package `-race` on zentest — `ok pulsemon 686.656s`,
+0 FAIL / DATA RACE / panic. Sabotage: 250 ms bound re-added →
+slow-body pin reds ("needle arriving late: want up, got lost");
+bodyErr guard disabled → reset pin reds ("false-UP on discarded read
+error"); restores md5-verified (RED_BOTH).
