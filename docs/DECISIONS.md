@@ -11547,3 +11547,27 @@ Linux-only exec arm) and TestRestartSystemdServiceUserBusGetsRuntimeDir
 (listener_linux_test.go, Linux-only file).
 **Gate:** (pending — full-package `-race` on zentest; sabotage reverts
 each site's injection → the named subtest reds.)
+
+## update-db-handle-closed-before-rollback — the CLI update path closes its healthz handles before any DB restore (MAJ-8, 2026-12-23)
+
+**Status:** built.
+**Context:** runUpdate opened a read-only healthz handle for the
+downgrade guard with `defer db.Close()`, holding it across the download,
+installBinary, and handleRestart; handleRestart opened a second handle and
+held it across rollbackAfterFailedUpdate → restoreDatabaseFile. On Windows
+(apiAutoRestart false — the CLI is the only automated rollback path) the
+held handles pin pulsemon.db/-wal/-shm during both rollback branches, so
+the restore dies on a sharing violation; if the failed binary applied a
+forward schema migration, the rolled-back older binary then refuses the
+newer schema. The watchdog already closes its handle before restoring for
+exactly this reason (update_watchdog.go's restore comment) — the CLI paths
+were the inconsistent ones.
+**Decision:** runUpdate closes the handle immediately after
+downgradeGuard; handleRestart closes its handle immediately after
+waitHealthy, before either rollback branch. Open-then-close is unconditional
+(nil-safe); the fail-open open contract is unchanged.
+**Pinned by:** TestUpdateDbHandleClosedBeforeRollback (source-shape:
+close-before-installBinary and close-before-rollbackAfterFailedUpdate
+ordering, no deferred close left in the span).
+**Gate:** (pending — full-package `-race` on zentest; sabotage re-adds the
+deferred close at each site → the ordering arm reds.)

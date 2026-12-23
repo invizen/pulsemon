@@ -7598,3 +7598,45 @@ func TestN6InstallBinaryHadDstGuard(t *testing.T) {
 		t.Error("the .prev restore is not guarded by hadDst — a stale copy can resurrect over a never-installed dst (n6)")
 	}
 }
+
+// TestUpdateDbHandleClosedBeforeRollback pins MAJ-8: runUpdate closes the
+// read-only healthz handle immediately after downgradeGuard (before the
+// install lock, download, installBinary, and handleRestart), and
+// handleRestart closes its handle immediately after waitHealthy (before
+// rollbackAfterFailedUpdate). A handle held open across a DB restore pins
+// pulsemon.db/-wal/-shm and the CLI rollback dies on Windows sharing
+// violations — the watchdog closes its own handle before restoring for
+// exactly this reason.
+// History: docs/DECISIONS.md → update-db-handle-closed-before-rollback
+func TestUpdateDbHandleClosedBeforeRollback(t *testing.T) {
+	srcU := readSource(t, "update.go")
+	iGuard := strings.Index(srcU, "downgradeGuard(db, rel.TagName, allowDowngrade)")
+	if iGuard < 0 {
+		t.Fatal("runUpdate guard anchor missing")
+	}
+	iClose := strings.Index(srcU[iGuard:], "db.Close()")
+	iInstall := strings.Index(srcU[iGuard:], "installBinary(tmp, exe, digest)")
+	if iClose < 0 || iInstall < 0 {
+		t.Fatalf("anchors missing: close=%d install=%d", iClose, iInstall)
+	}
+	if iClose > iInstall {
+		t.Error("runUpdate holds the healthz handle across installBinary/restart — the CLI rollback dies on Windows sharing violations")
+	}
+	if strings.Contains(srcU[iGuard:iGuard+iInstall], "defer db.Close()") {
+		t.Error("runUpdate still defers the healthz handle close")
+	}
+
+	srcC := readSource(t, "update_cli.go")
+	iWait := strings.Index(srcC, "waitHealthy(db)")
+	iCloseC := strings.Index(srcC[iWait:], "db.Close()")
+	iRB := strings.Index(srcC[iWait:], "rollbackAfterFailedUpdate(exe, d)")
+	if iWait < 0 || iCloseC < 0 || iRB < 0 {
+		t.Fatalf("handleRestart anchors missing: wait=%d close=%d rb=%d", iWait, iCloseC, iRB)
+	}
+	if iCloseC > iRB {
+		t.Error("handleRestart holds the healthz handle across rollbackAfterFailedUpdate — the DB restore hits Windows sharing violations")
+	}
+	if strings.Contains(srcC[iWait:iWait+iRB], "defer db.Close()") {
+		t.Error("handleRestart still defers the healthz handle close past the rollback")
+	}
+}

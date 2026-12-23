@@ -90,10 +90,16 @@ func handleRestart(exe string, restart bool) int {
 	// check can find a TLS-on-custom-port install. nil on failure: the
 	// check then falls back to the default HTTPS port.
 	db, _ := openHealthzDB() // fail-open: any open error falls back to the default port (the documented read-only-open contract)
+	ok, detail := waitHealthy(db)
+	// Close before any rollback: rollbackAfterFailedUpdate restores
+	// pulsemon.db from .preupdate, and a handle held open across the
+	// restore triggers Windows sharing violations (the watchdog closes
+	// its own handle before restoring for exactly this reason).
+	// History: docs/DECISIONS.md → update-db-handle-closed-before-rollback.
 	if db != nil {
-		defer db.Close()
+		db.Close()
 	}
-	if ok, detail := waitHealthy(db); ok {
+	if ok {
 		uInfo("pulsemon is up and healthy after restart (" + detail + ")")
 		// M17-3: the update took — consume the safety copy: a kept
 		// copy is a second copy of every DB secret and a stale restore

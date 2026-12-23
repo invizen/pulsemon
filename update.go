@@ -549,11 +549,17 @@ func runUpdate(args []string) int {
 		uErr("downgrade guard: " + dbErr.Error())
 		return 1
 	}
+	guardErr := downgradeGuard(db, rel.TagName, allowDowngrade)
+	// Close the read-only handle right after the guard: a handle held
+	// open across install + restart pins pulsemon.db/-wal/-shm and the
+	// CLI rollback dies on Windows sharing violations (the watchdog
+	// closes its own handle before restoring for exactly this reason).
+	// History: docs/DECISIONS.md → update-db-handle-closed-before-rollback.
 	if db != nil {
-		defer db.Close()
+		db.Close()
 	}
-	if err := downgradeGuard(db, rel.TagName, allowDowngrade); err != nil {
-		uErr(err.Error())
+	if guardErr != nil {
+		uErr(guardErr.Error())
 		return 1
 	}
 
