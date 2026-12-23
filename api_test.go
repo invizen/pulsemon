@@ -1175,6 +1175,15 @@ func TestFix_APINoStore(t *testing.T) {
 // place and a follow-up sync is a no-op for that sensor. (Go funcs aren't
 // comparable, so the observation is the map lifecycle, not cancel identity.)
 func patchSensorRespawned(t *testing.T, body string, wantRespawn bool) {
+	patchSensorRespawnedSeeded(t, `INSERT INTO sensors (id, name, target, interval_s, timeout_ms, loss_warn, down_after, spike_mult, state, status, created_at)
+		VALUES ('s1', 's1', '192.0.2.1', 15, 1000, 10, 10, 5, 'active', 'up', '2026-01-01T00:00:00Z')`, body, wantRespawn)
+}
+
+// patchSensorRespawnedSeeded is patchSensorRespawned with a caller-supplied
+// seed INSERT: the probe-check fields only validate against http/dns sensors
+// (the cross-field validator rejects them on icmp/tcp), so their pins seed a
+// type-appropriate row.
+func patchSensorRespawnedSeeded(t *testing.T, seedSQL, body string, wantRespawn bool) {
 	t.Helper()
 	dir := t.TempDir()
 	db, err := store.NewStore(filepath.Join(dir, "test.db"))
@@ -1192,8 +1201,7 @@ func patchSensorRespawned(t *testing.T, body string, wantRespawn bool) {
 	if err := db.InitSchema(); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := db.Exec(`INSERT INTO sensors (id, name, target, interval_s, timeout_ms, loss_warn, down_after, spike_mult, state, status, created_at)
-		VALUES ('s1', 's1', '192.0.2.1', 15, 1000, 10, 10, 5, 'active', 'up', '2026-01-01T00:00:00Z')`); err != nil {
+	if _, err := db.Exec(seedSQL); err != nil {
 		t.Fatal(err)
 	}
 
@@ -1278,6 +1286,38 @@ func TestPatchNameRespawns(t *testing.T) {
 // spawn-time config copy).
 func TestPatchSpikeMultNoRespawn(t *testing.T) {
 	patchSensorRespawned(t, `{"spike_mult": 8}`, false)
+}
+
+// TestPatchProbeCheckFieldsRespawn pins the MAJ-2 fix: a PATCH of ANY of the
+// seven migration-18 probe-check fields on an active sensor must respawn the
+// probe loop — probe dispatch reads all seven from the spawn-time
+// sensorConfig copy, so a checks PATCH committed without a respawn left
+// scheduled probes running the OLD checks (false-up/false-down) until
+// process restart. spike_mult stays display-only (TestPatchSpikeMultNoRespawn
+// pins the no-churn contract for it).
+func TestPatchProbeCheckFieldsRespawn(t *testing.T) {
+	httpSeed := `INSERT INTO sensors (id, name, target, type, interval_s, timeout_ms, loss_warn, down_after, spike_mult, expected_statuses, body_contains, body_not_contains, state, status, created_at)
+		VALUES ('s1', 's1', 'http://192.0.2.1/', 'http', 15, 1000, 10, 10, 5, '200', '', '', 'active', 'up', '2026-01-01T00:00:00Z')`
+	dnsSeed := `INSERT INTO sensors (id, name, target, type, interval_s, timeout_ms, loss_warn, down_after, spike_mult, dns_server, dns_name, dns_type, dns_expected, state, status, created_at)
+		VALUES ('s1', 's1', '192.0.2.53', 'dns', 15, 1000, 10, 10, 5, '192.0.2.53', 'example.com', 'A', '', 'active', 'up', '2026-01-01T00:00:00Z')`
+	cases := []struct {
+		name string
+		seed string
+		body string
+	}{
+		{"expected_statuses", httpSeed, `{"expected_statuses": "401"}`},
+		{"body_contains", httpSeed, `{"body_contains": "ok"}`},
+		{"body_not_contains", httpSeed, `{"body_not_contains": "error"}`},
+		{"dns_server", dnsSeed, `{"dns_server": "192.0.2.54"}`},
+		{"dns_name", dnsSeed, `{"dns_name": "other.example"}`},
+		{"dns_type", dnsSeed, `{"dns_type": "AAAA"}`},
+		{"dns_expected", dnsSeed, `{"dns_expected": "192.0.2.1"}`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			patchSensorRespawnedSeeded(t, tc.seed, tc.body, true)
+		})
+	}
 }
 
 // TestSpikeMultLifecycle pins the field's full API surface: POST defaults

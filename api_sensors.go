@@ -1026,9 +1026,16 @@ func (s *Server) handleSensorByID(w http.ResponseWriter, r *http.Request) {
 		// hot-reloaded. name and tags respawn too: the
 		// alert path reads c.name (alert text) and c.tags (alertGates routing)
 		// from the same spawn-time copy, so a name/tags PATCH without a respawn
-		// left stale alert behavior until process restart.
+		// left stale alert behavior until process restart. The probe-check
+		// fields (expected_statuses/body_*, dns_*) respawn too: probe dispatch
+		// reads all seven from the same spawn-time sensorConfig, so a checks
+		// PATCH without a respawn left scheduled probes running the OLD checks
+		// (false-up/false-down) until process restart. spike_mult is display-
+		// only (dashboard sparkline, read live) and stays out of the set.
 		if req.Target != nil || req.Type != nil || req.IntervalS != nil || req.TimeoutMS != nil ||
-			req.LossWarn != nil || req.DownAfter != nil || req.Name != nil || req.Tags != nil {
+			req.LossWarn != nil || req.DownAfter != nil || req.Name != nil || req.Tags != nil ||
+			req.ExpectedStatuses != nil || req.BodyContains != nil || req.BodyNotContains != nil ||
+			req.DNSServer != nil || req.DNSName != nil || req.DNSType != nil || req.DNSExpected != nil {
 			s.probeWorker.Restart(id)
 		}
 

@@ -11381,3 +11381,26 @@ missing false).
 0 FAIL / DATA RACE / panic. Sabotage verified: guard reverted to
 `fileExists` → needle pin reds on its own message; `dirExists` body
 inverted → behavioral pin + predicate pin red; both restores md5-verified.
+
+## patch-probe-checks-respawn — the seven probe-check fields respawn the probe loop (MAJ-2, 2026-12-23)
+
+**Decision:** PATCH /api/sensors/{id} restarts the probe loop when ANY of
+expected_statuses, body_contains, body_not_contains, dns_server, dns_name,
+dns_type, or dns_expected is supplied. spike_mult stays out of the set
+(display-only — read live from the DB for the dashboard sparkline).
+
+**Why:** syncSensors freezes sensorConfig at loop spawn and probe dispatch
+reads all seven check fields from that copy — a checks PATCH committed
+without a respawn left scheduled probes running the OLD checks (false-up /
+false-down) until process restart or pause/resume, while PingNow (which
+reads the DB) already showed the new behavior.
+
+**Pinned by:** TestPatchProbeCheckFieldsRespawn (all seven fields on
+type-appropriate seeds, respawn lifecycle observed through the loop map —
+the M2 harness extended with a seed-SQL variant) and
+TestPatchSpikeMultNoRespawn (the no-churn contract for spike_mult kept).
+
+**Gate:** full-package `-race` on zentest — `ok pulsemon 690.618s`,
+0 FAIL / DATA RACE / panic. Sabotage: Restart condition reverted to the
+8-field form → all 7 pin subtests red "Restart was not called"; restore
+md5-verified.
