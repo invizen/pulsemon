@@ -2183,6 +2183,19 @@ func (db *Store) SetUserPassword(username, passwordHash string) error {
 
 // SetUserPasswordCtx is SetUserPassword bound to ctx (request-context
 // threading).
+//
+// MINOR (external review, accepted risk): the UPDATE below is unconditional,
+// so a delete+recreate between the handler's reauth and this write would
+// overwrite the recreated hash and hand the stale request a session on the
+// new account. The window is the ~120ms KDF, the attacker must already hold a
+// live session AND know the current password, and it needs the admin to
+// delete+recreate the same account inside that window - near-moot for a
+// homelab. The correct fix (bind the UPDATE to the reauth-time hash, WHERE
+// password_hash = <oldHash>) threads oldHash through reauthCurrentPassword
+// (shared by setup, password change, and two L1 destructive-account endpoints)
+// plus SetUserPassword / SetUserPasswordCtx and ~13 test call sites -
+// disproportionate for this race.
+// History: docs/DECISIONS.md → password-rebind-reauth-window.
 func (db *Store) SetUserPasswordCtx(ctx context.Context, username, passwordHash string) error {
 	res, err := db.ExecContext(ctx, "UPDATE users SET password_hash = ? WHERE username = ?", passwordHash, username)
 	if err != nil {

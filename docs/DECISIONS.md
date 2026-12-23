@@ -11700,3 +11700,20 @@ target`), restore md5-verified; full `-race` on zentest (`pulsemon
 fix's hasControlChars comment; rephrased to the explicit byte range, light
 gate after fix (both doc pins + all 6 batch pins) green. Sabotage RED_ALL
 6/6.
+
+## password-rebind-reauth-window
+
+**Status:** accepted-risk (MIN-2, 2026-12-23) -- documented at the code
+site (store.go SetUserPasswordCtx), not fixed.
+**Context:** the SetUserPasswordCtx UPDATE is unconditional, so a
+delete+recreate between the handler's reauth and this write overwrites the
+recreated hash and hands the stale request a session on the new account.
+**Decision:** accept. The window is the ~120ms KDF; the attacker must
+already hold a live session AND know the current password, and the admin
+must delete+recreate the same account inside that window. The correct fix
+(bind the UPDATE to the reauth-time hash) threads oldHash through
+reauthCurrentPassword (shared by setup, password change, and two L1
+destructive-account endpoints) plus SetUserPassword/Ctx and ~13 test call
+sites -- disproportionate for this race.
+**Pins:** none -- comment-only note at the site.
+**Gate:** gofmt + `go vet` clean; comment-only, no behavior change.
