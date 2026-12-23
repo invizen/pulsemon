@@ -11571,3 +11571,32 @@ close-before-installBinary and close-before-rollbackAfterFailedUpdate
 ordering, no deferred close left in the span).
 **Gate:** (pending — full-package `-race` on zentest; sabotage re-adds the
 deferred close at each site → the ordering arm reds.)
+
+## dnd-queued-transition-handoff — queued transitions swallowed by DND start replay at the exit edge (MAJ-10, 2026-12-23)
+
+**Status:** built.
+**Context:** the silent-replay mechanism (m4-silent-replay-gating,
+silent-recovered-replay, pathdown-digest-dnd-mark) exists so a transition
+swallowed by a DND window is replayed at the window's exit edge —
+deliverCanaryDigest marks still-down sensors exactly this way. But six
+delivery paths returned early on `!alertsEnabled()` WITHOUT recording the
+sensor: the storm flush, the storm summary (direct and delayed-retry),
+the error/recovery retry fire gates, and the per-sensor FIFO
+(sendWebhookDeliver). A transition queued or awaiting retry when DND
+started was permanently dropped — outages (realert_min=0) and recoveries
+alike — leaving chat on stale state until the next real transition.
+**Decision:** `handoffSilentDrops(ids, outage)` marks swallowed transitions
+into the replay sets (outage → silentSuppressed, recovery →
+silentRecovered) at every early return, gated on silent being the SOLE
+gate (`s.silent && !s.maintenance && !s.canarySilent`): maintenance owns
+its no-replay semantics, canary path-down is covered by the digest
+handoff. sendWebhookDeliver hands off first deliveries only — re-alerts
+are repeats of an already-delivered transition. The m4 gating decision is
+unchanged; this extends its coverage to the queued paths.
+**Pinned by:** TestStormOutageSwallowedByDNDReplaysAtExit (storm queue →
+DND → flush → exit-edge replay delivers one outage card),
+TestRetryRecoverySwallowedByDNDReplaysAtExit (retry gate → DND → replay
+delivers one recovery card), TestDNDHandoffCoversEveryDropSite (all six
+sites call the helper; helper gates on DND-only).
+**Gate:** (pending — full-package `-race` on zentest; sabotage removes the
+handoff per path family → the matching replay pin reds.)

@@ -114,6 +114,30 @@ func (pw *ProbeWorker) markSilentRecovered(id string) {
 	pw.silentRecovered[id] = true
 }
 
+// handoffSilentDrops records transitions that a DND-only silence window
+// swallowed while they were still queued (storm, delayed retry, or the
+// per-sensor FIFO) for replay at the window's exit edge — the same
+// contract deliverCanaryDigest applies to still-down sensors. Without
+// the handoff a queued outage/recovery that crosses a DND start is
+// permanently dropped and the chat stays on stale state. Maintenance and
+// canary silences own their own semantics (maintenance: no replay by
+// design; canary: the digest handoff covers path-down), so the handoff
+// fires only when silent is the SOLE gate.
+// History: docs/DECISIONS.md → dnd-queued-transition-handoff
+func (pw *ProbeWorker) handoffSilentDrops(ids []string, outage bool) {
+	s := pw.alertSettings()
+	if !s.silent || s.maintenance || s.canarySilent {
+		return
+	}
+	for _, id := range ids {
+		if outage {
+			pw.markSilentSuppressed(id)
+		} else {
+			pw.markSilentRecovered(id)
+		}
+	}
+}
+
 // shouldMarkSilentRecovered reports whether an up transition inside a
 // silent window owes a recovery replay: error→up (or the final
 // warning→up leg of error→warning→up), not path-down-blind, silent window
@@ -620,6 +644,9 @@ func (pw *ProbeWorker) scheduleRecoveryRetry(id, name, target, oldStatus, newSta
 			return
 		}
 		if !pw.alertRetryMayFire(id, newStatus) {
+			// DND-only swallow: hand off for the exit-edge replay
+			// (dnd-queued-transition-handoff).
+			pw.handoffSilentDrops([]string{id}, newStatus == "error")
 			return // flapped back, paused, mid-delete, maintenance, or out of scope
 		}
 		if out := pw.sendAlert(id, name, target, oldStatus, newStatus, rttMs); out != deliveryOK {
@@ -649,6 +676,9 @@ func (pw *ProbeWorker) scheduleErrorRetry(id, name, target, oldStatus, newStatus
 			return
 		}
 		if !pw.alertRetryMayFire(id, newStatus) {
+			// DND-only swallow: hand off for the exit-edge replay
+			// (dnd-queued-transition-handoff).
+			pw.handoffSilentDrops([]string{id}, newStatus == "error")
 			return // flapped back, paused, mid-delete, maintenance, or out of scope
 		}
 		if out := pw.sendAlert(id, name, target, oldStatus, newStatus, rttMs); out != deliveryOK {

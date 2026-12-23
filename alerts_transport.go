@@ -540,6 +540,12 @@ func (pw *ProbeWorker) sendWebhookDeliver(id, name, target, oldState, state stri
 	// Silenced means consumed, not retryable: retrying would only deliver
 	// the alert after the silence window has passed.
 	if !pw.alertsEnabled() {
+		// DND-only swallow of a FIRST delivery: hand it off for the
+		// exit-edge replay (dnd-queued-transition-handoff). Re-alerts
+		// are repeats of an already-delivered transition — no replay.
+		if !reAlert {
+			pw.handoffSilentDrops([]string{id}, state == "error")
+		}
 		return deliveryOK
 	}
 	// Resolve every provider destination from the SNAPSHOT before

@@ -314,6 +314,13 @@ func (pw *ProbeWorker) flushStorm(dir stormDir, armedAt time.Time) {
 	// up to stormWindow later), so re-check at flush time: a storm summary
 	// must never land in a chat the operator has silenced.
 	if !pw.alertsEnabled() {
+		// DND-only swallow: hand the queued transitions off for the
+		// exit-edge replay (dnd-queued-transition-handoff).
+		ids := make([]string, 0, len(q))
+		for _, e := range q {
+			ids = append(ids, e.id)
+		}
+		pw.handoffSilentDrops(ids, dir == stormDirOutage)
 		return
 	}
 	// The queue holds ONE entry per sensor by construction (appendStormEntry
@@ -391,6 +398,13 @@ func (pw *ProbeWorker) deliverStormSummary(entries []stormEntry, dir stormDir, r
 	// (launchAlert queues the job, it does not run it inline): re-check so
 	// a summary never lands in a chat silenced in the gap.
 	if !pw.alertsEnabled() {
+		// DND-only swallow: hand the entries off for the exit-edge
+		// replay (dnd-queued-transition-handoff).
+		ids := make([]string, 0, len(entries))
+		for _, e := range entries {
+			ids = append(ids, e.id)
+		}
+		pw.handoffSilentDrops(ids, dir == stormDirOutage)
 		return
 	}
 	// Re-check each entry's status immediately before building the summary:
@@ -544,6 +558,13 @@ func (pw *ProbeWorker) scheduleStormSummaryRetry(entries []stormEntry, dir storm
 			return
 		}
 		if !pw.alertsEnabled() {
+			// DND-only swallow: hand the entries off for the exit-edge
+			// replay (dnd-queued-transition-handoff).
+			ids := make([]string, 0, len(entries))
+			for _, e := range entries {
+				ids = append(ids, e.id)
+			}
+			pw.handoffSilentDrops(ids, dir == stormDirOutage)
 			return
 		}
 		pw.deliverStormSummary(entries, dir, true)
