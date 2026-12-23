@@ -239,7 +239,19 @@ func bumpMaxVersionSeen(db *store.Store) {
 	if !run.ok {
 		return
 	}
-	if stored := db.GetSetting(maxVersionSeenSetting); stored != "" {
+	// GetSettingErr, not GetSetting: the swallow form collapses a transient
+	// read error to "", which reads as "no recorded floor" and lets the
+	// SetSetting below overwrite a higher max_version_seen with this
+	// (rolled-back) version — weakening the anti-downgrade floor on a flaky
+	// DB. Bail on a read error instead: best-effort means record nothing,
+	// never lower the floor. Mirrors downgradeGuard's fail-closed read.
+	// History: docs/DECISIONS.md → max-version-seen-read-fail-closed
+	stored, err := db.GetSettingErr(maxVersionSeenSetting)
+	if err != nil {
+		log.Printf("update: read highest version seen: %v", err)
+		return
+	}
+	if stored != "" {
 		if p := parseVer(stored); p.ok && !p.lessThan(run) {
 			return // stored floor is already >= the running version
 		}

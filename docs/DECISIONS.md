@@ -11785,3 +11785,21 @@ Geteuid gate present).
 block removed) -> pin red on its own assertion (`binaryOwner`), restore
 md5-verified; full `-race` on zentest: only failure was the MIN-1 doc-pin
 (fixed; see dns-target-bound-underscore-labels).
+
+## max-version-seen-read-fail-closed
+
+**Status:** built (MIN-7, 2026-12-23).
+**Context:** bumpMaxVersionSeen read the floor with the error-swallowing
+GetSetting: a transient read error collapsed the floor to "", which reads
+as "no recorded floor", and the SetSetting below overwrote a higher
+max_version_seen with the (rolled-back) running version -- weakening the
+anti-downgrade floor on a flaky DB.
+**Decision:** read via GetSettingErr and bail on a read error: best-effort
+means record nothing, never lower the floor. Mirrors downgradeGuard's
+fail-closed read.
+**Pins:** `TestBumpMaxVersionSeenFailsClosed` (source-shape: GetSettingErr +
+fail-closed bail inside the bump region).
+**Gate:** gofmt + `go vet .` clean; targeted pin green; sabotage
+(swallowing read restored) -> pin red on its own assertion (`does not fail
+closed`), restore md5-verified; full `-race` on zentest: only failure was
+the MIN-1 doc-pin (fixed; see dns-target-bound-underscore-labels).
