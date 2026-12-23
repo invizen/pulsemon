@@ -233,10 +233,19 @@ func (pw *ProbeWorker) replaySilentSuppressed(ctx context.Context) {
 		log.Printf("silent-replay: state read failed: %v", errS)
 		return // marks stay
 	}
-	tags, errG := pw.db.SensorTagsFor(ctx, ids)
-	if errG != nil {
-		log.Printf("silent-replay: tag read failed (fail open): %v", errG)
-		tags = nil
+	// (external review): only "tags" scope consults tags — skip the batch
+	// read otherwise (wasted work + the fail-open error path leaked
+	// ID-excluded sensors past the routing filter).
+	// History: docs/DECISIONS.md → scope-gated-tag-reads
+	scope := pw.alertSettings().scope
+	var tags map[string][]string
+	var errG error
+	if scope == "tags" {
+		tags, errG = pw.db.SensorTagsFor(ctx, ids)
+		if errG != nil {
+			log.Printf("silent-replay: tag read failed (fail open): %v", errG)
+			tags = nil
+		}
 	}
 	// MINOR (external review, accepted risk): the marks drain below BEFORE
 	// the per-sensor setAlertState stamp, so a TRANSIENT stamp failure
@@ -270,7 +279,14 @@ func (pw *ProbeWorker) replaySilentSuppressed(ctx context.Context) {
 		if !stateOK || state != "active" || !pw.alertsEnabled() {
 			continue
 		}
-		if errG == nil && !pw.shouldAlert(id, tags[id]) {
+		// (external review): scope-gated like alertRetryMayFire — only
+		// "tags" consults the tag batch.
+		// History: docs/DECISIONS.md → scope-gated-tag-reads
+		if scope == "tags" {
+			if errG == nil && !pw.shouldAlert(id, tags[id]) {
+				continue
+			}
+		} else if !pw.shouldAlert(id, nil) {
 			continue
 		}
 		name, target := names[id], targets[id]
@@ -608,7 +624,17 @@ func (pw *ProbeWorker) alertRetryMayFire(id, newStatus string) bool {
 	if !pw.alertsEnabled() {
 		return false
 	}
-	if tags, err := pw.db.SensorTags(pw.stopCtx, id); err == nil && !pw.shouldAlert(id, tags) {
+	// (external review): only "tags" scope consults tags — under
+	// "all"/"sensors" the read is wasted work AND its fail-open error
+	// path leaked ID-excluded sensors past the routing filter. Evaluate
+	// the tag-independent scopes with nil tags; "tags" keeps the
+	// documented fail-open (a missed recovery is worse than a spurious one).
+	// History: docs/DECISIONS.md → scope-gated-tag-reads
+	if pw.alertSettings().scope == "tags" {
+		if tags, err := pw.db.SensorTags(pw.stopCtx, id); err == nil && !pw.shouldAlert(id, tags) {
+			return false
+		}
+	} else if !pw.shouldAlert(id, nil) {
 		return false
 	}
 	return true

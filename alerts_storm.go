@@ -223,7 +223,15 @@ func (pw *ProbeWorker) stormEntryAlertable(id string, rc stormRecheck) bool {
 			return false
 		}
 	}
-	if rc.tagsErr == nil && !pw.shouldAlert(id, rc.tags[id]) {
+	// (external review): scope-gated like alertRetryMayFire — only "tags"
+	// consults the tag batch; under "all"/"sensors" a failed/absent batch
+	// must not fail open for ID-excluded sensors.
+	// History: docs/DECISIONS.md → scope-gated-tag-reads
+	if pw.alertSettings().scope == "tags" {
+		if rc.tagsErr == nil && !pw.shouldAlert(id, rc.tags[id]) {
+			return false
+		}
+	} else if !pw.shouldAlert(id, nil) {
 		return false
 	}
 	return true
@@ -429,7 +437,11 @@ func (pw *ProbeWorker) deliverStormSummary(entries []stormEntry, dir stormDir, r
 			ids[i] = e.id
 		}
 		rc.states, rc.stateErr = pw.db.SensorStatesFor(pw.stopCtx, ids)
-		rc.tags, rc.tagsErr = pw.db.SensorTagsFor(pw.stopCtx, ids)
+		// (external review): the tag batch only runs under "tags" scope.
+		// History: docs/DECISIONS.md → scope-gated-tag-reads
+		if pw.alertSettings().scope == "tags" {
+			rc.tags, rc.tagsErr = pw.db.SensorTagsFor(pw.stopCtx, ids)
+		}
 		rc.statuses, rc.statusErr = pw.db.SensorStatusesFor(pw.stopCtx, ids)
 	}
 	still := make([]stormEntry, 0, len(entries))

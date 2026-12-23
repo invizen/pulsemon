@@ -11823,3 +11823,33 @@ re-entry -> nil; same host / no field / cleared -> nil).
 passes unconditionally) -> pin red on its own assertion (sentinel), restore
 md5-verified; full `-race` on zentest: only failure was the MIN-1 doc-pin
 (fixed; see dns-target-bound-underscore-labels).
+
+
+## scope-gated-tag-reads
+
+**Date:** 2026-12-23
+**Finding:** NIT-2 (external review)
+**Status:** built (NIT-2, 2026-12-23).
+
+**Context:** The three fire-time alert gates (alertRetryMayFire,
+replaySilentSuppressed, stormEntryAlertable) read sensor tags
+unconditionally and gated shouldAlert on `err == nil`. Under
+alert_scope "all"/"sensors" shouldAlert never consults tags, so the
+reads were pure waste — and their fail-open error path (deliberate for
+"tags": a missed recovery is worse than a spurious one) leaked: under
+scope "sensors" a transient tag-read error skipped the routing check
+entirely, delivering to ID-excluded sensors.
+
+**Decision:** Gate the tag reads (and the batched SensorTagsFor legs in
+replaySilentSuppressed / flushStorm) on scope == "tags". Under
+"all"/"sensors" evaluate shouldAlert(id, nil) — tag-independent, no
+read, no fail-open hole. The "tags" scope keeps the documented
+fail-open unchanged. Narrows m12-alert-retry-fire-gate and
+silent-replay-retry-batch (fail-open now applies only where tags are
+material); does not contradict them.
+
+**Pins:** TestAlertRetryMayFireScopeGatesTagRead,
+TestStormEntryAlertableScopeGate, TestSilentReplayScopeGatesTagRead,
+TestStormSummaryQueryCountConstant (tags-scope arm).
+
+**Gate:** full two-package -race green on zentest (ok pulsemon 679.755s, ok pulsemon/internal/store 15.992s); targeted pins green; sabotage RED_ALL 2/2; gofmt/vet clean.

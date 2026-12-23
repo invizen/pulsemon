@@ -3245,10 +3245,12 @@ func (c countingConn) ExecContext(ctx context.Context, q string, args []driver.N
 // chunked batch reads at InQueryChunk=500 → 4+4), not two per entry —
 // the old per-entry stormEntryAlertable shape cost ~4,000 here. Counted
 // through countingConnector wrapping the registered sqlite driver. Sensor
-// rows are absent on purpose: the batch reads still run, and absent rows
-// are KEPT (the fail-open contract), so all 2,000 entries survive the
-// re-check. The statuses leg stays per-entry and in-memory (currentStatus)
-// — seeded below so it never falls back to SQLite.
+// rows are absent on purpose: the batch reads still run. Absent STATE rows
+// are KEPT (the fail-open contract); absent TAG rows under "tags" scope
+// route the entry out (correct — no matching tags). This pin counts
+// queries, not delivered rows. The statuses leg stays per-entry and
+// in-memory (currentStatus) — seeded below so it never falls back to
+// SQLite.
 func TestStormSummaryQueryCountConstant(t *testing.T) {
 	dsn := filepath.Join(t.TempDir(), "storm.db")
 	realDB, err := sql.Open("sqlite", dsn)
@@ -3264,6 +3266,13 @@ func TestStormSummaryQueryCountConstant(t *testing.T) {
 	}
 	pw := NewProbeWorker(db)
 	defer pw.StopAlerts()
+	// The tag batch is scope-gated (external review): run under "tags" so
+	// BOTH batch reads are exercised and this pin keeps proving the
+	// constant-count contract where the tags read actually happens.
+	if err := db.SetSetting("alert_scope", "tags"); err != nil {
+		t.Fatalf("SetSetting alert_scope: %v", err)
+	}
+	pw.reloadAlertSettings()
 	const n = 2000
 	entries := make([]stormEntry, 0, n)
 	pw.mu.Lock()

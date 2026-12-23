@@ -166,6 +166,11 @@ func TestSilentReplayQueryCountConstant(t *testing.T) {
 	if err := db.SetSetting("silent_active", ""); err != nil {
 		t.Fatal(err)
 	}
+	// The tag batch is scope-gated (external review): run under "tags" so
+	// all five batch reads are exercised and the floor stays meaningful.
+	if err := db.SetSetting("alert_scope", "tags"); err != nil {
+		t.Fatal(err)
+	}
 	pw.reloadAlertSettings()
 	atomic.StoreInt64(&stormQueryCount, 0)
 	pw.replaySilentSuppressed(context.Background())
