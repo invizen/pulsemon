@@ -1,3 +1,16 @@
+# pulsemon v1.6.1
+
+## What's new
+
+### Alerting and probing
+- Canary probes now re-check the disabled state and re-derive the target on every retry: a sensor re-enabled mid-backoff, or one whose address changed, probes the right target on the next attempt instead of a stale one.
+- Alert evaluation reads a sensor's tags only when tag-based scope is enabled — under `sensors`/`all` scope the fire path no longer touches the tags table (fewer queries per fire; behavior unchanged).
+
+### Branding
+- The favicon pulse is centered: the baseline runs through the arc's center height with symmetric spikes — matching the master logo's geometry rule. Icon set regenerated (SVG + 16/32/48 PNGs + installer icon); site links cache-busted.
+
+A sharper icon, and retries that aim right.
+
 # pulsemon v1.6.0
 
 ## What's new
