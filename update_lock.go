@@ -81,6 +81,17 @@ func acquireUpdateLock() (*os.File, error) {
 	if err != nil {
 		return nil, fmt.Errorf("open update lock %s: %w", lockPath, err)
 	}
+	// Preserve the binary's ownership on the lock. A `sudo pulsemon update`
+	// on a non-root install would otherwise leave a root:root 0600 lock
+	// beside the binary that EACCESes every later non-root dashboard/CLI
+	// update until it is removed by hand. installBinary and the DB
+	// backup/restore already chown to binaryOwner; match them.
+	// History: docs/DECISIONS.md → update-lock-chown-binary-owner
+	if exe, exeErr := runningExecutable(); exeErr == nil && exe != "" {
+		if uid, gid, ok := binaryOwner(exe); ok && os.Geteuid() == 0 {
+			_ = f.Chown(int(uid), int(gid))
+		}
+	}
 	ok, err := tryFlock(f)
 	if !ok {
 		f.Close()

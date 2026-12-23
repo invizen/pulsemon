@@ -11768,3 +11768,20 @@ the call sits inside a wg-tracked goroutine).
 launch restored) -> pin red on its own assertion (`bare untracked
 goroutine`), restore md5-verified; full `-race` on zentest: only failure
 was the MIN-1 doc-pin (fixed; see dns-target-bound-underscore-labels).
+
+## update-lock-chown-binary-owner
+
+**Status:** built (MIN-6, 2026-12-23).
+**Context:** acquireUpdateLock creates the lock 0600. A root-run
+`sudo pulsemon update` on a non-root install would leave a root:root lock
+beside the binary that EACCESes every later non-root dashboard/CLI update
+until it is removed by hand.
+**Decision:** chown the lock to binaryOwner(exe) when euid==0 (only root
+can chown), matching installBinary and the DB backup/restore chown. Chown
+failures are ignored -- exotic filesystems only; the lock still works.
+**Pins:** `TestUpdateLockChownsToBinaryOwner` (source-shape: binaryOwner +
+Geteuid gate present).
+**Gate:** gofmt + `go vet .` clean; targeted pin green; sabotage (chown
+block removed) -> pin red on its own assertion (`binaryOwner`), restore
+md5-verified; full `-race` on zentest: only failure was the MIN-1 doc-pin
+(fixed; see dns-target-bound-underscore-labels).
