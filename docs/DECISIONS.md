@@ -11429,3 +11429,35 @@ with per-key discriminator values).
 store assignments blanked → store pin reds ("dns config columns lost");
 canary dispatch reverted to `runProbe` → canary pin reds ("probeCfg received
 0 configs, want 2"); restores md5-verified.
+
+## probe-dns-direct-wire — probeDNS queries the configured resolver over the raw wire (MAJ-4, 2026-12-23)
+
+**Decision:** probeDNS builds one dnsmessage question for exactly the
+requested qtype, sends it over UDP to the configured dns_server (TCP
+fallback on TC truncation), and judges only class-IN answers of the
+requested type after validating the response ID and RCodeSuccess.
+net.Resolver is gone from the probe path.
+
+**Why:** net.Resolver with a Dial override still consulted /etc/hosts
+first (files,dns), short-circuited IP literals without dialing, expanded
+search domains/ndots, and fired parallel A+AAAA queries — a sensor
+watching a resolver read false-UP for /etc/hosts names and numeric
+literals even when the server was dead, and single-label names picked
+up host search suffixes. golang.org/x/net/dns/dnsmessage is already a
+direct dependency (ping.go uses x/net/icmp), so the dns-sensor
+decision's "no new dependency" constraint holds. Resolves the
+[CONFLICTS: dns-sensor] tag: the decision's direct-query goal stands;
+its net.Resolver implementation violated it.
+
+**Pinned by:** TestProbeDNSA, TestProbeDNSAAAAAndTXT, TestProbeDNSFailures
+(re-run against the wire path), TestProbeDNSIgnoresHostsFile,
+TestProbeDNSNoIPShortCircuit, TestProbeDNSOneQueryPerType,
+TestProbeDNSRejectsBadID, and TestProbeDNSTCPFallback (the last covers
+the new TCP leg; green pre-fix by design — the resolver also fell back —
+and reddens if the fallback branch is removed).
+
+**Gate:** full-package `-race` on zentest — `ok pulsemon 689.491s`,
+0 FAIL / DATA RACE / panic. Sabotage: files-first short-circuit
+re-added → hosts + no-short-circuit pins red; duplicate wire query →
+one-query pin reds ("queries received = [1 1]"); TC branch disabled →
+TCP-fallback pin reds; restores md5-verified (RED_ALL).
