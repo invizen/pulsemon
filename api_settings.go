@@ -416,7 +416,7 @@ func (s *Server) applySettingsTx(w http.ResponseWriter, r *http.Request, req *se
 	}
 	for i, prov := range req.Providers {
 		if err := applyProviderUpdateInTx(r.Context(), tx, prov.Kind, prov.URL, prov.Enabled, prov.Extra, storedExtras[i]); err != nil {
-			if errors.Is(err, errSMTPNoneWithCreds) {
+			if errors.Is(err, errSMTPNoneWithCreds) || errors.Is(err, errSMTPHostChangeNeedsPassword) {
 				// Reachable now (in-tx re-check): a concurrent admin PUT
 				// committed between this request's pre-flight validation
 				// and its write tx, so the EFFECTIVE state this save would
@@ -940,6 +940,13 @@ func providerExtrasFrom(m map[string]string, kind string) map[string]string {
 // even when it surfaces from the IN-TX re-check.
 var errSMTPNoneWithCreds = errors.New("smtp tls_mode=none cannot use credentials (clear username/password)")
 
+// errSMTPHostChangeNeedsPassword: the in-tx re-check rejection for an SMTP
+// host change that omits the password re-entry. Mirrors errSMTPNoneWithCreds
+// (same errors.Is -> 400 mapping in the provider loop); the pre-tx guard in
+// validateSettingsPut catches the common case, this closes the concurrent-PUT
+// TOCTOU window where a sibling request stores the password after the snapshot.
+var errSMTPHostChangeNeedsPassword = errors.New("changing the SMTP host requires re-entering the SMTP password")
+
 // guardSMTPNoCredsOverTLSInTx re-applies the tls_mode=none + credentials
 // rule against the LIVE in-tx settings snapshot (found independently by two
 // review streams): the handler's pre-flight guard
@@ -1011,6 +1018,56 @@ func guardSMTPNoCredsOverTLSInTx(ctx context.Context, tx *sql.Tx, incoming map[s
 	}
 	if passHas {
 		return errSMTPNoneWithCreds
+	}
+	return nil
+}
+
+// guardSMTPHostChangeInTx re-applies the SMTP host-change password-reentry
+// rule against the LIVE in-tx settings state (mirrors
+// guardSMTPNoCredsOverTLSInTx): the pre-flight guard in the handler ran on a
+// PRE-BeginTx snapshot, so a concurrent admin PUT that stores smtp_password
+// between that snapshot and this write tx would let a host-change PUT (password
+// omitted or masked) commit the NEW host over the just-stored credential
+// without re-entry. The write-lock pin serializes the PUTs, so the later
+// committer in-tx read sees the stored password and takes the 400 with the
+// store untouched (deferred rollback). Read failures FAIL CLOSED, mirroring
+// guardSMTPNoCredsOverTLSInTx.
+// History: docs/DECISIONS.md → smtp-host-change-in-tx-reentry
+func guardSMTPHostChangeInTx(ctx context.Context, tx *sql.Tx, url *string, incoming map[string]string) error {
+	if url == nil {
+		return nil
+	}
+	newHost := strings.TrimSpace(*url)
+	if newHost == "" {
+		return nil // clearing the host is not a host change (no new destination)
+	}
+	stored := func(k string) (string, error) {
+		var v string
+		err := tx.QueryRowContext(ctx, "SELECT value FROM settings WHERE setting_key = ?", "smtp_"+k).Scan(&v)
+		if errors.Is(err, sql.ErrNoRows) {
+			return "", nil
+		}
+		if err != nil {
+			return "", err
+		}
+		return v, nil
+	}
+	storedHost, err := stored("host")
+	if err != nil {
+		return err
+	}
+	if strings.EqualFold(newHost, strings.TrimSpace(storedHost)) {
+		return nil // not a host change
+	}
+	storedPass, err := stored("password")
+	if err != nil {
+		return err
+	}
+	if storedPass == "" {
+		return nil // nothing stored - no credential to ride the new host
+	}
+	if p, sent := incoming["password"]; !sent || p == "••••••••" {
+		return errSMTPHostChangeNeedsPassword
 	}
 	return nil
 }
@@ -1137,6 +1194,13 @@ func applyProviderUpdateInTx(ctx context.Context, tx *sql.Tx, kind string, url *
 		// serialized write state, so two racing admin PUTs can no longer
 		// jointly commit tls_mode=none over credentials.
 		if err := guardSMTPNoCredsOverTLSInTx(ctx, tx, extra); err != nil {
+			return err
+		}
+		// Same TOCTOU for the host-change password re-entry: a concurrent
+		// PUT stored smtp_password after the pre-flight snapshot of this request,
+		// so the effective state would carry the new host over a credential the
+		// caller never re-entered.
+		if err := guardSMTPHostChangeInTx(ctx, tx, url, extra); err != nil {
 			return err
 		}
 	}

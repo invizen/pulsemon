@@ -11803,3 +11803,23 @@ fail-closed bail inside the bump region).
 (swallowing read restored) -> pin red on its own assertion (`does not fail
 closed`), restore md5-verified; full `-race` on zentest: only failure was
 the MIN-1 doc-pin (fixed; see dns-target-bound-underscore-labels).
+
+## smtp-host-change-in-tx-reentry
+
+**Status:** built (MIN-8, 2026-12-23).
+**Context:** the SMTP host-change password-reentry rule had only a pre-tx
+guard (validateSettingsPut) running on a pre-BeginTx snapshot: a concurrent
+admin PUT storing smtp_password between that snapshot and the write tx let
+a host-change PUT (password omitted or masked) commit the new host over the
+just-stored credential without re-entry.
+**Decision:** guardSMTPHostChangeInTx re-applies the rule against the LIVE
+in-tx settings state (mirrors guardSMTPNoCredsOverTLSInTx). The write-lock
+pin serializes the PUTs, so the later committer in-tx read sees the stored
+password and takes the 400 (errSMTPHostChangeNeedsPassword) with the store
+untouched (deferred rollback). Read failures fail closed.
+**Pins:** `TestGuardSMTPHostChangeInTx` (omitted/masked -> sentinel; real
+re-entry -> nil; same host / no field / cleared -> nil).
+**Gate:** gofmt + `go vet .` clean; targeted pin green; sabotage (guard
+passes unconditionally) -> pin red on its own assertion (sentinel), restore
+md5-verified; full `-race` on zentest: only failure was the MIN-1 doc-pin
+(fixed; see dns-target-bound-underscore-labels).
