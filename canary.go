@@ -291,15 +291,22 @@ func (pw *ProbeWorker) canaryProbe(ctx context.Context) bool {
 			case <-ctx.Done():
 				return false
 			}
-		}
-		if target == nil {
-			return true // re-derivation lost the gateway: unavailable, not unreachable
+			// (external review): re-check the off switch and re-derive
+			// UNCONDITIONALLY on retry — the old guarded reassignment kept
+			// the stale target when re-derivation returned nil, so the nil
+			// check was dead and a mid-retry disable/route loss kept
+			// pinging the stale gateway instead of exiting unavailable.
+			// History: docs/DECISIONS.md → canary-retry-rerive-target
+			if pw.canaryDisabled(ctx) {
+				return true
+			}
+			target = pw.canaryTarget(ctx)
+			if target == nil {
+				return true // re-derivation lost the gateway: unavailable, not unreachable
+			}
 		}
 		if pw.canaryPingOnce(ctx, target) {
 			return true
-		}
-		if t := pw.canaryTarget(ctx); t != nil {
-			target = t
 		}
 	}
 	return false

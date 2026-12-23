@@ -11853,3 +11853,29 @@ TestStormEntryAlertableScopeGate, TestSilentReplayScopeGatesTagRead,
 TestStormSummaryQueryCountConstant (tags-scope arm).
 
 **Gate:** full two-package -race green on zentest (ok pulsemon 679.755s, ok pulsemon/internal/store 15.992s); targeted pins green; sabotage RED_ALL 2/2; gofmt/vet clean.
+
+## canary-retry-rerive-target
+
+**Date:** 2026-12-23
+**Finding:** NIT-1 (external review)
+**Status:** built (NIT-1, 2026-12-23).
+
+**Context:** canaryProbe's retry loop carried a dead `target == nil`
+check: the target was nil-checked before the loop and the in-loop
+re-derivation was guarded (`if t != nil`), so the check could never
+fire and its comment ("re-derivation lost the gateway: unavailable,
+not unreachable") described behavior the guard defeated. A mid-retry
+canary disable or route loss kept pinging the stale target instead of
+exiting canary-unavailable.
+
+**Decision:** On retry, re-check canaryDisabled and re-derive the
+target unconditionally; nil → return true (canary-unavailable), per
+the documented contract. The guarded tail re-derivation is removed
+(superseded by the top-of-retry re-derivation; same derivation
+cadence).
+
+**Pins:** TestCanaryProbeRetryReDerivesTarget (mid-retry disable →
+unavailable after one ping; route-loss arm; unreachable + success-on-
+retry controls).
+
+**Gate:** full two-package -race green on zentest (ok pulsemon 679.755s, ok pulsemon/internal/store 15.992s); targeted pins green; sabotage RED_ALL 2/2; gofmt/vet clean.
