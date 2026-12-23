@@ -1372,6 +1372,11 @@ function onFormTypeChange() {
   $('f-target').maxLength = (t === 'http') ? 2048 : 253;
   $('f-http-checks').classList.toggle('hidden', t !== 'http');
   $('f-dns-checks').classList.toggle('hidden', t !== 'dns');
+  // Target defines the probe for every type but dns — a DNS probe is
+  // fully specified by the dns_* fields below, so the shared Target row
+  // is not shown (and not editable) for dns sensors.
+  $('f-target-row').classList.toggle('hidden', t === 'dns');
+  $('f-target').required = t !== 'dns';
   if (t === 'http') {
     $('f-target-hint').textContent = 'URL (http:// or https://)';
     $('f-target').placeholder = 'https://example.com/health';
@@ -1381,8 +1386,6 @@ function onFormTypeChange() {
     $('f-target').placeholder = '10.0.0.5:5432';
     $('f-type-hint').textContent = 'TCP-connects — up when the port accepts a connection';
   } else if (t === 'dns') {
-    $('f-target-hint').textContent = 'display label (query is set below)';
-    $('f-target').placeholder = 'zendns';
     $('f-type-hint').textContent = 'Queries a resolver directly — up when the answer matches';
   } else {
     $('f-target-hint').textContent = 'IP or hostname';
@@ -1438,6 +1441,12 @@ async function submitSensorRun(ev) {
   body.dns_name = body.type === 'dns' ? $('f-dns-name').value.trim() : '';
   body.dns_type = body.type === 'dns' ? $('f-dns-type').value : '';
   body.dns_expected = body.type === 'dns' ? $('f-dns-expected').value.trim() : '';
+  // The Target row is hidden for dns sensors (see onFormTypeChange) —
+  // the stored target is derived from the resolver address, which is
+  // the label the row would have carried anyway. The API still
+  // requires a non-empty target, so this keeps the generic contract
+  // intact with no backend change.
+  if (body.type === 'dns') body.target = body.dns_server;
   const ne = nameErr(body.name);
   if (ne) { $('form-err').textContent = ne; $('form-err').classList.remove('hidden'); return; }
   try {

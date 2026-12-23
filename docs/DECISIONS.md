@@ -11309,3 +11309,23 @@ own assertions.
 green; full `-race` suite green on zentest (`pulsemon 687.656s`,
 `internal/store 15.781s`, 0 FAIL/RACE); frontend battery 91/91;
 CI green on c32b148f.
+
+## dns-form-target-hidden (web/index.html, web/app.js, 2026-12-23)
+
+**Decision:** The sensor form is dynamic per type: for `dns` sensors
+the shared Target row is hidden (and `required` dropped) because the
+probe is fully specified by the dns_* fields — the Target field was a
+display-only placeholder inherited from the other types. On save, a
+dns sensor's stored `target` is derived from `dns_server` (the
+resolver address), keeping the API's generic non-empty-target
+contract intact with no backend change. Other types are unaffected:
+Target stays visible and required. The form's type sections already
+toggled http/dns checks; this completes the rule that a type shows
+only the fields it uses.
+
+**Pinned by:** `web/test/sensor_checks.test.mjs` — Target row
+visibility + `required` per type, and dns submit deriving
+`target` from `dns_server` over a stale field value.
+
+**Gate:** `node --check web/app.js` clean; `sensor_checks` pin
+4/4 green on zentest. UI-only change; no Go gate needed.

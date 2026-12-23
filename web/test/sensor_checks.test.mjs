@@ -125,16 +125,22 @@ test('onFormTypeChange toggles the check sections per type', async () => {
   const app = await makeApp();
   const httpSec = () => app.doc.getElementById('f-http-checks').classList.contains('hidden');
   const dnsSec = () => app.doc.getElementById('f-dns-checks').classList.contains('hidden');
+  const targetRow = () => app.doc.getElementById('f-target-row').classList.contains('hidden');
 
   app.doc.getElementById('f-type').value = 'http';
   app.get('onFormTypeChange()');
   assert.equal(httpSec(), false, 'http: http checks visible');
   assert.equal(dnsSec(), true, 'http: dns checks hidden');
+  assert.equal(targetRow(), false, 'http: Target row visible');
+  assert.equal(app.doc.getElementById('f-target').required, true, 'http: Target required');
 
   app.doc.getElementById('f-type').value = 'dns';
   app.get('onFormTypeChange()');
   assert.equal(httpSec(), true, 'dns: http checks hidden');
   assert.equal(dnsSec(), false, 'dns: dns checks visible');
+  assert.equal(targetRow(), true, 'dns: Target row hidden — dns_* fields define the probe');
+  assert.equal(app.doc.getElementById('f-target').required, false,
+    'dns: hidden Target must not block submission via HTML5 required');
   assert.match(app.doc.getElementById('f-type-hint').textContent, /resolver/i,
     'dns: type hint must say what a DNS probe does');
 
@@ -142,6 +148,8 @@ test('onFormTypeChange toggles the check sections per type', async () => {
   app.get('onFormTypeChange()');
   assert.equal(httpSec(), true, 'icmp: http checks hidden');
   assert.equal(dnsSec(), true, 'icmp: dns checks hidden');
+  assert.equal(targetRow(), false, 'icmp: Target row visible');
+  assert.equal(app.doc.getElementById('f-target').required, true, 'icmp: Target required');
 });
 
 test('openSensorModal populates check fields on edit, clears on new', async () => {
@@ -191,10 +199,12 @@ test('submit sends the active type\'s checks and clears the other type\'s', asyn
   const base = { 'f-id': '', 'f-name': 'zendns-a', 'f-target': 'zendns', 'f-interval': '60',
     'f-timeout': '1000', 'f-loss': '25', 'f-down': '2', 'f-spike': '5' };
 
-  let body = await captureSubmit(app, { ...base, 'f-type': 'dns',
+  let body = await captureSubmit(app, { ...base, 'f-type': 'dns', 'f-target': 'stale-label',
     'f-dns-server': '192.168.1.7', 'f-dns-name': 'example.com', 'f-dns-type': 'TXT',
     'f-dns-expected': 'v=spf1', 'f-body-contains': 'stale' });
   assert.equal(body.type, 'dns');
+  assert.equal(body.target, '192.168.1.7',
+    'dns save derives target from dns_server (Target row is hidden for dns)');
   assert.equal(body.dns_server, '192.168.1.7');
   assert.equal(body.dns_name, 'example.com');
   assert.equal(body.dns_type, 'TXT');

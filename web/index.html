@@ -243,7 +243,7 @@
         <label class="text-[12px] text-slate-400 flex flex-col gap-1 font-semibold">Name <span class="text-[10px] text-slate-500 font-normal">required</span>
           <input id="f-name" required maxlength="60" class="bg-surface-950 border border-surface-800 rounded-lg px-3 py-1.5 text-[13px] font-mono text-slate-200 focus:outline-none focus:border-ok/60" placeholder="e.g. gateway-01">
         </label>
-        <label class="text-[12px] text-slate-400 flex flex-col gap-1 font-semibold">Target <span id="f-target-hint" class="text-[10px] text-slate-500 font-normal">URL or IP</span>
+        <label id="f-target-row" class="text-[12px] text-slate-400 flex flex-col gap-1 font-semibold">Target <span id="f-target-hint" class="text-[10px] text-slate-500 font-normal">URL or IP</span>
           <input id="f-target" required maxlength="2048" type="text" autocomplete="off" autocapitalize="off" spellcheck="false" inputmode="url" class="url-mono bg-surface-950 border border-surface-800 rounded-lg px-3 py-1.5 text-[13px] font-mono text-slate-200 focus:outline-none focus:border-ok/60" placeholder="https://api.domain.internal">
         </label>
       </div>
@@ -261,7 +261,8 @@
         </label>
       </div>
 
-      <!-- DNS query (dns only): Target above is a display label. -->
+      <!-- DNS query (dns only): the probe is defined entirely by these
+           fields; the shared Target row is hidden for dns. -->
       <div id="f-dns-checks" class="hidden grid grid-cols-1 sm:grid-cols-2 gap-3">
         <label class="text-[12px] text-slate-400 flex flex-col gap-1 font-semibold">DNS server <span class="text-[10px] text-slate-500 font-normal">IP, optional :port (default 53)</span>
           <input id="f-dns-server" maxlength="253" type="text" autocomplete="off" spellcheck="false" class="bg-surface-950 border border-surface-800 rounded-lg px-3 py-1.5 text-[13px] font-mono text-slate-200 focus:outline-none focus:border-ok/60" placeholder="192.168.1.7">
