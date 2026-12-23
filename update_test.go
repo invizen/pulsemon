@@ -5103,6 +5103,9 @@ func TestSystemctlActiveBoundedByTimeout(t *testing.T) {
 // failing and staging the update. An explicitly set value is never
 // overridden, and the system bus gets no injection.
 func TestSystemctlActiveInjectsRuntimeDir(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("Linux-only pin: the fake systemctl is a POSIX sh script and the Windows CI job has no /bin/sh to exec it; the injection logic is pinned platform-neutrally by TestUserBusEnvInjectsRuntimeDir")
+	}
 	dir := t.TempDir()
 	cap := filepath.Join(dir, "xdg.txt")
 	fake := filepath.Join(dir, "systemctl")
@@ -5140,6 +5143,43 @@ func TestSystemctlActiveInjectsRuntimeDir(t *testing.T) {
 	}
 	if b, _ := os.ReadFile(cap); string(b) != "" {
 		t.Fatalf("system bus got injected XDG_RUNTIME_DIR %q, want none", string(b))
+	}
+}
+
+// TestUserBusEnvInjectsRuntimeDir pins the injection logic platform-neutrally
+// (no exec): userBusEnv appends XDG_RUNTIME_DIR=/run/user/<uid> when the
+// process has none, preserves an explicitly set value, and leaves a non-nil
+// input's existing entries intact. Runs on every platform including Windows.
+func TestUserBusEnvInjectsRuntimeDir(t *testing.T) {
+	want := "XDG_RUNTIME_DIR=/run/user/" + strconv.Itoa(os.Getuid())
+
+	// Unset + nil input: inherits process env with the injection appended.
+	t.Setenv("XDG_RUNTIME_DIR", "")
+	got := userBusEnv(nil)
+	found := false
+	for _, e := range got {
+		if e == want {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatalf("userBusEnv(nil) with unset XDG_RUNTIME_DIR missing %q", want)
+	}
+
+	// Unset + non-nil input: existing entries preserved, injection appended.
+	t.Setenv("XDG_RUNTIME_DIR", "")
+	in := []string{"FOO=bar"}
+	got2 := userBusEnv(in)
+	if len(got2) != 2 || got2[0] != "FOO=bar" || got2[1] != want {
+		t.Fatalf("userBusEnv([FOO=bar]) = %v, want [FOO=bar %s]", got2, want)
+	}
+
+	// Explicitly set: input returned unchanged, no injection.
+	t.Setenv("XDG_RUNTIME_DIR", "/custom/runtime")
+	got3 := userBusEnv([]string{"FOO=bar"})
+	if len(got3) != 1 || got3[0] != "FOO=bar" {
+		t.Fatalf("userBusEnv with explicit XDG_RUNTIME_DIR = %v, want [FOO=bar] unchanged", got3)
 	}
 }
 

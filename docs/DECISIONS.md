@@ -11346,11 +11346,14 @@ v1.6.0 rolls). systemd always places the runtime dir at
 `$XDG_RUNTIME_DIR/bus` on its own, so deriving it removes the whole
 class of miss. System-bus probes get no injection.
 
-**Pinned by:** `TestSystemctlActiveInjectsRuntimeDir` — unset injects
-`/run/user/<uid>`, an explicit value is preserved, the system bus is
-untouched.
+**Pinned by:** `TestSystemctlActiveInjectsRuntimeDir` (exec arm, Linux-only)
+— unset injects `/run/user/<uid>`, an explicit value is preserved, the
+system bus is untouched; `TestUserBusEnvInjectsRuntimeDir` — the pure
+env-builder arm, every platform.
 
 **Gate:** full `-race` on zentest — `ok pulsemon 690.333s`,
 `ok pulsemon/internal/store 15.962s`, 0 FAIL / DATA RACE / panic.
-Targeted `TestSystemctlActive*` + `TestRunRestart*` battery green;
-sabotage (injection removed) reds the new pin, restore green.
+Targeted injection + bounded-timeout battery green; sabotage (injection
+removed) reds the pure pin, restore green. Windows split (2026-12-23):
+the CI windows job cannot exec the sh-script fake — exec arm guarded
+Linux-only, logic pinned platform-neutrally.
