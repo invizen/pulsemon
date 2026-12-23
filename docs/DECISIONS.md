@@ -11623,3 +11623,31 @@ against the write is added.
 across both canary_silent writes; epoch/down re-check under the lock).
 **Gate:** (pending — union full-package `-race` on zentest; sabotage
 removes the persistMu block per transition → source pin reds.)
+
+## canary-engine-dead-exit — a dead production ICMP engine exits path-down instead of wedging it (MAJ-11, 2026-12-23)
+
+**Status:** built.
+**Context:** canaryProbe treats EngineDead() as canary-unavailable (sensor
+errors stay sensor faults). canaryKeepalive and canaryBootReconcile did not:
+once EngineDead() latches (open failure or reader give-up — dead for the
+process lifetime), every canaryPingOnce returns false forever. If the engine
+dies while path-down is active, keepalive can never see recovery and the
+mute is wedged until restart or manual canary_target=off; if the engine fails
+to open at boot with canary_silent="1" persisted, reconcile re-engages the
+mute on a false boot ping. Either way the fleet sits wedged muted on a dead
+engine, not on path evidence.
+**Decision:** treat a dead production engine like a disabled canary in both
+paths. canaryKeepalive's existing disabled check becomes
+`(pw.canaryPing == nil && EngineDead()) || canaryDisabled` -> canaryExit.
+canaryBootReconcile gains a sibling branch -> clearCanarySilent("canary
+unavailable (engine dead)"). The `canaryPing == nil` guard keeps test stubs
+(which set canaryPing) out of EngineDead, so the gate only fires in
+production where the shared engine is the real probe path.
+**Pinned by:** TestCanaryBootReconcileEngineDeadClearsMute (behavioral: a
+persisted mute + dead engine clears, does not re-engage — reached-IP bound to
+the target so the no-gate path would re-engage); TestCanaryKeepaliveEngineDeadGatePresent
+(source-shape: canaryExit's async unmute makes a runtime keepalive pin racy;
+the gate's presence + canaryExit pairing + pre-ping order are pinned, and the
+bootReconcile behavioral pin proves the EngineDead pattern end-to-end).
+**Gate:** (pending — full-package `-race` on zentest; sabotage removes each
+gate -> pin reds.)

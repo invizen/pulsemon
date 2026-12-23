@@ -444,6 +444,15 @@ func (pw *ProbeWorker) canaryBootReconcile(ctx context.Context) {
 		pw.clearCanarySilent(ctx, "canary disabled (canary_target=off)")
 		return
 	}
+	// A dead production ICMP engine cannot prove path-down: treat it
+	// like a disabled canary and clear the stale mute rather than
+	// wedge path-down on a false boot ping. The canaryPing==nil guard
+	// keeps test stubs out of EngineDead.
+	// History: docs/DECISIONS.md -> canary-engine-dead-exit
+	if pw.canaryPing == nil && EngineDead() {
+		pw.clearCanarySilent(ctx, "canary unavailable (engine dead)")
+		return
+	}
 	target := pw.canaryTarget(ctx)
 	if target == nil {
 		// No gateway derivable: there is no evidence of path-down, so
@@ -628,9 +637,13 @@ func (pw *ProbeWorker) canaryKeepalive(ctx context.Context) {
 			if !pw.canaryDown() {
 				return
 			}
-			// Operator disabled the canary mid-outage: end path-down
-			// instead of pinging nothing forever.
-			if pw.canaryDisabled(ctx) {
+			// Operator disabled the canary mid-outage, or the shared
+			// ICMP engine is dead: either way the canary can neither
+			// prove nor disprove the path, so exit the mute instead of
+			// wedging path-down on a false ping for the process
+			// lifetime. The canaryPing==nil guard keeps test stubs out
+			// of EngineDead. History: docs/DECISIONS.md -> canary-engine-dead-exit
+			if (pw.canaryPing == nil && EngineDead()) || pw.canaryDisabled(ctx) {
 				pw.canaryExit(ctx)
 				return
 			}
