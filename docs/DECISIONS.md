@@ -11600,3 +11600,26 @@ delivers one recovery card), TestDNDHandoffCoversEveryDropSite (all six
 sites call the helper; helper gates on DND-only).
 **Gate:** (pending — full-package `-race` on zentest; sabotage removes the
 handoff per path family → the matching replay pin reds.)
+
+## canary-persist-serialization — canary_silent transitions are serialized by a dedicated persist lock (MAJ-9, 2026-12-23)
+
+**Status:** built.
+**Context:** both canary_silent transitions — canaryEnter's mute write
+("1") and canaryExit's unmute write ("0") — check supersession under
+cw.mu, RELEASE cw.mu, then write. Between the check and the write a
+concurrent newer path-down entry can commit (bump epoch, set down, write
+"1"); the stale exit's "0" then lands after it, unmuting alerts into a
+live path-down and breaking boot-reconcile persistence across a restart.
+cw.mu alone cannot serialize this: both transitions release it before
+writing, so the check and the write are not atomic against each other.
+**Decision:** a dedicated canaryState.persistMu (lock order: persistMu
+outside mu) is held across the superseded check AND the write in both
+transitions. canaryEnter re-checks !down/ctx/epoch under both locks before
+the mute write; canaryExit's unmute retry loop re-checks epoch/down under
+both locks each iteration (the pre-loop check and the post-sleep re-check
+fold into it). The epoch/down semantics are unchanged; only their atomicity
+against the write is added.
+**Pinned by:** TestCanaryPersistSerialization (source-shape: persistMu held
+across both canary_silent writes; epoch/down re-check under the lock).
+**Gate:** (pending — union full-package `-race` on zentest; sabotage
+removes the persistMu block per transition → source pin reds.)

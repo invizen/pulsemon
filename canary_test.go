@@ -1188,3 +1188,43 @@ func TestContainerBridgeGatewayWarning(t *testing.T) {
 		t.Fatalf("warning must point at canary_target: %s", buf.String())
 	}
 }
+
+// TestCanaryPersistSerialization pins MAJ-9: both canary_silent
+// transitions hold persistMu across the superseded check AND the write.
+// mu alone cannot serialize them: both transitions release mu between
+// check and write, so a stale exit's unmute can land after a newer
+// entry's mute — unmuting alerts into a live path-down.
+// History: docs/DECISIONS.md → canary-persist-serialization
+func TestCanaryPersistSerialization(t *testing.T) {
+	src := readSource(t, "canary.go")
+	if !strings.Contains(src, "persistMu sync.Mutex") {
+		t.Fatal("canaryState.persistMu missing")
+	}
+	iEnter := strings.Index(src, "func (pw *ProbeWorker) canaryEnter")
+	iExit := strings.Index(src, "func (pw *ProbeWorker) canaryExit")
+	if iEnter < 0 || iExit < 0 || iExit < iEnter {
+		t.Fatalf("func anchors missing: enter=%d exit=%d", iEnter, iExit)
+	}
+	segE, segX := src[iEnter:iExit], src[iExit:]
+	iLockEnter := strings.Index(segE, "cw.persistMu.Lock()")
+	iWriteOne := strings.Index(segE, `canarySilentSetting, "1"`)
+	iLockExit := strings.Index(segX, "cw.persistMu.Lock()")
+	iWriteZero := strings.Index(segX, `canarySilentSetting, "0"`)
+	if iLockEnter < 0 || iWriteOne < 0 || iLockExit < 0 || iWriteZero < 0 {
+		t.Fatalf("anchors missing: enterLock=%d writeOne=%d exitLock=%d writeZero=%d", iLockEnter, iWriteOne, iLockExit, iWriteZero)
+	}
+	if iLockEnter > iWriteOne {
+		t.Error("canaryEnter writes the mute without holding persistMu")
+	}
+	if iLockExit > iWriteZero {
+		t.Error("canaryExit writes the unmute without holding persistMu")
+	}
+	segEnter := segE[iLockEnter:iWriteOne]
+	if !strings.Contains(segEnter, "cw.epoch != myEpoch") {
+		t.Error("canaryEnter does not re-check the epoch under persistMu before writing")
+	}
+	segExit := segX[iLockExit:iWriteZero]
+	if !strings.Contains(segExit, "cw.epoch != myEpoch") || !strings.Contains(segExit, "cw.down") {
+		t.Error("canaryExit does not re-check epoch/down under persistMu before writing")
+	}
+}

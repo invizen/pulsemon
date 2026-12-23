@@ -73,12 +73,19 @@ type canarySensorRef struct {
 // ProbeWorker; the zero value (not down, no check in flight) is usable, so
 // a bare &ProbeWorker{} test worker works without init.
 type canaryState struct {
-	mu       sync.Mutex
-	down     bool
-	since    time.Time         // path-down start; zero = booted into the outage
-	entry    []canarySensorRef // active sensors at entry (digest baseline)
-	checking bool
-	active   *canaryCall // in-flight check; waiters block on call.done, not a value channel
+	mu sync.Mutex
+	// persistMu serializes the canary_silent persistence transitions
+	// (enter's mute write, exit's unmute write) against each other. mu
+	// alone cannot: both transitions release mu between the superseded
+	// check and the write, so a stale exit's unmute can land after a
+	// newer entry's mute. Lock order: persistMu outside mu.
+	// History: docs/DECISIONS.md → canary-persist-serialization
+	persistMu sync.Mutex
+	down      bool
+	since     time.Time         // path-down start; zero = booted into the outage
+	entry     []canarySensorRef // active sensors at entry (digest baseline)
+	checking  bool
+	active    *canaryCall // in-flight check; waiters block on call.done, not a value channel
 	// epoch bumps on every path-down ENTRY. A canaryExit's async flow
 	// carries the epoch it left under and refuses to unmute once the
 	// counter has moved: a newer entry owns the mute now.
@@ -549,6 +556,20 @@ func (pw *ProbeWorker) canaryEnter(ctx context.Context, myEpoch uint64) {
 	// entry gate just keyed on.
 	answeredIP := cw.lastIP
 	cw.mu.Unlock()
+	// Serialize the mute write with canaryExit's unmute: without the
+	// shared lock a stale exit's SetSetting("0") can land AFTER this
+	// entry's SetSetting("1") — unmuting alerts into a live path-down.
+	// The re-check under both locks closes the window between the entry
+	// commit and the write. History: docs/DECISIONS.md →
+	// canary-persist-serialization.
+	cw.persistMu.Lock()
+	cw.mu.Lock()
+	if !cw.down || ctx.Err() != nil || cw.epoch != myEpoch {
+		cw.mu.Unlock()
+		cw.persistMu.Unlock()
+		return // superseded before the mute write landed
+	}
+	cw.mu.Unlock()
 	if pw.db != nil {
 		if err := pw.db.SetSettingCtx(ctx, canarySilentSetting, "1"); err != nil {
 			if ctx.Err() != nil {
@@ -562,6 +583,7 @@ func (pw *ProbeWorker) canaryEnter(ctx context.Context, myEpoch uint64) {
 			log.Printf("canary: failed to set %s: %v", canaryReachedIPSetting, err)
 		}
 	}
+	cw.persistMu.Unlock()
 	if ctx.Err() != nil {
 		return
 	}
@@ -665,15 +687,6 @@ func (pw *ProbeWorker) canaryExit(ctx context.Context) {
 		if pw.stopCtx.Err() != nil {
 			return // digest aborted mid-round: no unmute on partial evidence
 		}
-		// A newer path-down entry owns the mute now: unmuting here would
-		// silence a live outage (the flap during the digest window).
-		cw.mu.Lock()
-		superseded := cw.epoch != myEpoch || cw.down
-		cw.mu.Unlock()
-		if superseded {
-			log.Printf("canary: exit superseded by a newer path-down entry; mute left to it")
-			return
-		}
 		// Unmute now: the digest is the first delivery of the restored path.
 		// A failed clear or a reload that does not take would leave the
 		// fleet muted until a restart — healthz reads the in-memory flag
@@ -683,7 +696,21 @@ func (pw *ProbeWorker) canaryExit(ctx context.Context) {
 		// keeps this FIFO job busy, the lesser evil against a wedged mute
 		// (same wedge class as the DND scheduler's reconcile fix).
 		// History: docs/DECISIONS.md → canary-unmute-retry
+		// The check and the write are serialized under persistMu (outside
+		// mu): without it a stale exit's SetSetting("0") can land AFTER a
+		// newer entry's SetSetting("1") — unmuting alerts into a live
+		// path-down. History: docs/DECISIONS.md →
+		// canary-persist-serialization
 		for pw.db != nil {
+			cw.persistMu.Lock()
+			cw.mu.Lock()
+			superseded := cw.epoch != myEpoch || cw.down
+			cw.mu.Unlock()
+			if superseded {
+				cw.persistMu.Unlock()
+				log.Printf("canary: exit superseded by a newer path-down entry; mute left to it")
+				return
+			}
 			var err error
 			if canaryClearSilentSeam != nil {
 				err = canaryClearSilentSeam(pw)
@@ -691,6 +718,7 @@ func (pw *ProbeWorker) canaryExit(ctx context.Context) {
 				err = pw.db.SetSetting(canarySilentSetting, "0")
 			}
 			pw.reloadAlertSettings()
+			cw.persistMu.Unlock()
 			if err == nil && !pw.alertSettings().canarySilent {
 				break
 			}
@@ -698,13 +726,6 @@ func (pw *ProbeWorker) canaryExit(ctx context.Context) {
 			select {
 			case <-time.After(pw.canaryKeepEvery()):
 			case <-pw.retrySleepCtx.Done():
-				return
-			}
-			cw.mu.Lock()
-			superseded := cw.epoch != myEpoch || cw.down
-			cw.mu.Unlock()
-			if superseded {
-				log.Printf("canary: exit superseded during unmute retry; mute left to the newer entry")
 				return
 			}
 		}
