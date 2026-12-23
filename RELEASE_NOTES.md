@@ -1,3 +1,12 @@
+# pulsemon v1.6.2
+
+## What's new
+
+### Settings layout
+- The version/update card leads the Settings modal; the gateway canary moves to the bottom. Pure layout reorder — no behavior change.
+
+Same settings, better order.
+
 # pulsemon v1.6.1
 
 ## What's new
