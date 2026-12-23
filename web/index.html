@@ -335,6 +335,19 @@
         <i class="ph-bold ph-pause"></i> Maintenance Mode is active — all probes are paused.
       </div>
 
+      <!-- Version / Update check -->
+      <div class="border border-surface-800 rounded-lg px-3 py-2.5 bg-surface-950/40">
+        <div class="flex items-center justify-between">
+          <span class="font-semibold text-slate-200 flex items-center gap-1.5">
+            <i class="ph-bold ph-git-branch text-slate-400"></i> Version
+          </span>
+          <button id="ver-refresh" data-act="checkUpdate" data-args="[true]" title="Re-check for updates now" class="p-1 rounded text-slate-500 hover:text-white transition"><i class="ph ph-arrows-clockwise"></i></button>
+        </div>
+        <div id="ver-body" class="mt-1.5 flex items-center justify-between text-[12px] font-mono text-slate-400">
+          <span>checking…</span><span>—</span>
+        </div>
+      </div>
+
       <!-- Maintenance (admin-only: PUT /api/settings + /api/maintenance-windows) -->
       <div id="maint-section" class="border border-surface-800 rounded-lg bg-surface-950/40 overflow-hidden">
         <div id="maint-row" class="flex items-center justify-between px-3 py-2.5">
@@ -392,35 +405,6 @@
             <div id="sched-tz" class="hidden text-[10px] text-slate-600 font-mono"></div>
             <div id="sched-err" class="hidden text-[11px] text-bad font-mono"></div>
           </form>
-        </div>
-      </div>
-
-      <!-- Gateway canary: path-down detection. Empty = auto-derive the
-           default gateway; an IPv4 address pins the target; "off"
-           disables the canary (sensor errors stay sensor faults). -->
-      <div id="canary-section" class="border border-surface-800 rounded-lg px-3 py-2.5 bg-surface-950/40 space-y-2">
-        <div class="flex items-center justify-between">
-          <span class="font-semibold text-slate-200 flex items-center gap-1.5">
-            <i class="ph-bold ph-network text-slate-400"></i> Gateway canary
-          </span>
-        </div>
-        <p class="text-[11px] text-slate-500">When a sensor errors, pulsemon pings its default gateway: a dead gateway means pulsemon's own path is down, not the sensor's. Leave empty to auto-derive the gateway, set an IPv4 address to pin it, or set <span class="font-mono text-slate-300">off</span> to disable the canary.</p>
-        <div class="flex items-center gap-2">
-          <input id="f-canary-target" type="text" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="auto (empty)" class="flex-1 min-w-0 bg-surface-950 border border-surface-800 rounded-lg px-3 py-1.5 text-[12px] font-mono text-slate-200 focus:outline-none focus:border-ok/60">
-          <button type="button" data-act="saveCanaryTarget" class="px-3 py-1.5 rounded-lg bg-ok/15 border border-ok/40 text-ok hover:bg-ok/25 text-[12px] font-semibold shrink-0">Save</button>
-        </div>
-      </div>
-
-      <!-- Version / Update check -->
-      <div class="border border-surface-800 rounded-lg px-3 py-2.5 bg-surface-950/40">
-        <div class="flex items-center justify-between">
-          <span class="font-semibold text-slate-200 flex items-center gap-1.5">
-            <i class="ph-bold ph-git-branch text-slate-400"></i> Version
-          </span>
-          <button id="ver-refresh" data-act="checkUpdate" data-args="[true]" title="Re-check for updates now" class="p-1 rounded text-slate-500 hover:text-white transition"><i class="ph ph-arrows-clockwise"></i></button>
-        </div>
-        <div id="ver-body" class="mt-1.5 flex items-center justify-between text-[12px] font-mono text-slate-400">
-          <span>checking…</span><span>—</span>
         </div>
       </div>
 
@@ -515,6 +499,22 @@
             <button data-act="logoutAuth" class="px-2.5 py-1 rounded-lg bg-surface-800 border border-surface-700 text-slate-300 hover:text-white text-[11px] font-mono">Sign Out</button>
             <button id="auth-disable-btn" data-act="confirmDisableAuth" class="px-2.5 py-1 rounded-lg bg-bad/10 border border-bad/30 text-bad hover:bg-bad/20 text-[11px] font-mono">Disable Auth</button>
           </div>
+        </div>
+      </div>
+
+      <!-- Gateway canary: path-down detection. Empty = auto-derive the
+           default gateway; an IPv4 address pins the target; "off"
+           disables the canary (sensor errors stay sensor faults). -->
+      <div id="canary-section" class="border border-surface-800 rounded-lg px-3 py-2.5 bg-surface-950/40 space-y-2">
+        <div class="flex items-center justify-between">
+          <span class="font-semibold text-slate-200 flex items-center gap-1.5">
+            <i class="ph-bold ph-network text-slate-400"></i> Gateway canary
+          </span>
+        </div>
+        <p class="text-[11px] text-slate-500">When a sensor errors, pulsemon pings its default gateway: a dead gateway means pulsemon's own path is down, not the sensor's. Leave empty to auto-derive the gateway, set an IPv4 address to pin it, or set <span class="font-mono text-slate-300">off</span> to disable the canary.</p>
+        <div class="flex items-center gap-2">
+          <input id="f-canary-target" type="text" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="auto (empty)" class="flex-1 min-w-0 bg-surface-950 border border-surface-800 rounded-lg px-3 py-1.5 text-[12px] font-mono text-slate-200 focus:outline-none focus:border-ok/60">
+          <button type="button" data-act="saveCanaryTarget" class="px-3 py-1.5 rounded-lg bg-ok/15 border border-ok/40 text-ok hover:bg-ok/25 text-[12px] font-semibold shrink-0">Save</button>
         </div>
       </div>
 
