@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -915,4 +916,105 @@ func TestM26WatchdogUnitStopWiring(t *testing.T) {
 	if iStop >= 0 && strings.Index(srcA[iStop:], "removeStalePreUpdateBackup()") < 0 {
 		t.Error("no stale-backup sweep follows stopWatchdog() — the failure path's ordering contract is gone (m26)")
 	}
+}
+
+// TestUserBusEnvWiredAtWatchdogSites pins MAJ-7: every user-bus exec on
+// the update path injects XDG_RUNTIME_DIR when the caller lacks it.
+// userBusEnv was wired only into systemctlActive/runRestart — the
+// watchdog spawn, the DB-rollback stop/state probes, and the unit stopper
+// stayed dead on lingering user-unit installs.
+// History: docs/DECISIONS.md → user-bus-env-all-sites
+func TestUserBusEnvWiredAtWatchdogSites(t *testing.T) {
+	wantXDG := "XDG_RUNTIME_DIR=/run/user/" + strconv.Itoa(os.Getuid())
+	t.Setenv("XDG_RUNTIME_DIR", "")
+
+	t.Run("spawn", func(t *testing.T) {
+		exe := c1Fixture(t)
+		cmd := buildWatchdogCommand(exe, "user", "pw-unit")
+		found := false
+		for _, e := range cmd.Env {
+			if e == wantXDG {
+				found = true
+			}
+		}
+		if !found {
+			t.Fatalf("user-bus spawn env missing %q: %v", wantXDG, cmd.Env)
+		}
+		cmd = buildWatchdogCommand(exe, "", "pw-unit")
+		for _, e := range cmd.Env {
+			if strings.HasPrefix(e, "XDG_RUNTIME_DIR=") {
+				t.Fatalf("non-user spawn must not inject %q: %v", wantXDG, cmd.Env)
+			}
+		}
+	})
+
+	if runtime.GOOS != "linux" {
+		t.Skip("Linux-only: the fake systemctl is a POSIX sh script and these sites are Linux user-bus semantics")
+	}
+	probe := filepath.Join(t.TempDir(), "probe")
+	script := filepath.Join(t.TempDir(), "systemctl")
+	if err := os.WriteFile(script, []byte("#!/bin/sh\n"+
+		"if [ -n \"$XDG_RUNTIME_DIR\" ]; then echo xdg=1 >> \"$PROBE\"; else echo xdg=0 >> \"$PROBE\"; fi\n"+
+		"echo \"$*\" >> \"$PROBE\"\n"+
+		"case \"$*\" in *is-active*) echo active ;; esac\n"+
+		"exit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	oldPath := systemctlPath
+	systemctlPath = func() string { return script }
+	t.Cleanup(func() { systemctlPath = oldPath })
+	t.Setenv("PROBE", probe)
+
+	readProbe := func(t *testing.T) string {
+		t.Helper()
+		b, err := os.ReadFile(probe)
+		if err != nil {
+			t.Fatalf("probe unreadable: %v", err)
+		}
+		return string(b)
+	}
+	truncateProbe := func(t *testing.T) {
+		t.Helper()
+		if err := os.WriteFile(probe, nil, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	t.Run("stopForRestore user bus", func(t *testing.T) {
+		truncateProbe(t)
+		if err := stopForRestoreFn("user"); err != nil {
+			t.Fatalf("stop: %v", err)
+		}
+		got := readProbe(t)
+		if !strings.Contains(got, "xdg=1") || !strings.Contains(got, "--user stop pulsemon") {
+			t.Fatalf("user-bus stop probe = %q, want xdg=1 + --user stop", got)
+		}
+		truncateProbe(t)
+		if err := stopForRestoreFn("system"); err != nil {
+			t.Fatalf("stop: %v", err)
+		}
+		got = readProbe(t)
+		if !strings.Contains(got, "xdg=0") || strings.Contains(got, "--user") {
+			t.Fatalf("system-bus stop probe = %q, want xdg=0 and no --user", got)
+		}
+	})
+
+	t.Run("serviceState user bus", func(t *testing.T) {
+		truncateProbe(t)
+		state, err := serviceStateFn("user")
+		if err != nil || state != "running" {
+			t.Fatalf("state = %q, err = %v, want running/nil (active mapped)", state, err)
+		}
+		if got := readProbe(t); !strings.Contains(got, "xdg=1") {
+			t.Fatalf("user-bus is-active probe = %q, want xdg=1", got)
+		}
+	})
+
+	t.Run("unitStopper user bus", func(t *testing.T) {
+		truncateProbe(t)
+		watchdogUnitStopper("pw-unit", "user")()
+		if got := readProbe(t); !strings.Contains(got, "xdg=1") {
+			t.Fatalf("user-bus unit stop probe = %q, want xdg=1", got)
+		}
+	})
 }

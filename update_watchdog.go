@@ -234,6 +234,12 @@ var stopForRestoreFn = func(bus string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), restartTimeout)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, systemctlPath(), args...)
+	// User-bus systemctl needs XDG_RUNTIME_DIR when the caller lacks it
+	// (lingering user units). History: docs/DECISIONS.md →
+	// user-bus-env-all-sites.
+	if bus == "user" {
+		cmd.Env = userBusEnv(cmd.Env)
+	}
 	cmd.WaitDelay = 2 * time.Second
 	out, err := cmd.CombinedOutput()
 	if err != nil {
@@ -277,6 +283,12 @@ var serviceStateFn = func(bus string) (string, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), activeTimeout)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, systemctlPath(), args...)
+	// User-bus systemctl needs XDG_RUNTIME_DIR when the caller lacks it
+	// (lingering user units). History: docs/DECISIONS.md →
+	// user-bus-env-all-sites.
+	if bus == "user" {
+		cmd.Env = userBusEnv(cmd.Env)
+	}
 	cmd.WaitDelay = 2 * time.Second
 	out, err := cmd.CombinedOutput()
 	state := strings.TrimSpace(string(out))
@@ -711,6 +723,11 @@ func watchdogUnitStopper(unit, bus string) func() {
 		// restart paths have, and a test's fake-systemctl seam cannot be
 		// bypassed by a host binary on PATH.
 		c := exec.CommandContext(ctx, systemctlPath(), args...)
+		// User-bus systemctl needs XDG_RUNTIME_DIR when the caller lacks
+		// it. History: docs/DECISIONS.md → user-bus-env-all-sites.
+		if bus == "user" {
+			c.Env = userBusEnv(c.Env)
+		}
 		c.WaitDelay = 2 * time.Second
 		if err := c.Run(); err != nil {
 			fmt.Fprintf(os.Stderr, "pulsemon: stopping watchdog unit %s: %v\n", unit, err)
@@ -790,7 +807,15 @@ func buildWatchdogCommand(exe, bus, unit string) *exec.Cmd {
 			}
 		}
 		prefix = append(prefix, "--", watchdogBin)
-		return exec.Command(run, append(prefix, args...)...)
+		cmd := exec.Command(run, append(prefix, args...)...)
+		// systemd-run --user reaches the user bus through the CALLER's
+		// XDG_RUNTIME_DIR: a lingering user unit spawning without it
+		// fails before any watchdog exists. History: docs/DECISIONS.md
+		// → user-bus-env-all-sites.
+		if bus == "user" {
+			cmd.Env = userBusEnv(cmd.Env)
+		}
+		return cmd
 	}
 	return exec.Command(watchdogBin, args...)
 }

@@ -11523,3 +11523,27 @@ restores md5-verified (RED_BOTH). Fixture notes: the pins drive the real
 transport, so the counting relay rides the resolver + dialer seams (the
 guard blocks loopback); the re-arm pin uses noRetrySleep — the default
 2s/10s retry schedule outlives any drain and races the assertion.
+
+## user-bus-env-all-sites — every user-bus exec on the update path injects XDG_RUNTIME_DIR (MAJ-7, 2026-12-23)
+
+**Status:** built.
+**Context:** user-bus-runtime-dir-fallback wired userBusEnv into
+systemctlActive and runRestart only. Five user-bus exec sites still omitted
+it: the watchdog spawn (systemd-run --user in buildWatchdogCommand), the
+DB-rollback stop probe (stopForRestoreFn) and state probe (serviceStateFn),
+the watchdog unit stopper (watchdogUnitStopper), and the TLS auto-restart
+helper (restartSystemdService in listener_linux.go). On a lingering
+user-unit install without XDG_RUNTIME_DIR in the service env: the watchdog
+spawn fails (the update proceeds unguarded), the rollback path fails closed
+(cannot confirm the DB is unheld), and the TLS restart returns
+200 {"restarting": true} while the detached helper dies silently.
+**Decision:** every --user systemctl/systemd-run exec applies userBusEnv
+at its own site (bus-keyed at the four watchdog sites, argv-keyed in
+restartSystemdService). The fallback decision stands; these were missed
+sites, not a policy change.
+**Pinned by:** TestUserBusEnvWiredAtWatchdogSites (spawn cmd.Env + fake
+systemctl probe for stop/state/unit-stopper, user/system controls;
+Linux-only exec arm) and TestRestartSystemdServiceUserBusGetsRuntimeDir
+(listener_linux_test.go, Linux-only file).
+**Gate:** (pending — full-package `-race` on zentest; sabotage reverts
+each site's injection → the named subtest reds.)

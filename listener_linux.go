@@ -233,7 +233,15 @@ func restartSystemdService() error {
 	var last error
 	for _, args := range [][]string{{"--user", "restart", "pulsemon"}, {"restart", "pulsemon"}} {
 		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
-		err := exec.CommandContext(ctx, systemctlPath(), args...).Run()
+		cmd := exec.CommandContext(ctx, systemctlPath(), args...)
+		// User-bus restart needs XDG_RUNTIME_DIR when the caller lacks
+		// it (lingering user units) — without it the detached helper
+		// fails silently behind a 200 {"restarting": true}. History:
+		// docs/DECISIONS.md → user-bus-env-all-sites.
+		if args[0] == "--user" {
+			cmd.Env = userBusEnv(nil)
+		}
+		err := cmd.Run()
 		cancel()
 		if err == nil {
 			return nil
