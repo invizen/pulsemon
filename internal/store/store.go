@@ -1368,6 +1368,17 @@ type SensorProbeConfig struct {
 	Target    string
 	Type      string
 	TimeoutMS int
+	// Probe-check columns (migration 18): the canary digest round probes
+	// with the sensor's real checks — a target-only config ran DNS sensors
+	// as ICMP pings and HTTP sensors without their checks, misreading
+	// path-recovery digests. History: docs/DECISIONS.md → canary-probe-checks-full-config.
+	ExpectedStatuses string
+	BodyContains     string
+	BodyNotContains  string
+	DNSServer        string
+	DNSName          string
+	DNSType          string
+	DNSExpected      string
 }
 
 // SensorProbeConfigsFor batch-reads active probe configurations in bounded
@@ -1385,7 +1396,7 @@ func (db *Store) SensorProbeConfigsFor(ctx context.Context, ids []string) (map[s
 			q[j] = "?"
 			args[j] = id
 		}
-		rows, err := db.QueryContext(ctx, "SELECT id, target, type, timeout_ms FROM sensors WHERE state = 'active' AND id IN ("+
+		rows, err := db.QueryContext(ctx, "SELECT id, target, type, timeout_ms, expected_statuses, body_contains, body_not_contains, dns_server, dns_name, dns_type, dns_expected FROM sensors WHERE state = 'active' AND id IN ("+
 			strings.Join(q, ",")+")", args...)
 		if err != nil {
 			return err
@@ -1394,11 +1405,14 @@ func (db *Store) SensorProbeConfigsFor(ctx context.Context, ids []string) (map[s
 		for rows.Next() {
 			var id, target, probeType string
 			var timeoutMS int
-			if err := rows.Scan(&id, &target, &probeType, &timeoutMS); err != nil {
+			var expStatuses, bodyContains, bodyNotContains, dnsServer, dnsName, dnsType, dnsExpected string
+			if err := rows.Scan(&id, &target, &probeType, &timeoutMS, &expStatuses, &bodyContains, &bodyNotContains, &dnsServer, &dnsName, &dnsType, &dnsExpected); err != nil {
 				log.Printf("db: sensor probe config skipping corrupt row: %v", err)
 				continue
 			}
-			out[id] = SensorProbeConfig{Target: target, Type: probeType, TimeoutMS: timeoutMS}
+			out[id] = SensorProbeConfig{Target: target, Type: probeType, TimeoutMS: timeoutMS,
+				ExpectedStatuses: expStatuses, BodyContains: bodyContains, BodyNotContains: bodyNotContains,
+				DNSServer: dnsServer, DNSName: dnsName, DNSType: dnsType, DNSExpected: dnsExpected}
 		}
 		return rows.Err()
 	}

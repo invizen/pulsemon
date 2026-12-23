@@ -1044,6 +1044,46 @@ func TestCanaryProbeRoundBounded(t *testing.T) {
 	}
 }
 
+// TestCanaryProbeRoundCarriesProbeChecks pins the MAJ-3 fix: the digest
+// round must probe each entry sensor with its FULL config — HTTP checks
+// and DNS query config included. The legacy target-only dispatch ran DNS
+// sensors as ICMP pings and HTTP sensors without their checks, misreading
+// path-recovery digests. Stubbing ONLY the config-bearing seam (with the
+// fixture's default pw.probe cleared — runProbeConfig honors it first) is
+// the discriminator: the pre-fix round never reaches probeCfg.
+func TestCanaryProbeRoundCarriesProbeChecks(t *testing.T) {
+	f := newCanaryFixture(t, false)
+	f.pw.probe = nil
+	fcSensor(t, f.db, "h1", "http-one", "active")
+	f.db.Exec(`UPDATE sensors SET type = 'http', target = 'http://192.0.2.1/', expected_statuses = '401', body_contains = 'ok' WHERE id = 'h1'`)
+	fcSensor(t, f.db, "d1", "dns-one", "active")
+	f.db.Exec(`UPDATE sensors SET type = 'dns', target = 'example.com', dns_server = '192.0.2.53', dns_name = 'example.com', dns_type = 'A' WHERE id = 'd1'`)
+	entry := []canarySensorRef{{id: "h1", name: "http-one"}, {id: "d1", name: "dns-one"}}
+	var mu sync.Mutex
+	got := map[string]sensorConfig{}
+	f.pw.probeCfg = func(ctx context.Context, c sensorConfig, timeout time.Duration) probeOutcome {
+		mu.Lock()
+		got[c.id] = c
+		mu.Unlock()
+		return probeOutcome{}
+	}
+	out := f.pw.canaryProbeRound(context.Background(), entry)
+	if len(got) != 2 {
+		t.Fatalf("probeCfg received %d configs, want 2 — the digest round is not probing with the sensor's full config", len(got))
+	}
+	h := got["h1"]
+	if h.expectedStatuses != "401" || h.bodyContains != "ok" {
+		t.Fatalf("http checks lost in digest round: expected_statuses=%q body_contains=%q", h.expectedStatuses, h.bodyContains)
+	}
+	d := got["d1"]
+	if d.dnsServer != "192.0.2.53" || d.dnsName != "example.com" || d.dnsType != "A" {
+		t.Fatalf("dns config lost in digest round: server=%q name=%q type=%q", d.dnsServer, d.dnsName, d.dnsType)
+	}
+	if len(out) != 2 {
+		t.Fatalf("fresh results = %d, want 2 — the round dropped sensors", len(out))
+	}
+}
+
 // TestCanaryProbeRoundSkipsInactive: a sensor paused mid-outage is not
 // being monitored — the round must not spend its budget probing it.
 func TestCanaryProbeRoundSkipsInactive(t *testing.T) {

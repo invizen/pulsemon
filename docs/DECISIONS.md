@@ -11404,3 +11404,28 @@ TestPatchSpikeMultNoRespawn (the no-churn contract for spike_mult kept).
 0 FAIL / DATA RACE / panic. Sabotage: Restart condition reverted to the
 8-field form → all 7 pin subtests red "Restart was not called"; restore
 md5-verified.
+
+## canary-probe-checks-full-config — the canary digest round probes with the full sensor config (MAJ-3, 2026-12-23)
+
+**Decision:** `SensorProbeConfigsFor` reads all seven migration-18
+probe-check columns, and `canaryProbeRound` dispatches via
+`runProbeConfig` with a spawn-shaped `sensorConfig` — never the legacy
+target-only `runProbe`.
+
+**Why:** the digest round ran DNS sensors as ICMP pings (the legacy
+dispatch falls through to the ICMP default) and HTTP sensors WITHOUT
+their checks — on path-down recovery `canaryFreshDigest` misclassified
+both (a host answering ICMP while :53 is dead reads recovered; an
+expected-401 endpoint reads still down).
+
+**Pinned by:** TestCanaryProbeRoundCarriesProbeChecks (the config-bearing
+seam captures the full config; the fixture's default pw.probe is cleared
+so the pre-fix path never reaches the seam) and
+TestSensorProbeConfigsForCarriesCheckColumns (query-level, two sensors
+with per-key discriminator values).
+
+**Gate:** full `-race` on zentest, BOTH packages — `ok pulsemon 685.664s`,
+`ok pulsemon/internal/store 16.106s`, 0 FAIL / DATA RACE / panic. Sabotage:
+store assignments blanked → store pin reds ("dns config columns lost");
+canary dispatch reverted to `runProbe` → canary pin reds ("probeCfg received
+0 configs, want 2"); restores md5-verified.

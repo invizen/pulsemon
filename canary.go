@@ -831,8 +831,9 @@ func (pw *ProbeWorker) canaryProbeRound(ctx context.Context, entry []canarySenso
 		return out
 	}
 	type canaryProbeTarget struct {
-		id, target, probeType string
-		timeout               time.Duration
+		id      string
+		cfg     sensorConfig
+		timeout time.Duration
 	}
 	targets := make([]canaryProbeTarget, 0, len(entry))
 	for _, e := range entry {
@@ -844,7 +845,21 @@ func (pw *ProbeWorker) canaryProbeRound(ctx context.Context, entry []canarySenso
 		if timeout <= 0 {
 			timeout = pingNowTimeout
 		}
-		targets = append(targets, canaryProbeTarget{id: e.id, target: cfg.Target, probeType: cfg.Type, timeout: timeout})
+		// Full config, not target-only: the digest round must probe with
+		// the sensor's real HTTP checks and DNS query config — the legacy
+		// target-only dispatch ran DNS sensors as ICMP pings and HTTP
+		// sensors without their checks, misreading path-recovery digests.
+		// History: docs/DECISIONS.md → canary-probe-checks-full-config.
+		targets = append(targets, canaryProbeTarget{id: e.id, cfg: sensorConfig{
+			id: e.id, target: cfg.Target, probeType: cfg.Type,
+			expectedStatuses: cfg.ExpectedStatuses,
+			bodyContains:     cfg.BodyContains,
+			bodyNotContains:  cfg.BodyNotContains,
+			dnsServer:        cfg.DNSServer,
+			dnsName:          cfg.DNSName,
+			dnsType:          cfg.DNSType,
+			dnsExpected:      cfg.DNSExpected,
+		}, timeout: timeout})
 	}
 	workers := min(len(targets), canaryRoundConcurrency)
 	if workers == 0 {
@@ -874,7 +889,7 @@ func (pw *ProbeWorker) canaryProbeRound(ctx context.Context, entry []canarySenso
 							log.Printf("canary: digest round panic on sensor %s: %v", target.id, r)
 						}
 					}()
-					o := pw.runProbe(roundCtx, target.probeType, target.target, target.timeout)
+					o := pw.runProbeConfig(roundCtx, target.cfg, target.timeout)
 					if roundCtx.Err() != nil {
 						return // a cancelled result is an artifact, not a measurement
 					}
