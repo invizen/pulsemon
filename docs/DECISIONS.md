@@ -11489,3 +11489,37 @@ TestProbeHTTPCheckedBodyChecks and TestProbeHTTPCheckedStatusAllowlist
 slow-body pin reds ("needle arriving late: want up, got lost");
 bodyErr guard disabled → reset pin reds ("false-UP on discarded read
 error"); restores md5-verified (RED_BOTH).
+
+## probe-write-fail-alert-direct — storage-failure alerts bypass the sensor-status gates and re-arm on retryable delivery (MAJ-6, 2026-12-23)
+
+**Decision:** fireProbeWriteFailAlert delivers via deliverSystemAlert —
+resolveDestinations + parallel deliverOne, no stormAdmit, no alertsEnabled
+gate, no per-sensor FIFO — and clears the episode latch when the combined
+outcome is deliveryRetryable.
+
+**Why:** the original wiring rode sendAlert → sendWebhook, whose rails drop
+the alert during DND/canary path-down/maintenance (sendWebhookDeliver's
+alertsEnabled check) and whenever alert_scope is tags/sensors (the
+synthetic "pulsemon" identity is in no filter) — while the latch comment
+and the probe-write-fail-alert decision both say a storage failure is a
+different failure class that DND must not mute. The latch also only reset
+on a successful probe INSERT, so one transient delivery error consumed the
+one-shot for the entire episode. Resolves the [CONFLICTS:
+probe-write-fail-alert] tag: the decision stands; the sendAlert routing
+violated it.
+
+**Pinned by:** TestProbeWriteFailAlertDeliversDuringDND,
+TestProbeWriteFailAlertDeliversScopedOut,
+TestProbeWriteFailAlertRetryableRearmsLatch, and
+TestProbeWriteFailAlertDirectDeliversOnce (all drive the real
+fireProbeWriteFailAlert — the seam-stub pins in the same file never
+exercised the delivery path), plus the existing
+TestProbeWriteFailAlertOneShotPerEpisode (seam arm, re-run green).
+
+**Gate:** full-package `-race` on zentest — `ok pulsemon 679.169s`,
+0 FAIL / DATA RACE / panic. Sabotage: delivery re-routed through
+sendAlert → DND pin reds; latch re-arm removed → re-arm pin reds;
+restores md5-verified (RED_BOTH). Fixture notes: the pins drive the real
+transport, so the counting relay rides the resolver + dialer seams (the
+guard blocks loopback); the re-arm pin uses noRetrySleep — the default
+2s/10s retry schedule outlives any drain and races the assertion.

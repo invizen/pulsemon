@@ -575,6 +575,38 @@ func (pw *ProbeWorker) sendWebhookDeliver(id, name, target, oldState, state stri
 	return combineOutcomes(outs)
 }
 
+// deliverSystemAlert delivers a worker-level system alert (no sensor) to
+// every active provider IN PARALLEL, reusing the per-provider transport
+// (deliverOne + cards) but NOT the sensor-status gates: no storm admission
+// (one alert per episode is not storm material), no alertsEnabled check
+// (DND/canary/maintenance mute sensor flake, not storage failure — the
+// probe-write-fail-alert decision), and no per-sensor FIFO (there is no
+// sensor). Outcome semantics match sendWebhookDeliver.
+// History: docs/DECISIONS.md → probe-write-fail-alert-direct.
+func (pw *ProbeWorker) deliverSystemAlert(name, target, oldState, state string) deliveryOutcome {
+	dests, ok := deliverDestinations(pw)
+	if !ok {
+		log.Printf("alert: provider list unreadable — system alert not delivered")
+		return deliveryRetryable
+	}
+	var wg sync.WaitGroup
+	outs := make([]deliveryOutcome, len(dests))
+	for i := range outs {
+		outs[i] = deliveryRetryable
+	}
+	for i := range dests {
+		d := dests[i]
+		wg.Add(1)
+		go func(i int, d dest) {
+			defer wg.Done()
+			defer alertPanicRecovered("deliver-system-" + d.p.Kind)
+			outs[i] = pw.deliverOne(d, name, target, oldState, state, 0, false)
+		}(i, d)
+	}
+	wg.Wait()
+	return combineOutcomes(outs)
+}
+
 // deliverOne sends one alert to one provider and reports success. The dest
 // carries everything resolved up front in resolveDestinations (URL and, for
 // telegram, the chat_id) — deliverOne must not re-read settings live: a

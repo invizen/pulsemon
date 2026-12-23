@@ -1998,12 +1998,14 @@ var probeInsertSeam func() error
 const probeWriteFailThresholdSec = 120
 
 // probeWriteFailAlertSeam replaces the write-fail alert delivery so a pin
-// can count firings without a provider. Production: nil = sendAlert with
-// a synthetic sensor identity. The delivery rails are sensor-status shaped
-// (id/name/target/state cards); a worker-level condition rides them as a
-// pseudo-sensor card rather than growing a second transport — the
-// "since" detail lives in healthz + logs.
-// History: docs/DECISIONS.md → probe-write-fail-alert
+// can count firings without a provider. Production: nil = deliverSystemAlert
+// with a synthetic sensor identity ("pulsemon" / "probe storage"). The
+// per-provider TRANSPORT (deliverOne + cards) is shared with sensor alerts;
+// the sensor-status GATES (storm admission, DND/canary mute, per-sensor
+// FIFO) are deliberately not — see fireProbeWriteFailAlert. The "since"
+// detail lives in healthz + logs.
+// History: docs/DECISIONS.md → probe-write-fail-alert,
+// probe-write-fail-alert-direct
 var probeWriteFailAlertSeam func()
 
 func (pw *ProbeWorker) fireProbeWriteFailAlert() {
@@ -2012,8 +2014,16 @@ func (pw *ProbeWorker) fireProbeWriteFailAlert() {
 		return
 	}
 	// Synthetic identity: oldState == state (not a transition — the
-	// condition IS the alert). Delivery gates/retry come from the rails.
-	pw.sendAlert("pulsemon", "pulsemon", "probe storage", "error", "error", 0)
+	// condition IS the alert). Delivery bypasses the sensor-status gates:
+	// the decision says a storage failure is a different failure class
+	// than sensor flake, so DND/canary/scope must not mute it. A retryable
+	// delivery failure re-arms the episode latch instead of permanently
+	// consuming the one-shot.
+	// History: docs/DECISIONS.md → probe-write-fail-alert-direct.
+	out := pw.deliverSystemAlert("pulsemon", "probe storage", "error", "error")
+	if out == deliveryRetryable {
+		pw.probeWriteFailAlerted.Store(false)
+	}
 }
 
 func (pw *ProbeWorker) doProbe(ctx context.Context, c sensorConfig) {
