@@ -11329,3 +11329,28 @@ visibility + `required` per type, and dns submit deriving
 
 **Gate:** `node --check web/app.js` clean; `sensor_checks` pin
 4/4 green on zentest. UI-only change; no Go gate needed.
+
+## user-bus-runtime-dir-fallback (update_cli.go, 2026-12-23)
+
+**Decision:** `systemctlActive` and `runRestart` inject
+`XDG_RUNTIME_DIR=/run/user/<uid>` when the process has none, for
+user-bus invocations only; an explicitly set value is never overridden.
+
+**Why:** `systemctl --user` needs `XDG_RUNTIME_DIR` (or
+`DBUS_SESSION_BUS_ADDRESS`) to find the user bus. A service process
+started without a login session can lack both, so the in-dashboard
+update's `is-active` probe failed, `detectRestart` returned `""`, and
+the update staged the binary instead of restarting (zenweb, v1.5.5 and
+v1.6.0 rolls). systemd always places the runtime dir at
+`/run/user/<uid>`, and `systemctl --user` falls back to
+`$XDG_RUNTIME_DIR/bus` on its own, so deriving it removes the whole
+class of miss. System-bus probes get no injection.
+
+**Pinned by:** `TestSystemctlActiveInjectsRuntimeDir` — unset injects
+`/run/user/<uid>`, an explicit value is preserved, the system bus is
+untouched.
+
+**Gate:** full `-race` on zentest — `ok pulsemon 690.333s`,
+`ok pulsemon/internal/store 15.962s`, 0 FAIL / DATA RACE / panic.
+Targeted `TestSystemctlActive*` + `TestRunRestart*` battery green;
+sabotage (injection removed) reds the new pin, restore green.

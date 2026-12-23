@@ -333,6 +333,14 @@ func detectRestartSystemd() string {
 // Bounded by activeTimeout: systemctl talks to dbus, and a wedged bus
 // must not stall `pulsemon update --restart` — an unanswered probe is treated
 // as "no live service" and the safe hint is printed.
+//
+// User-bus env fallback: `systemctl --user` needs XDG_RUNTIME_DIR (or
+// DBUS_SESSION_BUS_ADDRESS) to find the user bus. A service process can
+// start without them (no login session), which made is-active fail and
+// the in-dashboard update stage instead of restarting (v1.5.5, v1.6.0
+// rolls). When XDG_RUNTIME_DIR is unset, derive /run/user/<uid> — the
+// path systemd always uses — and pass it explicitly. systemctl then
+// falls back to $XDG_RUNTIME_DIR/bus on its own.
 func systemctlActive(bus string) bool {
 	args := []string{"is-active", "pulsemon"}
 	if bus == "user" {
@@ -341,9 +349,27 @@ func systemctlActive(bus string) bool {
 	ctx, cancel := context.WithTimeout(context.Background(), activeTimeout)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, systemctlPath(), args...)
+	if bus == "user" {
+		cmd.Env = userBusEnv(cmd.Env)
+	}
 	// is-active prints "active"/"inactive"/"failed"/"unknown"; we only care
 	// about the exit code, so discard output.
 	return cmd.Run() == nil
+}
+
+// userBusEnv returns the env for a `systemctl --user` invocation, injecting
+// XDG_RUNTIME_DIR=/run/user/<uid> when the process has none (the
+// service-process-no-session case). An explicitly set value is never
+// overridden. in == nil means "inherit the process environment".
+func userBusEnv(in []string) []string {
+	if os.Getenv("XDG_RUNTIME_DIR") != "" {
+		return in
+	}
+	env := in
+	if env == nil {
+		env = os.Environ()
+	}
+	return append(env, "XDG_RUNTIME_DIR=/run/user/"+strconv.Itoa(os.Getuid()))
 }
 
 // validRestartBus reports whether bus names a bus the restart paths
@@ -400,6 +426,9 @@ func runRestart(bus string, noBlock bool) error {
 		ctx, cancel := context.WithTimeout(context.Background(), restartTimeout)
 		defer cancel()
 		cmd := exec.CommandContext(ctx, systemctlPath(), args...)
+		if bus == "user" {
+			cmd.Env = userBusEnv(cmd.Env)
+		}
 		// If systemctl (or a wrapper) leaves a child holding the output
 		// pipe, the context kill alone would not release CombinedOutput:
 		// bound the wait too.

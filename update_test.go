@@ -5096,6 +5096,53 @@ func TestSystemctlActiveBoundedByTimeout(t *testing.T) {
 	}
 }
 
+// TestSystemctlActiveInjectsRuntimeDir proves the user-bus probe survives a
+// service process started without session-bus env: with XDG_RUNTIME_DIR
+// unset, systemctlActive must inject /run/user/<uid> (the path systemd
+// always uses) so `systemctl --user is-active` can find the bus instead of
+// failing and staging the update. An explicitly set value is never
+// overridden, and the system bus gets no injection.
+func TestSystemctlActiveInjectsRuntimeDir(t *testing.T) {
+	dir := t.TempDir()
+	cap := filepath.Join(dir, "xdg.txt")
+	fake := filepath.Join(dir, "systemctl")
+	script := "#!/bin/sh\nprintf '%s' \"${XDG_RUNTIME_DIR-}\" > " + cap + "\nexit 0\n"
+	if err := os.WriteFile(fake, []byte(script), 0755); err != nil {
+		t.Fatal(err)
+	}
+	oldSP := systemctlPath
+	systemctlPath = func() string { return fake }
+	t.Cleanup(func() { systemctlPath = oldSP })
+
+	// Unset: the fallback must inject /run/user/<uid>.
+	t.Setenv("XDG_RUNTIME_DIR", "")
+	if got := systemctlActive("user"); !got {
+		t.Fatalf("systemctlActive(user) = %v, want true", got)
+	}
+	want := "/run/user/" + strconv.Itoa(os.Getuid())
+	if b, err := os.ReadFile(cap); err != nil || string(b) != want {
+		t.Fatalf("injected XDG_RUNTIME_DIR = %q (err %v), want %q", string(b), err, want)
+	}
+
+	// Explicitly set: preserved, not overridden.
+	t.Setenv("XDG_RUNTIME_DIR", "/custom/runtime")
+	if got := systemctlActive("user"); !got {
+		t.Fatalf("systemctlActive(user) = %v, want true", got)
+	}
+	if b, _ := os.ReadFile(cap); string(b) != "/custom/runtime" {
+		t.Fatalf("explicit XDG_RUNTIME_DIR overridden to %q, want /custom/runtime", string(b))
+	}
+
+	// System bus: no injection (inherits the process env as-is).
+	t.Setenv("XDG_RUNTIME_DIR", "")
+	if got := systemctlActive("system"); !got {
+		t.Fatalf("systemctlActive(system) = %v, want true", got)
+	}
+	if b, _ := os.ReadFile(cap); string(b) != "" {
+		t.Fatalf("system bus got injected XDG_RUNTIME_DIR %q, want none", string(b))
+	}
+}
+
 // TestRunRestartBoundedByTimeout proves the restart command is also bounded: a
 // fake `systemctl` that sleeps past the timeout must cause runRestart to
 // return an error promptly, not hang.
