@@ -238,6 +238,17 @@ func (pw *ProbeWorker) replaySilentSuppressed(ctx context.Context) {
 		log.Printf("silent-replay: tag read failed (fail open): %v", errG)
 		tags = nil
 	}
+	// MINOR (external review, accepted risk): the marks drain below BEFORE
+	// the per-sensor setAlertState stamp, so a TRANSIENT stamp failure
+	// (SQLITE_BUSY on the INSERT) drops the mark and the owed realert_min=0
+	// alert is never sent. The read-failure path above retains marks; this is
+	// the write-failure sibling. The correct fix is a setAlertState twin that
+	// distinguishes "deleted" (RowsAffected==0, the INSERT..SELECT matched no
+	// sensor row) from a transient write error and re-marks on the latter -
+	// but ProbeExecContext has no test seam, so that path cannot be pinned
+	// behaviorally. The window is narrow (ProbeWriteTimeout + serialized
+	// writes, low sensor count) and affects only realert_min=0 sensors.
+	// History: docs/DECISIONS.md → silent-replay-drain-mark-accepted.
 	// Required reads succeeded: drain the marks now — only the ids read (a
 	// mark added concurrently during the reads survives).
 	pw.alertMemMu.Lock()

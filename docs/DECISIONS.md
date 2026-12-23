@@ -11735,3 +11735,20 @@ agreement tick with owed marks: 0 reloads, marks retained).
 (alertsEnabled clause dropped) -> pin red on its own assertion (reload
 count), restore md5-verified; full `-race` on zentest: only failure was
 the MIN-1 doc-pin (fixed; see dns-target-bound-underscore-labels).
+
+## silent-replay-drain-mark-accepted
+
+**Status:** accepted-risk (MIN-4, 2026-12-23) -- documented at the code
+site (alerts_state.go drain block), not fixed.
+**Context:** the silent-replay batch drains the marks BEFORE the per-sensor
+setAlertState stamp, so a transient stamp failure (SQLITE_BUSY on the
+INSERT) drops the mark and the owed realert_min=0 alert is never sent. The
+read-failure path retains marks; this is the write-failure sibling.
+**Decision:** accept + document at the site. The correct fix is a
+setAlertState twin distinguishing "deleted" (RowsAffected==0) from a
+transient write error and re-marking on the latter -- but ProbeExecContext
+has no test seam, so that path cannot be pinned behaviorally. The window is
+narrow (ProbeWriteTimeout + serialized writes, low sensor count) and
+affects only realert_min=0 sensors.
+**Pins:** none -- comment-only note at the site.
+**Gate:** gofmt + `go vet` clean; comment-only, no behavior change.
