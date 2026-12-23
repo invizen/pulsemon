@@ -234,6 +234,7 @@
           <option value="http">HTTPS / HTTP</option>
           <option value="tcp">TCP / PORT</option>
           <option value="icmp">PING / ICMP</option>
+          <option value="dns">DNS / RESOLVER</option>
         </select>
         <span id="f-type-hint" class="text-[11px] text-slate-500 font-mono truncate ml-1">GETs URL — expects 2xx status code</span>
       </div>
@@ -244,6 +245,39 @@
         </label>
         <label class="text-[12px] text-slate-400 flex flex-col gap-1 font-semibold">Target <span id="f-target-hint" class="text-[10px] text-slate-500 font-normal">URL or IP</span>
           <input id="f-target" required maxlength="2048" type="text" autocomplete="off" autocapitalize="off" spellcheck="false" inputmode="url" class="url-mono bg-surface-950 border border-surface-800 rounded-lg px-3 py-1.5 text-[13px] font-mono text-slate-200 focus:outline-none focus:border-ok/60" placeholder="https://api.domain.internal">
+        </label>
+      </div>
+
+      <!-- HTTP checks (http only): empty expected-statuses = final 2xx. -->
+      <div id="f-http-checks" class="hidden grid grid-cols-1 sm:grid-cols-3 gap-3">
+        <label class="text-[12px] text-slate-400 flex flex-col gap-1 font-semibold">Expected statuses <span class="text-[10px] text-slate-500 font-normal">e.g. 200,204 — empty = 2xx</span>
+          <input id="f-expected-statuses" maxlength="200" type="text" autocomplete="off" spellcheck="false" class="bg-surface-950 border border-surface-800 rounded-lg px-3 py-1.5 text-[13px] font-mono text-slate-200 focus:outline-none focus:border-ok/60" placeholder="200,204">
+        </label>
+        <label class="text-[12px] text-slate-400 flex flex-col gap-1 font-semibold">Body must contain <span class="text-[10px] text-slate-500 font-normal">case-insensitive</span>
+          <input id="f-body-contains" maxlength="512" type="text" autocomplete="off" spellcheck="false" class="bg-surface-950 border border-surface-800 rounded-lg px-3 py-1.5 text-[13px] font-mono text-slate-200 focus:outline-none focus:border-ok/60" placeholder="e.g. &quot;ok&quot;">
+        </label>
+        <label class="text-[12px] text-slate-400 flex flex-col gap-1 font-semibold">Body must not contain <span class="text-[10px] text-slate-500 font-normal">case-insensitive</span>
+          <input id="f-body-not-contains" maxlength="512" type="text" autocomplete="off" spellcheck="false" class="bg-surface-950 border border-surface-800 rounded-lg px-3 py-1.5 text-[13px] font-mono text-slate-200 focus:outline-none focus:border-ok/60" placeholder="e.g. error">
+        </label>
+      </div>
+
+      <!-- DNS query (dns only): Target above is a display label. -->
+      <div id="f-dns-checks" class="hidden grid grid-cols-1 sm:grid-cols-2 gap-3">
+        <label class="text-[12px] text-slate-400 flex flex-col gap-1 font-semibold">DNS server <span class="text-[10px] text-slate-500 font-normal">IP, optional :port (default 53)</span>
+          <input id="f-dns-server" maxlength="253" type="text" autocomplete="off" spellcheck="false" class="bg-surface-950 border border-surface-800 rounded-lg px-3 py-1.5 text-[13px] font-mono text-slate-200 focus:outline-none focus:border-ok/60" placeholder="192.168.1.7">
+        </label>
+        <label class="text-[12px] text-slate-400 flex flex-col gap-1 font-semibold">Query name <span class="text-[10px] text-slate-500 font-normal">required</span>
+          <input id="f-dns-name" maxlength="253" type="text" autocomplete="off" spellcheck="false" class="bg-surface-950 border border-surface-800 rounded-lg px-3 py-1.5 text-[13px] font-mono text-slate-200 focus:outline-none focus:border-ok/60" placeholder="example.com">
+        </label>
+        <label class="text-[12px] text-slate-400 flex flex-col gap-1 font-semibold">Record type
+          <select id="f-dns-type" class="bg-surface-950 border border-surface-800 rounded-lg px-3 py-1.5 text-[13px] font-mono text-slate-200 focus:outline-none focus:border-ok/60">
+            <option value="A">A</option>
+            <option value="AAAA">AAAA</option>
+            <option value="TXT">TXT</option>
+          </select>
+        </label>
+        <label class="text-[12px] text-slate-400 flex flex-col gap-1 font-semibold">Answer must contain <span class="text-[10px] text-slate-500 font-normal">empty = any answer</span>
+          <input id="f-dns-expected" maxlength="512" type="text" autocomplete="off" spellcheck="false" class="bg-surface-950 border border-surface-800 rounded-lg px-3 py-1.5 text-[13px] font-mono text-slate-200 focus:outline-none focus:border-ok/60" placeholder="e.g. 192.168.1.7">
         </label>
       </div>
 

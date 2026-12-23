@@ -1155,6 +1155,22 @@ type httpProbeResult struct {
 	Err        error
 }
 
+// httpChecks is the optional per-sensor judgment layered on the final
+// response of an HTTP probe: an expected-status allowlist (empty = the
+// default final-2xx rule) and case-insensitive body substring checks,
+// evaluated against the first drainBodyCap bytes of the body. A check
+// failure is a lost probe — the same loss the status rule produces.
+// History: docs/DECISIONS.md → http-status-content-checks.
+type httpChecks struct {
+	ExpectedStatuses string
+	BodyContains     string
+	BodyNotContains  string
+}
+
+func (c httpChecks) wantsBody() bool {
+	return c.BodyContains != "" || c.BodyNotContains != ""
+}
+
 // probeHTTP performs one GET against target and classifies it. Redirects are
 // followed (capped at maxHTTPRedirects), and the FINAL status decides: 2xx =
 // success, anything else — timeout, connection error, TLS verification
@@ -1162,6 +1178,13 @@ type httpProbeResult struct {
 // loss that drives the card's loss%, sparkline, and status state, exactly as
 // an ICMP loss does).
 func probeHTTP(ctx context.Context, target string, timeout time.Duration, cert *certTracker) httpProbeResult {
+	return probeHTTPChecked(ctx, target, timeout, cert, httpChecks{})
+}
+
+// probeHTTPChecked is probeHTTP with the per-sensor httpChecks applied to
+// the final response (see httpChecks). The zero httpChecks preserves the
+// historical behavior exactly: final 2xx, body drained and discarded.
+func probeHTTPChecked(ctx context.Context, target string, timeout time.Duration, cert *certTracker, checks httpChecks) httpProbeResult {
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	// Per-probe redirect pin map: CheckRedirect records each cross-host
@@ -1425,7 +1448,19 @@ func probeHTTP(ctx context.Context, target string, timeout time.Duration, cert *
 	// short hard bound. History:
 	// docs/DECISIONS.md -> m-batch-20261214-m8-bounded-body-drain,
 	// docs/DECISIONS.md → n3-protocol-parsing-edges.
-	if (resp.Request == nil || !resp.Request.Close) && resp.ContentLength <= drainBodyCap {
+	//
+	// When the sensor carries body checks the read is CAPTURED instead
+	// of discarded — up to drainBodyCap+1 bytes, same 250 ms bound, and
+	// regardless of resp.Request.Close / ContentLength: the checks need
+	// the first drainBodyCap bytes of the final body, so an over-cap or
+	// closing response is still sampled (a needle past the cap is
+	// invisible to the check — by design, not by accident).
+	var bodySample []byte
+	if checks.wantsBody() {
+		bound := time.AfterFunc(250*time.Millisecond, cancel)
+		bodySample, _ = io.ReadAll(io.LimitReader(resp.Body, drainBodyCap+1))
+		bound.Stop()
+	} else if (resp.Request == nil || !resp.Request.Close) && resp.ContentLength <= drainBodyCap {
 		// Abort via the request context's cancel — net/http's
 		// concurrency-safe body-cancel path — NOT a concurrent
 		// resp.Body.Close(): a compressed body is a *gzip.Reader (no
@@ -1484,7 +1519,10 @@ func probeHTTP(ctx context.Context, target string, timeout time.Duration, cert *
 	}
 
 	code := resp.StatusCode
-	up := code >= 200 && code <= 299
+	up := httpStatusUp(code, checks.ExpectedStatuses)
+	if up && checks.wantsBody() {
+		up = httpBodyChecksPass(bodySample, checks)
+	}
 	return httpProbeResult{
 		Elapsed:    rtt,
 		Lost:       !up,
@@ -1493,6 +1531,42 @@ func probeHTTP(ctx context.Context, target string, timeout time.Duration, cert *
 		CertExpiry: certExp,
 		Err:        nil,
 	}
+}
+
+// httpStatusUp judges the final status against the sensor's allowlist.
+// Empty allowlist = the default final-2xx rule. A stored allowlist that
+// fails to parse (save-time validation should prevent it; a hand-edited
+// DB row is the only source) judges NOTHING up — a corrupt check must
+// fail the probe, never silently revert to 2xx.
+// History: docs/DECISIONS.md → http-status-content-checks.
+func httpStatusUp(code int, expectedStatuses string) bool {
+	allow, err := parseExpectedStatuses(expectedStatuses)
+	if err != nil {
+		return false
+	}
+	if len(allow) == 0 {
+		return code >= 200 && code <= 299
+	}
+	for _, n := range allow {
+		if n == code {
+			return true
+		}
+	}
+	return false
+}
+
+// httpBodyChecksPass evaluates the case-insensitive substring checks
+// against the captured first-drainBodyCap bytes of the body. A missing
+// body_contains or a present body_not_contains fails the probe.
+func httpBodyChecksPass(body []byte, checks httpChecks) bool {
+	lower := strings.ToLower(string(body))
+	if checks.BodyContains != "" && !strings.Contains(lower, strings.ToLower(checks.BodyContains)) {
+		return false
+	}
+	if checks.BodyNotContains != "" && strings.Contains(lower, strings.ToLower(checks.BodyNotContains)) {
+		return false
+	}
+	return true
 }
 
 // certNotAfterFromErr walks a failed handshake's error chain for the

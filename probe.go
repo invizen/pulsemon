@@ -386,16 +386,25 @@ type sensorConfig struct {
 	sk     int64
 	name   string
 	target string
-	// probeType is the probe transport: "icmp" (default), "http", or
-	// "tcp". It
+	// probeType is the probe transport: "icmp" (default), "http",
+	// "tcp", or "dns". It
 	// decides which probe runProbe dispatches to; everything downstream
 	// (status derivation, loss/jitter, sparkline, alerts) is type-agnostic.
 	probeType string
-	tags      []string
-	intervalS int
-	timeoutMS int
-	lossWarn  int
-	downAfter int
+	// HTTP probe checks (http only) and DNS probe config (dns only).
+	// Empty = default behavior (final 2xx; no DNS query config).
+	expectedStatuses string
+	bodyContains     string
+	bodyNotContains  string
+	dnsServer        string
+	dnsName          string
+	dnsType          string
+	dnsExpected      string
+	tags             []string
+	intervalS        int
+	timeoutMS        int
+	lossWarn         int
+	downAfter        int
 	// probeBroken is set by doProbe on its per-probe copy of the config when
 	// THIS probe could not be attempted because the ICMP engine itself is
 	// unusable (see PingResult.Broken). deriveStatus reads it so a dead probe
@@ -416,6 +425,13 @@ type ProbeWorker struct {
 	// parallel. Nil means "use the real transport" (realProbeTarget), so a
 	// bare &ProbeWorker{} literal probes for real.
 	probe probeFunc
+
+	// probeCfg is the config-bearing transport seam (HTTP checks, DNS
+	// config). Nil means "use the real transport"
+	// (realProbeTargetConfig). Tests that stub only pw.probe keep the
+	// legacy type/target dispatch; runProbeConfig prefers pw.probe so
+	// those stubs still drive doProbe/PingNow unchanged.
+	probeCfg probeConfigFunc
 
 	// spawnedIDs records every id this worker has ever spawned a loop for,
 	// so syncSensors can tell a FIRST spawn (process start, brand-new
@@ -886,7 +902,7 @@ func (pw *ProbeWorker) syncSensors(ctx context.Context) {
 	// drops their loop + state explicitly (what the vanished pass did
 	// implicitly when they were filtered out) and records wasPaused, so the
 	// first spawn after a resume is capped like any other respawn.
-	rows, err := pw.db.QueryContext(ctx, `SELECT id, sk, name, target, type, interval_s, timeout_ms, loss_warn, down_after, state
+	rows, err := pw.db.QueryContext(ctx, `SELECT id, sk, name, target, type, interval_s, timeout_ms, loss_warn, down_after, expected_statuses, body_contains, body_not_contains, dns_server, dns_name, dns_type, dns_expected, state
 		FROM sensors WHERE state IN ('active', 'paused')`)
 	if err != nil {
 		log.Printf("ProbeWorker: failed to query sensors: %v", err)
@@ -906,7 +922,7 @@ func (pw *ProbeWorker) syncSensors(ctx context.Context) {
 	partial := false
 	for rows.Next() {
 		var c activeCfg
-		if err := rows.Scan(&c.id, &c.sk, &c.name, &c.target, &c.probeType, &c.intervalS, &c.timeoutMS, &c.lossWarn, &c.downAfter, &c.state); err != nil {
+		if err := rows.Scan(&c.id, &c.sk, &c.name, &c.target, &c.probeType, &c.intervalS, &c.timeoutMS, &c.lossWarn, &c.downAfter, &c.expectedStatuses, &c.bodyContains, &c.bodyNotContains, &c.dnsServer, &c.dnsName, &c.dnsType, &c.dnsExpected, &c.state); err != nil {
 			log.Printf("ProbeWorker: skipping unreadable sensor row: %v", err)
 			partial = true
 			continue
@@ -1668,12 +1684,14 @@ func (pw *ProbeWorker) PingNow(ctx context.Context, id string) (probeOutcome, er
 		pw.mu.Unlock()
 	}()
 
-	var target, probeType, state string
-	var timeoutMS int
+	var cfg sensorConfig
+	var state string
 	var sk int64
-	if err := pw.db.QueryRowContext(ctx, "SELECT target, type, timeout_ms, state, sk FROM sensors WHERE id = ?", id).Scan(&target, &probeType, &timeoutMS, &state, &sk); err != nil {
+	if err := pw.db.QueryRowContext(ctx, "SELECT target, type, timeout_ms, state, sk, expected_statuses, body_contains, body_not_contains, dns_server, dns_name, dns_type, dns_expected FROM sensors WHERE id = ?", id).Scan(&cfg.target, &cfg.probeType, &cfg.timeoutMS, &state, &sk, &cfg.expectedStatuses, &cfg.bodyContains, &cfg.bodyNotContains, &cfg.dnsServer, &cfg.dnsName, &cfg.dnsType, &cfg.dnsExpected); err != nil {
 		return probeOutcome{}, err // sql.ErrNoRows for an unknown sensor
 	}
+	cfg.id = id
+	timeoutMS := cfg.timeoutMS
 	if state == "deleting" {
 		// The DELETE handler marks the row 'deleting' before cascading the
 		// probe/event rows — a window of seconds for a 5s sensor. A pulse
@@ -1703,7 +1721,7 @@ func (pw *ProbeWorker) PingNow(ctx context.Context, id string) (probeOutcome, er
 	if timeout <= 0 {
 		timeout = pingNowTimeout
 	}
-	o := pw.runProbe(ctx, probeType, target, timeout)
+	o := pw.runProbeConfig(ctx, cfg, timeout)
 	// Cancelled-pulse guard: ctx is the REQUEST
 	// ctx, so a browser that closes the tab mid-pulse makes runProbe
 	// fail instantly — o is then a pure cancellation artifact, not a
@@ -1848,6 +1866,55 @@ func (pw *ProbeWorker) runProbe(ctx context.Context, probeType, target string, t
 	return realProbeTarget(ctx, probeType, target, timeout)
 }
 
+// probeConfigFunc is the config-bearing transport seam: it dispatches
+// one probe with the sensor's full config (HTTP checks, DNS query
+// config) and returns the normalized outcome.
+type probeConfigFunc func(ctx context.Context, c sensorConfig, timeout time.Duration) probeOutcome
+
+// runProbeConfig dispatches one probe with full config. The legacy
+// pw.probe seam wins when set (existing test stubs), then pw.probeCfg,
+// then the real transport.
+func (pw *ProbeWorker) runProbeConfig(ctx context.Context, c sensorConfig, timeout time.Duration) probeOutcome {
+	if pw.probe != nil {
+		return pw.probe(ctx, c.probeType, c.target, timeout)
+	}
+	if pw.probeCfg != nil {
+		return pw.probeCfg(ctx, c, timeout)
+	}
+	return realProbeTargetConfig(ctx, c, timeout)
+}
+
+// realProbeTargetConfig is the production config-bearing dispatch: the
+// same transports as realProbeTarget, plus HTTP checks and the DNS
+// sensor. ctx bounds the probe, as in realProbeTarget.
+func realProbeTargetConfig(ctx context.Context, c sensorConfig, timeout time.Duration) probeOutcome {
+	if c.probeType == "http" {
+		r := probeHTTPChecked(ctx, c.target, timeout, defaultCert, httpChecks{
+			ExpectedStatuses: c.expectedStatuses,
+			BodyContains:     c.bodyContains,
+			BodyNotContains:  c.bodyNotContains,
+		})
+		o := probeOutcome{lost: r.Lost, ip: r.IP, httpCode: r.Status, certExpiry: r.CertExpiry}
+		if !r.Lost {
+			o.rttMs = r.Elapsed.Seconds() * 1000
+		}
+		return o
+	}
+	if c.probeType == "dns" {
+		r := probeDNS(ctx, c.dnsServer, c.dnsName, c.dnsType, c.dnsExpected, timeout)
+		o := probeOutcome{lost: r.Lost, ip: r.IP}
+		if r.Err != nil {
+			o.dnsErr = r.Err.Error()
+		}
+		if !r.Lost {
+			o.rttMs = r.Elapsed.Seconds() * 1000
+		}
+		return o
+	}
+	// tcp / icmp share the legacy dispatch (no extra config).
+	return realProbeTarget(ctx, c.probeType, c.target, timeout)
+}
+
 // realProbeTarget is the production probeFunc: it dispatches one probe to
 // the sensor's transport. ctx bounds the probe (DNS + transport) so a
 // cancelled probe — shutdown, sensor removed, sensor reconfigured — aborts
@@ -1973,7 +2040,7 @@ func (pw *ProbeWorker) doProbe(ctx context.Context, c sensorConfig) {
 	if timeout <= 0 {
 		timeout = pingNowTimeout
 	}
-	o := pw.runProbe(ctx, c.probeType, c.target, timeout)
+	o := pw.runProbeConfig(ctx, c, timeout)
 	// If the probe was cancelled in flight (stop, sensor removed or
 	// reconfigured), drop the result: writing it would record a probe for a
 	// sensor that no longer exists (FK violation) or for a config that was

@@ -40,10 +40,20 @@ type Sensor struct {
 	// renders amber (absolute red >200 ms is unchanged). Display-only —
 	// the probe worker never reads it, so PATCHing it must not respawn
 	// the probe loop.
-	SpikeMult int    `json:"spike_mult"`
-	State     string `json:"state"`  // active | paused
-	Status    string `json:"status"` // up | warning | error
-	CreatedAt string `json:"created_at"`
+	SpikeMult int `json:"spike_mult"`
+	// Probe checks. HTTP: expected-status allowlist + body substrings
+	// (empty = final-2xx rule, no body check). DNS: server/name/type/
+	// expected (target is display-only for dns sensors).
+	ExpectedStatuses string `json:"expected_statuses"`
+	BodyContains     string `json:"body_contains"`
+	BodyNotContains  string `json:"body_not_contains"`
+	DNSServer        string `json:"dns_server"`
+	DNSName          string `json:"dns_name"`
+	DNSType          string `json:"dns_type"`
+	DNSExpected      string `json:"dns_expected"`
+	State            string `json:"state"`  // active | paused
+	Status           string `json:"status"` // up | warning | error
+	CreatedAt        string `json:"created_at"`
 }
 
 // sensorCols is the canonical full-sensor column list, shared by every
@@ -51,7 +61,7 @@ type Sensor struct {
 // the column order stays in lockstep with scanSensorRow. Adding a column to
 // the sensors table means updating this list and scanSensorRow in ONE place
 // (a single source for all three SELECT sites).
-const sensorCols = "id, name, target, type, interval_s, timeout_ms, loss_warn, down_after, spike_mult, state, status, created_at"
+const sensorCols = "id, name, target, type, interval_s, timeout_ms, loss_warn, down_after, spike_mult, expected_statuses, body_contains, body_not_contains, dns_server, dns_name, dns_type, dns_expected, state, status, created_at"
 
 // sensorScanner is the narrow interface both *sql.Row and *sql.Rows satisfy,
 // so scanSensorRow serves the single-row and list queries alike.
@@ -62,7 +72,9 @@ type sensorScanner interface{ Scan(dest ...any) error }
 // full-sensor SELECT site.
 func scanSensorRow(sc sensorScanner, sn *Sensor) error {
 	return sc.Scan(&sn.ID, &sn.Name, &sn.Target, &sn.Type, &sn.IntervalS, &sn.TimeoutMS,
-		&sn.LossWarn, &sn.DownAfter, &sn.SpikeMult, &sn.State, &sn.Status, &sn.CreatedAt)
+		&sn.LossWarn, &sn.DownAfter, &sn.SpikeMult, &sn.ExpectedStatuses, &sn.BodyContains,
+		&sn.BodyNotContains, &sn.DNSServer, &sn.DNSName, &sn.DNSType, &sn.DNSExpected,
+		&sn.State, &sn.Status, &sn.CreatedAt)
 }
 
 // SensorView is what GET /api/sensors returns: sensor + window stats.
@@ -454,15 +466,22 @@ func (s *Server) handleSensors(w http.ResponseWriter, r *http.Request) {
 
 	case http.MethodPost:
 		var req struct {
-			Name      string   `json:"name"`
-			Target    string   `json:"target"`
-			Type      string   `json:"type"`
-			Tags      []string `json:"tags"`
-			IntervalS int      `json:"interval_s"`
-			TimeoutMS int      `json:"timeout_ms"`
-			LossWarn  int      `json:"loss_warn"`
-			DownAfter int      `json:"down_after"`
-			SpikeMult int      `json:"spike_mult"`
+			Name             string   `json:"name"`
+			Target           string   `json:"target"`
+			Type             string   `json:"type"`
+			Tags             []string `json:"tags"`
+			IntervalS        int      `json:"interval_s"`
+			TimeoutMS        int      `json:"timeout_ms"`
+			LossWarn         int      `json:"loss_warn"`
+			DownAfter        int      `json:"down_after"`
+			SpikeMult        int      `json:"spike_mult"`
+			ExpectedStatuses string   `json:"expected_statuses"`
+			BodyContains     string   `json:"body_contains"`
+			BodyNotContains  string   `json:"body_not_contains"`
+			DNSServer        string   `json:"dns_server"`
+			DNSName          string   `json:"dns_name"`
+			DNSType          string   `json:"dns_type"`
+			DNSExpected      string   `json:"dns_expected"`
 		}
 		dec := json.NewDecoder(r.Body)
 		dec.DisallowUnknownFields()
@@ -472,15 +491,22 @@ func (s *Server) handleSensors(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		spec := sensorSpec{
-			Name:      strings.TrimSpace(req.Name),
-			Target:    strings.TrimSpace(req.Target),
-			Type:      normalizeProbeType(req.Type),
-			Tags:      cleanTags(req.Tags),
-			IntervalS: req.IntervalS,
-			TimeoutMS: req.TimeoutMS,
-			LossWarn:  req.LossWarn,
-			DownAfter: req.DownAfter,
-			SpikeMult: req.SpikeMult,
+			Name:             strings.TrimSpace(req.Name),
+			Target:           strings.TrimSpace(req.Target),
+			Type:             normalizeProbeType(req.Type),
+			Tags:             cleanTags(req.Tags),
+			IntervalS:        req.IntervalS,
+			TimeoutMS:        req.TimeoutMS,
+			LossWarn:         req.LossWarn,
+			DownAfter:        req.DownAfter,
+			SpikeMult:        req.SpikeMult,
+			ExpectedStatuses: strings.TrimSpace(req.ExpectedStatuses),
+			BodyContains:     strings.TrimSpace(req.BodyContains),
+			BodyNotContains:  strings.TrimSpace(req.BodyNotContains),
+			DNSServer:        strings.TrimSpace(req.DNSServer),
+			DNSName:          strings.TrimSpace(req.DNSName),
+			DNSType:          strings.TrimSpace(req.DNSType),
+			DNSExpected:      strings.TrimSpace(req.DNSExpected),
 		}
 		spec.applyDefaults()
 		if err := spec.validate(); err != nil {
@@ -507,9 +533,9 @@ func (s *Server) handleSensors(w http.ResponseWriter, r *http.Request) {
 			if n >= maxSensorsCap() {
 				return errSensorCap
 			}
-			if _, err := c.ExecContext(r.Context(), `INSERT INTO sensors (id, name, target, type, interval_s, timeout_ms, loss_warn, down_after, spike_mult, state, created_at, status)
-				VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'paused', ?, 'up')`,
-				id, spec.Name, spec.Target, spec.Type, spec.IntervalS, spec.TimeoutMS, spec.LossWarn, spec.DownAfter, spec.SpikeMult, now); err != nil {
+			if _, err := c.ExecContext(r.Context(), `INSERT INTO sensors (id, name, target, type, interval_s, timeout_ms, loss_warn, down_after, spike_mult, expected_statuses, body_contains, body_not_contains, dns_server, dns_name, dns_type, dns_expected, state, created_at, status)
+				VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'paused', ?, 'up')`,
+				id, spec.Name, spec.Target, spec.Type, spec.IntervalS, spec.TimeoutMS, spec.LossWarn, spec.DownAfter, spec.SpikeMult, spec.ExpectedStatuses, spec.BodyContains, spec.BodyNotContains, spec.DNSServer, spec.DNSName, spec.DNSType, spec.DNSExpected, now); err != nil {
 				return err
 			}
 			if len(spec.Tags) > 0 {
@@ -537,6 +563,8 @@ func (s *Server) handleSensors(w http.ResponseWriter, r *http.Request) {
 			ID: id, Name: spec.Name, Target: spec.Target, Type: spec.Type, Tags: spec.Tags,
 			IntervalS: spec.IntervalS, TimeoutMS: spec.TimeoutMS,
 			LossWarn: spec.LossWarn, DownAfter: spec.DownAfter, SpikeMult: spec.SpikeMult,
+			ExpectedStatuses: spec.ExpectedStatuses, BodyContains: spec.BodyContains, BodyNotContains: spec.BodyNotContains,
+			DNSServer: spec.DNSServer, DNSName: spec.DNSName, DNSType: spec.DNSType, DNSExpected: spec.DNSExpected,
 			State: "paused", Status: "up", CreatedAt: now,
 		})
 
@@ -660,16 +688,23 @@ func (s *Server) handleSensorByID(w http.ResponseWriter, r *http.Request) {
 
 	case http.MethodPatch:
 		var req struct {
-			Name      *string   `json:"name"`
-			Target    *string   `json:"target"`
-			Type      *string   `json:"type"`
-			Tags      *[]string `json:"tags"`
-			IntervalS *int      `json:"interval_s"`
-			TimeoutMS *int      `json:"timeout_ms"`
-			LossWarn  *int      `json:"loss_warn"`
-			DownAfter *int      `json:"down_after"`
-			SpikeMult *int      `json:"spike_mult"`
-			State     *string   `json:"state"`
+			Name             *string   `json:"name"`
+			Target           *string   `json:"target"`
+			Type             *string   `json:"type"`
+			Tags             *[]string `json:"tags"`
+			IntervalS        *int      `json:"interval_s"`
+			TimeoutMS        *int      `json:"timeout_ms"`
+			LossWarn         *int      `json:"loss_warn"`
+			DownAfter        *int      `json:"down_after"`
+			SpikeMult        *int      `json:"spike_mult"`
+			State            *string   `json:"state"`
+			ExpectedStatuses *string   `json:"expected_statuses"`
+			BodyContains     *string   `json:"body_contains"`
+			BodyNotContains  *string   `json:"body_not_contains"`
+			DNSServer        *string   `json:"dns_server"`
+			DNSName          *string   `json:"dns_name"`
+			DNSType          *string   `json:"dns_type"`
+			DNSExpected      *string   `json:"dns_expected"`
 		}
 		dec := json.NewDecoder(r.Body)
 		dec.DisallowUnknownFields()
@@ -781,6 +816,45 @@ func (s *Server) handleSensorByID(w http.ResponseWriter, r *http.Request) {
 			}
 			add("state", *req.State)
 		}
+		// Probe-check fields: shape-validate the supplied values here;
+		// the type-pairing rules run in-tx against the fresh row.
+		if req.ExpectedStatuses != nil {
+			if _, err := parseExpectedStatuses(strings.TrimSpace(*req.ExpectedStatuses)); err != nil {
+				respondWithError(w, http.StatusBadRequest, err.Error())
+				return
+			}
+			add("expected_statuses", strings.TrimSpace(*req.ExpectedStatuses))
+		}
+		if req.BodyContains != nil {
+			if len([]rune(strings.TrimSpace(*req.BodyContains))) > checkTextCap {
+				respondWithError(w, http.StatusBadRequest, "body_contains must be at most 512 characters")
+				return
+			}
+			add("body_contains", strings.TrimSpace(*req.BodyContains))
+		}
+		if req.BodyNotContains != nil {
+			if len([]rune(strings.TrimSpace(*req.BodyNotContains))) > checkTextCap {
+				respondWithError(w, http.StatusBadRequest, "body_not_contains must be at most 512 characters")
+				return
+			}
+			add("body_not_contains", strings.TrimSpace(*req.BodyNotContains))
+		}
+		if req.DNSServer != nil {
+			add("dns_server", strings.TrimSpace(*req.DNSServer))
+		}
+		if req.DNSName != nil {
+			add("dns_name", strings.TrimSpace(*req.DNSName))
+		}
+		if req.DNSType != nil {
+			add("dns_type", strings.ToUpper(strings.TrimSpace(*req.DNSType)))
+		}
+		if req.DNSExpected != nil {
+			if len([]rune(strings.TrimSpace(*req.DNSExpected))) > checkTextCap {
+				respondWithError(w, http.StatusBadRequest, "dns_expected must be at most 512 characters")
+				return
+			}
+			add("dns_expected", strings.TrimSpace(*req.DNSExpected))
+		}
 		if len(sets) == 0 && req.Tags == nil {
 			respondWithError(w, http.StatusBadRequest, "no fields to update")
 			return
@@ -799,6 +873,7 @@ func (s *Server) handleSensorByID(w http.ResponseWriter, r *http.Request) {
 			ctx := r.Context()
 			var txType, txTarget string
 			var txIntervalS, txTimeoutMS, txDownAfter int
+			var txExpectedStatuses, txBodyContains, txBodyNotContains, txDNSServer, txDNSName, txDNSType, txDNSExpected string
 			// A row marked 'deleting' is mid-cascade: it is going away,
 			// and letting a PATCH ({"state":"active"} in particular) match
 			// it would race the delete and revive a sensor halfway through
@@ -807,8 +882,8 @@ func (s *Server) handleSensorByID(w http.ResponseWriter, r *http.Request) {
 			// delete's own restore (or its completion) changes a deleting
 			// row's fate.
 			scanErr := c.QueryRowContext(ctx,
-				"SELECT type, target, interval_s, timeout_ms, down_after FROM sensors WHERE id = ? AND state <> 'deleting'", id).
-				Scan(&txType, &txTarget, &txIntervalS, &txTimeoutMS, &txDownAfter)
+				"SELECT type, target, interval_s, timeout_ms, down_after, expected_statuses, body_contains, body_not_contains, dns_server, dns_name, dns_type, dns_expected FROM sensors WHERE id = ? AND state <> 'deleting'", id).
+				Scan(&txType, &txTarget, &txIntervalS, &txTimeoutMS, &txDownAfter, &txExpectedStatuses, &txBodyContains, &txBodyNotContains, &txDNSServer, &txDNSName, &txDNSType, &txDNSExpected)
 			if patchScanHook != nil {
 				scanErr = patchScanHook(scanErr)
 			}
@@ -844,12 +919,47 @@ func (s *Server) handleSensorByID(w http.ResponseWriter, r *http.Request) {
 			if req.DownAfter != nil {
 				feffDownAfter = *req.DownAfter
 			}
+			feffExpectedStatuses := txExpectedStatuses
+			if req.ExpectedStatuses != nil {
+				feffExpectedStatuses = strings.TrimSpace(*req.ExpectedStatuses)
+			}
+			feffBodyContains := txBodyContains
+			if req.BodyContains != nil {
+				feffBodyContains = strings.TrimSpace(*req.BodyContains)
+			}
+			feffBodyNotContains := txBodyNotContains
+			if req.BodyNotContains != nil {
+				feffBodyNotContains = strings.TrimSpace(*req.BodyNotContains)
+			}
+			feffDNSServer := txDNSServer
+			if req.DNSServer != nil {
+				feffDNSServer = strings.TrimSpace(*req.DNSServer)
+			}
+			feffDNSName := txDNSName
+			if req.DNSName != nil {
+				feffDNSName = strings.TrimSpace(*req.DNSName)
+			}
+			feffDNSType := txDNSType
+			if req.DNSType != nil {
+				feffDNSType = strings.TrimSpace(*req.DNSType)
+			}
+			feffDNSExpected := txDNSExpected
+			if req.DNSExpected != nil {
+				feffDNSExpected = strings.TrimSpace(*req.DNSExpected)
+			}
 			crossField := sensorSpec{
-				Target:    freshTarget,
-				Type:      freshType,
-				IntervalS: feffIntervalS,
-				TimeoutMS: feffTimeoutMS,
-				DownAfter: feffDownAfter,
+				Target:           freshTarget,
+				Type:             freshType,
+				IntervalS:        feffIntervalS,
+				TimeoutMS:        feffTimeoutMS,
+				DownAfter:        feffDownAfter,
+				ExpectedStatuses: feffExpectedStatuses,
+				BodyContains:     feffBodyContains,
+				BodyNotContains:  feffBodyNotContains,
+				DNSServer:        feffDNSServer,
+				DNSName:          feffDNSName,
+				DNSType:          feffDNSType,
+				DNSExpected:      feffDNSExpected,
 			}
 			if err := crossField.validateCrossField(); err != nil {
 				// The rule's sentinel travels inside the error
@@ -893,6 +1003,8 @@ func (s *Server) handleSensorByID(w http.ResponseWriter, r *http.Request) {
 			respondWithError(w, http.StatusBadRequest, "timeout_ms must not exceed interval_s*1000")
 		case errors.Is(patchErr, errPatchDownAfterExceedsRetention):
 			respondWithError(w, http.StatusBadRequest, "down_after × interval_s must not exceed 24h (probe retention)")
+		case errors.Is(patchErr, errPatchCheckInvalid):
+			respondWithError(w, http.StatusBadRequest, patchErr.Error())
 		case errors.Is(patchErr, errPatchNameConflict):
 			respondWithError(w, http.StatusConflict, "sensor name already exists")
 		case patchErr != nil:
@@ -1456,6 +1568,7 @@ var (
 	errPatchTimeoutExceedsInterval    = errors.New("timeout exceeds interval")
 	errPatchDownAfterExceedsRetention = errors.New("down_after × interval_s exceeds probe retention")
 	errPatchNameConflict              = errors.New("sensor name already exists")
+	errPatchCheckInvalid              = errors.New("probe check is invalid for the sensor type")
 )
 
 // patchScanHook is a TEST SEAM: when non-nil, it transforms the
@@ -1509,15 +1622,22 @@ func (s *Server) handleSensorClone(w http.ResponseWriter, r *http.Request) {
 	// numeric into its valid range; the clone starts PAUSED, so the operator
 	// reviews the normalized values before resuming it.
 	spec := sensorSpec{
-		Name:      src.Name,
-		Target:    src.Target,
-		Type:      src.Type,
-		Tags:      src.Tags,
-		IntervalS: src.IntervalS,
-		TimeoutMS: src.TimeoutMS,
-		LossWarn:  src.LossWarn,
-		DownAfter: src.DownAfter,
-		SpikeMult: src.SpikeMult,
+		Name:             src.Name,
+		Target:           src.Target,
+		Type:             src.Type,
+		Tags:             src.Tags,
+		IntervalS:        src.IntervalS,
+		TimeoutMS:        src.TimeoutMS,
+		LossWarn:         src.LossWarn,
+		DownAfter:        src.DownAfter,
+		SpikeMult:        src.SpikeMult,
+		ExpectedStatuses: src.ExpectedStatuses,
+		BodyContains:     src.BodyContains,
+		BodyNotContains:  src.BodyNotContains,
+		DNSServer:        src.DNSServer,
+		DNSName:          src.DNSName,
+		DNSType:          src.DNSType,
+		DNSExpected:      src.DNSExpected,
 	}
 	spec.clamp()
 
@@ -1616,9 +1736,9 @@ func (s *Server) handleSensorClone(w http.ResponseWriter, r *http.Request) {
 			if n >= maxSensorsCap() {
 				return errSensorCap
 			}
-			if _, err := c.ExecContext(r.Context(), `INSERT INTO sensors (id, name, target, type, interval_s, timeout_ms, loss_warn, down_after, spike_mult, state, created_at, status)
-				VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'paused', ?, 'up')`,
-				cloneID, name, spec.Target, spec.Type, spec.IntervalS, spec.TimeoutMS, spec.LossWarn, spec.DownAfter, spec.SpikeMult, now); err != nil {
+			if _, err := c.ExecContext(r.Context(), `INSERT INTO sensors (id, name, target, type, interval_s, timeout_ms, loss_warn, down_after, spike_mult, expected_statuses, body_contains, body_not_contains, dns_server, dns_name, dns_type, dns_expected, state, created_at, status)
+				VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'paused', ?, 'up')`,
+				cloneID, name, spec.Target, spec.Type, spec.IntervalS, spec.TimeoutMS, spec.LossWarn, spec.DownAfter, spec.SpikeMult, spec.ExpectedStatuses, spec.BodyContains, spec.BodyNotContains, spec.DNSServer, spec.DNSName, spec.DNSType, spec.DNSExpected, now); err != nil {
 				return err
 			}
 			if len(spec.Tags) > 0 {
@@ -1659,6 +1779,8 @@ func (s *Server) handleSensorClone(w http.ResponseWriter, r *http.Request) {
 		ID: cloneID, Name: name, Target: spec.Target, Type: spec.Type, Tags: spec.Tags,
 		IntervalS: spec.IntervalS, TimeoutMS: spec.TimeoutMS,
 		LossWarn: spec.LossWarn, DownAfter: spec.DownAfter, SpikeMult: spec.SpikeMult,
+		ExpectedStatuses: spec.ExpectedStatuses, BodyContains: spec.BodyContains, BodyNotContains: spec.BodyNotContains,
+		DNSServer: spec.DNSServer, DNSName: spec.DNSName, DNSType: spec.DNSType, DNSExpected: spec.DNSExpected,
 		State: "paused", Status: "up", CreatedAt: now,
 	})
 }

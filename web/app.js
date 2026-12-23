@@ -410,6 +410,7 @@ function fmtRtt(v) {
 
 function typeLabel(s) {
   if (s.type === 'tcp') return 'TCP';
+  if (s.type === 'dns') return 'DNS';
   if (s.type !== 'http') return 'PING';
   return /^https:/i.test(s.target || '') ? 'HTTPS' : 'HTTP';
 }
@@ -417,8 +418,8 @@ function typeLabel(s) {
 // Sensor-type tabs: derived from the types actually present in the fleet
 // (never hardcoded), stable display order, fleet-wide counts. Unknown type
 // strings still get a tab (uppercased) so nothing can go invisible.
-const TYPE_TAB_ORDER = ['icmp', 'http', 'tcp'];
-const TYPE_TAB_LABELS = { icmp: 'PING', http: 'HTTP', tcp: 'TCP' };
+const TYPE_TAB_ORDER = ['icmp', 'http', 'tcp', 'dns'];
+const TYPE_TAB_LABELS = { icmp: 'PING', http: 'HTTP', tcp: 'TCP', dns: 'DNS' };
 function typeTabs() {
   const counts = {};
   for (const s of SENSORS) {
@@ -1336,7 +1337,14 @@ function openSensorModal(id) {
     const s = SENSORS.find(x => x.id === id); if (!s) return;
     $('modal-title').textContent = 'Edit Sensor';
     $('f-id').value = s.id; $('f-name').value = s.name; $('f-target').value = s.target;
-    $('f-type').value = ['http', 'tcp'].includes(s.type) ? s.type : 'icmp';
+    $('f-type').value = ['http', 'tcp', 'dns'].includes(s.type) ? s.type : 'icmp';
+    $('f-expected-statuses').value = s.expected_statuses || '';
+    $('f-body-contains').value = s.body_contains || '';
+    $('f-body-not-contains').value = s.body_not_contains || '';
+    $('f-dns-server').value = s.dns_server || '';
+    $('f-dns-name').value = s.dns_name || '';
+    $('f-dns-type').value = ['A', 'AAAA', 'TXT'].includes(s.dns_type) ? s.dns_type : 'A';
+    $('f-dns-expected').value = s.dns_expected || '';
     onFormTypeChange();
     formTagsCache = (s.tags || []).slice();
     renderFormTags(formTagsCache);
@@ -1345,6 +1353,8 @@ function openSensorModal(id) {
     $('modal-title').textContent = 'New Sensor';
     $('f-id').value = ''; $('f-name').value = ''; $('f-target').value = '';
     $('f-type').value = 'http';
+    $('f-expected-statuses').value = ''; $('f-body-contains').value = ''; $('f-body-not-contains').value = '';
+    $('f-dns-server').value = ''; $('f-dns-name').value = ''; $('f-dns-type').value = 'A'; $('f-dns-expected').value = '';
     onFormTypeChange();
     renderFormTags([]);
     $('f-interval').value = 60; $('f-timeout').value = 1000; $('f-loss').value = 25; $('f-down').value = 2; $('f-spike').value = 5;
@@ -1360,14 +1370,20 @@ function onFormTypeChange() {
   // HTTPS URLs get silently truncated at 253.
   // History: docs/DECISIONS.md -> m-batch-20261214-m23-frontend-contract.
   $('f-target').maxLength = (t === 'http') ? 2048 : 253;
+  $('f-http-checks').classList.toggle('hidden', t !== 'http');
+  $('f-dns-checks').classList.toggle('hidden', t !== 'dns');
   if (t === 'http') {
     $('f-target-hint').textContent = 'URL (http:// or https://)';
     $('f-target').placeholder = 'https://example.com/health';
-    $('f-type-hint').textContent = 'GETs URL — marks up on 2xx status code';
+    $('f-type-hint').textContent = 'GETs URL — marks up on 2xx status code (or the expected-statuses / body checks)';
   } else if (t === 'tcp') {
     $('f-target-hint').textContent = 'host:port';
     $('f-target').placeholder = '10.0.0.5:5432';
     $('f-type-hint').textContent = 'TCP-connects — up when the port accepts a connection';
+  } else if (t === 'dns') {
+    $('f-target-hint').textContent = 'display label (query is set below)';
+    $('f-target').placeholder = 'zendns';
+    $('f-type-hint').textContent = 'Queries a resolver directly — up when the answer matches';
   } else {
     $('f-target-hint').textContent = 'IP or hostname';
     $('f-target').placeholder = '10.0.0.1';
@@ -1411,6 +1427,17 @@ async function submitSensorRun(ev) {
     interval_s: +$('f-interval').value, timeout_ms: +$('f-timeout').value,
     loss_warn: +$('f-loss').value, down_after: +$('f-down').value, spike_mult: +$('f-spike').value
   };
+  // Send all seven check fields on every save: the active type's from
+  // the form, the others as '' — switching type clears stale checks
+  // instead of leaving the server to 400 on the stored values, and a
+  // PATCH of the active type can clear a check by emptying its field.
+  body.expected_statuses = body.type === 'http' ? $('f-expected-statuses').value.trim() : '';
+  body.body_contains = body.type === 'http' ? $('f-body-contains').value.trim() : '';
+  body.body_not_contains = body.type === 'http' ? $('f-body-not-contains').value.trim() : '';
+  body.dns_server = body.type === 'dns' ? $('f-dns-server').value.trim() : '';
+  body.dns_name = body.type === 'dns' ? $('f-dns-name').value.trim() : '';
+  body.dns_type = body.type === 'dns' ? $('f-dns-type').value : '';
+  body.dns_expected = body.type === 'dns' ? $('f-dns-expected').value.trim() : '';
   const ne = nameErr(body.name);
   if (ne) { $('form-err').textContent = ne; $('form-err').classList.remove('hidden'); return; }
   try {

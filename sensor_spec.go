@@ -3,6 +3,9 @@ package main
 import (
 	"errors"
 	"fmt"
+	"net"
+	"strconv"
+	"strings"
 )
 
 // sensorSpec is the validated, default-applied form of a sensor's tunable
@@ -13,13 +16,22 @@ import (
 type sensorSpec struct {
 	Name      string
 	Target    string
-	Type      string // "icmp" | "http" | "tcp" (normalized)
+	Type      string // "icmp" | "http" | "tcp" | "dns" (normalized)
 	Tags      []string
 	IntervalS int
 	TimeoutMS int
 	LossWarn  int
 	DownAfter int
 	SpikeMult int
+	// HTTP probe checks (http only; empty = today's final-2xx rule).
+	ExpectedStatuses string
+	BodyContains     string
+	BodyNotContains  string
+	// DNS probe config (dns only; Target is display-only for dns).
+	DNSServer   string
+	DNSName     string
+	DNSType     string
+	DNSExpected string
 }
 
 // sensorBounds is the single source of truth for each numeric sensor field's
@@ -128,15 +140,50 @@ func (s *sensorSpec) validateCrossField() error {
 		if !validURL(s.Target) {
 			return &crossFieldError{"target must be an http:// or https:// URL (e.g. https://example.com/health)", errPatchTargetNotURL}
 		}
+		if _, err := parseExpectedStatuses(s.ExpectedStatuses); err != nil {
+			return &crossFieldError{err.Error(), errPatchCheckInvalid}
+		}
+		if len([]rune(s.BodyContains)) > checkTextCap || len([]rune(s.BodyNotContains)) > checkTextCap {
+			return &crossFieldError{"body_contains and body_not_contains must be at most 512 characters", errPatchCheckInvalid}
+		}
+		if s.DNSServer != "" || s.DNSName != "" || s.DNSType != "" || s.DNSExpected != "" {
+			return &crossFieldError{"dns_* fields only apply to dns sensors", errPatchCheckInvalid}
+		}
+	case "dns":
+		if s.DNSServer == "" || s.DNSName == "" || s.DNSType == "" {
+			return &crossFieldError{"dns sensors require dns_server, dns_name and dns_type", errPatchCheckInvalid}
+		}
+		if !validDNSServer(s.DNSServer) {
+			return &crossFieldError{"dns_server must be an IP address, optionally with :port (e.g. 192.168.1.7)", errPatchCheckInvalid}
+		}
+		if !validDNSName(s.DNSName) {
+			return &crossFieldError{"dns_name must be a DNS name (e.g. example.com or zendc1)", errPatchCheckInvalid}
+		}
+		s.DNSType = strings.ToUpper(strings.TrimSpace(s.DNSType))
+		if s.DNSType != "A" && s.DNSType != "AAAA" && s.DNSType != "TXT" {
+			return &crossFieldError{"dns_type must be A, AAAA or TXT", errPatchCheckInvalid}
+		}
+		if len([]rune(s.DNSExpected)) > checkTextCap {
+			return &crossFieldError{"dns_expected must be at most 512 characters", errPatchCheckInvalid}
+		}
+		if s.ExpectedStatuses != "" || s.BodyContains != "" || s.BodyNotContains != "" {
+			return &crossFieldError{"http checks only apply to http sensors", errPatchCheckInvalid}
+		}
 	case "tcp":
 		if !validTCPTarget(s.Target) {
 			// TCP and ICMP target failures share the TargetInvalid sentinel
 			// — the same fall-through as ICMP.
 			return &crossFieldError{"target must be host:port with an explicit port 1-65535 (e.g. 10.0.0.5:5432)", errPatchTargetInvalid}
 		}
+		if s.ExpectedStatuses != "" || s.BodyContains != "" || s.BodyNotContains != "" || s.DNSServer != "" || s.DNSName != "" || s.DNSType != "" || s.DNSExpected != "" {
+			return &crossFieldError{"probe checks only apply to http and dns sensors", errPatchCheckInvalid}
+		}
 	case "icmp":
 		if !validTarget(s.Target) {
 			return &crossFieldError{"target must be an IPv4 address or hostname", errPatchTargetInvalid}
+		}
+		if s.ExpectedStatuses != "" || s.BodyContains != "" || s.BodyNotContains != "" || s.DNSServer != "" || s.DNSName != "" || s.DNSType != "" || s.DNSExpected != "" {
+			return &crossFieldError{"probe checks only apply to http and dns sensors", errPatchCheckInvalid}
 		}
 	default:
 		// An unknown probe type must NOT silently be treated as icmp —
@@ -144,7 +191,7 @@ func (s *sensorSpec) validateCrossField() error {
 		// probe an unvalidated target as if it were pinged. Reject at write
 		// time with a distinct message; the sentinel maps to the generic
 		// 400 (target-invalid family) so no new sentinel is needed here.
-		return &crossFieldError{fmt.Sprintf("unknown sensor type %q — expected icmp, http or tcp", s.Type), errPatchTargetInvalid}
+		return &crossFieldError{fmt.Sprintf("unknown sensor type %q — expected icmp, http, tcp or dns", s.Type), errPatchTargetInvalid}
 	}
 	if s.TimeoutMS > s.IntervalS*1000 {
 		return &crossFieldError{"timeout_ms must not exceed interval_s*1000", errPatchTimeoutExceedsInterval}
@@ -199,6 +246,87 @@ func clampToBound(v int, field string) int {
 		return b[1]
 	}
 	return v
+}
+
+// checkTextCap bounds the free-text probe-check fields (body_contains,
+// body_not_contains, dns_expected). Substring matching is linear in the
+// haystack; the needle cap keeps a stored check from carrying a
+// page-sized payload.
+const checkTextCap = 512
+
+// parseExpectedStatuses parses the HTTP expected-status allowlist
+// ("200, 204"). Empty means "no allowlist" (the caller applies the
+// default 2xx rule). Entries must be canonical digit strings in
+// 100-599; duplicates collapse, order is preserved.
+func parseExpectedStatuses(s string) ([]int, error) {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return nil, nil
+	}
+	if len([]rune(s)) > 200 {
+		return nil, errors.New("expected_statuses must be at most 200 characters")
+	}
+	seen := make(map[int]bool)
+	var out []int
+	for _, part := range strings.Split(s, ",") {
+		p := strings.TrimSpace(part)
+		if p == "" {
+			return nil, errors.New("expected_statuses must be comma-separated status codes (e.g. 200,204)")
+		}
+		for _, r := range p {
+			if r < '0' || r > '9' {
+				return nil, fmt.Errorf("expected_statuses entry %q is not a status code", p)
+			}
+		}
+		n, err := strconv.Atoi(p)
+		if err != nil || n < 100 || n > 599 {
+			return nil, fmt.Errorf("expected_statuses entry %q must be 100-599", p)
+		}
+		if !seen[n] {
+			seen[n] = true
+			out = append(out, n)
+		}
+	}
+	if len(out) == 0 {
+		return nil, errors.New("expected_statuses must name at least one status code")
+	}
+	return out, nil
+}
+
+// validDNSServer reports whether s is an IP literal, optionally with an
+// explicit :port. Hostnames are refused: resolving the resolver's own
+// address through DNS would be circular.
+func validDNSServer(s string) bool {
+	if net.ParseIP(s) != nil {
+		return true
+	}
+	host, portStr, err := net.SplitHostPort(s)
+	if err != nil || net.ParseIP(host) == nil {
+		return false
+	}
+	return strictPort(portStr)
+}
+
+// validDNSName reports whether s is a usable DNS query name: dot-separated
+// labels of letters, digits and hyphens (no leading/trailing hyphen),
+// total ≤ 253, one trailing dot allowed. Single-label LAN names
+// ("zendc1") are valid.
+func validDNSName(s string) bool {
+	s = strings.TrimSuffix(strings.TrimSpace(s), ".")
+	if s == "" || len(s) > 253 {
+		return false
+	}
+	for _, label := range strings.Split(s, ".") {
+		if label == "" || len(label) > 63 || strings.HasPrefix(label, "-") || strings.HasSuffix(label, "-") {
+			return false
+		}
+		for _, r := range label {
+			if !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '-') {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 // validateSensorRange checks a single numeric field's range (the PATCH

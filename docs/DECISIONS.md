@@ -11241,3 +11241,67 @@ its own assertion (rename called 0 times, want 3).
 **Gate:** gofmt + `go vet ./internal/store` clean; targeted
 BackupTo pins green; full `-race` suite green on zentest
 (`pulsemon/internal/store 13.396s`, 0 FAIL/RACE); CI remains pending.
+
+## http-status-content-checks (http.go, sensor_spec.go, api_sensors.go, internal/store/store.go, probe.go, web/, 2026-12-23)
+
+**Decision:** HTTP sensors gain optional per-sensor judgment on the
+final response — an `expected_statuses` allowlist (comma-separated
+status codes) and case-insensitive `body_contains` /
+`body_not_contains` substring checks over the first 64 KiB of the
+body. Empty allowlist preserves today's final-2xx rule exactly; a
+check failure is a lost probe, so status derivation, alerts, and
+`down_after` are unchanged. When body checks are set the probe
+captures the first `drainBodyCap+1` bytes (same 250 ms bound as the
+drain) instead of discarding them; a needle past the cap is
+invisible by design. A stored allowlist that fails to parse judges
+nothing up — a corrupt check fails the probe rather than silently
+reverting to 2xx. No regex, JSON-path, or header checks in v1.
+Storage: migration 18 adds the three columns (`TEXT NOT NULL
+DEFAULT ''`, purely additive); POST/PATCH/clone carry them, and
+PATCH validates type-pairing against the fresh in-tx row so a type
+switch with stale checks 400s until the checks are cleared in the
+same PATCH. This is an extension of the existing HTTP sensor, not a
+new type.
+
+**Pinned by:** `TestParseExpectedStatuses`, `TestHTTPStatusUp`,
+`TestHTTPBodyChecksPass`, `TestProbeHTTPCheckedStatusAllowlist`,
+`TestProbeHTTPCheckedBodyChecks`, `TestSensorAPIHTTPChecksCreate`,
+`TestSensorAPIChecksPatch`, and the frontend pin
+`web/test/sensor_checks.test.mjs` (section toggling, modal
+populate/clear, submit clearing the inactive type's fields).
+Sabotage-verified: forcing `httpStatusUp` to the plain 2xx rule and
+neutering `httpBodyChecksPass` each red the respective pins on their
+own assertions.
+
+**Gate:** gofmt + `go vet` (linux + windows) clean; targeted pins
+green; full `-race` suite pending; CI remains pending.
+
+## dns-sensor (dns.go, sensor_spec.go, api_sensors.go, internal/store/store.go, probe.go, web/, 2026-12-23)
+
+**Decision:** A fourth sensor type, `dns`, verifies a resolver
+actually answers correctly — a host can be pingable while `:53` is
+dead or returning the wrong answer. The probe queries the
+configured server directly (never the system resolver, which would
+mask exactly the failure being watched) via a stdlib
+`net.Resolver` with a custom Dial, over plain UDP/TCP 53; DoH/DoT
+resolvers are out of scope. A/AAAA/TXT only, no new dependency.
+`dns_server` is an IP literal with optional `:port` (default 53;
+hostnames refused — resolving the resolver's own address would be
+circular). Empty `dns_expected` accepts any NOERROR answer with at
+least one record; otherwise at least one answer must contain it
+(case-insensitive). NXDOMAIN, SERVFAIL, timeout, no records, or an
+expected miss is a lost probe. `target` is display-only for dns
+sensors. Migration 18 adds `dns_server`, `dns_name`, `dns_type`,
+`dns_expected`; `dns_type` is stored uppercased. This reopens the
+settled ICMP/HTTP/TCP-only scope at the user's direction (2026-12-23)
+for resolver-isolation monitoring; push/heartbeat remains rejected.
+
+**Pinned by:** `TestProbeDNSA`, `TestProbeDNSAAAAAndTXT`,
+`TestProbeDNSFailures` (in-process fake UDP DNS server),
+`TestSensorAPIDNSCreate`, `TestSensorSpecDNSValidation`, and the
+frontend pin `web/test/sensor_checks.test.mjs`.
+Sabotage-verified: ignoring `dns_expected` reds the pins on their
+own assertions.
+
+**Gate:** gofmt + `go vet` (linux + windows) clean; targeted pins
+green; full `-race` suite pending; CI remains pending.

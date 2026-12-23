@@ -983,6 +983,31 @@ var schemaMigrations = []schemaMigration{
 		run: addColumnIfMissing("maintenance_windows", "purpose",
 			`ALTER TABLE maintenance_windows ADD COLUMN purpose TEXT NOT NULL DEFAULT 'maintenance'`),
 	},
+	{
+		// 18: per-sensor probe checks. HTTP sensors gain an
+		// expected-status allowlist + body substring checks; the DNS
+		// sensor type gains its own server/name/type/expected columns
+		// (target stays the sensor's display target). All default to
+		// empty, which preserves today's behavior exactly: HTTP judges
+		// final 2xx, and no DNS sensors exist yet.
+		name: "sensors probe checks",
+		run: func(db *Store, tx *sql.Tx) error {
+			for _, col := range []struct{ name, ddl string }{
+				{"expected_statuses", `ALTER TABLE sensors ADD COLUMN expected_statuses TEXT NOT NULL DEFAULT ''`},
+				{"body_contains", `ALTER TABLE sensors ADD COLUMN body_contains TEXT NOT NULL DEFAULT ''`},
+				{"body_not_contains", `ALTER TABLE sensors ADD COLUMN body_not_contains TEXT NOT NULL DEFAULT ''`},
+				{"dns_server", `ALTER TABLE sensors ADD COLUMN dns_server TEXT NOT NULL DEFAULT ''`},
+				{"dns_name", `ALTER TABLE sensors ADD COLUMN dns_name TEXT NOT NULL DEFAULT ''`},
+				{"dns_type", `ALTER TABLE sensors ADD COLUMN dns_type TEXT NOT NULL DEFAULT ''`},
+				{"dns_expected", `ALTER TABLE sensors ADD COLUMN dns_expected TEXT NOT NULL DEFAULT ''`},
+			} {
+				if err := addColumnIfMissing("sensors", col.name, col.ddl)(db, tx); err != nil {
+					return err
+				}
+			}
+			return nil
+		},
+	},
 }
 
 // schemaVersionHead is the applied-migration count a fully-migrated DB
