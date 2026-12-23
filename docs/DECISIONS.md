@@ -11717,3 +11717,21 @@ destructive-account endpoints) plus SetUserPassword/Ctx and ~13 test call
 sites -- disproportionate for this race.
 **Pins:** none -- comment-only note at the site.
 **Gate:** gofmt + `go vet` clean; comment-only, no behavior change.
+
+## silent-reconcile-defer-when-muted
+
+**Status:** built (MIN-3, 2026-12-23).
+**Context:** schedReconcileSilent's early return compared the DB state and
+the live snapshot only. When DND had ended (want="") but maintenance /
+canary path-down still muted delivery, an agreement tick with owed marks
+bypassed the return: every 30s it rewrote silent_active, reloaded settings,
+and logged a false "alerts resumed" while alerts stayed muted.
+**Decision:** the early return also requires deliverability
+(`!alertsEnabled()` clause): a muted tick defers the owed replay -- marks
+retained, no write, no reload, no log -- until a tick that can deliver.
+**Pins:** `TestSchedReconcileSilentDefersReplayWhenAlertsMuted` (muted
+agreement tick with owed marks: 0 reloads, marks retained).
+**Gate:** gofmt + `go vet .` clean; targeted pin green; sabotage
+(alertsEnabled clause dropped) -> pin red on its own assertion (reload
+count), restore md5-verified; full `-race` on zentest: only failure was
+the MIN-1 doc-pin (fixed; see dns-target-bound-underscore-labels).

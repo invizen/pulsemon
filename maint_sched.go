@@ -245,10 +245,15 @@ func (s *Server) schedReconcileSilent(ctx context.Context, active []store.MaintW
 	// snapshot wrong while the DB says "done" — the DB-only comparison
 	// wedges (every later tick sees cur == want and never retries), and
 	// alerts stay muted for the rest of the window. A mismatch retries on
-	// the next tick (the write is idempotent).
+	// next tick (the write is idempotent). The !alertsEnabled clause: when
+	// DND has ended but maintenance / canary path-down still mutes delivery,
+	// replaySilentSuppressed is a no-op that keeps the marks, so bypassing the
+	// return here would loop write+reload+"alerts resumed" every tick while
+	// alerts stay muted; defer the owed replay to a tick that can deliver.
+	// History: docs/DECISIONS.md → silent-reconcile-defer-when-muted
 	if cur == want && s.probeWorker.alertSettings().silent == wantBool &&
-		(want != "" || !s.probeWorker.hasSilentSuppressed()) {
-		return // no transition, snapshot agrees, and no replay is owed
+		(want != "" || !s.probeWorker.hasSilentSuppressed() || !s.probeWorker.alertsEnabled()) {
+		return // no transition, snapshot agrees, and replay is not deliverable now
 	}
 	if err := s.db.SetSettingCtx(ctx, silentActiveSetting, want); err != nil {
 		log.Printf("silent-sched: write state: %v", err)
