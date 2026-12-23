@@ -127,6 +127,14 @@ func fileExists(p string) bool {
 	return err == nil && !fi.IsDir()
 }
 
+// dirExists reports whether p exists AND is a directory — the stat
+// predicate for directory markers (the sd_booted marker is a directory;
+// fileExists would always answer false for it).
+func dirExists(p string) bool {
+	fi, err := os.Stat(p)
+	return err == nil && fi.IsDir()
+}
+
 // httpsAddrFor derives the TLS listen address from PULSEMON_ADDR (same
 // host, HTTPS port): ":80" → ":443", "127.0.0.1:8080" → "127.0.0.1:443",
 // "[::1]:8080" → "[::1]:443".

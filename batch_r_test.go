@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -264,7 +265,10 @@ func TestMaybeRealertMissStampGuardSourceShape(t *testing.T) {
 // TestDetectRestartSystemdSkipsWithoutMarker: the systemd-marker guard
 // comes BEFORE the is-active probes — a non-systemd host (the Docker
 // healthcheck's every-30s path) must answer "" with zero spawns. The
-// gate box has systemd, so the skip cannot be driven behaviorally here.
+// marker is a DIRECTORY on systemd hosts, so the guard must use the
+// dir predicate (fileExists's !IsDir answer is false for it and would
+// permanently disable detection); the behavioral arm proves a real
+// marker directory does not trip the guard.
 func TestDetectRestartSystemdSkipsWithoutMarker(t *testing.T) {
 	src := readSource(t, "update_cli.go")
 	i := strings.Index(src, "func detectRestartSystemd() string {")
@@ -275,13 +279,57 @@ func TestDetectRestartSystemdSkipsWithoutMarker(t *testing.T) {
 	if j := strings.Index(body[1:], "\nfunc ") + 1; j > 0 {
 		body = body[:j]
 	}
-	guard := strings.Index(body, `fileExists("/run/systemd/system")`)
+	guard := strings.Index(body, `dirExists("/run/systemd/system")`)
 	probe := strings.Index(body, "systemctlActive(")
 	if guard < 0 {
-		t.Fatal("no systemd-marker guard — the container healthcheck still execs systemctl twice per tick")
+		t.Fatal(`no dirExists("/run/systemd/system") guard — the fileExists predicate answers false for the marker DIRECTORY and would permanently disable systemd detection`)
 	}
 	if probe < 0 || guard > probe {
 		t.Fatal("marker guard must precede the is-active probes")
+	}
+
+	// Behavioral discriminator: with a REAL marker directory and a live
+	// (stubbed) service, detection must answer the bus — the pre-fix
+	// fileExists guard answered "" for the marker directory on every
+	// systemd host.
+	if runtime.GOOS != "linux" {
+		t.Skip("behavioral arm: the fake systemctl is a POSIX sh script (Linux gate only); the source needle above pins the fix everywhere")
+	}
+	if fi, err := os.Stat("/run/systemd/system"); err != nil || !fi.IsDir() {
+		t.Skip("host has no sd_booted marker directory — the non-skip path cannot be exercised here (stat checked directly, independent of the production predicate)")
+	}
+	dir := t.TempDir()
+	fake := filepath.Join(dir, "systemctl")
+	script := "#!/bin/sh\nexit 0\n"
+	if err := os.WriteFile(fake, []byte(script), 0755); err != nil {
+		t.Fatal(err)
+	}
+	oldSP := systemctlPath
+	systemctlPath = func() string { return fake }
+	t.Cleanup(func() { systemctlPath = oldSP })
+	if got := detectRestartSystemd(); got != "user" {
+		t.Fatalf("detectRestartSystemd() = %q with a live user bus and a real marker directory, want \"user\" (the marker guard must not trip on a directory)", got)
+	}
+}
+
+// TestDirExistsPredicate pins the directory stat predicate: true only for
+// an existing directory — the sd_booted marker shape. fileExists answers
+// false for it, and a bare os.Stat-error check would answer true for a
+// marker FILE shape too.
+func TestDirExistsPredicate(t *testing.T) {
+	dir := t.TempDir()
+	if !dirExists(dir) {
+		t.Fatal("dirExists(directory) = false, want true")
+	}
+	f := filepath.Join(dir, "regular")
+	if err := os.WriteFile(f, []byte("x"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if dirExists(f) {
+		t.Fatal("dirExists(regular file) = true, want false")
+	}
+	if dirExists(filepath.Join(dir, "missing")) {
+		t.Fatal("dirExists(missing path) = true, want false")
 	}
 }
 

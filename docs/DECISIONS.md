@@ -11357,3 +11357,27 @@ Targeted injection + bounded-timeout battery green; sabotage (injection
 removed) reds the pure pin, restore green. Windows split (2026-12-23):
 the CI windows job cannot exec the sh-script fake — exec arm guarded
 Linux-only, logic pinned platform-neutrally.
+
+## systemd-marker-dir-predicate — the sd_booted marker guard stats with the dir predicate (MAJ-1, 2026-12-23)
+
+**Decision:** `detectRestartSystemd`'s marker guard uses `dirExists`
+(`os.Stat` + `IsDir`), never `fileExists` (the `!IsDir` predicate), for
+`/run/systemd/system`.
+
+**Why:** the marker is a DIRECTORY on every systemd host; `fileExists`
+always answers false for it, so the guard short-circuited
+`detectRestartSystemd` to "" permanently — Linux systemd detection never
+ran (in-dashboard updates always staged; CLI restarts never detected the
+service). The r-healthcheck-no-systemctl decision (no marker, no probes)
+stands; the implementation used the wrong stat predicate.
+
+**Pinned by:** TestDetectRestartSystemdSkipsWithoutMarker (source needle
+`dirExists("/run/systemd/system")` precedes the probes; behavioral arm:
+real marker directory + stubbed active systemctl must answer the bus,
+Linux-only) and TestDirExistsPredicate (directory true, file false,
+missing false).
+
+**Gate:** full-package `-race` on zentest — `ok pulsemon 685.791s`,
+0 FAIL / DATA RACE / panic. Sabotage verified: guard reverted to
+`fileExists` → needle pin reds on its own message; `dirExists` body
+inverted → behavioral pin + predicate pin red; both restores md5-verified.
