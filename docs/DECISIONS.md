@@ -11274,7 +11274,9 @@ neutering `httpBodyChecksPass` each red the respective pins on their
 own assertions.
 
 **Gate:** gofmt + `go vet` (linux + windows) clean; targeted pins
-green; full `-race` suite pending; CI remains pending.
+green; full `-race` suite green on zentest (`pulsemon 687.656s`,
+`internal/store 15.781s`, 0 FAIL/RACE); frontend battery 91/91;
+CI green on c32b148f.
 
 ## dns-sensor (dns.go, sensor_spec.go, api_sensors.go, internal/store/store.go, probe.go, web/, 2026-12-23)
 
@@ -11304,4 +11306,6 @@ Sabotage-verified: ignoring `dns_expected` reds the pins on their
 own assertions.
 
 **Gate:** gofmt + `go vet` (linux + windows) clean; targeted pins
-green; full `-race` suite pending; CI remains pending.
+green; full `-race` suite green on zentest (`pulsemon 687.656s`,
+`internal/store 15.781s`, 0 FAIL/RACE); frontend battery 91/91;
+CI green on c32b148f.
