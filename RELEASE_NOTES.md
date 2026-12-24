@@ -1,3 +1,12 @@
+# pulsemon v1.6.4
+
+## What's new
+
+### Favicon
+- The dashboard favicon is now a bold pulse-only badge: a single EKG line on a navy tile, with a stroke thickened ~40% so it stays legible at 16px. The old arc-and-pulse mark is retired from the browser tab, the home-screen icon, and the Windows installer.
+
+Same dashboard, easier to spot in the tab bar.
+
 # pulsemon v1.6.3
 
 ## What's new
