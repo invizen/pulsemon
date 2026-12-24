@@ -1342,7 +1342,7 @@ func TestFix_M10b_TimeoutVsInterval(t *testing.T) {
 	if code != http.StatusBadRequest {
 		t.Fatalf("POST 5s+6000ms = %d, want 400: %v", code, out)
 	}
-	if msg := out["error"].(string); msg != "timeout_ms must not exceed interval_s*1000" {
+	if msg := out["error"].(string); msg != "Timeout can't be longer than the interval." {
 		t.Fatalf("POST cross-check error = %q, want the exact message", msg)
 	}
 	// Equal boundary is allowed.
@@ -1404,8 +1404,8 @@ func TestPatchCrossFieldSentinelsNotSubstrings(t *testing.T) {
 		// hostname". The sentinel routing this test pins is unchanged.
 		{"tcp target without port", `{"type":"tcp","target":"noport"}`, "target must be host:port with an explicit port"},
 		{"icmp target invalid", `{"target":"!!!"}`, "target must be an IPv4 address or hostname"},
-		{"timeout over interval", `{"interval_s":5,"timeout_ms":30000}`, "timeout_ms must not exceed interval_s*1000"},
-		{"down_after over retention", `{"interval_s":3600,"down_after":100}`, "down_after × interval_s must not exceed 24h"},
+		{"timeout over interval", `{"interval_s":5,"timeout_ms":30000}`, "Timeout can't be longer than the interval."},
+		{"down_after over retention", `{"interval_s":3600,"down_after":100}`, "'Error after' multiplied by the interval can't exceed 24 hours."},
 	}
 	for _, c := range cases {
 		code, out = do("PATCH", "/api/sensors/"+id, c.body)
@@ -1530,7 +1530,7 @@ func TestValidateRangeBeforeCrossField(t *testing.T) {
 	if code != http.StatusBadRequest {
 		t.Fatalf("POST 5s+6000ms = %d, want 400: %v", code, out)
 	}
-	if msg := out["error"].(string); msg != "timeout_ms must not exceed interval_s*1000" {
+	if msg := out["error"].(string); msg != "Timeout can't be longer than the interval." {
 		t.Fatalf("POST 5s+6000ms error = %q, want the cross-field message (range-first broke the in-range path)", msg)
 	}
 }

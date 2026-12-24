@@ -1218,6 +1218,29 @@ func applyProviderUpdateInTx(ctx context.Context, tx *sql.Tx, kind string, url *
 			}
 		}
 	}
+	if enabled != nil && *enabled {
+		// An enabled destination with no URL can never fire — refuse the
+		// state instead of storing a silently-dead provider (QA 3.3).
+		// Effective URL: the incoming value when sent, else the stored one.
+		eff := ""
+		if url != nil {
+			eff = strings.TrimSpace(*url)
+		} else {
+			key := kind + "_url"
+			if kind == "smtp" {
+				key = "smtp_host"
+			}
+			var v string
+			err := tx.QueryRowContext(ctx, "SELECT value FROM settings WHERE setting_key = ?", key).Scan(&v)
+			if err != nil && !errors.Is(err, sql.ErrNoRows) {
+				return err
+			}
+			eff = strings.TrimSpace(v)
+		}
+		if eff == "" {
+			return fmt.Errorf("%s cannot be enabled without a URL", kind)
+		}
+	}
 	if enabled != nil {
 		val := "0"
 		if *enabled {

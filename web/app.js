@@ -97,15 +97,27 @@ let authState = null;
 let meIsAdmin = true;
 function applyAdminVisibility() {
   const hide = !meIsAdmin;
-  for (const id of ['alerts-btn', 'settings-btn', 'update-pill', 'tls-panel', 'maint-section', 'canary-section', 'new-sensor-btn', 'empty-add-btn', 'clear-hist-btn', 'clear-activity-btn', 'unauth-update-row']) {
+  // update-pill is deliberately NOT in this list: checkUpdate() owns its
+  // visibility (available && !dismissed && admin). Toggling it here
+  // un-hid the badge for admins even when up to date.
+  for (const id of ['alerts-btn', 'settings-btn', 'tls-panel', 'maint-section', 'canary-section', 'new-sensor-btn', 'empty-add-btn', 'clear-hist-btn', 'clear-activity-btn', 'unauth-update-row']) {
     const el = $(id);
     if (el) el.classList.toggle('hidden', hide);
   }
+}
+function updateAccountMenu() {
+  const show = !!(authState && authState.enabled && authState.authed);
+  const menu = $('account-menu');
+  if (!menu) return;
+  menu.classList.toggle('hidden', !show);
+  menu.classList.toggle('flex', show);
+  if (show) $('account-user').textContent = authState.user || '';
 }
 function refreshAdminState() {
   if (!(authState && authState.enabled && authState.authed)) {
     meIsAdmin = true;
     applyAdminVisibility();
+    updateAccountMenu();
     return;
   }
   // The server's own status/login response carries is_admin (2026-11-25
@@ -115,6 +127,7 @@ function refreshAdminState() {
   // surface).
   meIsAdmin = !!authState.is_admin;
   applyAdminVisibility();
+  updateAccountMenu();
   // Re-render: the per-sensor mutation buttons (edit/clone/delete/pause)
   // are built in cardHtml()/renderTable() from meIsAdmin, so the grid
   // must redraw once the admin state is known — the initial render ran
@@ -263,7 +276,12 @@ async function api(path, opts) {
   if (!r.ok) {
     let msg = r.status + ' ' + r.statusText;
     try { const j = await r.json(); if (j.error) msg = j.error; } catch {}
-    throw new Error(msg);
+    const e = new Error(msg);
+    // Setup mode (no account yet): the server is UP and refusing on
+    // purpose — refresh() must show the create-account screen, not an
+    // outage banner.
+    if (r.status === 403 && msg.includes('setup required')) e.setup = true;
+    throw e;
   }
   if (r.status === 204) return null;
   return r.json();
@@ -380,17 +398,48 @@ async function refresh() {
       $('probe-banner-text').textContent = 'path down — gateway unreachable: sensors cannot be judged; alerts muted until the path returns';
       banner.classList.remove('hidden');
     } else if (hz && hz.icmp_hint) {
-      $('probe-banner-text').textContent = 'ICMP unavailable — no pings are happening: ' + hz.icmp_hint;
+      $('probe-banner-text').textContent = 'ICMP unavailable — no checks are happening: ' + hz.icmp_hint;
       banner.classList.remove('hidden');
     } else if (hz && hz.probe_error) {
-      $('probe-banner-text').textContent = 'pulsing is broken: ' + hz.probe_error;
+      $('probe-banner-text').textContent = 'checking is broken: ' + hz.probe_error;
       banner.classList.remove('hidden');
     } else {
       banner.classList.add('hidden');
     }
+    // Maintenance banner: visible to everyone; Resume is admin-only.
+    // Text follows the live counts — manually resuming one sensor during
+    // maintenance leaves maintenance_mode on (alerts stay muted), so
+    // "all checks are paused" would go stale the moment one is resumed.
+    const maintBanner = $('maint-banner-main');
+    if (maintBanner) {
+      const on = !!(hz && hz.maintenance_mode);
+      maintBanner.classList.toggle('hidden', !on);
+      if (on) {
+        const pausedN = SENSORS.filter(s => s.state === 'paused').length;
+        const txt = $('maint-banner-text');
+        if (txt) {
+          txt.textContent = pausedN === 0
+            ? 'Maintenance Mode is active — every sensor was resumed manually; alerts stay muted until Resume All.'
+            : pausedN === SENSORS.length
+              ? 'Maintenance Mode is active — all checks are paused.'
+              : 'Maintenance Mode is active — ' + pausedN + ' of ' + SENSORS.length + ' checks paused.';
+        }
+      }
+      const resumeBtn = $('maint-resume-btn');
+      if (resumeBtn) resumeBtn.classList.toggle('hidden', !meIsAdmin);
+    }
     pollRender();
   } catch (err) {
     if (err && err.auth) return; // M12: a 401 is not a server outage — the auth gate owns it
+    if (err && err.setup) {
+      // Fresh install: server is answering, it just needs its first
+      // account. Offer the create-account form instead of the outage
+      // banner; guard against re-opening (and wiping typed input) on
+      // every poll while the form is already up.
+      connFails = 0; serverDown = false; updateConnBanner();
+      if ($('acc-modal').classList.contains('hidden')) openFirstAccountDialog();
+      return;
+    }
     console.error('refresh failed', err);
     connFails++;
     serverDown = true;
@@ -879,6 +928,10 @@ function cardHtml(s) {
   const j = jitterOf(s);
   const jit = paused ? '—' : (j != null ? '±' + fmtRtt(j) : '—');
   const cert = certNote(s);
+  // An error card's RTT is the last GOOD reading (rtt_last only moves on
+  // success) — label it so a live-looking number beside ERROR isn't
+  // misread as current state.
+  const rttLabel = (!paused && s.status === 'error' && st && st.rtt_last != null) ? 'last good' : typeLabel(s);
   // Status is carried by the left rail (v1.3.2, 8d7412c) — the full-perimeter
   // border-bad/40 / border-warn/40 tint is removed so error/warn cards keep a
   // neutral outline like UP cards; only the rail is colored (demo-approved 2026-12-06).
@@ -887,7 +940,7 @@ function cardHtml(s) {
 
   return '<div data-sid="' + esc(String(s.id)) + '" class="bg-surface-900 border ' + border + ' rounded-xl p-2.5 pb-1 flex flex-col gap-2 transition hover:shadow-lg hover:shadow-black/20 ' + (paused ? 'opacity-70' : '') + '">' +
     '<div class="flex items-start justify-between gap-2">' +
-      '<div class="flex items-start gap-2 min-w-0 cursor-pointer" data-act="openInspector" ' + dataArgs(s.id) + '>' +
+      '<div class="flex items-start gap-2 min-w-0 cursor-pointer" data-act="openInspector" tabindex="0" role="button" aria-label="Details for ' + esc(s.name) + '" ' + dataArgs(s.id) + '>' +
         '<i class="ph-bold ' + m.icon + ' text-[16px] shrink-0 mt-px ' + (m.label === 'PAUSED' ? 'text-slate-500' : m.label === 'UP' ? 'text-ok' : m.label === 'WARN' ? 'text-warn' : 'text-bad') + '"></i>' +
         '<div class="min-w-0">' +
           '<div class="flex items-center gap-1.5 min-w-0">' +
@@ -905,7 +958,7 @@ function cardHtml(s) {
 
     '<div class="grid grid-cols-3 gap-2 p-2 bg-surface-950/70 rounded-lg border border-surface-800/80 font-mono text-center">' +
       '<div>' +
-        '<div class="text-[10px] text-slate-500 uppercase flex items-center justify-center gap-1">' + typeLabel(s) + ' ' + badge + '</div>' +
+        '<div class="text-[10px] text-slate-500 uppercase flex items-center justify-center gap-1">' + rttLabel + ' ' + badge + '</div>' +
         '<div class="text-[14px] font-bold mt-0.5 ' + (rttIsErr ? 'text-bad' : 'text-slate-100') + '">' + rtt + '</div>' +
       '</div>' +
       '<div class="border-x border-surface-800/80">' +
@@ -920,6 +973,10 @@ function cardHtml(s) {
 
     (cert ? cert : '') +
 
+    (!paused && s.status === 'error' && s.last_error
+      ? '<div class="text-[11px] font-mono text-bad truncate" title="' + esc(s.last_error) + '">⚠ ' + esc(s.last_error) + '</div>'
+      : '') +
+
     '<div>' +
       '<div class="flex items-center justify-between text-[11px] text-slate-500 font-mono mb-1">' +
         '<span>past 1h</span>' +
@@ -932,7 +989,7 @@ function cardHtml(s) {
     '</div>' +
 
     '<div class="flex items-end justify-between mt-auto pt-1.5 border-t border-surface-800/60">' +
-      '<button data-act="echoPing" ' + dataArgs(s.id) + ' title="Pulse Now" class="p-1.5 rounded text-slate-500 hover:text-ok transition"><i class="ph-bold ph-paper-plane-tilt text-[14px]"></i></button>' +
+      '<button data-act="echoPing" ' + dataArgs(s.id) + ' title="Run check now" class="p-1.5 rounded text-slate-500 hover:text-ok transition"><i class="ph-bold ph-paper-plane-tilt text-[14px]"></i></button>' +
       // Mutation cluster (pause/edit/clone/delete) is admin-only — the
       // server 403s these for non-admin sessions (requireAdmin); the UI
       // just hides what a regular account can't use. Pulse Now stays.
@@ -975,7 +1032,7 @@ function rowHtml(s) {
 
   return '<tr data-sid="' + esc(String(s.id)) + '" class="hover:bg-surface-850/50 transition-colors">' +
       '<td class="py-2 px-3.5"><span class="inline-flex items-center gap-1.5 ' + m.cls.split(' ')[0] + ' font-semibold"><span class="w-2 h-2 rounded-full ' + m.dot + '"></span>' + m.label + '</span></td>' +
-      '<td class="py-2 px-3.5 font-semibold text-slate-200"><span class="hover:text-ok cursor-pointer" data-act="openInspector" ' + dataArgs(s.id) + '>' + esc(s.name) + '</span><span class="ml-1.5 px-1 py-0.5 rounded text-[10px] font-mono border ' + (s.type === 'http' ? 'bg-jit/10 border-jit/30 text-jit' : 'bg-surface-800 border-surface-700 text-slate-500') + '">' + typeLabel(s) + '</span></td>' +
+      '<td class="py-2 px-3.5 font-semibold text-slate-200"><span class="hover:text-ok cursor-pointer" data-act="openInspector" tabindex="0" role="button" aria-label="Details for ' + esc(s.name) + '" ' + dataArgs(s.id) + '>' + esc(s.name) + '</span><span class="ml-1.5 px-1 py-0.5 rounded text-[10px] font-mono border ' + (s.type === 'http' ? 'bg-jit/10 border-jit/30 text-jit' : 'bg-surface-800 border-surface-700 text-slate-500') + '">' + typeLabel(s) + '</span></td>' +
       '<td class="url-mono py-2 px-3.5 text-slate-500 text-[12px] hidden md:table-cell max-w-[200px] truncate">' + esc(s.target) + '</td>' +
       '<td class="py-2 px-3.5">' + ((s.tags || []).length ? (s.tags || []).map(t => '<span class="inline-block px-1.5 py-0.5 rounded text-[11px] bg-surface-950 border border-surface-800 text-slate-400 mr-1">' + esc(t) + '</span>').join('') : '<span class="text-slate-600">—</span>') + '</td>' +
       '<td class="py-2 px-3.5 text-right font-semibold ' + (st && st.rtt_last != null ? 'text-slate-100' : 'text-slate-500') + '"><span class="mr-1">' + badge + '</span>' + rtt + cert + '</td>' +
@@ -984,7 +1041,7 @@ function rowHtml(s) {
       '<td class="py-2 px-3.5 text-right ' + (st && st.total ? (st.uptime_24h < 99 ? 'text-warn font-semibold' : 'text-ok') : 'text-slate-500') + '">' + up24 + '</td>' +
       '<td class="py-2 px-3.5 hidden lg:table-cell"><div class="flex items-end gap-[1.5px] h-5">' + (paused ? '<span class="text-[11px] text-slate-600">paused</span>' : miniSpark(st && st.recent)) + '</div></td>' +
       '<td class="py-2 px-3.5 text-right"><div class="flex items-center justify-end gap-1">' +
-        '<button data-act="echoPing" ' + dataArgs(s.id) + ' title="Pulse Now" class="p-1.5 rounded text-slate-500 hover:text-ok"><i class="ph-bold ph-paper-plane-tilt"></i></button>' +
+        '<button data-act="echoPing" ' + dataArgs(s.id) + ' title="Run check now" class="p-1.5 rounded text-slate-500 hover:text-ok"><i class="ph-bold ph-paper-plane-tilt"></i></button>' +
         // Admin-only mutation cluster (mirrors cardHtml); non-admins keep Pulse Now.
         (meIsAdmin ?
         '<button data-act="togglePause" ' + dataArgs(s.id) + ' title="' + (paused ? 'Resume' : 'Pause') + '" class="p-1.5 rounded ' + (paused ? 'text-warn' : 'text-slate-500 hover:text-warn') + '"><i class="ph-bold ' + (paused ? 'ph-play' : 'ph-pause') + '"></i></button>' +
@@ -1239,11 +1296,12 @@ async function echoPing(id, btn) {
     // sensor that got a response). History: docs/DECISIONS.md ->
     // m-batch-20261214-m23-frontend-contract.
     let msg = r.lost
-      ? (r.http_status != null ? 'pulse: HTTP ' + r.http_status : 'no reply from host')
-      : (r.http_status != null ? 'pulse: HTTP ' + r.http_status + ' · ' + fmtRtt(r.rtt_ms) : 'pulse: ' + fmtRtt(r.rtt_ms));
+      ? (r.last_error ? 'check: ' + r.last_error
+        : (r.http_status != null ? 'check: HTTP ' + r.http_status : 'no reply from host'))
+      : (r.http_status != null ? 'check: HTTP ' + r.http_status + ' · ' + fmtRtt(r.rtt_ms) : 'check: ' + fmtRtt(r.rtt_ms));
     toast(msg, r.lost ? 'bad' : 'ok');
   } catch (e) {
-    toast('pulse failed: ' + e.message, 'bad');
+    toast('check failed: ' + e.message, 'bad');
     // Re-enable on failure too — with the old code a single failed pulse
     // left the button permanently dead in views that only re-render on
     // data change (review 2026-10-24).
@@ -1377,17 +1435,21 @@ function onFormTypeChange() {
   // is not shown (and not editable) for dns sensors.
   $('f-target-row').classList.toggle('hidden', t === 'dns');
   $('f-target').required = t !== 'dns';
+  const targetLabel = $('f-target-label');
   if (t === 'http') {
+    if (targetLabel) targetLabel.textContent = 'URL';
     $('f-target-hint').textContent = 'URL (http:// or https://)';
     $('f-target').placeholder = 'https://example.com/health';
-    $('f-type-hint').textContent = 'GETs URL — marks up on 2xx status code (or the expected-statuses / body checks)';
+    $('f-type-hint').textContent = 'GETs URL — up on 2xx or custom checks';
   } else if (t === 'tcp') {
+    if (targetLabel) targetLabel.textContent = 'Host and port';
     $('f-target-hint').textContent = 'host:port';
     $('f-target').placeholder = '10.0.0.5:5432';
     $('f-type-hint').textContent = 'TCP-connects — up when the port accepts a connection';
   } else if (t === 'dns') {
     $('f-type-hint').textContent = 'Queries a resolver directly — up when the answer matches';
   } else {
+    if (targetLabel) targetLabel.textContent = 'Hostname or IPv4 address';
     $('f-target-hint').textContent = 'IP or hostname';
     $('f-target').placeholder = '10.0.0.1';
     $('f-type-hint').textContent = 'pulses with ICMP echo — up when host replies';
@@ -1424,6 +1486,10 @@ async function submitSensor(ev) {
 
 async function submitSensorRun(ev) {
   ev.preventDefault();
+  // Flush a typed-but-uncommitted tag: Enter is the only commit path, so
+  // text still in #f-tagnew would otherwise be silently dropped on save.
+  const pendingTag = $('f-tagnew').value.trim();
+  if (pendingTag) { addFormTag(pendingTag); $('f-tagnew').value = ''; }
   const id = $('f-id').value;
   const body = {
     name: $('f-name').value.trim(), target: $('f-target').value.trim(), type:$('f-type').value, tags: selectedFormTags(),
@@ -1455,7 +1521,7 @@ async function submitSensorRun(ev) {
       toast('sensor updated', 'ok');
     } else {
       await api('/api/sensors', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
-      toast('sensor created', 'ok');
+      toast('sensor created — paused; press Resume to start', 'ok');
     }
     closeModal();
     await refresh();
@@ -1830,7 +1896,7 @@ function openFirstAccountDialog() {
 function openChangePasswordDialog() {
   accountModalMode = 'password';
   accConfirmAction = null;
-  $('acc-modal-title').textContent = 'Change Password (' + ($('auth-me').textContent || 'User') + ')';
+  $('acc-modal-title').textContent = 'Change Password (' + ((authState && authState.user) || $('auth-me').textContent || 'User') + ')';
   $('acc-modal-user-wrap').classList.add('hidden');
   $('acc-modal-current-wrap').classList.remove('hidden');
   // Show explicitly: a preceding confirm-mode dialog hides these.
@@ -2009,7 +2075,7 @@ function setMaintUI(on) {
     icon.className = 'ph-bold ph-pause';
     txt.textContent = 'Pause All';
   }
-  $('maint-desc').textContent = on ? 'resume all previously-running probes' : 'pause all active probes globally';
+  $('maint-desc').textContent = on ? 'resume all previously-running checks' : 'pause all active checks globally';
   $('maint-banner').classList.toggle('hidden', !on);
 }
 
@@ -2426,11 +2492,16 @@ function renderProviderList(providers) {
     const meta = providerMeta(p.kind);
     const masked = p.url && p.url.includes('***');
     const urlVal = masked ? '' : (p.url || '');
+    // A masked URL renders as a BLANK field (keep-stored: blank = leave
+    // the secret untouched on save) — show the server's masked value as
+    // the placeholder instead, so a saved destination doesn't look empty.
+    // The value stays '' on purpose: echoing the mask back would overwrite
+    // the real secret with '***'.
     const isTg = p.kind === 'telegram';
     const isSmtp = p.kind === 'smtp';
     const ex = p.extra || {};
     const chatId = (p.extra && p.extra.chat_id) || '';
-    const urlPlaceholder = isTg ? 'Bot endpoint (api.telegram.org/bot…/sendMessage)' : (isSmtp ? 'SMTP host (smtp.example.com)' : 'Webhook URL');
+    const urlPlaceholder = isTg ? 'Bot token' : (isSmtp ? 'SMTP host (smtp.example.com)' : 'Webhook URL');
     let extraRow = '';
     if (isTg) {
       extraRow = `
@@ -2449,7 +2520,7 @@ function renderProviderList(providers) {
           <div class="flex items-center gap-2">${lbl('User')}${inp('prov-smtp-user','(optional)',ex.username)}</div>
           <div class="flex items-center gap-2">${lbl('Pass')}${inp('prov-smtp-pass','(app password)',ex.password,'password')}</div>
           <div class="flex items-center gap-2">${lbl('TLS')}
-            <select id="prov-smtp-tls" class="flex-1 bg-surface-950 border border-surface-800 rounded px-2 py-1 text-[12px] font-mono text-slate-200 focus:outline-none focus:border-ok/60">
+            <select id="prov-smtp-tls" aria-label="SMTP TLS mode" class="flex-1 bg-surface-950 border border-surface-800 rounded px-2 py-1 text-[12px] font-mono text-slate-200 focus:outline-none focus:border-ok/60">
               <option value="auto" ${ex.tls_mode==='auto'?'selected':''}>auto (465 TLS / else STARTTLS)</option>
               <option value="starttls" ${ex.tls_mode==='starttls'?'selected':''}>STARTTLS</option>
               <option value="tls" ${ex.tls_mode==='tls'?'selected':''}>implicit TLS</option>
@@ -2468,7 +2539,7 @@ function renderProviderList(providers) {
         </button>
       </div>
       <div class="flex items-center gap-2">
-        <input id="prov-url-${esc(p.kind)}" type="text" placeholder="${urlPlaceholder}" value="${esc(urlVal)}" class="flex-1 bg-surface-950 border border-surface-800 rounded px-2 py-1 text-[12px] font-mono text-slate-200 focus:outline-none focus:border-ok/60" autocomplete="off">
+        <input id="prov-url-${esc(p.kind)}" type="text" placeholder="${masked ? esc(p.url) : urlPlaceholder}" value="${esc(urlVal)}" class="flex-1 bg-surface-950 border border-surface-800 rounded px-2 py-1 text-[12px] font-mono text-slate-200 focus:outline-none focus:border-ok/60" autocomplete="off">
         <button type="button" data-act="testWebhook" ${dataArgs(p.kind)} class="px-2.5 py-1 rounded bg-jit/10 border border-jit/30 text-jit hover:bg-jit/20 text-[11px] font-semibold whitespace-nowrap">Test</button>
       </div>
       ${extraRow}`;
@@ -2486,6 +2557,16 @@ function updateSetSummary() {
 
 async function toggleProvider(kind) {
   const p = (SETTINGS.providers || []).find(x => x.kind === kind); if (!p) return;
+  // Enabling needs a destination: a stored URL, or one typed in the
+  // (unsaved) field. The server enforces the same rule; catch it here
+  // so the toggle doesn't flip then bounce back with an error toast.
+  if (!p.enabled) {
+    const box = $('prov-url-' + kind);
+    if (!p.has_url && !(box && box.value.trim())) {
+      toast('add a URL first, then enable ' + providerMeta(kind).name, 'bad');
+      return;
+    }
+  }
   try {
     const r = await api('/api/settings', { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ providers: [{ kind, enabled: !p.enabled }] }) });
     SETTINGS = r;
@@ -2533,7 +2614,13 @@ async function saveAlertsRun() {
     const urlBox = $('prov-url-' + p.kind);
     const url = urlBox ? urlBox.value.trim() : '';
     const pb = { kind: p.kind };
-    if (url !== '') pb.url = url;
+    if (url !== '') {
+      // Telegram takes a bot TOKEN, not a URL: build the endpoint so
+      // users never assemble api.telegram.org/bot…/sendMessage by hand.
+      // A full URL still passes through untouched.
+      pb.url = (p.kind === 'telegram' && !/^https?:\/\//i.test(url))
+        ? 'https://api.telegram.org/bot' + url + '/sendMessage' : url;
+    }
     if (p.kind === 'telegram') {
       const ci = $('prov-chatid-telegram');
       pb.extra = { chat_id: ci ? ci.value.trim() : '' };
@@ -2559,15 +2646,18 @@ async function saveAlertsRun() {
     SETTINGS = r;
     scopeDraft = null; // saved — re-seed the draft from the server on next open
     renderProviderList(r.providers || []);
-    setMsg('alerts saved', 'ok', 'alerts');
-  } catch (e) { setMsg(e.message, 'bad', 'alerts'); }
+    // Toast, not #alert-msg: that slot sits at the bottom of the scroll
+    // area and is off-screen on short displays, so saves looked failed.
+    const stillOff = (r.providers || []).filter(p => !p.enabled && p.has_url).map(p => providerMeta(p.kind).name);
+    toast(stillOff.length ? 'alerts saved — still Disabled: ' + stillOff.join(', ') + ' (toggle to enable)' : 'alerts saved', 'ok');
+  } catch (e) { toast(e.message, 'bad'); }
 }
 
 async function testWebhook(kind) {
   try {
     const r = await api('/api/settings/test', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ kind }) });
-    setMsg(r.ok ? '✓ ' + r.detail : r.detail, r.ok ? 'ok' : 'bad', 'alerts');
-  } catch (e) { setMsg(e.message, 'bad', 'alerts'); }
+    toast(r.ok ? '✓ ' + r.detail : r.detail, r.ok ? 'ok' : 'bad');
+  } catch (e) { toast(e.message, 'bad'); }
 }
 
 // ---------- Inspector & Charting ----------
@@ -2694,8 +2784,13 @@ async function loadInspector() {
     const st = s.stats;
     $('insp-rtt').textContent = st && st.rtt_last != null ? fmtRtt(st.rtt_last) : '—';
     const certEl = $('insp-cert');
-    const cert = certFullNote(s); // 2026-11-26 QA QOL#9: always shown in the modal
+    const cert = certFullNote(s); // 2026-11-26 QA B3/QOL#9: always shown in the modal
     if (cert) { certEl.innerHTML = cert; certEl.classList.remove('hidden'); } else certEl.classList.add('hidden');
+    const errEl = $('insp-err');
+    if (errEl) {
+      if (s.last_error) { errEl.textContent = 'Last error: ' + s.last_error; errEl.classList.remove('hidden'); }
+      else errEl.classList.add('hidden');
+    }
 
     // 2026-11-26 QA B3: compact "12 / 29 / 60 ms" — the old "12 ms / 29 ms
     // / 60 ms" (164 px) did not fit the 128 px tile and truncated. Full
@@ -2738,6 +2833,25 @@ document.addEventListener('keydown', e => {
     const acc = $('acc-modal');
     if (acc) acc.classList.add('hidden');
   }
+  // Keyboard access to sensor details: Enter/Space on a focused
+  // openInspector target opens it (click already does via delegation).
+  if ((e.key === 'Enter' || e.key === ' ') && e.target && e.target.dataset && e.target.dataset.act === 'openInspector') {
+    e.preventDefault();
+    try { openInspector(JSON.parse(e.target.dataset.args || '[]')[0]); } catch {}
+    return;
+  }
+  // Focus trap: while a modal is open, Tab cycles inside it instead of
+  // escaping to the page behind.
+  if (e.key !== 'Tab') return;
+  const open = ['modal-backdrop', 'settings-backdrop', 'alerts-backdrop', 'insp-backdrop', 'acc-modal']
+    .map(id => $(id)).find(el => el && !el.classList.contains('hidden'));
+  if (!open) return;
+  const focusables = Array.from(open.querySelectorAll('button, input, select, textarea, [tabindex]'))
+    .filter(el => !el.disabled && el.offsetParent !== null);
+  if (!focusables.length) return;
+  const first = focusables[0], last = focusables[focusables.length - 1];
+  if (e.shiftKey && document.activeElement === first) { e.preventDefault(); last.focus(); }
+  else if (!e.shiftKey && document.activeElement === last) { e.preventDefault(); first.focus(); }
 });
 
 (async function boot() {

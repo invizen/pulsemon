@@ -86,6 +86,9 @@ type SensorView struct {
 	// expiry note from these. Omitted for ICMP sensors (omitempty + nil).
 	HTTPStatus *int       `json:"http_status,omitempty"`
 	CertExpiry *time.Time `json:"cert_expiry,omitempty"`
+	// LastError is the short reason the most recent probe was lost
+	// (probe-worker state, like HTTPStatus). Omitted on success.
+	LastError string `json:"last_error,omitempty"`
 }
 
 // optF is a float64 that marshals to the same JSON as a *float64 (a number,
@@ -337,6 +340,9 @@ func (s *Server) fetchSensors(ctx context.Context) ([]Sensor, error) {
 // the card renders the status code + cert-expiry note from these, and both
 // stay omitted from the JSON for ICMP (pointer omitempty + nil).
 func (s *Server) fillHTTPView(v *SensorView) {
+	if s.probeWorker != nil {
+		v.LastError = s.probeWorker.LastError(v.ID)
+	}
 	if v.Type != "http" {
 		return
 	}
@@ -348,14 +354,23 @@ func (s *Server) fillHTTPView(v *SensorView) {
 // single-view callers.
 // History: docs/DECISIONS.md -> m-batch-20261214-m35-pollscalability.
 func (s *Server) fillHTTPViews(views []SensorView) {
-	ids := make([]string, 0, len(views))
+	httpIDs := make([]string, 0, len(views))
+	allIDs := make([]string, 0, len(views))
 	for _, v := range views {
+		allIDs = append(allIDs, v.ID)
 		if v.Type == "http" {
-			ids = append(ids, v.ID)
+			httpIDs = append(httpIDs, v.ID)
 		}
 	}
-	pairs := s.probeWorker.LastHTTPStatusesFor(ids)
+	pairs := s.probeWorker.LastHTTPStatusesFor(httpIDs)
+	lastErrs := map[string]string{}
+	if s.probeWorker != nil {
+		lastErrs = s.probeWorker.LastErrorsFor(allIDs)
+	}
 	for i := range views {
+		if e, ok := lastErrs[views[i].ID]; ok {
+			views[i].LastError = e
+		}
 		if views[i].Type != "http" {
 			continue
 		}
@@ -1000,9 +1015,9 @@ func (s *Server) handleSensorByID(w http.ResponseWriter, r *http.Request) {
 			// ICMP text here mis-told TCP targets what to fix.
 			respondWithError(w, http.StatusBadRequest, patchErr.Error())
 		case errors.Is(patchErr, errPatchTimeoutExceedsInterval):
-			respondWithError(w, http.StatusBadRequest, "timeout_ms must not exceed interval_s*1000")
+			respondWithError(w, http.StatusBadRequest, patchErr.Error())
 		case errors.Is(patchErr, errPatchDownAfterExceedsRetention):
-			respondWithError(w, http.StatusBadRequest, "down_after × interval_s must not exceed 24h (probe retention)")
+			respondWithError(w, http.StatusBadRequest, patchErr.Error())
 		case errors.Is(patchErr, errPatchCheckInvalid):
 			respondWithError(w, http.StatusBadRequest, patchErr.Error())
 		case errors.Is(patchErr, errPatchNameConflict):
@@ -1265,6 +1280,9 @@ func pulseResponse(o probeOutcome) map[string]any {
 	}
 	if o.httpCode != nil {
 		resp["http_status"] = *o.httpCode
+	}
+	if o.reason != "" {
+		resp["last_error"] = o.reason
 	}
 	return resp
 }

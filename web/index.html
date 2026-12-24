@@ -52,11 +52,11 @@
 <header class="border-b border-surface-800 bg-surface-900/80 backdrop-blur sticky top-0 z-30">
   <div class="max-w-[1700px] mx-auto px-4 sm:px-6 h-16 flex items-center justify-between gap-4">
     <div class="flex items-center gap-3">
-      <svg class="brand-mark" width="60.05" height="38" aria-hidden="true" xmlns="http://www.w3.org/2000/svg" viewBox="300 550 1498 948"><defs><linearGradient id="pmh" gradientUnits="userSpaceOnUse" x1="332" y1="0" x2="1766" y2="0"><stop offset="0" stop-color="#10b981"/><stop offset="1" stop-color="#06b6d4"/></linearGradient></defs><g fill="none"><path d="M364.0 1024 L594.0 1024 L734.0 774 L884.0 1274 L1014.0 1024 L1244.0 1024" stroke="url(#pmh)" stroke-width="64" stroke-linecap="round" stroke-linejoin="round"/><path d="M1352.0 826.0 A280 280 0 0 1 1352.0 1222.0" stroke="url(#pmh)" stroke-width="64" stroke-linecap="round"/><path d="M1458.1 719.9 A430 430 0 0 1 1458.1 1328.1" stroke="url(#pmh)" stroke-width="64" stroke-linecap="round"/><path d="M1564.1 613.9 A580 580 0 0 1 1564.1 1434.1" stroke="url(#pmh)" stroke-width="64" stroke-linecap="round"/></g></svg>
+      <svg class="brand-mark hidden sm:block" width="60.05" height="38" aria-hidden="true" xmlns="http://www.w3.org/2000/svg" viewBox="300 550 1498 948"><defs><linearGradient id="pmh" gradientUnits="userSpaceOnUse" x1="332" y1="0" x2="1766" y2="0"><stop offset="0" stop-color="#10b981"/><stop offset="1" stop-color="#06b6d4"/></linearGradient></defs><g fill="none"><path d="M364.0 1024 L594.0 1024 L734.0 774 L884.0 1274 L1014.0 1024 L1244.0 1024" stroke="url(#pmh)" stroke-width="64" stroke-linecap="round" stroke-linejoin="round"/><path d="M1352.0 826.0 A280 280 0 0 1 1352.0 1222.0" stroke="url(#pmh)" stroke-width="64" stroke-linecap="round"/><path d="M1458.1 719.9 A430 430 0 0 1 1458.1 1328.1" stroke="url(#pmh)" stroke-width="64" stroke-linecap="round"/><path d="M1564.1 613.9 A580 580 0 0 1 1564.1 1434.1" stroke="url(#pmh)" stroke-width="64" stroke-linecap="round"/></g></svg>
       <div>
         <div class="flex items-center gap-2">
           <span class="font-extrabold tracking-tight text-[20px]"><span class="text-ok">pulse</span><span class="text-slate-400">mon</span></span>
-          <span id="app-ver" class="text-[11px] font-mono px-1.5 py-0.5 rounded bg-surface-800 border border-surface-700 text-slate-400" title="pulsemon version">v…</span>
+          <span id="app-ver" class="hidden sm:inline-block text-[11px] font-mono px-1.5 py-0.5 rounded bg-surface-800 border border-surface-700 text-slate-400" title="pulsemon version">v…</span>
           <button id="update-pill" class="hidden text-[11px] font-mono px-1.5 py-0.5 rounded bg-warn/10 border border-warn/40 text-warn hover:bg-warn/20 transition" title="Update available — see Settings" data-act="openSettings"><i class="ph-bold ph-arrow-up"></i> <span id="update-pill-ver">update</span></button>
         </div>
       </div>
@@ -86,6 +86,13 @@
       <button id="new-sensor-btn" data-act="openSensorModal" title="New Sensor" aria-label="New Sensor" class="flex h-9 w-9 items-center justify-center rounded-lg bg-ok/10 border border-ok/30 text-ok hover:bg-ok/20 active:scale-95 transition">
         <i class="ph-bold ph-plus text-[15px]"></i>
       </button>
+      <!-- Account entry for every signed-in user (non-admins have no
+           Settings button, but sign-out / password change are theirs). -->
+      <div id="account-menu" class="hidden items-center gap-1.5">
+        <span id="account-user" class="text-[12px] font-mono text-slate-400"></span>
+        <button data-act="openChangePasswordDialog" title="Change Password" class="px-2 py-1 rounded-lg bg-surface-800 hover:bg-surface-700 text-slate-300 text-[11px] font-mono">Change Password</button>
+        <button data-act="logoutAuth" title="Sign Out" class="px-2 py-1 rounded-lg bg-surface-800 hover:bg-surface-700 text-slate-300 text-[11px] font-mono">Sign Out</button>
+      </div>
     </div>
   </div>
 
@@ -98,10 +105,21 @@
   </div>
 </header>
 
+<!-- Maintenance Mode banner (dashboard level): healthz carries
+     maintenance_mode so every user sees WHY the fleet is paused, and
+     admins get a Resume without opening Settings. -->
+<div id="maint-banner-main" class="hidden max-w-[1700px] mx-auto px-4 sm:px-6 pt-4">
+  <div class="text-[13px] font-mono px-3 py-2.5 rounded-lg border border-warn/50 bg-warn/10 text-warn flex items-center gap-2">
+    <i class="ph-bold ph-pause"></i>
+    <span id="maint-banner-text">Maintenance Mode is active — all checks are paused.</span>
+    <button id="maint-resume-btn" data-act="toggleMaint" class="ml-auto px-2.5 py-1 rounded-lg bg-warn/15 border border-warn/40 text-warn text-[12px] font-mono hover:bg-warn/25 transition">Resume</button>
+  </div>
+</div>
+
 <div id="probe-banner" class="hidden max-w-[1700px] mx-auto px-4 sm:px-6 pt-4">
   <div class="text-[13px] font-mono px-3 py-2.5 rounded-lg border border-warn/50 bg-warn/10 text-warn flex items-center gap-2">
     <i class="ph-bold ph-warning"></i>
-    <span id="probe-banner-text">pulsing is broken</span>
+    <span id="probe-banner-text">checking is broken</span>
     <span class="text-warn/70 font-normal ml-1">— statuses below are unreliable until this clears</span>
   </div>
 </div>
@@ -129,7 +147,10 @@
     </div>
 
     <!-- Tag Bar with visual indicator of scroll -->
-    <div id="tag-chips" class="flex items-center gap-1.5 overflow-x-auto text-[12px] font-mono py-0.5 flex-1 min-w-0 scrollbar-none"></div>
+    <div class="relative flex-1 min-w-0">
+      <div id="tag-chips" class="flex items-center gap-1.5 overflow-x-auto text-[12px] font-mono py-0.5 flex-1 min-w-0 scrollbar-none pr-5"></div>
+      <span aria-hidden="true" class="pointer-events-none absolute right-0 top-0 bottom-0 w-5 flex items-center justify-end bg-gradient-to-l from-surface-900 to-transparent text-slate-500 text-[10px]">›</span>
+    </div>
 
     <div class="flex flex-wrap items-center gap-2 shrink-0 justify-between lg:justify-end">
       <!-- Sensor-type segmented control (ALL + one segment per type present,
@@ -140,7 +161,7 @@
 
       <div class="flex items-center bg-surface-950 border border-surface-800 rounded-lg px-2 py-1 font-mono text-[12px]">
         <span class="text-slate-500 mr-1.5 text-[11px] font-semibold">SORT</span>
-        <select id="sort" class="bg-surface-900 text-slate-200 focus:outline-none cursor-pointer rounded text-[12px]">
+        <select id="sort" aria-label="Sort sensors" class="bg-surface-900 text-slate-200 focus:outline-none cursor-pointer rounded text-[12px]">
           <option value="severity">Severity</option>
           <option value="name">Name A–Z</option>
           <option value="rtt-desc">Response high→low</option>
@@ -176,7 +197,7 @@
           <th class="text-right py-2.5 px-3.5 font-semibold">Jitter</th>
           <th class="text-right py-2.5 px-3.5 font-semibold">Loss</th>
           <th class="text-right py-2.5 px-3.5 font-semibold">Uptime 24h</th>
-          <th class="text-left py-2.5 px-3.5 font-semibold hidden lg:table-cell">Trend (1h)</th>
+          <th class="text-left py-2.5 px-3.5 font-semibold hidden lg:table-cell">Last 20 checks</th>
           <th class="text-right py-2.5 px-3.5 font-semibold">Actions</th>
         </tr>
       </thead>
@@ -220,12 +241,12 @@
 
 <!-- ============ SENSOR MODAL (create / edit) ============ -->
 <div id="modal-backdrop" class="hidden fixed inset-0 z-50 bg-black/70 backdrop-blur-sm modal-backdrop flex items-center justify-center p-4">
-  <div class="bg-surface-900 border border-surface-700/80 w-full max-w-2xl rounded-2xl shadow-2xl overflow-hidden">
-    <div class="px-5 py-3.5 border-b border-surface-800 flex items-center justify-between bg-surface-850">
+  <div class="bg-surface-900 border border-surface-700/80 w-full max-w-[720px] max-h-[90vh] rounded-2xl shadow-2xl overflow-hidden flex flex-col min-h-0">
+    <div class="shrink-0 px-5 py-3.5 border-b border-surface-800 flex items-center justify-between bg-surface-850">
       <h2 id="modal-title" class="text-[14px] font-bold text-white uppercase tracking-wider font-mono">New Sensor</h2>
-      <button data-act="closeModal" class="text-slate-500 hover:text-white p-1 rounded"><i class="ph ph-x text-[16px]"></i></button>
+      <button data-act="closeModal" aria-label="Close sensor form" class="text-slate-500 hover:text-white p-1 rounded"><i class="ph ph-x text-[16px]"></i></button>
     </div>
-    <form id="sensor-form" class="p-5 space-y-3.5">
+    <form id="sensor-form" class="p-5 space-y-3.5 overflow-y-auto min-h-0">
       <input type="hidden" id="f-id">
       
       <div class="flex items-center gap-2 bg-surface-950 p-2 rounded-lg border border-surface-800">
@@ -236,14 +257,14 @@
           <option value="icmp">PING / ICMP</option>
           <option value="dns">DNS / RESOLVER</option>
         </select>
-        <span id="f-type-hint" class="text-[11px] text-slate-500 font-mono truncate ml-1">GETs URL — expects 2xx status code</span>
+        <span id="f-type-hint" class="text-[11px] text-slate-500 font-mono flex-1 min-w-0 ml-1">GETs URL — expects 2xx status code</span>
       </div>
 
       <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
         <label class="text-[12px] text-slate-400 flex flex-col gap-1 font-semibold">Name <span class="text-[10px] text-slate-500 font-normal">required</span>
           <input id="f-name" required maxlength="60" class="bg-surface-950 border border-surface-800 rounded-lg px-3 py-1.5 text-[13px] font-mono text-slate-200 focus:outline-none focus:border-ok/60" placeholder="e.g. gateway-01">
         </label>
-        <label id="f-target-row" class="text-[12px] text-slate-400 flex flex-col gap-1 font-semibold">Target <span id="f-target-hint" class="text-[10px] text-slate-500 font-normal">URL or IP</span>
+        <label id="f-target-row" class="text-[12px] text-slate-400 flex flex-col gap-1 font-semibold"><span id="f-target-label">Target</span> <span id="f-target-hint" class="text-[10px] text-slate-500 font-normal">URL or IP</span>
           <input id="f-target" required maxlength="2048" type="text" autocomplete="off" autocapitalize="off" spellcheck="false" inputmode="url" class="url-mono bg-surface-950 border border-surface-800 rounded-lg px-3 py-1.5 text-[13px] font-mono text-slate-200 focus:outline-none focus:border-ok/60" placeholder="https://api.domain.internal">
         </label>
       </div>
@@ -254,7 +275,7 @@
           <input id="f-expected-statuses" maxlength="200" type="text" autocomplete="off" spellcheck="false" class="bg-surface-950 border border-surface-800 rounded-lg px-3 py-1.5 text-[13px] font-mono text-slate-200 focus:outline-none focus:border-ok/60" placeholder="200,204">
         </label>
         <label class="text-[12px] text-slate-400 flex flex-col gap-1 font-semibold">Body must contain <span class="text-[10px] text-slate-500 font-normal">case-insensitive</span>
-          <input id="f-body-contains" maxlength="512" type="text" autocomplete="off" spellcheck="false" class="bg-surface-950 border border-surface-800 rounded-lg px-3 py-1.5 text-[13px] font-mono text-slate-200 focus:outline-none focus:border-ok/60" placeholder="e.g. &quot;ok&quot;">
+          <input id="f-body-contains" maxlength="512" type="text" autocomplete="off" spellcheck="false" class="bg-surface-950 border border-surface-800 rounded-lg px-3 py-1.5 text-[13px] font-mono text-slate-200 focus:outline-none focus:border-ok/60" placeholder="e.g. ok">
         </label>
         <label class="text-[12px] text-slate-400 flex flex-col gap-1 font-semibold">Body must not contain <span class="text-[10px] text-slate-500 font-normal">case-insensitive</span>
           <input id="f-body-not-contains" maxlength="512" type="text" autocomplete="off" spellcheck="false" class="bg-surface-950 border border-surface-800 rounded-lg px-3 py-1.5 text-[13px] font-mono text-slate-200 focus:outline-none focus:border-ok/60" placeholder="e.g. error">
@@ -270,7 +291,7 @@
         <label class="text-[12px] text-slate-400 flex flex-col gap-1 font-semibold">Query name <span class="text-[10px] text-slate-500 font-normal">required</span>
           <input id="f-dns-name" maxlength="253" type="text" autocomplete="off" spellcheck="false" class="bg-surface-950 border border-surface-800 rounded-lg px-3 py-1.5 text-[13px] font-mono text-slate-200 focus:outline-none focus:border-ok/60" placeholder="example.com">
         </label>
-        <label class="text-[12px] text-slate-400 flex flex-col gap-1 font-semibold">Record type
+        <label class="text-[12px] text-slate-400 flex flex-col gap-1 font-semibold">Record type <span class="text-[10px] text-slate-500 font-normal">A = IPv4 · AAAA = IPv6 · TXT = text</span>
           <select id="f-dns-type" class="bg-surface-950 border border-surface-800 rounded-lg px-3 py-1.5 text-[13px] font-mono text-slate-200 focus:outline-none focus:border-ok/60">
             <option value="A">A</option>
             <option value="AAAA">AAAA</option>
@@ -295,19 +316,19 @@
       </div>
 
       <div class="grid grid-cols-2 sm:grid-cols-5 gap-2.5 pt-1">
-        <label class="text-[11px] text-slate-400 flex flex-col gap-1 font-mono">Interval (s)
+        <label class="text-[11px] text-slate-400 flex flex-col gap-1 font-mono">Interval (s) <span class="text-[10px] text-slate-500 font-normal">check every</span>
           <input id="f-interval" type="number" min="5" max="3600" value="60" class="bg-surface-950 border border-surface-800 rounded-lg px-2 py-1 text-[13px] font-mono text-slate-200 focus:outline-none focus:border-ok/60">
         </label>
-        <label class="text-[11px] text-slate-400 flex flex-col gap-1 font-mono">Timeout (ms)
+        <label class="text-[11px] text-slate-400 flex flex-col gap-1 font-mono">Timeout (ms) <span class="text-[10px] text-slate-500 font-normal">give up after</span>
           <input id="f-timeout" type="number" min="100" max="30000" value="1000" class="bg-surface-950 border border-surface-800 rounded-lg px-2 py-1 text-[13px] font-mono text-slate-200 focus:outline-none focus:border-ok/60">
         </label>
-        <label class="text-[11px] text-slate-400 flex flex-col gap-1 font-mono">Warn Loss (%)
+        <label class="text-[11px] text-slate-400 flex flex-col gap-1 font-mono">Warn at loss (%) <span class="text-[10px] text-slate-500 font-normal">last 8 checks</span>
           <input id="f-loss" type="number" min="1" max="100" value="25" class="bg-surface-950 border border-surface-800 rounded-lg px-2 py-1 text-[13px] font-mono text-slate-200 focus:outline-none focus:border-ok/60">
         </label>
-        <label class="text-[11px] text-slate-400 flex flex-col gap-1 font-mono">Down After
+        <label class="text-[11px] text-slate-400 flex flex-col gap-1 font-mono">Error after <span class="text-[10px] text-slate-500 font-normal">consecutive fails</span>
           <input id="f-down" type="number" min="1" max="100" value="2" class="bg-surface-950 border border-surface-800 rounded-lg px-2 py-1 text-[13px] font-mono text-slate-200 focus:outline-none focus:border-ok/60">
         </label>
-        <label class="text-[11px] text-slate-400 flex flex-col gap-1 font-mono" title="Sparkline bars at/above this multiple of the sensor's own average RTT turn amber (absolute red above 200 ms is unchanged)">Spike ×
+        <label class="text-[11px] text-slate-400 flex flex-col gap-1 font-mono" title="Sparkline bars at/above this multiple of the sensor's own average RTT turn amber (absolute red above 200 ms is unchanged)">Highlight slow <span class="text-[10px] text-slate-500 font-normal">× average RTT</span>
           <input id="f-spike" type="number" min="2" max="10" step="1" value="5" class="bg-surface-950 border border-surface-800 rounded-lg px-2 py-1 text-[13px] font-mono text-slate-200 focus:outline-none focus:border-ok/60">
         </label>
       </div>
@@ -327,7 +348,7 @@
   <div class="bg-surface-900 border border-surface-700/80 w-full max-w-2xl max-h-[90vh] rounded-2xl shadow-2xl overflow-hidden flex flex-col min-h-0">
     <div class="shrink-0 px-5 py-3.5 border-b border-surface-800 flex items-center justify-between bg-surface-850">
       <h2 class="text-[14px] font-bold text-white flex items-center gap-2"><i class="ph-bold ph-gear text-slate-400"></i> Settings</h2>
-      <button data-act="closeSettings" class="text-slate-500 hover:text-white p-1 rounded"><i class="ph ph-x"></i></button>
+      <button data-act="closeSettings" aria-label="Close settings" class="text-slate-500 hover:text-white p-1 rounded"><i class="ph ph-x"></i></button>
     </div>
 
     <div class="p-5 space-y-4 overflow-y-auto min-h-0 text-[13px]">
@@ -355,7 +376,7 @@
             <span class="font-semibold text-slate-200 flex items-center gap-1.5">
               <i class="ph-bold ph-wrench text-warn"></i> Maintenance Mode
             </span>
-            <span class="block text-[11px] text-slate-500" id="maint-desc">Pause probe executions globally without deleting schedules</span>
+            <span class="block text-[11px] text-slate-500" id="maint-desc">Pause check executions globally without deleting schedules</span>
           </div>
           <button type="button" id="maint-btn" data-act="toggleMaint" class="px-3 py-1.5 rounded-lg bg-surface-800 border border-surface-700 text-slate-300 hover:text-warn text-[12px] font-mono flex items-center gap-1.5 transition">
             <i id="maint-icon" class="ph-bold ph-pause"></i> <span id="maint-btn-txt">Pause All</span>
@@ -421,15 +442,15 @@
                the seed a no-op, so renewing a cert on a custom port (e.g.
                8443) silently re-saved 443 (EACCES on non-root Linux).
                History: docs/DECISIONS.md → frontend-ops-auth-ui-fixes -->
-          <input id="f-tls-port" type="number" min="1" max="65535" class="w-20 bg-surface-950 border border-surface-800 rounded-lg px-2 py-1 font-mono text-[12px] text-slate-200">
+          <input id="f-tls-port" type="number" min="1" max="65535" aria-label="HTTPS port" class="w-20 bg-surface-950 border border-surface-800 rounded-lg px-2 py-1 font-mono text-[12px] text-slate-200">
         </div>
         <div class="space-y-1.5">
           <div class="flex items-center gap-2">
-            <input id="f-tls-cert-file" type="file" accept=".pem,.crt,.cer,.txt" class="file-input text-[11px] font-mono flex-1 min-w-0 cursor-pointer file:mr-2 file:px-2.5 file:py-1 file:rounded-lg file:border-0 file:bg-ok/15 file:text-ok file:font-mono file:text-[11px] hover:file:bg-ok/25 file:cursor-pointer text-slate-500">
+            <input id="f-tls-cert-file" type="file" accept=".pem,.crt,.cer,.txt" aria-label="Certificate file (.pem)" class="file-input text-[11px] font-mono flex-1 min-w-0 cursor-pointer file:mr-2 file:px-2.5 file:py-1 file:rounded-lg file:border-0 file:bg-ok/15 file:text-ok file:font-mono file:text-[11px] hover:file:bg-ok/25 file:cursor-pointer text-slate-500">
             <span id="tls-cert-file-name" class="text-[10px] font-mono text-slate-500 shrink-0">Certificate (CRT/PEM)</span>
           </div>
           <div class="flex items-center gap-2">
-            <input id="f-tls-key-file" type="file" accept=".pem,.key,.txt" class="file-input text-[11px] font-mono flex-1 min-w-0 cursor-pointer file:mr-2 file:px-2.5 file:py-1 file:rounded-lg file:border-0 file:bg-ok/15 file:text-ok file:font-mono file:text-[11px] hover:file:bg-ok/25 file:cursor-pointer text-slate-500">
+            <input id="f-tls-key-file" type="file" accept=".pem,.key,.txt" aria-label="Private key file (.pem)" class="file-input text-[11px] font-mono flex-1 min-w-0 cursor-pointer file:mr-2 file:px-2.5 file:py-1 file:rounded-lg file:border-0 file:bg-ok/15 file:text-ok file:font-mono file:text-[11px] hover:file:bg-ok/25 file:cursor-pointer text-slate-500">
             <span id="tls-key-file-name" class="text-[10px] font-mono text-slate-500 shrink-0">Private Key (KEY/PEM)</span>
           </div>
         </div>
@@ -470,9 +491,9 @@
           <div id="auth-add-user-box" class="border border-surface-800 rounded-lg p-2.5 bg-surface-900/60 space-y-2">
             <div class="text-[11px] font-mono text-slate-400 font-semibold">Add User Account</div>
             <div class="flex flex-col sm:flex-row gap-2">
-              <input id="auth-new-current" type="password" placeholder="Your password" autocomplete="current-password" class="flex-1 bg-surface-950 border border-surface-800 rounded-lg px-2.5 py-1 text-[12px] font-mono text-slate-200 focus:outline-none">
-              <input id="auth-new-username" type="text" placeholder="Username" class="flex-1 bg-surface-950 border border-surface-800 rounded-lg px-2.5 py-1 text-[12px] font-mono text-slate-200 focus:outline-none">
-              <input id="auth-new-password" type="password" placeholder="Password (8+ chars)" class="flex-1 bg-surface-950 border border-surface-800 rounded-lg px-2.5 py-1 text-[12px] font-mono text-slate-200 focus:outline-none">
+              <input id="auth-new-current" type="password" placeholder="Your password" autocomplete="current-password" class="flex-1 min-w-0 bg-surface-950 border border-surface-800 rounded-lg px-2.5 py-1 text-[12px] font-mono text-slate-200 focus:outline-none">
+              <input id="auth-new-username" type="text" placeholder="Username" class="flex-1 min-w-0 bg-surface-950 border border-surface-800 rounded-lg px-2.5 py-1 text-[12px] font-mono text-slate-200 focus:outline-none">
+              <input id="auth-new-password" type="password" placeholder="Password (8+ chars)" class="flex-1 min-w-0 bg-surface-950 border border-surface-800 rounded-lg px-2.5 py-1 text-[12px] font-mono text-slate-200 focus:outline-none">
             </div>
             <button data-act="addAuthUser" class="px-3 py-1 rounded-md bg-surface-800 hover:bg-surface-700 border border-surface-700 text-slate-200 text-[11px] font-mono">
               Add User
@@ -502,13 +523,13 @@
         </div>
       </div>
 
-      <!-- Gateway canary: path-down detection. Empty = auto-derive the
+      <!-- Own-connection check: path-down detection. Empty = auto-derive the
            default gateway; an IPv4 address pins the target; "off"
            disables the canary (sensor errors stay sensor faults). -->
       <div id="canary-section" class="border border-surface-800 rounded-lg px-3 py-2.5 bg-surface-950/40 space-y-2">
         <div class="flex items-center justify-between">
           <span class="font-semibold text-slate-200 flex items-center gap-1.5">
-            <i class="ph-bold ph-network text-slate-400"></i> Gateway canary
+            <i class="ph-bold ph-network text-slate-400"></i> Check my own connection first
           </span>
         </div>
         <p class="text-[11px] text-slate-500">When a sensor errors, pulsemon pings its default gateway: a dead gateway means pulsemon's own path is down, not the sensor's. Leave empty to auto-derive the gateway, set an IPv4 address to pin it, or set <span class="font-mono text-slate-300">off</span> to disable the canary.</p>
@@ -535,7 +556,7 @@
   <div class="bg-surface-900 border border-surface-700/80 w-full max-w-2xl max-h-[90vh] rounded-2xl shadow-2xl overflow-hidden flex flex-col min-h-0">
     <div class="shrink-0 px-5 py-3.5 border-b border-surface-800 flex items-center justify-between bg-surface-850">
       <h2 class="text-[14px] font-bold text-white flex items-center gap-2"><i class="ph-bold ph-bell text-slate-400"></i> Alerts</h2>
-      <button data-act="closeAlerts" class="text-slate-500 hover:text-white p-1 rounded"><i class="ph ph-x"></i></button>
+      <button data-act="closeAlerts" aria-label="Close alerts" class="text-slate-500 hover:text-white p-1 rounded"><i class="ph ph-x"></i></button>
     </div>
 
     <div class="p-5 space-y-4 overflow-y-auto min-h-0 text-[13px]">
@@ -554,15 +575,15 @@
           <span class="font-semibold text-slate-300">Alert Routing</span>
           <span class="text-[11px] text-slate-500 font-mono">Scope alert triggers</span>
         </div>
-        <select id="f-scope" class="w-full bg-surface-950 border border-surface-800 rounded-lg px-3 py-1.5 font-mono text-[12px] text-slate-200 focus:outline-none focus:border-ok/60">
+        <select id="f-scope" aria-label="Alert routing" class="w-full bg-surface-950 border border-surface-800 rounded-lg px-3 py-1.5 font-mono text-[12px] text-slate-200 focus:outline-none focus:border-ok/60">
           <option value="all">All Sensors</option>
           <option value="tags">Sensors With Selected Tags</option>
           <option value="sensors">Only Selected Sensors</option>
         </select>
         <div id="scope-options" class="flex flex-wrap gap-1.5"></div>
         <div class="flex items-center justify-between pt-1">
-          <span class="text-[12px] text-slate-400">Re-Alert Interval (min)</span>
-          <input id="f-realert" type="number" min="0" max="1440" value="30" class="w-20 bg-surface-950 border border-surface-800 rounded-lg px-2 py-1 font-mono text-[12px] text-slate-200 focus:outline-none focus:border-ok/60">
+          <span class="flex flex-col"><span class="text-[12px] text-slate-400">Repeat alert every (min)</span><span class="text-[10px] text-slate-500">0 = once</span></span>
+          <input id="f-realert" type="number" min="0" max="1440" value="30" aria-label="Repeat alert every (minutes)" class="w-20 bg-surface-950 border border-surface-800 rounded-lg px-2 py-1 font-mono text-[12px] text-slate-200 focus:outline-none focus:border-ok/60">
         </div>
       </div>
 
@@ -669,7 +690,7 @@
           <p id="insp-target" class="url-mono text-[12px] text-slate-500 font-mono mt-0.5"></p>
         </div>
       </div>
-      <button data-act="closeInspector" class="text-slate-500 hover:text-white p-1 rounded"><i class="ph ph-x text-[16px]"></i></button>
+      <button data-act="closeInspector" aria-label="Close sensor details" class="text-slate-500 hover:text-white p-1 rounded"><i class="ph ph-x text-[16px]"></i></button>
     </div>
 
     <div class="p-5 space-y-4 overflow-y-auto min-h-0">
@@ -683,7 +704,7 @@
           <div id="insp-minavgmax" class="text-[12px] font-semibold text-slate-200 mt-1.5 truncate">—</div>
         </div>
         <div class="p-2.5 bg-surface-950 border border-surface-800 rounded-lg">
-          <div class="text-[11px] text-slate-500 uppercase tracking-wider">Loss (60p)</div>
+          <div class="text-[11px] text-slate-500 uppercase tracking-wider">Loss (last 60 checks)</div>
           <div id="insp-loss" class="text-[16px] font-bold text-ok mt-1">—</div>
           <div id="insp-losssub" class="text-[10px] text-slate-500 mt-0.5 truncate"></div>
         </div>
@@ -694,6 +715,8 @@
       </div>
 
       <div id="insp-cert" class="hidden"></div>
+
+      <div id="insp-err" class="hidden text-[12px] font-mono text-bad break-words"></div>
 
       <div>
         <div class="flex items-center justify-between mb-2">

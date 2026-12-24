@@ -29,9 +29,10 @@ pulsemon
   (0 = alert once only), one-click **maintenance mode**
 - **Dashboard** — card ⇄ table views, inspector with history, activity feed,
   optimized for 1080p and up
-- **Authentication** — optional username/password gate (Settings →
-  Authentication): create the first account to turn it on, add/remove more,
-  change your password, or disable it (removes all accounts). Sessions
+- **Authentication** — username/password gate (Settings →
+  Authentication): on first boot, create the first account to finish
+  setup, then add/remove more, change your password, or disable it
+  (removes all accounts). Sessions
   renew on activity (7-day sliding window) with a 30-day absolute cap;
   `/api/healthz` stays open for external monitors
 
@@ -50,7 +51,9 @@ mkdir -p data && sudo chown 1000:1000 data && chmod 700 data  # pre-create the d
 docker compose up -d --build
 ```
 
-Open http://localhost:9299 and add sensors from the **new sensor** button.
+Open http://localhost:9299 and create your admin account first — until
+the first account exists, the dashboard refuses API requests (setup
+mode). Then add sensors from the **new sensor** button.
 
 > **First boot:** the database is created automatically on first run
 > (`data/pulsemon.db`). Two demo sensors (`router`, `server`) are seeded

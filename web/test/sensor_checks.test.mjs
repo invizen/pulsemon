@@ -21,6 +21,9 @@ import { fileURLToPath } from 'node:url';
 const here = path.dirname(fileURLToPath(import.meta.url));
 const APP_JS = fs.readFileSync(path.join(here, '..', 'app.js'), 'utf8');
 const INDEX_HTML = fs.readFileSync(path.join(here, '..', 'index.html'), 'utf8');
+const STYLES_CSS = fs.readFileSync(path.join(here, '..', 'styles.css'), 'utf8');
+const TAILWIND_CSS = fs.readFileSync(path.join(here, '..', 'vendor', 'tailwind.css'), 'utf8');
+const README = fs.readFileSync(path.join(here, '..', '..', 'README.md'), 'utf8');
 
 const resp = (obj, status = 200) => ({
   ok: status >= 200 && status < 300,
@@ -116,9 +119,37 @@ test('index.html: dns option + all seven check fields present', () => {
     'f-body-not-contains', 'f-dns-server', 'f-dns-name', 'f-dns-type', 'f-dns-expected']) {
     assert.ok(INDEX_HTML.includes(`id="${id}"`), `#${id} must exist in the sensor form`);
   }
+  // The type hint must wrap, never clip: the http hint is longer than the
+  // row beside the select, and `truncate` cut it off mid-sentence.
+  const hintTag = INDEX_HTML.slice(INDEX_HTML.indexOf('id="f-type-hint"') - 120, INDEX_HTML.indexOf('id="f-type-hint"') + 80);
+  assert.ok(!hintTag.includes('truncate'), 'f-type-hint must not truncate — long hints wrap');
+  assert.ok(hintTag.includes('flex-1') && hintTag.includes('min-w-0'),
+    'f-type-hint must shrink/wrap within the flex row (flex-1 min-w-0)');
+  assert.ok(APP_JS.includes('GETs URL — up on 2xx or custom checks'),
+    'http hint must be concise enough for one line beside the select');
+  assert.ok(!APP_JS.includes('expected-statuses / body checks'),
+    'the old over-long http hint must stay gone — it clipped mid-sentence');
+
   // dns_type must offer exactly A / AAAA / TXT.
   const sel = INDEX_HTML.slice(INDEX_HTML.indexOf('id="f-dns-type"'), INDEX_HTML.indexOf('id="f-dns-type"') + 400);
   for (const t of ['A', 'AAAA', 'TXT']) assert.ok(sel.includes(`value="${t}"`), `f-dns-type must offer ${t}`);
+});
+
+test('dns form: Record type has a helper line (levels inputs) + placeholders are faint', () => {
+  // Record type sits next to Answer must contain in the 2-col grid; both
+  // labels need the same helper-line structure or their inputs sit at
+  // different heights. The helper must live inside the label, before the select.
+  const helperIdx = INDEX_HTML.indexOf('A = IPv4 · AAAA = IPv6 · TXT = text');
+  const selIdx = INDEX_HTML.indexOf('id="f-dns-type"');
+  assert.ok(helperIdx > 0, 'Record type helper text must exist');
+  assert.ok(helperIdx < selIdx, 'Record type helper must precede the f-dns-type select');
+  assert.ok(INDEX_HTML.slice(INDEX_HTML.lastIndexOf('Record type', helperIdx), selIdx).includes('text-slate-500'),
+    'Record type helper must use the same faint helper styling as the other DNS fields');
+  // Empty-field / example text: global faint placeholder rule, theme-aware.
+  assert.match(STYLES_CSS, /input::placeholder, textarea::placeholder \{ color: #475569/,
+    'dark placeholders must be faint slate-600, not the bright preflight default');
+  assert.match(STYLES_CSS, /\.light input::placeholder, \.light textarea::placeholder \{ color: #94a3b8/,
+    'light-theme placeholders must stay faint too');
 });
 
 test('onFormTypeChange toggles the check sections per type', async () => {
@@ -220,4 +251,156 @@ test('submit sends the active type\'s checks and clears the other type\'s', asyn
   assert.equal(body.body_contains, 'ok');
   assert.equal(body.body_not_contains, 'error');
   assert.equal(body.dns_server, '', 'http save must clear stale dns fields');
+});
+
+// --- QA batch 2026-12-24: findings 1.1-1.7 (all verified real) ---
+
+test('QA 1.7: submit flushes a typed-but-uncommitted tag from f-tagnew', async () => {
+  const app = await makeApp();
+  const base = { 'f-id': '', 'f-name': 'tag-flush', 'f-target': 'zendns', 'f-type': 'icmp',
+    'f-interval': '60', 'f-timeout': '1000', 'f-loss': '25', 'f-down': '2', 'f-spike': '5' };
+  const body = await captureSubmit(app, { ...base, 'f-tagnew': '  net01  ' });
+  assert.ok(body.tags.includes('net01'),
+    'a tag typed but not Enter-committed must be flushed on Save Sensor, got ' + JSON.stringify(body.tags));
+  const body2 = await captureSubmit(app, { ...base, 'f-name': 'tag-flush-2', 'f-tagnew': 'net01' });
+  assert.equal(body2.tags.filter(t => t === 'net01').length, 1,
+    'flushing must dedupe against already-committed tags');
+});
+
+test('QA 1.6: applyAdminVisibility must not un-hide the update pill', () => {
+  const fn = APP_JS.slice(APP_JS.indexOf('function applyAdminVisibility'), APP_JS.indexOf('function refreshAdminState'));
+  const loopLine = fn.split('\n').find(l => l.includes('for (const id of')) || '';
+  assert.ok(!loopLine.includes('update-pill'),
+    'update-pill visibility belongs to checkUpdate() alone — the loop re-showed it for admins regardless of update state');
+  const cu = APP_JS.slice(APP_JS.indexOf('function checkUpdate'), APP_JS.indexOf('function checkUpdate') + 1200);
+  assert.ok(cu.includes('available'), 'checkUpdate still gates the pill on availability');
+});
+
+test('QA 1.4: header account menu gives every signed-in user sign-out + password change', () => {
+  assert.ok(INDEX_HTML.includes('id="account-menu"'), 'header account menu must exist');
+  assert.ok(INDEX_HTML.includes('data-act="openChangePasswordDialog"'), 'menu needs a Change Password action');
+  assert.ok(INDEX_HTML.includes('data-act="logoutAuth"'), 'menu needs a Sign Out action');
+  assert.ok(APP_JS.includes('function updateAccountMenu'), 'account menu visibility must be driven from authState');
+});
+
+test('QA 1.3: saved webhooks show the masked URL as placeholder and toast the result', () => {
+  const rpl = APP_JS.slice(APP_JS.indexOf('function renderProviderList'), APP_JS.indexOf('function renderProviderList') + 5000);
+  assert.ok(rpl.includes("placeholder=\"${masked ? esc(p.url)"), 'masked URL must surface as placeholder, not a blank field');
+  const save = APP_JS.slice(APP_JS.indexOf('async function saveAlertsRun'), APP_JS.indexOf('async function saveAlertsRun') + 3000);
+  assert.ok(save.includes('toast('), 'save result must toast — #alert-msg sits below the fold');
+  assert.ok(!save.includes("setMsg('alerts saved'"), 'save must not rely on the off-screen #alert-msg');
+  const testFn = APP_JS.slice(APP_JS.indexOf('async function testWebhook'), APP_JS.indexOf('async function testWebhook') + 600);
+  assert.ok(testFn.includes('toast('), 'test results must toast, not hide in #alert-msg');
+});
+
+test('QA 1.1: setup-mode 403 routes to the create-account form, not the outage banner', () => {
+  assert.ok(APP_JS.includes('e.setup = true'), 'api() must tag the setup-mode 403');
+  const refresh = APP_JS.slice(APP_JS.indexOf('async function refresh'), APP_JS.indexOf('async function refresh') + 4200);
+  assert.ok(refresh.includes('err.setup'), 'refresh() must special-case the setup 403');
+  assert.ok(refresh.includes('openFirstAccountDialog'), 'setup must offer the first-account form');
+  assert.ok(README.includes('create your admin account first'), 'README Quick start must say accounts come first');
+});
+
+test('QA 1.2: sensor modal scrolls on short screens and the compiled CSS has the utilities', () => {
+  const modal = INDEX_HTML.slice(INDEX_HTML.indexOf('id="modal-backdrop"'), INDEX_HTML.indexOf('id="modal-backdrop"') + 900);
+  assert.ok(modal.includes('max-h-[90vh]'), 'sensor modal inner panel needs the Settings-style height cap');
+  const formTag = INDEX_HTML.slice(INDEX_HTML.indexOf('id="sensor-form"') - 10, INDEX_HTML.indexOf('id="sensor-form"') + 160);
+  assert.ok(formTag.includes('overflow-y-auto'), 'sensor form must scroll inside the capped panel');
+  assert.ok(TAILWIND_CSS.includes('sm\\:grid-cols-3'), 'compiled CSS must include sm:grid-cols-3 (3-col check rows)');
+  assert.ok(TAILWIND_CSS.includes('.line-through'), 'compiled CSS must include line-through (disabled schedule windows)');
+});
+
+test('QA2 labels: 2.1-2.3 field names say what they mean', () => {
+  for (const s of ['Error after', 'consecutive fails', 'Warn at loss (%)', 'last 8 checks',
+    'Highlight slow', 'Last 20 checks', 'Loss (last 60 checks)', 'Repeat alert every (min)',
+    '0 = once', 'Check my own connection first', 'id="f-target-label"']) {
+    assert.ok(INDEX_HTML.includes(s), 'index.html must include: ' + s);
+  }
+  for (const s of ['Down After', 'Warn Loss (%)', '>Spike ×', 'Trend (1h)', 'Loss (60p)', 'Re-Alert Interval', 'Gateway canary', '&quot;ok&quot;']) {
+    assert.ok(!INDEX_HTML.includes(s), 'index.html must not keep old label: ' + s);
+  }
+  assert.ok(INDEX_HTML.includes('placeholder="e.g. ok"'), 'body-contains example must not quote ok — quotes match literally');
+  // All five tuning labels carry a helper line so their inputs sit level.
+  for (const s of ['Interval (s) <span', 'Timeout (ms) <span', 'Warn at loss (%) <span', 'Error after <span', 'Highlight slow <span']) {
+    assert.ok(INDEX_HTML.includes(s), 'tuning label must have a helper line: ' + s);
+  }
+  // All five tuning fields sit in one row (5 cols) inside a slightly
+  // widened modal; the labels are short enough not to wrap.
+  assert.ok(INDEX_HTML.includes('grid-cols-2 sm:grid-cols-5'), 'tuning row must use 5 columns');
+  const modal = INDEX_HTML.slice(INDEX_HTML.indexOf('id="modal-backdrop"'), INDEX_HTML.indexOf('id="modal-backdrop"') + 300);
+  assert.ok(modal.includes('max-w-[720px]'), 'sensor modal must be max-w-[720px]');
+});
+
+test('QA2 target label follows the sensor type', async () => {
+  const app = await makeApp();
+  const label = () => app.doc.getElementById('f-target-label').textContent;
+  app.doc.getElementById('f-type').value = 'http';
+  app.get('onFormTypeChange()');
+  assert.equal(label(), 'URL');
+  app.doc.getElementById('f-type').value = 'tcp';
+  app.get('onFormTypeChange()');
+  assert.equal(label(), 'Host and port');
+  app.doc.getElementById('f-type').value = 'icmp';
+  app.get('onFormTypeChange()');
+  assert.equal(label(), 'Hostname or IPv4 address');
+});
+
+test('QA2 telegram takes a bot token and builds the endpoint', () => {
+  const save = APP_JS.slice(APP_JS.indexOf('async function saveAlertsRun'), APP_JS.indexOf('async function saveAlertsRun') + 3000);
+  assert.ok(save.includes("api.telegram.org/bot' + url + '/sendMessage'"), 'telegram save must build the endpoint from a bare token');
+  assert.ok(APP_JS.includes("'Bot token'"), 'telegram field placeholder must ask for a Bot token');
+  assert.ok(!APP_JS.includes('Bot endpoint ('), 'the build-your-own-URL placeholder must stay gone');
+});
+
+test('QA2 terminology: one word per thing in user-facing copy', () => {
+  assert.ok(APP_JS.includes('Run check now'), 'manual re-check button must say Run check now');
+  assert.ok(APP_JS.includes("'check: '"), 'manual check toast must use check:');
+  assert.ok(!APP_JS.includes('title="Pulse Now"'), 'Pulse Now must be gone');
+  assert.ok(!APP_JS.includes("'pulse: "), 'pulse: toast prefix must be gone');
+  assert.ok(!APP_JS.includes('no pings are happening'), 'banner must say no checks are happening');
+});
+test('QA3+4 usability & accessibility', () => {
+  // 3.1 new sensors start paused — say so
+  assert.ok(APP_JS.includes('sensor created — paused; press Resume to start'), 'create toast must state the sensor starts paused');
+  // 3.2 dashboard maintenance banner
+  assert.ok(INDEX_HTML.includes('id="maint-banner-main"'), 'dashboard needs a maintenance banner');
+  assert.ok(INDEX_HTML.includes('id="maint-resume-btn"'), 'banner needs a Resume button');
+  assert.ok(INDEX_HTML.includes('id="maint-banner-text"'), 'banner text must be updatable from live counts');
+  assert.ok(APP_JS.includes("pausedN + ' of ' + SENSORS.length"), 'banner must count paused sensors instead of claiming all are paused');
+  // 3.3 enabling without a URL is blocked client-side
+  const tp = APP_JS.slice(APP_JS.indexOf('async function toggleProvider'), APP_JS.indexOf('async function toggleProvider') + 1200);
+  assert.ok(tp.includes('add a URL first'), 'toggleProvider must refuse enabling without a URL');
+  // 3.4 tag row scroll affordance
+  assert.ok(INDEX_HTML.includes('bg-gradient-to-l'), 'tag row needs a fade/arrow hint that it scrolls');
+  // 3.5 header fits phones
+  assert.ok(INDEX_HTML.includes('brand-mark hidden sm:block'), 'header brand mark must hide on small screens');
+  assert.ok(INDEX_HTML.includes('hidden sm:inline-block text-[11px]'), 'version pill must hide on small screens');
+  // 3.6 Add User inputs must not blow out the flex row
+  for (const id of ['auth-new-current', 'auth-new-username', 'auth-new-password']) {
+    const tag = INDEX_HTML.slice(INDEX_HTML.indexOf('id="' + id + '"'), INDEX_HTML.indexOf('id="' + id + '"') + 220);
+    assert.ok(tag.includes('min-w-0'), '#' + id + ' needs min-w-0');
+  }
+  // 4.1 keyboard-openable sensor details
+  assert.ok(APP_JS.includes('tabindex="0" role="button"'), 'sensor details targets must be focusable buttons');
+  assert.ok(APP_JS.includes("dataset.act === 'openInspector'"), 'Enter/Space must open sensor details');
+  // 4.2 focus trap
+  assert.ok(APP_JS.includes('Focus trap'), 'modals must trap Tab focus');
+  // 4.3 accessible names
+  for (const s of ['aria-label="Close sensor form"', 'aria-label="Close settings"', 'aria-label="Close alerts"',
+    'aria-label="Close sensor details"', 'aria-label="Sort sensors"', 'aria-label="Alert routing"',
+    'aria-label="Repeat alert every (minutes)"', 'aria-label="HTTPS port"',
+    'aria-label="Certificate file (.pem)"', 'aria-label="Private key file (.pem)"']) {
+    assert.ok(INDEX_HTML.includes(s), 'missing: ' + s);
+  }
+  assert.ok(APP_JS.includes('aria-label="SMTP TLS mode"'), 'SMTP TLS select needs an accessible name');
+  // 4.4 contrast
+  assert.ok(STYLES_CSS.includes('--okc: 4 120 87'), 'light ok must be darkened to 4.5:1+');
+  assert.ok(STYLES_CSS.includes('--warnc: 180 83 9'), 'light warn must be darkened to 4.5:1+');
+  assert.ok(STYLES_CSS.includes('.text-slate-500 { color: #7d8ca3; }'), 'dark muted text must be brightened to 4.5:1+');
+});
+
+test('QA 1.5 (UI): cards and inspector show the failure reason; stale RTT is labelled', () => {
+  assert.ok(APP_JS.includes('s.last_error'), 'card must render the server-provided last_error');
+  assert.ok(APP_JS.includes("'last good'"), 'error cards must label the stale RTT as last good');
+  assert.ok(APP_JS.includes("id=\"insp-err\"") || INDEX_HTML.includes('id="insp-err"'), 'inspector needs a last-error slot');
 });

@@ -220,6 +220,9 @@ func (s *Server) handleHealthz(w http.ResponseWriter, r *http.Request) {
 		// "path down — gateway unreachable" is the truthful label for the
 		// all-warning fleet.
 		"canary_path_down": s.probeWorker.canaryDown(),
+		// Maintenance mode (QA 3.2): the dashboard banner keys off this so
+		// a paused fleet says WHY, without needing admin settings access.
+		"maintenance_mode": s.db.GetSetting("maintenance_mode") == "1",
 		"time":             time.Now().UTC().Format(time.RFC3339),
 	}
 	// The exact version is a targeting signal for known bugs: reveal it only to

@@ -1524,7 +1524,8 @@ func probeHTTPChecked(ctx context.Context, target string, timeout time.Duration,
 	}
 
 	code := resp.StatusCode
-	up := httpStatusUp(code, checks.ExpectedStatuses)
+	statusUp := httpStatusUp(code, checks.ExpectedStatuses)
+	up := statusUp
 	if up && checks.wantsBody() && bodyErr != nil {
 		// A failed body read fails the probe: judging the checks on a
 		// truncated sample read false-UP for body_not_contains (the
@@ -1542,13 +1543,27 @@ func probeHTTPChecked(ctx context.Context, target string, timeout time.Duration,
 	if up && checks.wantsBody() {
 		up = httpBodyChecksPass(bodySample, checks)
 	}
+	var probeErr error
+	if !up {
+		// Name the failure: a status miss and a body-check miss look
+		// identical (Lost, no Err) to the card otherwise.
+		if !statusUp {
+			if len(checks.ExpectedStatuses) > 0 {
+				probeErr = fmt.Errorf("HTTP %d not in expected statuses", code)
+			} else {
+				probeErr = fmt.Errorf("HTTP %d (expected 2xx)", code)
+			}
+		} else {
+			probeErr = errors.New("body check failed")
+		}
+	}
 	return httpProbeResult{
 		Elapsed:    rtt,
 		Lost:       !up,
 		Status:     &code,
 		IP:         ip,
 		CertExpiry: certExp,
-		Err:        nil,
+		Err:        probeErr,
 	}
 }
 

@@ -7,7 +7,10 @@
     .light {
       color-scheme: light;
       --s950: 238 241 245; --s900: 255 255 255; --s850: 234 238 245; --s800: 210 216 228; --s700: 186 195 209; --s600: 160 172 190;
-      --okc: 5 150 105; --warnc: 217 119 6; --badc: 225 29 72; --jitc: 99 102 241;
+      /* Status text must clear 4.5:1 on white: ok #047857 (5.48), warn
+         #b45309 (5.02), jit #4f46e5 — the previous #059669/#d97706 sat
+         at ~3.2–3.8:1. Bad #e11d48 already measured 4.7:1. */
+      --okc: 4 120 87; --warnc: 180 83 9; --badc: 225 29 72; --jitc: 79 70 229;
       --ok-solid: #059669; --bad-solid: #e11d48; --g-grid: #d7dee8; --g-text: #64748b;
     }
     .light .text-slate-100 { color: #1e293b; }
@@ -18,9 +21,17 @@
     .light .text-slate-600 { color: #8494a8; }
     .light .text-slate-700 { color: #cbd5e1; }
     .light .text-white { color: #0f172a; }
+    /* Dark-theme muted text: stock slate-500 (#64748b) measured 4.18:1
+       on surface-950 — brighten to 5.8:1 while keeping it visually
+       muted relative to slate-400. Light theme keeps its own override. */
+    .text-slate-500 { color: #7d8ca3; }
     .light .hover\:text-white:hover { color: #0f172a; }
     select, option { color-scheme: dark; background-color: #0b0f17; color: #f1f5f9; }
     .light select, .light option { color-scheme: light; background-color: #fff; color: #1e293b; }
+    /* Placeholder / example text in empty fields stays faint — entered
+       values (text-slate-200) are the signal, examples are not. */
+    input::placeholder, textarea::placeholder { color: #475569; opacity: 1; }
+    .light input::placeholder, .light textarea::placeholder { color: #94a3b8; opacity: 1; }
     ::-webkit-scrollbar { width: 6px; height: 6px; }
     /* ── Global +1px text scale (tune the +1px here; set to +0px to revert) ── */
     .text-\[10px\] { font-size: 11px !important; }

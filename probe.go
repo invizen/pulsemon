@@ -15,6 +15,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"pulsemon/internal/store"
@@ -50,6 +51,11 @@ type ProbeState struct {
 	// the card shows an expiry note when it is near, but it never feeds
 	// status. Kept alongside lastHTTPStatus for the same reason.
 	lastCertExpiry *time.Time
+	// lastErr is the short reason the most recent probe was lost
+	// ("connection refused", "timed out", "HTTP 503", …); cleared on
+	// success. The card/inspector show it so an ERROR says why instead
+	// of beside a stale last-good RTT.
+	lastErr string
 	// gen is bumped by ResetStatsFor/ResetStatsAll (a history clear).
 	// An in-flight doProbe captures gen before its probe (up to 30s) and
 	// discards its stale status write if gen changed mid-probe — writing
@@ -1818,6 +1824,31 @@ type httpStatusPair struct {
 	expiry *time.Time
 }
 
+// LastError returns the most recent lost-probe reason for a sensor
+// ("" when the last probe succeeded or none has run yet).
+func (pw *ProbeWorker) LastError(id string) string {
+	pw.mu.Lock()
+	defer pw.mu.Unlock()
+	if ps, ok := pw.sensors[id]; ok {
+		return ps.lastErr
+	}
+	return ""
+}
+
+// LastErrorsFor returns lastErr for the given ids under ONE lock
+// acquisition (mirrors LastHTTPStatusesFor).
+func (pw *ProbeWorker) LastErrorsFor(ids []string) map[string]string {
+	pw.mu.Lock()
+	defer pw.mu.Unlock()
+	out := make(map[string]string, len(ids))
+	for _, id := range ids {
+		if ps, ok := pw.sensors[id]; ok && ps.lastErr != "" {
+			out[id] = ps.lastErr
+		}
+	}
+	return out
+}
+
 // LastHTTPStatusesFor returns the pair for the given ids under ONE lock
 // acquisition: the sensors list fills every view per poll, and the old
 // per-sensor LastHTTPStatus took pw.mu once per sensor (N lock/unlock
@@ -1857,6 +1888,44 @@ type probeOutcome struct {
 	// itself monitored, and its death must not flip every hostname sensor
 	// to error at once (one root cause reading as an N-sensor storm).
 	dnsErr string
+	// reason is the short, user-facing why for a lost probe
+	// ("connection refused", "timed out", "HTTP 503", "body check
+	// failed"). Empty on success. doProbe keeps it as lastErr.
+	reason string
+}
+
+// classifyProbeErr reduces a transport error to a short, stable reason
+// for the card/inspector. Raw dial errors carry addresses and paths;
+// the classification keeps the cause ("connection refused") without
+// the noise. Unknown errors pass through, capped so a verbose TLS
+// chain cannot flood the card.
+func classifyProbeErr(err error) string {
+	if err == nil {
+		return ""
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return "timed out"
+	}
+	if errors.Is(err, syscall.ECONNREFUSED) {
+		return "connection refused"
+	}
+	s := err.Error()
+	switch {
+	case strings.Contains(s, "connection refused"):
+		return "connection refused"
+	case strings.Contains(s, "certificate"):
+		return "TLS certificate error"
+	case strings.Contains(s, "i/o timeout"), strings.Contains(s, "deadline exceeded"):
+		return "timed out"
+	case strings.Contains(s, "no route to host"):
+		return "no route to host"
+	case strings.Contains(s, "network is unreachable"):
+		return "network unreachable"
+	}
+	if r := []rune(s); len(r) > 72 {
+		return string(r[:72]) + "…"
+	}
+	return s
 }
 
 // probeFunc is the transport seam: it dispatches one probe to the sensor's
@@ -1904,6 +1973,9 @@ func realProbeTargetConfig(ctx context.Context, c sensorConfig, timeout time.Dur
 			BodyNotContains:  c.bodyNotContains,
 		})
 		o := probeOutcome{lost: r.Lost, ip: r.IP, httpCode: r.Status, certExpiry: r.CertExpiry}
+		if r.Err != nil {
+			o.reason = classifyProbeErr(r.Err)
+		}
 		if !r.Lost {
 			o.rttMs = r.Elapsed.Seconds() * 1000
 		}
@@ -1914,6 +1986,7 @@ func realProbeTargetConfig(ctx context.Context, c sensorConfig, timeout time.Dur
 		o := probeOutcome{lost: r.Lost, ip: r.IP}
 		if r.Err != nil {
 			o.dnsErr = r.Err.Error()
+			o.reason = classifyProbeErr(r.Err)
 		}
 		if !r.Lost {
 			o.rttMs = r.Elapsed.Seconds() * 1000
@@ -1932,6 +2005,9 @@ func realProbeTarget(ctx context.Context, probeType, target string, timeout time
 	if probeType == "http" {
 		r := probeHTTP(ctx, target, timeout, defaultCert)
 		o := probeOutcome{lost: r.Lost, ip: r.IP, httpCode: r.Status, certExpiry: r.CertExpiry}
+		if r.Err != nil {
+			o.reason = classifyProbeErr(r.Err)
+		}
 		if !r.Lost {
 			o.rttMs = r.Elapsed.Seconds() * 1000
 		}
@@ -1940,8 +2016,13 @@ func realProbeTarget(ctx context.Context, probeType, target string, timeout time
 	if probeType == "tcp" {
 		r := probeTCP(ctx, target, timeout, defaultDNS)
 		o := probeOutcome{lost: r.Lost, ip: r.IP}
-		if r.DNS && r.Err != nil {
-			o.dnsErr = r.Err.Error()
+		if r.Err != nil {
+			if r.DNS {
+				o.dnsErr = r.Err.Error()
+				o.reason = "DNS failure"
+			} else {
+				o.reason = classifyProbeErr(r.Err)
+			}
 		}
 		if !r.Lost {
 			o.rttMs = r.Elapsed.Seconds() * 1000
@@ -1957,6 +2038,11 @@ func realProbeTarget(ctx context.Context, probeType, target string, timeout time
 		} else {
 			o.dnsErr = "dns resolution failed"
 		}
+		o.reason = "DNS failure"
+	} else if res.Error != nil {
+		o.reason = classifyProbeErr(res.Error)
+	} else if res.Lost {
+		o.reason = "no reply"
 	}
 	if !res.Lost {
 		o.rttMs = res.RTT.Seconds() * 1000
@@ -2192,6 +2278,11 @@ func (pw *ProbeWorker) doProbe(ctx context.Context, c sensorConfig) {
 	if c.probeType == "http" {
 		ps.lastHTTPStatus = o.httpCode
 		ps.lastCertExpiry = o.certExpiry
+	}
+	if o.lost {
+		ps.lastErr = o.reason
+	} else {
+		ps.lastErr = ""
 	}
 	pw.mu.Unlock()
 

@@ -82,8 +82,14 @@ func (s *sensorSpec) applyDefaults() {
 // validate checks all ranges, cross-field rules, and format constraints.
 // Returns a user-facing error message for the first violation, or nil.
 func (s *sensorSpec) validate() error {
-	if s.Name == "" || s.Target == "" {
-		return errors.New("name and target are required")
+	if s.Name == "" {
+		return errors.New("Enter a name.")
+	}
+	if s.Target == "" {
+		if s.Type == "dns" {
+			return errors.New("Enter a DNS server.")
+		}
+		return errors.New("Enter a target.")
 	}
 	if !validSensorName(s.Name) {
 		return errors.New("name must be 1-60 characters and may not contain quotes, angle brackets, backslash, or control characters")
@@ -205,7 +211,7 @@ func (s *sensorSpec) validateCrossField() error {
 		return &crossFieldError{fmt.Sprintf("unknown sensor type %q — expected icmp, http, tcp or dns", s.Type), errPatchTargetInvalid}
 	}
 	if s.TimeoutMS > s.IntervalS*1000 {
-		return &crossFieldError{"timeout_ms must not exceed interval_s*1000", errPatchTimeoutExceedsInterval}
+		return &crossFieldError{"Timeout can't be longer than the interval.", errPatchTimeoutExceedsInterval}
 	}
 	// down_after × interval_s beyond the 24h probe-retention window can never
 	// accumulate down_after consecutive losses (purgeOld keeps only 24h of
@@ -213,7 +219,7 @@ func (s *sensorSpec) validateCrossField() error {
 	// would then sit in warning forever and never reach error — and warnings
 	// are never alerted. Reject the combination at write time.
 	if int64(s.DownAfter)*int64(s.IntervalS) > retentionSeconds {
-		return &crossFieldError{"down_after × interval_s must not exceed 24h (probe retention)", errPatchDownAfterExceedsRetention}
+		return &crossFieldError{"'Error after' multiplied by the interval can't exceed 24 hours.", errPatchDownAfterExceedsRetention}
 	}
 	return nil
 }
