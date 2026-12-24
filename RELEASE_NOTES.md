@@ -1,3 +1,19 @@
+# pulsemon v1.6.3
+
+## What's new
+
+### Dashboard usability and accessibility
+- Fresh installs open the first-account form instead of reporting the server as unreachable while setup is pending.
+- The sensor form scrolls on short screens, and the tuning row's labels are level with helper lines on all five fields.
+- Failure reasons are shown on cards and in the inspector (e.g. "connection refused", "HTTP 503"), with stale readings labeled "last good".
+- Non-admins can sign out and change their password from the header account menu.
+- New sensors state they start paused; the dashboard shows a maintenance banner with live paused counts and a Resume action.
+- Plain-language field labels throughout (Error after, Warn at loss, Highlight slow, Last 20 checks), per-type target labels, and user-facing validation messages.
+- Alert destinations can't be enabled without a URL, on both the client and the server.
+- Keyboard support for opening sensor details, a focus trap in modals, accessible names on close buttons and unlabeled fields, and measured contrast fixes in both themes.
+
+An external UI review, fixed and verified.
+
 # pulsemon v1.6.2
 
 ## What's new
