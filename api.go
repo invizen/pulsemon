@@ -21,7 +21,7 @@ import (
 // shipped on every dashboard. web/vendor is intentional (fonts + icon
 // CSS; the .woff2 Content-Type case in handleStatic exists for it).
 //
-//go:embed web/index.html web/app.js web/styles.css web/theme.js web/favicon.svg web/favicon-16x16.png web/favicon-32x32.png web/favicon-48x48.png web/apple-touch-icon.png web/vendor
+//go:embed web/index.html web/app.js web/styles.css web/theme.js web/favicon.svg web/favicon.ico web/favicon-16x16.png web/favicon-32x32.png web/favicon-48x48.png web/apple-touch-icon.png web/vendor
 var content embed.FS
 
 type APIError struct {
@@ -340,6 +340,8 @@ func (s *Server) handleStatic(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/css; charset=utf-8")
 	case strings.HasSuffix(path, ".svg"):
 		w.Header().Set("Content-Type", "image/svg+xml")
+	case strings.HasSuffix(path, ".ico"):
+		w.Header().Set("Content-Type", "image/x-icon")
 	case strings.HasSuffix(path, ".png"):
 		w.Header().Set("Content-Type", "image/png")
 	case strings.HasSuffix(path, ".woff2"):
