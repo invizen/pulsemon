@@ -1,7 +1,7 @@
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="assets/banner-dark.png">
-    <img alt="pulsemon" src="assets/banner-light.png" width="700">
+    <source media="(prefers-color-scheme: dark)" srcset="assets/banner-dec12-dark.png">
+    <img alt="pulsemon" src="assets/banner-dec12-light.png" width="700">
   </picture>
 </p>
 
