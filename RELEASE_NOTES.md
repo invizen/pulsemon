@@ -1,3 +1,12 @@
+# pulsemon v1.6.5
+
+## What's new
+
+### Home-screen icon
+- The home-screen (apple-touch) icon now shows the full pulse-and-arcs logo on a navy tile instead of the simplified favicon mark. The tab favicon stays the bold pulse, which reads better at 16px.
+
+Same mark, right size for the job.
+
 # pulsemon v1.6.4
 
 ## What's new
