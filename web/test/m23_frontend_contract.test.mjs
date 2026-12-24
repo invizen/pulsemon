@@ -12,11 +12,11 @@ const app = readFileSync(new URL('../app.js', import.meta.url), 'utf8');
 const html = readFileSync(new URL('../index.html', import.meta.url), 'utf8');
 
 test('M23a: echoPing reports http_status on lost HTTP probes', () => {
-  // The lost branch must consult http_status BEFORE falling back to
-  // "no reply from host" (pulseResponse: http_status is present for any
-  // HTTP sensor that got a response, lost or not).
-  const m = app.match(/let msg = r\.lost\s*\n?\s*\?\s*\(r\.http_status != null \? 'pulse: HTTP '/);
-  assert.ok(m, 'echoPing lost branch does not check http_status — HTTP 4xx/5xx pulses get misdiagnosed as unreachable');
+  // The lost branch must consult last_error, then http_status, BEFORE
+  // falling back to "no reply from host" (pulseResponse: http_status is
+  // present for any HTTP sensor that got a response, lost or not).
+  const m = app.match(/let msg = r\.lost\s*\n?\s*\?\s*\(r\.last_error \? 'check: ' \+ r\.last_error\s*:\s*\(r\.http_status != null \? 'check: HTTP '/);
+  assert.ok(m, 'echoPing lost branch does not check last_error/http_status — HTTP 4xx/5xx pulses get misdiagnosed as unreachable');
 });
 
 test('M23b: sensor form limits follow the backend bounds', () => {
