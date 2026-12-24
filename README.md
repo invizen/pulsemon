@@ -1,12 +1,13 @@
-# pulsemon
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/banner-dark.png">
+    <img alt="pulsemon" src="assets/banner-light.png" width="700">
+  </picture>
+</p>
 
 A single-container ICMP network sensor monitor for your homelab. One Go binary,
 one SQLite file, one dark dashboard — built to monitor exactly what you care about
 and says nothing until something changes.
-
-```
-pulsemon
-```
 
 ## Features
 
