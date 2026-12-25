@@ -5,7 +5,7 @@
   </picture>
 </p>
 
-A single-container ICMP network sensor monitor for your homelab. One Go binary,
+A single-container network sensor monitor for your homelab. One Go binary,
 one SQLite file, one dark dashboard — built to monitor exactly what you care about
 and says nothing until something changes.
 
@@ -15,9 +15,16 @@ and says nothing until something changes.
   dispatch (accurate RTTs even under load). See *ICMP & privileges* below for
   the access model.
 - **HTTP(S) endpoint monitoring** — one-shot GET probe with redirect
-  following (5-hop cap); up on 2xx, TLS cert-expiry advisory, TTFB RTT
+  following (5-hop cap); up on 2xx (or an explicit expected-status list),
+  optional response-body contains / not-contains checks, TLS cert-expiry
+  advisory, TTFB RTT
 - **TCP port monitoring** — one-shot connect to `host:port` (Postgres, SSH,
   SMTP, …); up when the port accepts a connection, RTT = connect time
+- **DNS monitoring** — raw UDP query to a specific server (`dns_server`,
+  optional `:port`), no `/etc/hosts`, search domains, or parallel A+AAAA
+  lookups masking resolver failures; `A` / `AAAA` / `TXT` record types, up
+  when at least one answer record comes back, optional `dns_expected`
+  answer match, RTT = query round trip
 - **Single container** — static Go binary, `FROM scratch` image, SQLite storage
 - **Sensors with multiple tags** — group and filter however you like
 - **Per-sensor tuning** — interval, timeout, loss threshold, error-after count
@@ -105,6 +112,16 @@ command. After it runs: `systemctl --user restart pulsemon`.
 running as root), then polls healthz and reports the outcome — so a
 container or non-systemd host still just gets the restart hint (a bad new
 version would otherwise take the monitor down).
+`pulsemon restart` restarts the running service the same way `--restart` does,
+and `pulsemon version` prints the running version.
+
+**Windows:** grab `pulsemon-setup-<version>.exe` from the
+[releases page](https://github.com/invizen/pulsemon/releases) — it installs
+the binary and registers it as a native Windows service (auto-start,
+restart-on-failure), and self-updates from there. The
+plain `pulsemon-windows-amd64.exe` release asset also works as a portable
+binary. Both Windows assets carry detached ed25519 signatures like the Linux
+builds.
 
 ## ICMP & privileges
 
@@ -142,6 +159,8 @@ Which one you're on is reported by `GET /api/healthz` as `"icmp_mode"`
 | Where | What |
 |---|---|
 | `.env` (or container env) | `GOOGLE_CHAT_WEBHOOK_URL` — Google Chat URL used when none is set in the dashboard |
+| env | `PULSEMON_DB` — SQLite database path. Default `data/pulsemon.db` (relative to the working directory); the installer sets it to `~/pulsemon/data/pulsemon.db` via the service unit. |
+| env | `PULSEMON_MAX_SENSORS` — sensor-count cap (default `1000`). Enforced inside the create/clone transaction; raise it for operators who measured their setup. |
 | env | `PULSEMON_ADDR` — HTTP listen address, full `host:port` (e.g. `:9299`, `127.0.0.1:9299`). Default `:9299` (all interfaces). 8080 was the pre-0.1.19 default; 9299 avoids the dashboards/proxies that usually claim it. The bundled `compose.yaml` publishes 9299 on all interfaces (the homelab default). While no account exists yet (setup mode) the first-account endpoint is open to LAN-shaped hosts on every interface the process listens on — the startup log carries a WARNING while setup mode is active; on a VPS or port-forwarded host, create the account immediately (`pulsemon auth-user add`) or bind a specific interface. |
 | env | `PULSEMON_CERT` + `PULSEMON_KEY` — optional TLS certificate and key file paths (PEM). Set **both** together to serve HTTPS; omit both for plain HTTP. **When a valid pair is in place, pulsemon serves HTTPS ONLY on `listener_https_port` (Dashboard → Settings, default `443`) and does NOT bind the `PULSEMON_ADDR` port at all** — there is no plaintext fallback while a pair is configured. ⚠️ **Non-root and Docker users MUST set `listener_https_port` to an unprivileged port (e.g. `8443`)**: the default 443 bind fails without root, and the server will not start. If the files are missing, pulsemon warns and serves plain HTTP on `PULSEMON_ADDR` (so a fresh clone with no `certs/` dir doesn't crash-loop; opt back into this with `PULSEMON_ALLOW_PLAINTEXT_FALLBACK=1`); if they exist but are corrupt or mismatched, startup fails — TLS is never silently degraded when a pair is in place. A self-signed or wildcard cert works for LAN use; use a real cert if the dashboard is reachable from outside. |
 | env | `PULSEMON_TRUSTED_PROXIES` — comma-separated list of CIDRs (or bare IPs) of **immediate TCP peers** whose `X-Forwarded-For` / `X-Forwarded-Proto` headers are trusted. **Required when the proxy terminates TLS** (v1.1.16+): without it the dashboard's `/api/` calls 403 `cross-origin request blocked` behind a TLS-terminating reverse proxy — see "Behind a reverse proxy". Also drives login rate-limiting: by default `X-Forwarded-For` is **ignored** (the throttle keys on the direct TCP peer), so a spoofed/rotated header can't dodge the per-IP lockout; behind a proxy, set it to the proxy's IP(s) (e.g. `127.0.0.1` or `192.168.1.0/24`) so attempts are attributed to the real client. The headers are only ever read when the connection's source address is in this list. |
@@ -335,6 +354,8 @@ DELETE /api/sensors/{id}           delete (purges history)
 POST   /api/sensors/{id}/clone     duplicate
 POST   /api/sensors/{id}/ping      probe now
 GET    /api/sensors/{id}/history?range=1h|24h
+DELETE /api/sensors/{id}/history      purge one sensor's history
+DELETE /api/history                   purge all history
 GET    /api/sensors/{id}/graph?range=1h|24h
 GET    /api/tags                   tag → sensor-count map
 DELETE /api/tags?tag=X             remove tag from all sensors
@@ -345,6 +366,12 @@ PUT    /api/settings               update (admin)
 POST   /api/settings/test          send a test alert (admin)
 POST   /api/settings/tls           install the dashboard TLS certificate (restarts) (admin)
 DELETE /api/settings/tls           remove the dashboard TLS certificate (restarts) (admin)
+GET    /api/maintenance-windows    list maintenance / Do Not Disturb windows (admin)
+POST   /api/maintenance-windows    create a window (admin)
+PATCH  /api/maintenance-windows/{id}  update a window (admin)
+DELETE /api/maintenance-windows/{id}  delete a window (admin)
+GET    /api/update-check           is a newer release available?
+POST   /api/update                 self-update the running binary (admin)
 GET    /api/auth/status            auth enabled? current session valid? + username
 POST   /api/auth/login             {"username": "...", "password": "..."} → session cookie (7d sliding, 30d absolute cap)
 POST   /api/auth/logout            end the current session
@@ -379,16 +406,22 @@ api_settings.go    settings + alert destinations + maintenance endpoints
 api_middleware.go  auth gate middleware (Host gate, unauth-mutation gate)
 probe.go           probe worker, webhooks
 status.go          status derivation (up/loss/error/recovery windows, warm cache)
-alerts.go          alert dispatch + shutdown sequence (with alerts_state/storm/transport/format)
+alerts*.go         alert dispatch + storm control + shutdown sequence
 ping.go            ICMP ping (shared socket: unprivileged datagram socket, raw fallback; seq dispatch)
+http.go            HTTP(S) sensor probes (redirects, cert checks, body checks)
+tcp.go             TCP connect probes
+dns.go             DNS sensor probes (raw UDP wire queries)
+sensor_spec.go     sensor validation (all four probe types)
+canary*.go         gateway canary (path-down detection)
+maint_*.go         scheduled maintenance / Do Not Disturb windows
+update*.go         self-update: check, verify (sha256 + ed25519), install, rollback, watchdog
 main.go            entrypoint, -healthz flag, CLI subcommands
 listener.go        HTTP/HTTPS listener + restart orchestration
 tls_settings.go    dashboard TLS certificate install (validate + store + restart)
-auth.go            dashboard authentication (users, KDF, login)
-auth_session.go    session lifecycle (sliding TTL, absolute cap, cookie helpers)
-auth_throttle.go   login throttle (per-IP + per-username budgets, known-good exemption)
+auth*.go           dashboard authentication (users, KDF, sessions, login throttle)
 web/               single-page dashboard (no build step)
 internal/store/    SQLite store: schema, migrations, seed
+installer/         Windows installer script (pulsemon.iss)
 Dockerfile         golang:1.27.4-alpine → FROM scratch
 compose.yaml
 ```
