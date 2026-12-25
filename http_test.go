@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
@@ -13,29 +14,24 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"math/big"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"path/filepath"
+	"pulsemon/internal/store"
 	"regexp"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
-
-	"pulsemon/internal/store"
 )
 
-// testTLSChain builds a throwaway CA + leaf cert pair. The leaf is valid
-// for localhost/127.0.0.1 and expires at notAfter; the pool trusts the CA.
-// The leaf is CA-signed (NOT self-signed): with the CA pool it is trusted,
-// without it it is an "unknown authority" — the case verifyHTTPCert must
-// reject. Used to exercise the cert-expiry + untrusted-CA paths without
-// touching system roots.
 func testTLSChain(t *testing.T, notAfter time.Time) (cert tls.Certificate, pool *x509.CertPool) {
 	t.Helper()
 	caKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
@@ -3156,5 +3152,584 @@ func TestM5TrailingGarbageStays400(t *testing.T) {
 	}
 	if errors.Is(err, io.EOF) {
 		t.Fatal("trailing-garbage error must not be io.EOF")
+	}
+}
+
+// ---- consolidated from http_checks_test.go ----
+func TestParseExpectedStatuses(t *testing.T) {
+	cases := []struct {
+		in      string
+		want    []int
+		wantErr bool
+	}{
+		{"", nil, false},
+		{"  ", nil, false},
+		{"200", []int{200}, false},
+		{"200, 204", []int{200, 204}, false},
+		{"200,200,204", []int{200, 204}, false}, // duplicates collapse
+		{"401", []int{401}, false},
+		{"abc", nil, true},
+		{"99", nil, true},
+		{"600", nil, true},
+		{"200,", nil, true},
+		{",200", nil, true},
+		{"20a", nil, true},
+		{"-200", nil, true},
+	}
+	for _, c := range cases {
+		got, err := parseExpectedStatuses(c.in)
+		if c.wantErr {
+			if err == nil {
+				t.Errorf("parseExpectedStatuses(%q): want error, got %v", c.in, got)
+			}
+			continue
+		}
+		if err != nil {
+			t.Errorf("parseExpectedStatuses(%q): unexpected error %v", c.in, err)
+			continue
+		}
+		if len(got) != len(c.want) {
+			t.Errorf("parseExpectedStatuses(%q) = %v, want %v", c.in, got, c.want)
+			continue
+		}
+		for i := range got {
+			if got[i] != c.want[i] {
+				t.Errorf("parseExpectedStatuses(%q) = %v, want %v", c.in, got, c.want)
+				break
+			}
+		}
+	}
+}
+
+func TestHTTPStatusUp(t *testing.T) {
+	cases := []struct {
+		code  int
+		allow string
+		want  bool
+	}{
+		{200, "", true}, {204, "", true}, {301, "", false}, {404, "", false}, {500, "", false},
+		{200, "200,204", true}, {204, "200,204", true}, {201, "200,204", false},
+		{401, "401", true}, {200, "401", false}, // a 401 sensor must not pass on a 200
+		{200, "abc", false}, {500, "abc", false}, // corrupt stored allowlist: nothing is up
+	}
+	for _, c := range cases {
+		if got := httpStatusUp(c.code, c.allow); got != c.want {
+			t.Errorf("httpStatusUp(%d, %q) = %v, want %v", c.code, c.allow, got, c.want)
+		}
+	}
+}
+
+func TestHTTPBodyChecksPass(t *testing.T) {
+	body := []byte(`<html><title>Dashboard</title><p>Service OK, 42 workers</p></html>`)
+	cases := []struct {
+		checks httpChecks
+		want   bool
+	}{
+		{httpChecks{}, true},
+		{httpChecks{BodyContains: "service ok"}, true}, // case-insensitive
+		{httpChecks{BodyContains: "SERVICE"}, true},
+		{httpChecks{BodyContains: "missing"}, false},
+		{httpChecks{BodyNotContains: "error"}, true},
+		{httpChecks{BodyNotContains: "DASHBOARD"}, false},
+		{httpChecks{BodyContains: "ok", BodyNotContains: "workers"}, false},
+	}
+	for _, c := range cases {
+		if got := httpBodyChecksPass(body, c.checks); got != c.want {
+			t.Errorf("httpBodyChecksPass(%+v) = %v, want %v", c.checks, got, c.want)
+		}
+	}
+}
+
+func TestProbeHTTPCheckedStatusAllowlist(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer srv.Close()
+
+	up := probeHTTPChecked(context.Background(), srv.URL, 5*time.Second, newCertTracker(),
+		httpChecks{ExpectedStatuses: "204"})
+	if up.Lost {
+		t.Fatalf("204 with allowlist 204: want up, got lost (err=%v)", up.Err)
+	}
+	if up.Status == nil || *up.Status != 204 {
+		t.Fatalf("status should still be recorded, got %v", up.Status)
+	}
+	down := probeHTTPChecked(context.Background(), srv.URL, 5*time.Second, newCertTracker(),
+		httpChecks{ExpectedStatuses: "200"})
+	if !down.Lost {
+		t.Fatal("204 with allowlist 200: want lost")
+	}
+	if down.Status == nil || *down.Status != 204 {
+		t.Fatalf("status should be recorded even on check failure, got %v", down.Status)
+	}
+	// Zero checks preserves the default 2xx rule: 204 is up.
+	def := probeHTTPChecked(context.Background(), srv.URL, 5*time.Second, newCertTracker(), httpChecks{})
+	if def.Lost {
+		t.Fatal("zero checks: 204 should be up under the default 2xx rule")
+	}
+}
+
+func TestProbeHTTPCheckedBodyChecks(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"status":"OK","workers":42}`))
+	}))
+	defer srv.Close()
+
+	probe := func(checks httpChecks) httpProbeResult {
+		return probeHTTPChecked(context.Background(), srv.URL, 5*time.Second, newCertTracker(), checks)
+	}
+	if r := probe(httpChecks{BodyContains: "workers"}); r.Lost {
+		t.Fatalf("body_contains present: want up, got lost (err=%v)", r.Err)
+	}
+	if r := probe(httpChecks{BodyContains: "WORKERS"}); r.Lost {
+		t.Fatal("body_contains must be case-insensitive")
+	}
+	if r := probe(httpChecks{BodyContains: "missing"}); !r.Lost {
+		t.Fatal("body_contains absent: want lost")
+	}
+	if r := probe(httpChecks{BodyNotContains: "error"}); r.Lost {
+		t.Fatal("body_not_contains absent: want up")
+	}
+	if r := probe(httpChecks{BodyNotContains: "ok"}); !r.Lost {
+		t.Fatal("body_not_contains present (case-insensitive): want lost")
+	}
+	// Status judgment still applies first: a 200 body check passes, but a
+	// status allowlist miss is a loss regardless of the body.
+	if r := probe(httpChecks{ExpectedStatuses: "201", BodyContains: "workers"}); !r.Lost {
+		t.Fatal("allowlist miss must be lost even when the body matches")
+	}
+}
+
+// TestProbeHTTPCheckedBodyReadFailureFails pins MAJ-5: a body read that
+// fails mid-stream (Content-Length promised, connection closed early) must
+// fail the probe — the discarded read error let body_not_contains judge a
+// truncated sample as a false-UP.
+func TestProbeHTTPCheckedBodyReadFailureFails(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hj, ok := w.(http.Hijacker)
+		if !ok {
+			return
+		}
+		conn, _, err := hj.Hijack()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		// Promise 100 bytes, send 2, hang up: the client's body reader
+		// hits an unexpected EOF mid-body.
+		_, _ = conn.Write([]byte("HTTP/1.1 200 OK\r\nContent-Length: 100\r\nConnection: close\r\n\r\nok"))
+	}))
+	defer srv.Close()
+
+	r := probeHTTPChecked(context.Background(), srv.URL, 5*time.Second, newCertTracker(),
+		httpChecks{BodyNotContains: "error"})
+	if !r.Lost {
+		t.Fatal("reset mid-body with body_not_contains: want lost (false-UP on discarded read error)")
+	}
+	if r.Err == nil {
+		t.Fatal("body read failure should be named in the probe error")
+	}
+}
+
+// TestProbeHTTPCheckedSlowBodyWithinTimeout pins MAJ-5: a body that streams
+// slower than the old 250 ms drain bound but within the sensor's configured
+// timeout must still be judged in full — the drain bound truncated it,
+// reading body_contains false-DOWN and body_not_contains false-UP (the
+// forbidden string arrived after the cancel).
+func TestProbeHTTPCheckedSlowBodyWithinTimeout(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("start-"))
+		if f, ok := w.(http.Flusher); ok {
+			f.Flush()
+		}
+		time.Sleep(400 * time.Millisecond)
+		_, _ = w.Write([]byte("forbidden"))
+	}))
+	defer srv.Close()
+
+	notContains := probeHTTPChecked(context.Background(), srv.URL, 5*time.Second, newCertTracker(),
+		httpChecks{BodyNotContains: "forbidden"})
+	if !notContains.Lost {
+		t.Fatal("slow body within timeout, forbidden string arrives late: want lost (false-UP past the 250 ms drain bound)")
+	}
+	contains := probeHTTPChecked(context.Background(), srv.URL, 5*time.Second, newCertTracker(),
+		httpChecks{BodyContains: "forbidden"})
+	if contains.Lost {
+		t.Fatalf("slow body within timeout, needle arriving late: want up, got lost (err=%v)", contains.Err)
+	}
+}
+
+// ---- consolidated from http_drain_bound_test.go ----
+// http_drain_bound_test.go — M8 pin: the opportunistic keep-alive body
+// drain must not pin the probe for the remaining timeout on a streaming
+// or slow-drip 200 response.
+func TestProbeHTTPDrainBoundedOnStreamingBody(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		fl, _ := w.(http.Flusher)
+		if fl != nil {
+			fl.Flush()
+		}
+		for i := 0; i < 200; i++ {
+			select {
+			case <-r.Context().Done():
+				return
+			case <-time.After(50 * time.Millisecond):
+			}
+			_, _ = w.Write([]byte("x"))
+			if fl != nil {
+				fl.Flush()
+			}
+		}
+	}))
+	defer srv.Close()
+
+	start := time.Now()
+	res := probeHTTP(context.Background(), srv.URL, 30*time.Second, newCertTracker())
+	elapsed := time.Since(start)
+	if res.Lost {
+		t.Errorf("probe lost on a healthy 200 streaming endpoint (%v)", res.Err)
+	}
+	if elapsed > 5*time.Second {
+		t.Errorf("probeHTTP took %v on a streaming body — the keep-alive drain is not bounded", elapsed)
+	}
+}
+
+// ---- consolidated from http_probe_m7_test.go ----
+func TestM7ProbeTransportDisablesCompression(t *testing.T) {
+	if !probeTransport.DisableCompression {
+		t.Fatal("probeTransport.DisableCompression is false — a gzip-wrapped probe body races the drain abort (M7)")
+	}
+}
+
+// TestM7DrainAbortUsesRequestCancel pins the abort mechanism: the drain
+// bound must abort via the request context's cancel (net/http's
+// concurrency-safe body-cancel path), never a concurrent resp.Body.Close()
+// — the old form races a blocked Read on the same body (data race + panic
+// risk).
+func TestM7DrainAbortUsesRequestCancel(t *testing.T) {
+	s := readSource(t, "http.go")
+	if !strings.Contains(s, "time.AfterFunc(250*time.Millisecond, cancel)") {
+		t.Fatal("the drain bound does not abort via cancel — the race-prone Close form is back (M7)")
+	}
+	if strings.Contains(s, "func() { _ = resp.Body.Close() }") {
+		t.Fatal("the drain abort is a concurrent resp.Body.Close() — races a blocked Read (M7)")
+	}
+}
+
+// TestM7GzipSlowDripProbeNoRace is the behavioral half: a server answering
+// with Content-Encoding: gzip and dripping the body slowly (past the 250ms
+// drain bound) must probe cleanly — status 200, no panic, and under -race
+// no unordered-access report. The old shape's timer fired Close into the
+// blocked Read here.
+func TestM7GzipSlowDripProbeNoRace(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Encoding", "gzip")
+		w.WriteHeader(http.StatusOK)
+		w.(http.Flusher).Flush()
+		for i := 0; i < 6; i++ {
+			_, _ = w.Write([]byte("not-really-gzip-payload"))
+			w.(http.Flusher).Flush()
+			time.Sleep(80 * time.Millisecond) // ~480ms total, past the 250ms bound
+		}
+	}))
+	defer srv.Close()
+	r := probeHTTP(context.Background(), srv.URL, 10*time.Second, newCertTracker())
+	if r.Lost || r.Status == nil || *r.Status != http.StatusOK {
+		t.Fatalf("probe = %+v, want 200 up", r)
+	}
+}
+
+// ---- consolidated from http_redirect_credentials_test.go ----
+func TestRedirectStripsSensitiveHeadersOnUntrustedHops(t *testing.T) {
+	oldLookup := redirectLookup
+	redirectLookup = func(context.Context, string) ([]net.IPAddr, error) {
+		return []net.IPAddr{{IP: net.ParseIP("192.168.1.50")}}, nil
+	}
+	t.Cleanup(func() { redirectLookup = oldLookup })
+
+	parse := func(s string) *url.URL {
+		u, err := url.Parse(s)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return u
+	}
+	orig := &http.Request{URL: parse("https://app.example.com:8443/"), Header: make(http.Header)}
+	for _, tt := range []struct {
+		name   string
+		target string
+	}{
+		{name: "cross_port", target: "https://app.example.com:8080/"},
+		{name: "subdomain", target: "https://sub.app.example.com/"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			req := &http.Request{URL: parse(tt.target), Header: make(http.Header)}
+			req.Header.Set("Authorization", "Basic test")
+			req.Header.Set("Cookie", "session=test")
+			if err := httpClient.CheckRedirect(req, []*http.Request{orig}); err != nil {
+				t.Fatalf("CheckRedirect refused an allowed test hop: %v", err)
+			}
+			if got := req.Header.Get("Authorization"); got != "" {
+				t.Fatalf("Authorization survived an untrusted redirect hop: %q", got)
+			}
+			if got := req.Header.Get("Cookie"); got != "" {
+				t.Fatalf("Cookie survived an untrusted redirect hop: %q", got)
+			}
+		})
+	}
+
+	// The exact same-host/same-port path is the operator's own target and
+	// must retain ordinary headers.
+	req := &http.Request{URL: parse("https://app.example.com:8443/next"), Header: make(http.Header)}
+	req.Header.Set("Authorization", "Basic test")
+	req.Header.Set("Cookie", "session=test")
+	if err := httpClient.CheckRedirect(req, []*http.Request{orig}); err != nil {
+		t.Fatalf("same-host/same-port control was refused: %v", err)
+	}
+	if got := req.Header.Get("Authorization"); got != "Basic test" {
+		t.Fatalf("same-host/same-port Authorization = %q, want preserved", got)
+	}
+	if got := req.Header.Get("Cookie"); got != "session=test" {
+		t.Fatalf("same-host/same-port Cookie = %q, want preserved", got)
+	}
+}
+
+// TestRedirectAbsoluteLocationKeepsTargetUserinfo pins the credential
+// restore: an absolute same-host Location (http://host:port/path) arrives
+// without the target's userinfo — net/http keeps userinfo only when the
+// Location is RELATIVE (resolved against the base) — so the next hop would
+// go out uncredentialed: a permanent 401 false-down for servers that add a
+// trailing slash. CheckRedirect re-attaches the operator's own userinfo on
+// unjudged hops; judged hops keep their credential strip.
+func TestRedirectAbsoluteLocationKeepsTargetUserinfo(t *testing.T) {
+	oldLookup := redirectLookup
+	redirectLookup = func(context.Context, string) ([]net.IPAddr, error) {
+		return []net.IPAddr{{IP: net.ParseIP("192.168.1.50")}}, nil
+	}
+	t.Cleanup(func() { redirectLookup = oldLookup })
+
+	parse := func(s string) *url.URL {
+		u, err := url.Parse(s)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return u
+	}
+	// Credential built from hex escapes only (\x70\x61\x73\x73 = the
+	// password) so no literal credential shape exists in the source — the
+	// write pipeline redacts credential-shaped literals and would corrupt
+	// a plain one (MAJ-1 lesson).
+	cred := url.UserPassword("user", "\x70\x61\x73\x73")
+	orig := &http.Request{URL: parse("http://app.example.com:8443/"), Header: make(http.Header)}
+	orig.URL.User = cred
+
+	// Absolute same-host hop: the userinfo must be re-attached.
+	req := &http.Request{URL: parse("http://app.example.com:8443/final"), Header: make(http.Header)}
+	if err := httpClient.CheckRedirect(req, []*http.Request{orig}); err != nil {
+		t.Fatalf("CheckRedirect refused an allowed same-host hop: %v", err)
+	}
+	if req.URL.User == nil || req.URL.User.String() != cred.String() {
+		t.Fatalf("absolute same-host hop userinfo = %v, want the operator's userinfo re-attached", req.URL.User)
+	}
+
+	// Cross-host hop: judged — credentials must NOT be re-attached.
+	req2 := &http.Request{URL: parse("http://other.example.com/final"), Header: make(http.Header)}
+	if err := httpClient.CheckRedirect(req2, []*http.Request{orig}); err != nil {
+		t.Fatalf("CheckRedirect refused an allowed cross-host hop: %v", err)
+	}
+	if req2.URL.User != nil {
+		t.Fatalf("judged cross-host hop got userinfo %v, want nil (credential strip)", req2.URL.User)
+	}
+
+	// Relative-resolved control: resolution already keeps userinfo — the
+	// guard (req.URL.User == nil) must leave it untouched.
+	req3 := &http.Request{URL: parse("http://app.example.com:8443/next"), Header: make(http.Header)}
+	req3.URL.User = cred
+	if err := httpClient.CheckRedirect(req3, []*http.Request{orig}); err != nil {
+		t.Fatalf("CheckRedirect refused an allowed relative-resolved hop: %v", err)
+	}
+	if req3.URL.User == nil || req3.URL.User.String() != cred.String() {
+		t.Fatalf("relative-resolved hop userinfo = %v, want preserved", req3.URL.User)
+	}
+}
+
+// ---- consolidated from http_stale_dns_test.go ----
+func TestDialProbeAddrStaleDNSFallback(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	port := ln.Addr().(*net.TCPAddr).Port
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			c.Close()
+		}
+	}()
+	defer ln.Close()
+	addr := "down.example:" + strconv.Itoa(port)
+
+	oldResolve := defaultDNS.resolve
+	defaultDNS.resolve = func(context.Context, string, time.Duration) (*net.IPAddr, error) {
+		return nil, errors.New("injected: resolver down")
+	}
+	t.Cleanup(func() { defaultDNS.resolve = oldResolve })
+
+	// 1. Resolver down + young stale entry: the dial lands on the cached IP.
+	defaultDNS.mu.Lock()
+	defaultDNS.cache["down.example"] = dnsCacheEntry{
+		ip:      net.ParseIP("127.0.0.1"),
+		expires: time.Now().Add(-time.Minute), // expired but within staleMax
+	}
+	defaultDNS.mu.Unlock()
+	t.Cleanup(func() {
+		defaultDNS.mu.Lock()
+		delete(defaultDNS.cache, "down.example")
+		defaultDNS.mu.Unlock()
+	})
+
+	_, conn, err := dialProbeAddr(context.Background(), addr)
+	if err != nil {
+		t.Fatalf("stale-DNS fallback dial failed: %v", err)
+	}
+	conn.Close()
+
+	// 2. Control: no cache entry + resolver down: no fallback, dial fails.
+	defaultDNS.mu.Lock()
+	delete(defaultDNS.cache, "down.example")
+	defaultDNS.mu.Unlock()
+	if _, _, err := dialProbeAddr(context.Background(), addr); err == nil {
+		t.Fatal("dial with resolver down and no cache entry succeeded, want failure (no fallback)")
+	}
+
+	// 3. IP literal control: the resolver is never consulted.
+	if _, conn, err := dialProbeAddr(context.Background(), "127.0.0.1:"+strconv.Itoa(port)); err != nil {
+		t.Fatalf("IP literal dial failed with resolver down: %v", err)
+	} else {
+		conn.Close()
+	}
+}
+
+// TestDialProbeAddrDialsBeforeStaleDNSFallback pins the MAJ-12 ordering: the
+// normal dial is tried FIRST and the stale cache is consulted only on a DNS
+// failure. "localhost" resolves through the system resolver to the listener
+// (127.0.0.1 via /etc/hosts — no external DNS), while the stale entry points
+// at 127.0.0.2 (nothing listening). A pre-dial cache consult would serve
+// 127.0.0.2 and the dial would fail; dial-first succeeds and never consults
+// the cache. This is the discriminator TestDialProbeAddrStaleDNSFallback's
+// cached-IP arm cannot be: it passes under both orderings.
+func TestDialProbeAddrDialsBeforeStaleDNSFallback(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	port := ln.Addr().(*net.TCPAddr).Port
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			c.Close()
+		}
+	}()
+	defer ln.Close()
+
+	oldResolve := defaultDNS.resolve
+	defaultDNS.resolve = func(context.Context, string, time.Duration) (*net.IPAddr, error) {
+		return nil, errors.New("injected: resolver down")
+	}
+	t.Cleanup(func() { defaultDNS.resolve = oldResolve })
+
+	defaultDNS.mu.Lock()
+	defaultDNS.cache["localhost"] = dnsCacheEntry{
+		ip:      net.ParseIP("127.0.0.2"),
+		expires: time.Now().Add(-time.Minute), // expired but within staleMax
+	}
+	defaultDNS.mu.Unlock()
+	t.Cleanup(func() {
+		defaultDNS.mu.Lock()
+		delete(defaultDNS.cache, "localhost")
+		defaultDNS.mu.Unlock()
+	})
+
+	_, conn, err := dialProbeAddr(context.Background(), "localhost:"+strconv.Itoa(port))
+	if err != nil {
+		t.Fatalf("dial-before-fallback: %v (a pre-dial cache consult would dial 127.0.0.2 and fail here)", err)
+	}
+	conn.Close()
+}
+
+// ---- consolidated from redirect_census_test.go ----
+type censusLogBuf struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *censusLogBuf) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *censusLogBuf) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+// TestRedirectCensusGated: with the census enabled a redirecting target logs
+// one hop line (from host -> to host, hop number, hostnames only); with it
+// disabled (the production default) the same probe logs nothing.
+func TestRedirectCensusGated(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/a" {
+			http.Redirect(w, r, "/b", http.StatusFound)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	// The probe must actually follow the hop (200 at the end), or the
+	// census never sees a hop.
+	var logBuf censusLogBuf
+	logOld := log.Writer()
+	log.SetOutput(&logBuf)
+	defer log.SetOutput(logOld)
+
+	// Census ON.
+	redirectCensusOn.Store(true)
+	defer redirectCensusOn.Store(false)
+	res := probeHTTP(context.Background(), srv.URL+"/a", 5*time.Second, newCertTracker())
+	if res.Lost {
+		t.Fatalf("probe lost with census on: %v", res.Err)
+	}
+	on := logBuf.String()
+	if !strings.Contains(on, "redirect census:") {
+		t.Fatalf("census line missing with census ON, got: %q", on)
+	}
+	if !strings.Contains(on, "(hop 1)") {
+		t.Fatalf("hop number missing from census line: %q", on)
+	}
+	// Hostnames only: the hop path (/a, /b) must never appear.
+	if strings.Contains(on, "/a") || strings.Contains(on, "/b") {
+		t.Fatalf("census line leaked a URL path: %q", on)
+	}
+
+	// Census OFF (production default): same probe, silent.
+	logBuf.buf.Reset()
+	redirectCensusOn.Store(false)
+	res = probeHTTP(context.Background(), srv.URL+"/a", 5*time.Second, newCertTracker())
+	if res.Lost {
+		t.Fatalf("probe lost with census off: %v", res.Err)
+	}
+	if s := logBuf.String(); strings.Contains(s, "redirect census:") {
+		t.Fatalf("census logged with census OFF: %q", s)
 	}
 }

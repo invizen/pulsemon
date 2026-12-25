@@ -4,28 +4,23 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"fmt"
 	"io"
-	_ "modernc.org/sqlite"
 	"net/http"
 	"net/http/cookiejar"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"pulsemon/internal/store"
 	"runtime"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
-	"pulsemon/internal/store"
+	_ "modernc.org/sqlite"
 )
 
-// TestHealthzPragmaParity pins the -healthz DSN
-// pragmas. A bare sql.Open (no
-// _pragma=busy_timeout / journal_mode / foreign_keys) would run the healthcheck
-// with a 0 ms busy timeout — any moment of write contention (probe worker
-// mid-write, WAL checkpoint) fails it with SQLITE_BUSY and can crash-loop
-// a container. -healthz must open the store exactly like the app does (store.NewStore).
 func TestHealthzPragmaParity(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "healthz.db")
 	app, err := store.NewStore(path)
@@ -859,5 +854,53 @@ func TestM30GuardFailsClosedInCLI(t *testing.T) {
 	src := readSource(t, "update.go")
 	if !strings.Contains(src, "dbErr != nil") || !strings.Contains(src, `uErr("downgrade guard: "`) {
 		t.Error("the CLI downgrade guard no longer fails closed on a real openHealthzDB error (m30)")
+	}
+}
+
+// ---- consolidated from healthz_dbpath_test.go ----
+func newUnitHealthcheckDB(t *testing.T) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "unit.db")
+	db, err := store.NewStore(path)
+	if err != nil {
+		t.Fatalf("store.NewStore: %v", err)
+	}
+	if err := db.InitSchema(); err != nil {
+		db.Close()
+		t.Fatalf("InitSchema: %v", err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	return path
+}
+
+func TestHealthcheckUsesUnitDBPath(t *testing.T) {
+	unitDB := newUnitHealthcheckDB(t)
+	writeTestUnit(t, "[Service]\nEnvironment=PULSEMON_DB="+unitDB+"\n")
+	t.Setenv("PULSEMON_DB", "")
+	if got := runHealthcheck(); got != dExit0 {
+		t.Fatalf("runHealthcheck = %v, want dExit0 (the unit's PULSEMON_DB must be used)", got)
+	}
+}
+
+func TestHealthcheckHTTPUsesUnitDBPath(t *testing.T) {
+	unitDB := newUnitHealthcheckDB(t)
+	writeTestUnit(t, "[Service]\nEnvironment=PULSEMON_DB="+unitDB+"\n")
+	t.Setenv("PULSEMON_DB", "")
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/healthz" {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprint(w, `{"status":"ok","sensors":[]}`)
+	}))
+	defer server.Close()
+	t.Setenv("PULSEMON_ADDR", strings.TrimPrefix(server.URL, "http://"))
+
+	if got := runHealthcheckHTTP(); got != dExit0 {
+		t.Fatalf("runHealthcheckHTTP = %v, want dExit0 (the unit's PULSEMON_DB must be used)", got)
 	}
 }

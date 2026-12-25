@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"crypto/tls"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -13,14 +14,10 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"golang.org/x/crypto/bcrypt"
 )
 
-// Sliding-cookie renewal pins: the gate's renewal must not ride responses
-// that end the session (logout, disable), and a self-delete must clear the
-// renewed dead cookie.
-
-// ageSessionCookie ages the session's cookie past half-TTL so the gate's
-// sliding renewal is due on the next authenticated request.
 func ageSessionCookie(t *testing.T, srv *Server, tok string) {
 	t.Helper()
 	srv.auth.mu.Lock()
@@ -1049,5 +1046,328 @@ func TestM2LoginDropsPriorSessions(t *testing.T) {
 	mid := body[j:k]
 	if !strings.Contains(mid, "sessionCookieValues(r)") || !strings.Contains(mid, "DropSession(") {
 		t.Fatal("handleAuthLogin does not drop prior session tokens — the aged cookie keeps working and the old session is never revoked")
+	}
+}
+
+// ---- consolidated from auth_session_hash_race_test.go ----
+func newSessionHashRaceFixture(t *testing.T) (*AuthState, string, string) {
+	t.Helper()
+	a := NewAuthState(newTestDB(t))
+	now := time.Now()
+	a.sessions["stale-token"] = authSession{user: "alice", expiry: now.Add(time.Hour), created: now, cookieIssued: now, passwordHash: "hash-old"}
+	a.sessions["current-token"] = authSession{user: "alice", expiry: now.Add(time.Hour), created: now, cookieIssued: now, passwordHash: "hash-new"}
+	a.userOKCache["alice"] = userOKEntry{at: now.Add(-userOKTTL), hash: "hash-old"}
+	a.adminCache["alice"] = adminEntry{at: now, admin: true}
+	a.removeGen = 7
+	a.credGen["alice"] = 4
+	a.adminCacheGen = 2
+	return a, "stale-token", "current-token"
+}
+
+// TestSessionHashMismatchPreservesCurrentSessions pins the scoped side of
+// the hash-binding revocation: a stale poll must not delete sessions minted
+// under the current hash or cross-abort rotation state.
+func TestSessionHashMismatchPreservesCurrentSessions(t *testing.T) {
+	a, stale, current := newSessionHashRaceFixture(t)
+	oldQuery := userHashQuery
+	userHashQuery = func(*AuthState, context.Context, string) (string, error) {
+		return "hash-new", nil
+	}
+	t.Cleanup(func() { userHashQuery = oldQuery })
+
+	if user, ok, _, _, _ := a.SessionUserAndRenewal(context.Background(), stale, false); ok || user != "" {
+		t.Fatalf("stale session validated: user=%q ok=%v", user, ok)
+	}
+
+	a.mu.Lock()
+	_, staleLive := a.sessions[stale]
+	currentSession, currentLive := a.sessions[current]
+	removeGen := a.removeGen
+	credGen := a.credGen["alice"]
+	_, userOKLive := a.userOKCache["alice"]
+	_, adminLive := a.adminCache["alice"]
+	adminGen := a.adminCacheGen
+	a.mu.Unlock()
+	if staleLive {
+		t.Fatal("stale-hash session survived its mismatch")
+	}
+	if !currentLive || currentSession.passwordHash != "hash-new" {
+		t.Fatal("hash mismatch deleted the newly minted current-hash session")
+	}
+	if removeGen != 7 || credGen != 4 {
+		t.Fatalf("hash mismatch changed rotation generations: removeGen=%d credGen=%d", removeGen, credGen)
+	}
+	if userOKLive || adminLive || adminGen != 3 {
+		t.Fatal("hash mismatch did not invalidate only the stale caches")
+	}
+
+	if user, ok, _, _, _ := a.SessionUserAndRenewal(context.Background(), current, false); !ok || user != "alice" {
+		t.Fatalf("current-hash session is no longer valid: user=%q ok=%v", user, ok)
+	}
+}
+
+// TestSessionAccountGoneStillWipesUserSessions is the positive control for
+// the blanket revocation: only a missing account gets removeGen/credGen
+// semantics and deletion of every session belonging to that user.
+func TestSessionAccountGoneStillWipesUserSessions(t *testing.T) {
+	a, stale, current := newSessionHashRaceFixture(t)
+	now := time.Now()
+	a.sessions["other-user"] = authSession{user: "bob", expiry: now.Add(time.Hour), created: now, cookieIssued: now, passwordHash: "hash-new"}
+	oldQuery := userHashQuery
+	userHashQuery = func(*AuthState, context.Context, string) (string, error) {
+		return "", sql.ErrNoRows
+	}
+	t.Cleanup(func() { userHashQuery = oldQuery })
+
+	if user, ok, _, _, _ := a.SessionUserAndRenewal(context.Background(), stale, false); ok || user != "" {
+		t.Fatalf("missing-account session validated: user=%q ok=%v", user, ok)
+	}
+
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	for _, tok := range []string{stale, current} {
+		if _, live := a.sessions[tok]; live {
+			t.Fatalf("missing account left session %s live", tok)
+		}
+	}
+	if _, live := a.sessions["other-user"]; !live {
+		t.Fatal("missing account deleted another user's session")
+	}
+	if a.removeGen != 8 {
+		t.Fatalf("missing-account removeGen = %d, want 8", a.removeGen)
+	}
+	if _, ok := a.credGen["alice"]; ok {
+		t.Fatal("missing account left credGen behind")
+	}
+	if _, ok := a.userOKCache["alice"]; ok {
+		t.Fatal("missing account left userOKCache behind")
+	}
+	if _, ok := a.adminCache["alice"]; ok || a.adminCacheGen != 3 {
+		t.Fatal("missing account did not invalidate the admin cache")
+	}
+}
+
+// ---- consolidated from rotation_independence_test.go ----
+type rotationResult struct {
+	tok string
+	err error
+}
+
+func TestRotateUserSessionsUnrelatedRemovalDoesNotAbort(t *testing.T) {
+	db := newTestDB(t)
+	a := NewAuthState(db)
+	ctx := context.Background()
+	for _, u := range []string{"alice", "bob"} {
+		if err := a.AddUser(ctx, u, u+"-long-pw"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	committed, err := a.SetUserPassword(ctx, "alice", "alice-rotated-pw")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	oldMint := newSessionTokenFn
+	started := make(chan struct{})
+	release := make(chan struct{})
+	newSessionTokenFn = func() (string, error) {
+		close(started)
+		<-release
+		return oldMint()
+	}
+	t.Cleanup(func() { newSessionTokenFn = oldMint })
+
+	result := make(chan rotationResult, 1)
+	go func() {
+		tok, err := a.RotateUserSessions("alice", false, 0, committed)
+		result <- rotationResult{tok: tok, err: err}
+	}()
+	<-started
+	if err := a.RemoveUser(ctx, "bob"); err != nil {
+		t.Fatal(err)
+	}
+	close(release)
+
+	select {
+	case got := <-result:
+		if got.err != nil || got.tok == "" {
+			t.Fatalf("unrelated removal aborted alice rotation: tok=%q err=%v", got.tok, got.err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("rotation did not finish after token release")
+	}
+	a.mu.Lock()
+	rotations := len(a.rotations)
+	a.mu.Unlock()
+	if rotations != 0 {
+		t.Fatalf("rotation state leaked after completion: %d entries", rotations)
+	}
+}
+
+func TestRotateUserSessionsTargetRemovalAbortsWithoutExtraBump(t *testing.T) {
+	db := newTestDB(t)
+	a := NewAuthState(db)
+	ctx := context.Background()
+	for _, u := range []string{"alice", "bob"} {
+		if err := a.AddUser(ctx, u, u+"-long-pw"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	committed, err := a.SetUserPassword(ctx, "alice", "alice-rotated-pw")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	oldMint := newSessionTokenFn
+	started := make(chan struct{})
+	release := make(chan struct{})
+	newSessionTokenFn = func() (string, error) {
+		close(started)
+		<-release
+		return oldMint()
+	}
+	t.Cleanup(func() { newSessionTokenFn = oldMint })
+
+	result := make(chan rotationResult, 1)
+	go func() {
+		tok, err := a.RotateUserSessions("alice", false, 0, committed)
+		result <- rotationResult{tok: tok, err: err}
+	}()
+	<-started
+	if err := a.RemoveUser(ctx, "alice"); err != nil {
+		t.Fatal(err)
+	}
+	a.mu.Lock()
+	removeBeforeAbort := a.removeGen
+	a.mu.Unlock()
+	close(release)
+
+	select {
+	case got := <-result:
+		if !errors.Is(got.err, errUserChangedMidRotation) || got.tok != "" {
+			t.Fatalf("target removal rotation = tok %q err %v, want errUserChangedMidRotation", got.tok, got.err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("rotation did not finish after target removal")
+	}
+	a.mu.Lock()
+	removeAfterAbort := a.removeGen
+	_, rotations := a.rotations["alice"]
+	_, credLeaked := a.credGen["alice"]
+	a.mu.Unlock()
+	if removeAfterAbort != removeBeforeAbort {
+		t.Fatalf("abort bumped removeGen: before=%d after=%d", removeBeforeAbort, removeAfterAbort)
+	}
+	if rotations {
+		t.Fatal("target rotation state was not cleaned up")
+	}
+	if credLeaked {
+		t.Fatal("aborted rotation resurrected the removed user's credGen")
+	}
+}
+
+func TestRotateHashMismatchPreservesCredentialGeneration(t *testing.T) {
+	db := newTestDB(t)
+	a := NewAuthState(db)
+	ctx := context.Background()
+	if err := a.AddUser(ctx, "alice", "alice-long-pw"); err != nil {
+		t.Fatal(err)
+	}
+	committed, err := a.SetUserPassword(ctx, "alice", "alice-rotated-pw")
+	if err != nil {
+		t.Fatal(err)
+	}
+	a.mu.Lock()
+	credBefore := a.credGen["alice"]
+	removeBefore := a.removeGen
+	a.mu.Unlock()
+	if _, err := a.SetUserPassword(ctx, "alice", "alice-new-pw"); err != nil {
+		t.Fatal(err)
+	}
+
+	tok, err := a.RotateUserSessions("alice", false, 0, committed)
+	if !errors.Is(err, errUserChangedMidRotation) || tok != "" {
+		t.Fatalf("hash-mismatch rotation = tok %q err %v, want fail-closed error", tok, err)
+	}
+	a.mu.Lock()
+	credAfter := a.credGen["alice"]
+	removeAfter := a.removeGen
+	a.mu.Unlock()
+	if credAfter != credBefore {
+		t.Fatalf("hash-mismatch abort changed credGen: before=%d after=%d", credBefore, credAfter)
+	}
+	if removeAfter != removeBefore {
+		t.Fatalf("hash-mismatch abort changed removeGen: before=%d after=%d", removeBefore, removeAfter)
+	}
+}
+
+// ---- consolidated from session_revoke_test.go ----
+func TestSessionRevokedOnOutBandRecreate(t *testing.T) {
+	db := newTestDB(t)
+	a := NewAuthState(db)
+	ctx := context.Background()
+	if err := a.AddUser(ctx, "bob", "longenoughpw"); err != nil {
+		t.Fatal(err)
+	}
+	tok, ok, _ := a.CreateSession(ctx, "bob", "longenoughpw", false)
+	if !ok {
+		t.Fatal("CreateSession failed")
+	}
+	// Sanity: the fresh session validates (and primes the liveness cache).
+	if _, ok, _, _, _ := a.SessionUserAndRenewal(ctx, tok, false); !ok {
+		t.Fatal("fresh session rejected before any out-of-band change")
+	}
+	// Out-of-band (a separate CLI process — invisible to this session
+	// map): remove bob and recreate the name with a new password. The
+	// session carries the OLD hash; the row now carries a different one
+	// (bcrypt's random salt).
+	newHash, err := bcrypt.GenerateFromPassword([]byte("differentenoughpw"), bcryptCost)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`DELETE FROM users WHERE username = 'bob'`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`INSERT INTO users (username, password_hash, is_admin, created_at) VALUES ('bob', ?, 0, '2026-01-01T00:00:00Z')`, string(newHash)); err != nil {
+		t.Fatal(err)
+	}
+	// Simulate the liveness-cache TTL expiring (the 2s window is wall
+	// clock; the check below must not depend on it).
+	a.mu.Lock()
+	delete(a.userOKCache, "bob")
+	a.mu.Unlock()
+	// The existence-only re-check used to pass here (COUNT(*) = 1).
+	if _, ok, _, _, _ := a.SessionUserAndRenewal(ctx, tok, false); ok {
+		t.Fatal("session survived an out-of-band delete+recreate")
+	}
+}
+
+// TestRotateAbortsWhenUserRemovedMidRotation pins M4: a remove landing
+// between the handler's removeGen capture and RotateUserSessions' lock
+// aborts the rotation — no session for a user that no longer exists,
+// and no credGen resurrection.
+func TestRotateAbortsWhenUserRemovedMidRotation(t *testing.T) {
+	db := newTestDB(t)
+	a := NewAuthState(db)
+	ctx := context.Background()
+	if err := a.AddUser(ctx, "rootuser", "rootlongpw12345"); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.AddUser(ctx, "bob", "boblongpw12345"); err != nil {
+		t.Fatal(err)
+	}
+	genBefore := a.removeGenSnapshot()
+	if err := a.RemoveUser(ctx, "bob"); err != nil {
+		t.Fatal(err)
+	}
+	tok, err := a.RotateUserSessions("bob", false, genBefore, "")
+	if err == nil || tok != "" {
+		t.Fatal("rotation minted a session for a user removed mid-rotation")
+	}
+	a.mu.Lock()
+	_, leaked := a.credGen["bob"]
+	a.mu.Unlock()
+	if leaked {
+		t.Error("aborted rotation resurrected a credGen entry")
 	}
 }

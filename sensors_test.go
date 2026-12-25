@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"database/sql"
+	"database/sql/driver"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -11,35 +12,24 @@ import (
 	"log"
 	"math"
 	"math/rand"
-	_ "modernc.org/sqlite"
 	"net/http"
 	"net/http/cookiejar"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"pulsemon/internal/store"
 	"runtime"
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 	"unicode/utf8"
 
-	"pulsemon/internal/store"
+	_ "modernc.org/sqlite"
 )
 
-// TestInQueryChunking locks the IN(...) batch-size fix. Both batch queries
-// (SensorTagsFor and warmStats' probe load) would build one IN-list with one
-// placeholder per id, unbounded. modernc.org/sqlite accepts 32,766 bound
-// params (32,767 fails with "too many SQL variables" — verified against the
-// real driver), and warmStats repeats its id list twice (once per UNION arm),
-// so a fleet of >16,383 sensors would have failed the startup warm-up
-// outright. Both now run in store.InQueryChunk-sized batches.
-//
-// The test seeds a fleet LARGER than one chunk and verifies the chunked path
-// returns complete, per-sensor-correct results — a bug in the chunk boundaries
-// (off-by-one, dropped last partial chunk, ids landing in the wrong chunk)
-// would surface as a missing or wrong sensor.
 func TestInQueryChunking(t *testing.T) {
 	db, err := store.NewStore(filepath.Join(t.TempDir(), "chunk.db"))
 	if err != nil {
@@ -2976,5 +2966,895 @@ func TestM35ListUsesBatchFill(t *testing.T) {
 	src := readSource(t, "api_sensors.go")
 	if !strings.Contains(src, "s.fillHTTPViews(views)") {
 		t.Error("the sensors list no longer fills HTTP status via the batch pass (m35)")
+	}
+}
+
+// ---- consolidated from clear_history_gen_test.go ----
+// clear_history_gen_test.go — M6 pins: the clear-history handlers must
+// reset the in-memory stats state BEFORE the batched deletes (the gen
+// bump invalidates in-flight probes, so none can write a status/event
+// into the tables mid-wipe) AND after the commit (the cache backstop
+// that wipes entries recreated between the pre-reset and the wipe).
+func TestClearHistoryBumpsGenBeforeDelete(t *testing.T) {
+	db := newTestDB(t)
+	srv := NewServer(db, NewProbeWorker(db))
+	if _, err := db.Exec(`INSERT INTO sensors (id, name, target, type, interval_s, timeout_ms, loss_warn, down_after, spike_mult, state, status, created_at)
+		VALUES ('m6-s1', 'm6-s1', '127.0.0.1', 'icmp', 60, 1000, 25, 2, 3, 'active', 'up', ?)`, store.Now()); err != nil {
+		t.Fatal(err)
+	}
+	pw := srv.probeWorker
+	pw.mu.Lock()
+	ps := &ProbeState{id: "m6-s1"}
+	pw.sensors["m6-s1"] = ps
+	genBefore := ps.gen
+	pw.mu.Unlock()
+	pw.recordProbe("m6-s1", probeEntry{ts: 1, tsMS: 1000, rtt: 1})
+
+	orig := deleteRowsBatched
+	var genAtDelete = ^uint64(0)
+	defer func() { deleteRowsBatched = orig }()
+	deleteRowsBatched = func(ctx context.Context, d *store.Store, table, where string, args []any) (int64, error) {
+		pw.mu.Lock()
+		genAtDelete = pw.sensors["m6-s1"].gen
+		pw.mu.Unlock()
+		// Simulate an in-flight recordProbe that passed its gen check
+		// before the pre-reset bump: it recreates the cache entry after
+		// the wipe started. The post-commit reset must remove it.
+		pw.recordProbe("m6-s1", probeEntry{ts: 2, tsMS: 2000, rtt: 2})
+		return orig(ctx, d, table, where, args)
+	}
+
+	req := httptest.NewRequest(http.MethodDelete, "/api/sensors/m6-s1/history", nil)
+	req.SetPathValue("id", "m6-s1")
+	rr := httptest.NewRecorder()
+	srv.handleSensorClearHistory(rr, req)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("clear history: %d, want 200", rr.Code)
+	}
+	if genAtDelete != genBefore+1 {
+		t.Errorf("gen at delete = %d, want %d — the reset must run BEFORE the deletes", genAtDelete, genBefore+1)
+	}
+	if pw.GetStats("m6-s1") != nil {
+		t.Error("statsCache entry survived the clear — the post-commit reset is missing")
+	}
+}
+
+// TestClearAllBumpsAllGensBeforeDelete pins the fleet handler: every
+// sensor's gen is bumped before the first delete runs.
+func TestClearAllBumpsAllGensBeforeDelete(t *testing.T) {
+	db := newTestDB(t)
+	srv := NewServer(db, NewProbeWorker(db))
+	for _, id := range []string{"m6-a", "m6-b"} {
+		if _, err := db.Exec(`INSERT INTO sensors (id, name, target, type, interval_s, timeout_ms, loss_warn, down_after, spike_mult, state, status, created_at)
+			VALUES (?, ?, '127.0.0.1', 'icmp', 60, 1000, 25, 2, 3, 'active', 'up', ?)`, id, id, store.Now()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	pw := srv.probeWorker
+	pw.mu.Lock()
+	pw.sensors["m6-a"] = &ProbeState{id: "m6-a"}
+	pw.sensors["m6-b"] = &ProbeState{id: "m6-b"}
+	pw.mu.Unlock()
+	pw.recordProbe("m6-a", probeEntry{ts: 1, tsMS: 1000, rtt: 1})
+	pw.recordProbe("m6-b", probeEntry{ts: 1, tsMS: 1000, rtt: 1})
+
+	orig := deleteRowsBatched
+	gensAtDelete := map[string]uint64{}
+	defer func() { deleteRowsBatched = orig }()
+	deleteRowsBatched = func(ctx context.Context, d *store.Store, table, where string, args []any) (int64, error) {
+		pw.mu.Lock()
+		for id, s := range pw.sensors {
+			gensAtDelete[id] = s.gen
+		}
+		pw.mu.Unlock()
+		return orig(ctx, d, table, where, args)
+	}
+
+	req := httptest.NewRequest(http.MethodDelete, "/api/history", nil)
+	rr := httptest.NewRecorder()
+	srv.handleClearAllHistory(rr, req)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("clear all: %d, want 200", rr.Code)
+	}
+	for _, id := range []string{"m6-a", "m6-b"} {
+		if gensAtDelete[id] != 1 {
+			t.Errorf("%s: gen at delete = %d, want 1 — ResetStatsAll must run BEFORE the deletes", id, gensAtDelete[id])
+		}
+	}
+	if pw.GetStats("m6-a") != nil || pw.GetStats("m6-b") != nil {
+		t.Error("statsCache entries survived clear-all — the post-commit reset is missing")
+	}
+}
+
+// ---- consolidated from events_nullable_test.go ----
+func TestEventsFeedCoalescesNullableColumns(t *testing.T) {
+	db := newTestDB(t)
+	fcSensor(t, db, "events-null", "events-null", "active")
+	now := time.Now().UTC()
+	if _, err := db.Exec(`INSERT INTO events (sensor_id, ts, from_status, to_status, note) VALUES
+		(?, ?, NULL, NULL, NULL),
+		(?, ?, 'up', 'down', 'up -> down')`,
+		"events-null", store.FormatTS(now.Add(-time.Second)),
+		"events-null", store.FormatTS(now)); err != nil {
+		t.Fatalf("seed events: %v", err)
+	}
+
+	srv := NewServer(db, NewProbeWorker(db))
+	req := httptest.NewRequest(http.MethodGet, "/api/events", nil)
+	rec := httptest.NewRecorder()
+	srv.Mux().ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/events = %d, want 200: %s", rec.Code, rec.Body.String())
+	}
+	var events []EventView
+	if err := json.Unmarshal(rec.Body.Bytes(), &events); err != nil {
+		t.Fatalf("decode events response: %v", err)
+	}
+	if len(events) != 2 {
+		t.Fatalf("events feed returned %d rows, want 2 (NULL columns must not drop rows)", len(events))
+	}
+	var nullable, normal *EventView
+	for i := range events {
+		switch events[i].Note {
+		case "":
+			nullable = &events[i]
+		case "up -> down":
+			normal = &events[i]
+		}
+	}
+	if nullable == nil {
+		t.Fatal("nullable event is missing from the feed")
+	}
+	if nullable.From != "" || nullable.To != "" {
+		t.Fatalf("nullable event statuses = %q -> %q, want empty strings", nullable.From, nullable.To)
+	}
+	if normal == nil {
+		t.Fatal("normal control event is missing from the feed")
+	}
+	if normal.From != "up" || normal.To != "down" {
+		t.Fatalf("normal event statuses = %q -> %q, want up -> down", normal.From, normal.To)
+	}
+}
+
+// ---- consolidated from sensor_cap_test.go ----
+func TestSensorCapAtLimit(t *testing.T) {
+	t.Setenv("PULSEMON_MAX_SENSORS", "1")
+	d := newTestDB(t)
+	mux := NewServer(d, NewProbeWorker(d)).Mux()
+
+	rr := httptest.NewRecorder()
+	mux.ServeHTTP(rr, httptest.NewRequest("POST", "/api/sensors", strings.NewReader(`{"name":"cap-1","target":"10.0.0.1"}`)))
+	if rr.Code != http.StatusCreated {
+		t.Fatalf("create below cap: %d %s, want 201", rr.Code, rr.Body.String())
+	}
+	var first Sensor
+	if err := json.Unmarshal(rr.Body.Bytes(), &first); err != nil {
+		t.Fatalf("decode create response: %v", err)
+	}
+
+	rr = httptest.NewRecorder()
+	mux.ServeHTTP(rr, httptest.NewRequest("POST", "/api/sensors", strings.NewReader(`{"name":"cap-2","target":"10.0.0.2"}`)))
+	if rr.Code != http.StatusConflict || !strings.Contains(rr.Body.String(), "sensor limit reached (1)") {
+		t.Fatalf("create at cap: %d %s, want 409 naming the limit", rr.Code, rr.Body.String())
+	}
+
+	rr = httptest.NewRecorder()
+	mux.ServeHTTP(rr, httptest.NewRequest("POST", "/api/sensors/"+first.ID+"/clone", nil))
+	if rr.Code != http.StatusConflict || !strings.Contains(rr.Body.String(), "sensor limit reached (1)") {
+		t.Fatalf("clone at cap: %d %s, want 409 naming the limit", rr.Code, rr.Body.String())
+	}
+}
+
+// TestSensorCapDeleteThenCreateWithinCacheTTL pins M16.1: DELETE
+// /api/sensors/{id} must invalidate the sensor-count cache. Without it, at
+// the cap a delete followed by a create/clone within the 2s TTL reads the
+// stale cached count (== cap) and answers a false 409 "sensor limit
+// reached" — and /api/healthz over-reports the count for the TTL. The
+// healthz read between the create and the delete primes the cache at the
+// cap, so the replacement create below rides the stale entry exactly like
+// the real-world sequence.
+func TestSensorCapDeleteThenCreateWithinCacheTTL(t *testing.T) {
+	t.Setenv("PULSEMON_MAX_SENSORS", "1")
+	d := newTestDB(t)
+	mux := NewServer(d, NewProbeWorker(d)).Mux()
+
+	rr := httptest.NewRecorder()
+	mux.ServeHTTP(rr, httptest.NewRequest("POST", "/api/sensors", strings.NewReader(`{"name":"cap-1","target":"10.0.0.1"}`)))
+	if rr.Code != http.StatusCreated {
+		t.Fatalf("create: %d %s, want 201", rr.Code, rr.Body.String())
+	}
+	var first Sensor
+	if err := json.Unmarshal(rr.Body.Bytes(), &first); err != nil {
+		t.Fatalf("decode create response: %v", err)
+	}
+
+	// Prime the count cache at the cap (healthz reads the cached count).
+	rr = httptest.NewRecorder()
+	mux.ServeHTTP(rr, httptest.NewRequest("GET", "/api/healthz", nil))
+	if rr.Code != http.StatusOK {
+		t.Fatalf("healthz: %d", rr.Code)
+	}
+
+	// Delete, then immediately create a replacement — inside the 2s TTL.
+	rr = httptest.NewRecorder()
+	mux.ServeHTTP(rr, httptest.NewRequest("DELETE", "/api/sensors/"+first.ID, nil))
+	if rr.Code != http.StatusNoContent {
+		t.Fatalf("delete: %d %s, want 204", rr.Code, rr.Body.String())
+	}
+	rr = httptest.NewRecorder()
+	mux.ServeHTTP(rr, httptest.NewRequest("POST", "/api/sensors", strings.NewReader(`{"name":"cap-2","target":"10.0.0.2"}`)))
+	if rr.Code != http.StatusCreated {
+		t.Fatalf("create after delete at cap: %d %s, want 201 (DELETE must invalidate the count cache — a false 409 at the cap locks the operator out of replacing a sensor)", rr.Code, rr.Body.String())
+	}
+}
+
+// TestSensorByIDCanaryOverlayMatchesList pins M16.2: while the gateway
+// canary is down, GET /api/sensors/{id} (the inspector modal's 5s poll)
+// must overlay Status = "warning" on an active sensor exactly like the
+// list path — otherwise the card shows WARN while the modal shows the raw
+// up/error for the same sensor.
+func TestSensorByIDCanaryOverlayMatchesList(t *testing.T) {
+	f := newCanaryFixture(t, false)
+	// Engage path-down DIRECTLY: the overlay contract is about the detail
+	// route mirroring the list route, and canaryDown() is the only state
+	// it reads. Driving the state (instead of canaryClassify) keeps the
+	// pin off the engine-dependent classify path — a prior test's engine
+	// mutation made EngineDead() runner-dependent and flaked this pin on
+	// CI (the classify machinery itself is pinned by
+	// TestCanaryUnreachableEngagesPathDown).
+	f.pw.canary.mu.Lock()
+	f.pw.canary.down = true
+	f.pw.canary.mu.Unlock()
+	if !f.pw.canaryDown() {
+		t.Fatal("fixture: canaryDown must be engaged")
+	}
+	mux := NewServer(f.db, f.pw).Mux()
+
+	rr := httptest.NewRecorder()
+	mux.ServeHTTP(rr, httptest.NewRequest("POST", "/api/sensors", strings.NewReader(`{"name":"canary-1","target":"10.0.0.1"}`)))
+	if rr.Code != http.StatusCreated {
+		t.Fatalf("create: %d %s, want 201", rr.Code, rr.Body.String())
+	}
+	var first Sensor
+	if err := json.Unmarshal(rr.Body.Bytes(), &first); err != nil {
+		t.Fatalf("decode create response: %v", err)
+	}
+
+	// Sensors are created PAUSED (the operator activates them) — the
+	// overlay is active-only (as on the list path), so engage the sensor
+	// first, exactly as a monitored sensor would be.
+	rr = httptest.NewRecorder()
+	mux.ServeHTTP(rr, httptest.NewRequest("PATCH", "/api/sensors/"+first.ID, strings.NewReader(`{"state":"active"}`)))
+	if rr.Code != http.StatusOK {
+		t.Fatalf("activate: %d %s, want 200", rr.Code, rr.Body.String())
+	}
+
+	// The inspector's by-id poll and the fleet list must agree.
+	rr = httptest.NewRecorder()
+	mux.ServeHTTP(rr, httptest.NewRequest("GET", "/api/sensors/"+first.ID, nil))
+	if rr.Code != http.StatusOK {
+		t.Fatalf("get by id: %d %s", rr.Code, rr.Body.String())
+	}
+	var byID SensorView
+	if err := json.Unmarshal(rr.Body.Bytes(), &byID); err != nil {
+		t.Fatalf("decode by-id response: %v", err)
+	}
+	if byID.Status != "warning" {
+		t.Fatalf("by-id status = %q, want %q (canary down + active sensor must overlay warning like the list path)", byID.Status, "warning")
+	}
+
+	rr = httptest.NewRecorder()
+	mux.ServeHTTP(rr, httptest.NewRequest("GET", "/api/sensors", nil))
+	if rr.Code != http.StatusOK {
+		t.Fatalf("list: %d %s", rr.Code, rr.Body.String())
+	}
+	var list []SensorView
+	if err := json.Unmarshal(rr.Body.Bytes(), &list); err != nil {
+		t.Fatalf("decode list response: %v", err)
+	}
+	for _, sv := range list {
+		if sv.ID == first.ID && sv.Status != "warning" {
+			t.Fatalf("list status = %q, want %q — the two paths must not disagree", sv.Status, "warning")
+		}
+	}
+}
+
+// TestSensorCapEnvOverrideWidens is the positive control: the override is
+// honored (cap 2 admits two creates), so the 409 above is the cap and not a
+// validation artifact.
+func TestSensorCapEnvOverrideWidens(t *testing.T) {
+	t.Setenv("PULSEMON_MAX_SENSORS", "2")
+	d := newTestDB(t)
+	mux := NewServer(d, NewProbeWorker(d)).Mux()
+	for i, name := range []string{"widening-1", "widening-2"} {
+		rr := httptest.NewRecorder()
+		mux.ServeHTTP(rr, httptest.NewRequest("POST", "/api/sensors", strings.NewReader(`{"name":"`+name+`","target":"10.0.0.1"}`)))
+		if rr.Code != http.StatusCreated {
+			t.Fatalf("create %d of 2: %d %s", i+1, rr.Code, rr.Body.String())
+		}
+	}
+	rr := httptest.NewRecorder()
+	mux.ServeHTTP(rr, httptest.NewRequest("POST", "/api/sensors", strings.NewReader(`{"name":"widening-3","target":"10.0.0.1"}`)))
+	if rr.Code != http.StatusConflict {
+		t.Fatalf("third create: %d, want 409", rr.Code)
+	}
+}
+
+// TestSensorCapConcurrentCreates pins that the cap is arbitrated inside
+// the create ImmediateTx: two racing POSTs at cap-1 admit exactly one. A
+// pre-tx check on the 2s-cached count lets both through, overrunning the
+// cap. History: docs/DECISIONS.md → sensor-cap-in-tx
+func TestSensorCapConcurrentCreates(t *testing.T) {
+	t.Setenv("PULSEMON_MAX_SENSORS", "2")
+	d := newTestDB(t)
+	mux := NewServer(d, NewProbeWorker(d)).Mux()
+
+	rr := httptest.NewRecorder()
+	mux.ServeHTTP(rr, httptest.NewRequest("POST", "/api/sensors", strings.NewReader(`{"name":"race-seed","target":"10.0.0.1"}`)))
+	if rr.Code != http.StatusCreated {
+		t.Fatalf("seed create: %d %s, want 201", rr.Code, rr.Body.String())
+	}
+
+	start := make(chan struct{})
+	codes := make(chan int, 2)
+	for _, name := range []string{"race-a", "race-b"} {
+		go func() {
+			<-start
+			rr := httptest.NewRecorder()
+			mux.ServeHTTP(rr, httptest.NewRequest("POST", "/api/sensors", strings.NewReader(`{"name":"`+name+`","target":"10.0.0.1"}`)))
+			codes <- rr.Code
+		}()
+	}
+	close(start)
+
+	created, conflicts := 0, 0
+	for range 2 {
+		switch <-codes {
+		case http.StatusCreated:
+			created++
+		case http.StatusConflict:
+			conflicts++
+		default:
+			t.Fatalf("unexpected status in racing creates (want one 201, one 409)")
+		}
+	}
+	if created != 1 || conflicts != 1 {
+		t.Fatalf("racing creates: %d created, %d conflicts; want exactly one each (cap overrun)", created, conflicts)
+	}
+	var n int
+	if err := d.QueryRow("SELECT COUNT(*) FROM sensors WHERE state <> 'deleting'").Scan(&n); err != nil {
+		t.Fatalf("final count: %v", err)
+	}
+	if n != 2 {
+		t.Fatalf("final sensor count = %d, want 2 (cap)", n)
+	}
+}
+
+// TestSensorCapDefault pins the default at the documented scale ceiling and
+// the env parser's reject-invalid shape (garbage or zero falls back).
+func TestSensorCapDefault(t *testing.T) {
+	if defaultMaxSensors != 1000 {
+		t.Errorf("defaultMaxSensors = %d, want 1000 (the documented scale ceiling)", defaultMaxSensors)
+	}
+	if got := maxSensorsCap(); got != 1000 {
+		t.Errorf("maxSensorsCap() with no env = %d, want 1000", got)
+	}
+	t.Setenv("PULSEMON_MAX_SENSORS", "garbage")
+	if got := maxSensorsCap(); got != 1000 {
+		t.Errorf("maxSensorsCap() with garbage env = %d, want the 1000 default", got)
+	}
+	t.Setenv("PULSEMON_MAX_SENSORS", "0")
+	if got := maxSensorsCap(); got != 1000 {
+		t.Errorf("maxSensorsCap() with 0 env = %d, want the 1000 default", got)
+	}
+}
+
+// ---- consolidated from sensor_checks_api_test.go ----
+func newChecksTestServer(t *testing.T) *httptest.Server {
+	t.Helper()
+	db := newTestDB(t)
+	srv := NewServer(db, NewProbeWorker(db))
+	httpSrv := httptest.NewServer(srv.authGate())
+	t.Cleanup(httpSrv.Close)
+	db.SetSetting("auth_bootstrapped", "1")
+	return httpSrv
+}
+
+func postSensor(t *testing.T, baseURL, body string) (int, []byte) {
+	t.Helper()
+	resp, err := http.Post(baseURL+"/api/sensors", "application/json", strings.NewReader(body))
+	if err != nil {
+		t.Fatalf("POST /api/sensors: %v", err)
+	}
+	defer resp.Body.Close()
+	b, _ := io.ReadAll(resp.Body)
+	return resp.StatusCode, b
+}
+
+func TestSensorAPIDNSCreate(t *testing.T) {
+	srv := newChecksTestServer(t)
+	code, body := postSensor(t, srv.URL, `{"name":"zendns-a","target":"zendns","type":"dns",
+		"dns_server":"192.168.1.7","dns_name":"example.com","dns_type":"A","dns_expected":"192.168.1.7"}`)
+	if code != http.StatusCreated {
+		t.Fatalf("valid dns sensor: want 201, got %d: %s", code, body)
+	}
+	var got Sensor
+	if err := json.Unmarshal(body, &got); err != nil {
+		t.Fatalf("decode response: %v", err)
+	}
+	if got.Type != "dns" || got.DNSServer != "192.168.1.7" || got.DNSName != "example.com" ||
+		got.DNSType != "A" || got.DNSExpected != "192.168.1.7" {
+		t.Fatalf("dns fields not echoed: %+v", got)
+	}
+
+	bad := []string{
+		`{"name":"d2","target":"x","type":"dns","dns_server":"192.168.1.7","dns_type":"A"}`,                            // missing dns_name
+		`{"name":"d3","target":"x","type":"dns","dns_server":"zendns","dns_name":"example.com","dns_type":"A"}`,        // hostname server
+		`{"name":"d4","target":"x","type":"dns","dns_server":"192.168.1.7","dns_name":"example.com","dns_type":"MX"}`,  // bad type
+		`{"name":"d5","target":"x","type":"dns","dns_server":"192.168.1.7:0","dns_name":"example.com","dns_type":"A"}`, // bad port
+		`{"name":"d6","target":"x","type":"dns","dns_server":"192.168.1.7","dns_name":"bad..name","dns_type":"A"}`,     // bad name
+	}
+	for _, b := range bad {
+		if code, body := postSensor(t, srv.URL, b); code != http.StatusBadRequest {
+			t.Errorf("invalid dns sensor %s: want 400, got %d: %s", b, code, body)
+		}
+	}
+}
+
+func TestSensorAPIHTTPChecksCreate(t *testing.T) {
+	srv := newChecksTestServer(t)
+	code, body := postSensor(t, srv.URL, `{"name":"web","target":"https://example.com/health","type":"http",
+		"expected_statuses":"200,204","body_contains":"ok","body_not_contains":"error"}`)
+	if code != http.StatusCreated {
+		t.Fatalf("valid http checks: want 201, got %d: %s", code, body)
+	}
+	var got Sensor
+	if err := json.Unmarshal(body, &got); err != nil {
+		t.Fatalf("decode response: %v", err)
+	}
+	if got.ExpectedStatuses != "200,204" || got.BodyContains != "ok" || got.BodyNotContains != "error" {
+		t.Fatalf("http checks not echoed: %+v", got)
+	}
+
+	bad := []string{
+		`{"name":"h2","target":"https://example.com","type":"http","expected_statuses":"abc"}`,
+		`{"name":"h3","target":"https://example.com","type":"http","expected_statuses":"600"}`,
+		`{"name":"h4","target":"10.0.0.1","type":"icmp","body_contains":"ok"}`,                  // checks on icmp
+		`{"name":"h5","target":"https://example.com","type":"http","dns_server":"192.168.1.7"}`, // dns field on http
+	}
+	for _, b := range bad {
+		if code, body := postSensor(t, srv.URL, b); code != http.StatusBadRequest {
+			t.Errorf("invalid http checks %s: want 400, got %d: %s", b, code, body)
+		}
+	}
+}
+
+func TestSensorAPIChecksPatch(t *testing.T) {
+	srv := newChecksTestServer(t)
+	code, body := postSensor(t, srv.URL, `{"name":"web","target":"https://example.com/health","type":"http"}`)
+	if code != http.StatusCreated {
+		t.Fatalf("seed sensor: want 201, got %d: %s", code, body)
+	}
+	var seeded Sensor
+	if err := json.Unmarshal(body, &seeded); err != nil {
+		t.Fatalf("decode seed: %v", err)
+	}
+	patch := func(p string) (int, []byte) {
+		req, err := http.NewRequest(http.MethodPatch, srv.URL+"/api/sensors/"+seeded.ID,
+			strings.NewReader(p))
+		if err != nil {
+			t.Fatalf("build PATCH: %v", err)
+		}
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("PATCH: %v", err)
+		}
+		defer resp.Body.Close()
+		b, _ := io.ReadAll(resp.Body)
+		return resp.StatusCode, b
+	}
+
+	if code, body := patch(`{"expected_statuses":"200,204","body_contains":"ok"}`); code != http.StatusOK {
+		t.Fatalf("PATCH checks: want 200, got %d: %s", code, body)
+	}
+	if code, body := patch(`{"dns_type":"A"}`); code != http.StatusBadRequest {
+		t.Fatalf("PATCH dns field on http sensor: want 400, got %d: %s", code, body)
+	}
+	// Switching type while stale checks are stored must 400 until cleared…
+	if code, body := patch(`{"type":"tcp","target":"10.0.0.5:443"}`); code != http.StatusBadRequest {
+		t.Fatalf("PATCH type switch with stale checks: want 400, got %d: %s", code, body)
+	}
+	// …and clearing the checks in the same PATCH lands.
+	if code, body := patch(`{"type":"tcp","target":"10.0.0.5:443","expected_statuses":"","body_contains":""}`); code != http.StatusOK {
+		t.Fatalf("PATCH type switch clearing checks: want 200, got %d: %s", code, body)
+	}
+}
+
+func TestSensorSpecDNSValidation(t *testing.T) {
+	spec := sensorSpec{Name: "d", Target: "zendns", Type: "dns",
+		DNSServer: "192.168.1.7", DNSName: "example.com", DNSType: "txt"}
+	spec.applyDefaults()
+	if err := spec.validate(); err != nil {
+		t.Fatalf("valid dns spec: %v", err)
+	}
+	if spec.DNSType != "TXT" {
+		t.Fatalf("dns_type should normalize to upper, got %q", spec.DNSType)
+	}
+}
+
+// ---- consolidated from sensor_count_concurrency_test.go ----
+type sensorCountTestConnector struct {
+	d        driver.Driver
+	dsn      string
+	onRow    func()
+	preQuery func()
+	count    *atomic.Int64
+}
+
+func (c *sensorCountTestConnector) Connect(context.Context) (driver.Conn, error) {
+	conn, err := c.d.Open(c.dsn)
+	if err != nil {
+		return nil, err
+	}
+	return &sensorCountTestConn{Conn: conn, onRow: c.onRow, preQuery: c.preQuery, count: c.count}, nil
+}
+
+func (c *sensorCountTestConnector) Driver() driver.Driver { return c.d }
+
+type sensorCountTestConn struct {
+	driver.Conn
+	onRow    func()
+	preQuery func()
+	count    *atomic.Int64
+}
+
+func (c *sensorCountTestConn) BeginTx(ctx context.Context, opts driver.TxOptions) (driver.Tx, error) {
+	if b, ok := c.Conn.(driver.ConnBeginTx); ok {
+		return b.BeginTx(ctx, opts)
+	}
+	return nil, driver.ErrSkip
+}
+
+func (c *sensorCountTestConn) ExecContext(ctx context.Context, q string, args []driver.NamedValue) (driver.Result, error) {
+	if ec, ok := c.Conn.(driver.ExecerContext); ok {
+		return ec.ExecContext(ctx, q, args)
+	}
+	return nil, driver.ErrSkip
+}
+
+func (c *sensorCountTestConn) QueryContext(ctx context.Context, q string, args []driver.NamedValue) (driver.Rows, error) {
+	qc, ok := c.Conn.(driver.QueryerContext)
+	if !ok {
+		return nil, driver.ErrSkip
+	}
+	isCount := strings.Contains(q, "SELECT COUNT(*) FROM sensors")
+	if isCount {
+		c.count.Add(1)
+		if c.preQuery != nil {
+			c.preQuery()
+		}
+	}
+	rows, err := qc.QueryContext(ctx, q, args)
+	if err != nil || !isCount {
+		return rows, err
+	}
+	return &sensorCountTestRows{Rows: rows, onNext: c.onRow}, nil
+}
+
+type sensorCountTestRows struct {
+	driver.Rows
+	onNext func()
+}
+
+func (r *sensorCountTestRows) Next(dest []driver.Value) error {
+	err := r.Rows.Next(dest)
+	if err == nil && r.onNext != nil {
+		r.onNext()
+	}
+	return err
+}
+
+func newSensorCountTestServer(t *testing.T, onRow, preQuery func()) (*Server, *store.Store, *atomic.Int64) {
+	t.Helper()
+	dsn := filepath.Join(t.TempDir(), "sensor-count.db")
+	realDB, err := sql.Open("sqlite", dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	count := &atomic.Int64{}
+	sqlDB := sql.OpenDB(&sensorCountTestConnector{d: realDB.Driver(), dsn: dsn, onRow: onRow, preQuery: preQuery, count: count})
+	db := store.NewStoreForTest(sqlDB, sqlDB)
+	if err := db.InitSchema(); err != nil {
+		t.Fatal(err)
+	}
+	pw := NewProbeWorker(db)
+	t.Cleanup(func() {
+		pw.StopAlerts()
+		sqlDB.Close()
+		realDB.Close()
+	})
+	return NewServer(db, pw), db, count
+}
+
+func TestCachedSensorCountInvalidationPreventsStaleWrite(t *testing.T) {
+	var block atomic.Bool
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var once sync.Once
+	srv, db, _ := newSensorCountTestServer(t, func() {
+		if !block.Load() {
+			return
+		}
+		once.Do(func() { close(started) })
+		<-release
+	}, nil)
+	fcSensor(t, db, "s1", "s1", "active")
+	if _, err := db.Exec(`PRAGMA journal_mode=WAL`); err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	if n, err := srv.cachedSensorCount(ctx); err != nil || n != 1 {
+		t.Fatalf("prime count = %d, %v; want 1", n, err)
+	}
+	srv.sensorCountMu.Lock()
+	srv.sensorCountAt = time.Time{}
+	srv.sensorCountMu.Unlock()
+	block.Store(true)
+
+	type result struct {
+		n   int
+		err error
+	}
+	resultCh := make(chan result, 1)
+	go func() {
+		n, err := srv.cachedSensorCount(ctx)
+		resultCh <- result{n: n, err: err}
+	}()
+	<-started
+	if _, err := db.Exec(`DELETE FROM sensors WHERE id = 's1'`); err != nil {
+		t.Fatal(err)
+	}
+	srv.invalidateSensorCount()
+	close(release)
+
+	select {
+	case got := <-resultCh:
+		if got.err != nil || got.n != 0 {
+			t.Fatalf("count after invalidated query = %d, %v; want fresh 0", got.n, got.err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("invalidated count did not finish")
+	}
+}
+
+func TestCachedSensorCountCoalescesExpiryQueries(t *testing.T) {
+	srv, db, count := newSensorCountTestServer(t, nil, nil)
+	fcSensor(t, db, "s1", "s1", "active")
+	ctx := context.Background()
+	if _, err := srv.cachedSensorCount(ctx); err != nil {
+		t.Fatal(err)
+	}
+	count.Store(0)
+	srv.sensorCountMu.Lock()
+	srv.sensorCountAt = time.Time{}
+	srv.sensorCountMu.Unlock()
+
+	const callers = 24
+	start := make(chan struct{})
+	var ready sync.WaitGroup
+	ready.Add(callers)
+	errs := make(chan error, callers)
+	for i := 0; i < callers; i++ {
+		go func() {
+			ready.Done()
+			<-start
+			n, err := srv.cachedSensorCount(ctx)
+			if err == nil && n != 1 {
+				t.Errorf("count = %d, want 1", n)
+			}
+			errs <- err
+		}()
+	}
+	ready.Wait()
+	close(start)
+	time.Sleep(100 * time.Millisecond)
+	for i := 0; i < callers; i++ {
+		if err := <-errs; err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := count.Load(); got != 1 {
+		t.Fatalf("expiry queries = %d, want 1 shared query", got)
+	}
+}
+
+// TestCachedSensorCountFirstCallerCancelKeepsSharedQuery pins that the
+// shared sensor-count query does not ride the first caller's request
+// context: one client disconnecting must not turn every other caller's
+// healthz/cap check into a spurious "canceled". The pre-query hook holds
+// the COUNT inside the flight while the first caller is cancelled; the
+// second caller joins the same flight and both must still get the count.
+// History: docs/DECISIONS.md → sensor-count-detached-query
+func TestCachedSensorCountFirstCallerCancelKeepsSharedQuery(t *testing.T) {
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var once sync.Once
+	srv, db, _ := newSensorCountTestServer(t, nil, func() {
+		once.Do(func() { close(started) })
+		<-release
+	})
+	fcSensor(t, db, "s1", "s1", "active")
+
+	type result struct {
+		n   int
+		err error
+	}
+	first := make(chan result, 1)
+	ctx1, cancel1 := context.WithCancel(context.Background())
+	go func() {
+		n, err := srv.cachedSensorCount(ctx1)
+		first <- result{n: n, err: err}
+	}()
+	<-started // first caller is inside the shared flight, query held
+	second := make(chan result, 1)
+	go func() {
+		n, err := srv.cachedSensorCount(context.Background())
+		second <- result{n: n, err: err}
+	}()
+	// Let the second caller join the flight before cancelling the first.
+	time.Sleep(100 * time.Millisecond)
+	cancel1()
+	close(release)
+
+	select {
+	case got := <-first:
+		if got.err != nil || got.n != 1 {
+			t.Fatalf("first caller = %d, %v; want 1, nil (query must survive its cancellation)", got.n, got.err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("first caller did not finish")
+	}
+	select {
+	case got := <-second:
+		if got.err != nil || got.n != 1 {
+			t.Fatalf("second caller = %d, %v; want 1, nil (shared query must not ride the first caller's ctx)", got.n, got.err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("second caller did not finish")
+	}
+}
+
+// ---- consolidated from sensor_poll_scaling_test.go ----
+func newPollScalingCountingStore(t *testing.T) *store.Store {
+	t.Helper()
+	dsn := filepath.Join(t.TempDir(), "poll-scaling.db")
+	realDB, err := sql.Open("sqlite", dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sqlDB := sql.OpenDB(countingConnector{d: realDB.Driver(), dsn: dsn})
+	db := store.NewStoreForTest(sqlDB, sqlDB)
+	if err := db.InitSchema(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		sqlDB.Close()
+		realDB.Close()
+	})
+	return db
+}
+
+func TestFetchSensorsUsesOneStaticTagScan(t *testing.T) {
+	db := newPollScalingCountingStore(t)
+	const extra = 1
+	n := store.InQueryChunk + extra
+	for i := 0; i < n; i++ {
+		id := fmt.Sprintf("poll-%d", i)
+		fcSensor(t, db, id, id, "active")
+		if err := db.SetSensorTags(id, []string{"z", "a"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	pw := NewProbeWorker(db)
+	t.Cleanup(pw.StopAlerts)
+	srv := NewServer(db, pw)
+	atomic.StoreInt64(&stormQueryCount, 0)
+	got, err := srv.fetchSensors(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != n {
+		t.Fatalf("sensors = %d, want %d", len(got), n)
+	}
+	for _, sensor := range got {
+		if len(sensor.Tags) != 2 || sensor.Tags[0] != "a" || sensor.Tags[1] != "z" {
+			t.Fatalf("tags for %s = %v, want [a z]", sensor.ID, sensor.Tags)
+		}
+	}
+	// At most two queries: one sensor read plus one batched tag read.
+	// The old chunked SensorTagsFor path needs a third query at this fleet size.
+	if queries := atomic.LoadInt64(&stormQueryCount); queries < 1 || queries > 2 {
+		t.Fatalf("fetchSensors queries = %d, want 1-2 batched queries", queries)
+	}
+}
+
+func TestCanaryProbeRoundUsesBatchConfigQuery(t *testing.T) {
+	db := newPollScalingCountingStore(t)
+	pw := NewProbeWorker(db)
+	t.Cleanup(pw.StopAlerts)
+	const n = 30
+	entry := make([]canarySensorRef, n)
+	for i := range entry {
+		id := fmt.Sprintf("canary-batch-%d", i)
+		fcSensor(t, db, id, id, "active")
+		entry[i] = canarySensorRef{id: id, name: id}
+	}
+	pw.probe = func(context.Context, string, string, time.Duration) probeOutcome {
+		return probeOutcome{}
+	}
+	atomic.StoreInt64(&stormQueryCount, 0)
+	out := pw.canaryProbeRound(context.Background(), entry)
+	if len(out) != n {
+		t.Fatalf("fresh results = %d, want %d", len(out), n)
+	}
+	// A bounded batch may use one or two config queries; per-sensor reads do not scale.
+	if queries := atomic.LoadInt64(&stormQueryCount); queries < 1 || queries > 2 {
+		t.Fatalf("canary config queries = %d, want 1-2 batched queries", queries)
+	}
+}
+
+func TestStatsForSeriesExpiredFastPath(t *testing.T) {
+	now := int64(200000)
+	old := now - retentionSeconds - 60
+	s := &probeSeries{
+		raw: []probeEntry{
+			{ts: old, rtt: 10},
+			{ts: old + 1, rtt: float32(math.NaN())},
+		},
+		buckets: []minuteBucket{{minute: old / 60 * 60, total: 2, lost: 1}},
+		total24: 4,
+		lost24:  2,
+	}
+	st := (&ProbeWorker{}).statsForSeries(s, now)
+	if st == nil {
+		t.Fatal("expired series returned nil; inspector tail must remain available")
+	}
+	if st.Total != len(s.raw) {
+		t.Fatalf("inspector total = %d, want %d", st.Total, len(s.raw))
+	}
+	if st.Uptime24h != 0 {
+		t.Fatalf("expired 24h uptime = %v, want 0", st.Uptime24h)
+	}
+	src := readSource(t, "stats.go")
+	body := mustFuncBody(t, src, "func (pw *ProbeWorker) statsForSeries(")
+	for _, needle := range []string{"allExpired :=", "d24, l24 = 0, 0"} {
+		if !strings.Contains(body, needle) {
+			t.Fatalf("statsForSeries missing expired fast-path shape %q", needle)
+		}
+	}
+}
+
+// ---- consolidated from sensor_spec_test.go ----
+func TestValidateRequiredFieldMessages(t *testing.T) {
+	base := sensorSpec{Name: "x", Target: "10.0.0.1", Type: "icmp", IntervalS: 60, TimeoutMS: 1000, LossWarn: 25, DownAfter: 2, SpikeMult: 5}
+
+	noName := base
+	noName.Name = ""
+	if err := noName.validate(); err == nil || err.Error() != "Enter a name." {
+		t.Errorf("empty name: %v, want 'Enter a name.'", err)
+	}
+
+	noTarget := base
+	noTarget.Target = ""
+	if err := noTarget.validate(); err == nil || err.Error() != "Enter a target." {
+		t.Errorf("empty icmp target: %v, want 'Enter a target.'", err)
+	}
+
+	noDNSServer := base
+	noDNSServer.Type = "dns"
+	noDNSServer.Target = ""
+	if err := noDNSServer.validate(); err == nil || err.Error() != "Enter a DNS server." {
+		t.Errorf("empty dns target: %v, want 'Enter a DNS server.'", err)
 	}
 }

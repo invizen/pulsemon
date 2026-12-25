@@ -25,6 +25,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"pulsemon/internal/store"
 	"reflect"
 	"regexp"
 	"runtime"
@@ -34,12 +35,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
-
-	"pulsemon/internal/store"
 )
 
-// tempLeakBefore snapshots the set of pulsemon-update-* files in the temp dir so
-// a test can assert that a runUpdate exit path leaves nothing behind.
 func tempLeakBefore() map[string]bool {
 	entries, _ := os.ReadDir(os.TempDir())
 	seen := map[string]bool{}
@@ -7638,5 +7635,216 @@ func TestUpdateDbHandleClosedBeforeRollback(t *testing.T) {
 	}
 	if strings.Contains(srcC[iWait:iWait+iRB], "defer db.Close()") {
 		t.Error("handleRestart still defers the healthz handle close past the rollback")
+	}
+}
+
+// ---- consolidated from max_version_seen_test.go ----
+func TestBumpMaxVersionSeenFailsClosed(t *testing.T) {
+	src := readSrcPinned(t, "update_install.go")
+	i := strings.Index(src, "func bumpMaxVersionSeen")
+	if i < 0 {
+		t.Fatal("bumpMaxVersionSeen missing from update_install.go")
+	}
+	region := src[i:min(len(src), i+1400)]
+	if !strings.Contains(region, "GetSettingErr") {
+		t.Error("bumpMaxVersionSeen does not read the floor via GetSettingErr (swallow-to-empty lowers the floor)")
+	}
+	if !strings.Contains(region, "read highest version seen") {
+		t.Error("bumpMaxVersionSeen does not fail closed (bail) on a settings read error")
+	}
+}
+
+// ---- consolidated from update_db_ownership_test.go ----
+func TestBackupDatabasePreUpdateMissingFileDoesNotCreateDB(t *testing.T) {
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "pulsemon.db")
+	backup := filepath.Join(dir, "pulsemon.db.preupdate")
+	t.Setenv("PULSEMON_DB", dbPath)
+	if err := os.WriteFile(backup, []byte("stale baseline"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := backupDatabasePreUpdate(nil); err != nil {
+		t.Fatalf("missing DB should be a clean best-effort skip: %v", err)
+	}
+	for _, path := range []string{dbPath, dbPath + "-wal", dbPath + "-shm", backup} {
+		if _, err := os.Stat(path); !os.IsNotExist(err) {
+			t.Fatalf("missing-DB backup left %s behind (err=%v)", path, err)
+		}
+	}
+}
+
+func TestBackupDatabasePreUpdateUsesReadOnlyAndPreservesOwner(t *testing.T) {
+	b, err := os.ReadFile("update_install.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	src := string(b)
+	start := strings.Index(src, "func backupDatabasePreUpdate(")
+	if start < 0 {
+		t.Fatal("backupDatabasePreUpdate not found")
+	}
+	body := src[start:]
+	if !strings.Contains(body, "store.NewStoreReadOnlyNoSidecars(dbPath)") {
+		t.Fatal("CLI pre-update backup must use the no-sidecar read-only constructor")
+	}
+	if strings.Contains(body, "store.NewStore(dbPath)") {
+		t.Fatal("CLI pre-update backup must not open the source DB read-write/create")
+	}
+	if !strings.Contains(body, "os.Chown(backup") {
+		t.Fatal("pre-update backup must preserve the live DB owner")
+	}
+}
+
+func TestRestoreDatabaseFilePreservesOwnerBeforeRename(t *testing.T) {
+	b, err := os.ReadFile("update_watchdog.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	src := string(b)
+	start := strings.Index(src, "func restoreDatabaseFile(")
+	if start < 0 {
+		t.Fatal("restoreDatabaseFile not found")
+	}
+	body := src[start:]
+	owner := strings.Index(body, "binaryOwner(live)")
+	chown := strings.Index(body, "tmp.Chown(")
+	rename := strings.LastIndex(body, "os.Rename(tmpName, live)")
+	if owner < 0 || chown < 0 || rename < 0 {
+		t.Fatal("restore must capture owner, chown the staged file, and rename it")
+	}
+	if !(owner < chown && chown < rename) {
+		t.Fatal("restore owner capture/chown must happen before the atomic rename")
+	}
+}
+
+// ---- consolidated from update_lock_owner_test.go ----
+func TestUpdateLockChownsToBinaryOwner(t *testing.T) {
+	src := readSrcPinned(t, "update_lock.go")
+	if !strings.Contains(src, "binaryOwner") {
+		t.Error("update lock is not chowned to binaryOwner; a root-created lock would block the post-update non-root run")
+	}
+	if !strings.Contains(src, "Geteuid") {
+		t.Error("update lock chown is not gated on euid==0 (only root can chown)")
+	}
+}
+
+// ---- consolidated from update_m16_update_test.go ----
+type m16DeadlineRecorder struct {
+	*httptest.ResponseRecorder
+	deadline time.Time
+}
+
+func (r *m16DeadlineRecorder) SetWriteDeadline(deadline time.Time) error {
+	r.deadline = deadline
+	return nil
+}
+
+func TestM16UpdateDeadlineEntryBudget(t *testing.T) {
+	// GET returns before any Server field is touched, so a nil-field Server
+	// is sufficient and keeps this pin independent of update network seams.
+	srv := &Server{}
+	rec := &m16DeadlineRecorder{ResponseRecorder: httptest.NewRecorder()}
+	before := time.Now()
+	srv.handleUpdate(rec, httptest.NewRequest(http.MethodGet, "/api/update", nil))
+	if rec.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("status = %d, want 405", rec.Code)
+	}
+	if rec.deadline.IsZero() {
+		t.Fatal("handleUpdate did not set a write deadline")
+	}
+	if remaining := rec.deadline.Sub(before); remaining < 200*time.Second {
+		t.Fatalf("entry write deadline = %v, want at least 200s for slow update failure responses", remaining)
+	}
+}
+
+func TestM16WindowsLockedPrevErrnoMapping(t *testing.T) {
+	// The locked-image behavior is Windows-only. This source pin covers both
+	// errno paths; the remote gate also runs Windows vet and build.
+	w := readSource(t, "update_windows.go")
+	for _, errno := range []string{
+		"errors.Is(rerr, windows.ERROR_SHARING_VIOLATION)",
+		"errors.Is(rerr, windows.ERROR_USER_MAPPED_FILE)",
+	} {
+		if !strings.Contains(w, errno) {
+			t.Errorf("backupBinary must map %s to errUpdateRestartPending", errno)
+		}
+	}
+}
+
+// ---- consolidated from update_restart_gap_test.go ----
+func TestInstallBinarySameVerifiedBytesPreservesPrev(t *testing.T) {
+	dir := t.TempDir()
+	src := filepath.Join(dir, "new")
+	dst := filepath.Join(dir, "pulsemon")
+	if err := os.WriteFile(src, []byte("verified new binary"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(dst, []byte("old binary"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	wantSHA, err := fileSHA256(src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := installBinary(src, dst, wantSHA); err != nil {
+		t.Fatalf("first install: %v", err)
+	}
+	prev := dst + ".prev"
+	sentinel := []byte("known-good rollback artifact")
+	if err := os.WriteFile(prev, sentinel, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Re-staging the same verified bytes must not rotate the existing .prev.
+	if err := installBinary(src, dst, wantSHA); err != nil {
+		t.Fatalf("repeated install: %v", err)
+	}
+	got, err := os.ReadFile(prev)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(got, sentinel) {
+		t.Fatalf("repeated install replaced .prev: got %q, want %q", got, sentinel)
+	}
+}
+
+func TestUpdateAPIStagedVersionBlocksSecondRequest(t *testing.T) {
+	srv := updateServer(t)
+	h := setupUpdateHarness(t, false)
+	h.detectBus = "" // install-and-hint: the handler returns and releases its lock
+	base, _ := serveReleaseVerified(t, "v9.9.9")
+	oldBase, oldVer := releaseBase, Version
+	releaseBase, Version = base, "v0.0.1"
+	t.Cleanup(func() {
+		releaseBase, Version = oldBase, oldVer
+	})
+
+	first := postUpdate(t, srv, "")
+	if first.Code != http.StatusOK {
+		t.Fatalf("first update code = %d, want 200 install-and-hint: %s", first.Code, first.Body.String())
+	}
+	if srv.stagedUpdateVersion != "v9.9.9" {
+		t.Fatalf("stagedUpdateVersion = %q, want v9.9.9", srv.stagedUpdateVersion)
+	}
+	prev := h.exePath + ".prev"
+	sentinel := []byte("preserve this rollback artifact")
+	if err := os.WriteFile(prev, sentinel, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	second := postUpdate(t, srv, "")
+	if second.Code != http.StatusConflict {
+		t.Fatalf("second update code = %d, want 409 restart pending: %s", second.Code, second.Body.String())
+	}
+	if !strings.Contains(second.Body.String(), "restart pending") {
+		t.Fatalf("second update response = %q, want restart pending", second.Body.String())
+	}
+	got, err := os.ReadFile(prev)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(got, sentinel) {
+		t.Fatalf("second request rotated .prev: got %q, want %q", got, sentinel)
 	}
 }

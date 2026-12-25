@@ -5,19 +5,12 @@ import (
 	"encoding/binary"
 	"io"
 	"net"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 )
 
-// DNS sensor pins: probeDNS against a minimal in-process UDP DNS server
-// (no external resolver, no network). History: docs/DECISIONS.md → dns-sensor.
-
-// fakeCheckDNS answers queries from a fixed table keyed by qtype, or NXDOMAIN
-// when nxdomain is set. It echoes the question section verbatim. The
-// truncate option flags UDP replies as TC-truncated and serves the full
-// answers over TCP on the same port; badID corrupts the response ID. Both
-// legs record the qtype of every query they receive.
 type fakeCheckDNS struct {
 	pc       net.PacketConn
 	answers  map[uint16][]string // qtype -> answer strings (A/AAAA IPs, TXT text)
@@ -353,5 +346,51 @@ func TestProbeDNSTCPFallback(t *testing.T) {
 	}
 	if r.IP != "192.168.1.7" {
 		t.Fatalf("first answer should ride as IP, got %q", r.IP)
+	}
+}
+
+// ---- consolidated from dns_target_bound_test.go ----
+func TestSensorSpecDNSTargetBound(t *testing.T) {
+	// Oversized dns target rejected (was unbounded; echoed on every poll).
+	big := sensorSpec{Name: "d", Target: strings.Repeat("a", 254), Type: "dns",
+		DNSServer: "192.168.1.7", DNSName: "example.com", DNSType: "A"}
+	big.applyDefaults()
+	if err := big.validate(); err == nil {
+		t.Error("oversized dns target (254 chars): want validation error, got nil")
+	}
+
+	// Control-char dns target rejected.
+	ctrl := sensorSpec{Name: "d", Target: "example.com\x00evil", Type: "dns",
+		DNSServer: "192.168.1.7", DNSName: "example.com", DNSType: "A"}
+	ctrl.applyDefaults()
+	if err := ctrl.validate(); err == nil {
+		t.Error("control-char dns target: want validation error, got nil")
+	}
+
+	// A normal dns target still validates (the bound must not over-reject).
+	okSpec := sensorSpec{Name: "d", Target: "mydns", Type: "dns",
+		DNSServer: "192.168.1.7", DNSName: "example.com", DNSType: "A"}
+	okSpec.applyDefaults()
+	if err := okSpec.validate(); err != nil {
+		t.Errorf("normal dns target should validate: %v", err)
+	}
+
+	// Underscores accepted so standard TXT owner names are monitorable.
+	if !validDNSName("_dmarc.example.com") {
+		t.Error("validDNSName must accept _dmarc.example.com (RFC 4343 TXT owner)")
+	}
+	if !validDNSName("_acme-challenge.example.com") {
+		t.Error("validDNSName must accept _acme-challenge.example.com")
+	}
+	// Regressions: plain name valid; leading/trailing hyphen rejected
+	// (underscores are allowed anywhere in a label - _dmarc needs it).
+	if !validDNSName("example.com") {
+		t.Error("validDNSName regression: plain name rejected")
+	}
+	if validDNSName("-bad.example.com") {
+		t.Error("validDNSName regression: leading-hyphen label accepted")
+	}
+	if validDNSName("bad-.example.com") {
+		t.Error("validDNSName regression: trailing-hyphen label accepted")
 	}
 }

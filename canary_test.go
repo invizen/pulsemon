@@ -2,6 +2,7 @@
 // Spec: docs/spec-gateway-canary.md. The tests stub the two seams
 // (pw.canaryPing, pw.canaryGw) and shrink the timing overrides, so the
 // state machine runs without a real gateway or ICMP socket.
+
 package main
 
 import (
@@ -13,18 +14,17 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"pulsemon/internal/store"
 	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
-
-	"pulsemon/internal/store"
 )
 
-// canaryFixture wires a worker with stubbed gateway seams and test-sized
-// timings. gwUp flips the stub verdict; pings counts every stub call.
 type canaryFixture struct {
 	db    *store.Store
 	pw    *ProbeWorker
@@ -1226,5 +1226,793 @@ func TestCanaryPersistSerialization(t *testing.T) {
 	segExit := segX[iLockExit:iWriteZero]
 	if !strings.Contains(segExit, "cw.epoch != myEpoch") || !strings.Contains(segExit, "cw.down") {
 		t.Error("canaryExit does not re-check epoch/down under persistMu before writing")
+	}
+}
+
+// ---- consolidated from canary_blind_test.go ----
+// canary_blind_test.go — pins for the latched-state blind verdict (CRIT-1):
+// a gateway that never answered ICMP must not swallow the outage card, and
+// an engaged path-down must still swallow it.
+// History: docs/DECISIONS.md → canary-blind-latched-state
+func canaryBlindProbe(t *testing.T, f *canaryFixture) int64 {
+	t.Helper()
+	var srv *httptest.Server
+	var hits *atomic.Int32
+	srv, hits = statusServer(t, 200)
+	f.pw.alertCfg.Store(&alertSettings{
+		scope:      "all",
+		filter:     map[string]bool{},
+		realertMin: 30,
+		dests:      []dest{{p: providerList[0], url: srv.URL}},
+	})
+	fcSensor(t, f.db, "crit1", "crit1", "active")
+	f.pw.sensors["crit1"] = &ProbeState{id: "crit1"}
+	f.pw.probe = func(ctx context.Context, typ, target string, d time.Duration) probeOutcome {
+		return probeOutcome{lost: true}
+	}
+	c := sensorConfig{id: "crit1", sk: sensorSK(t, f.db, "crit1"), name: "crit1", target: "10.0.0.1", probeType: "icmp", intervalS: 60, timeoutMS: 100, lossWarn: 25, downAfter: 1}
+	f.pw.doProbe(context.Background(), c)
+	f.pw.DrainAlerts(5 * time.Second)
+	return int64(hits.Load())
+}
+
+// TestDoProbeNeverReachedGatewayAlertsSensorFault: the discriminator. A
+// gateway that never answered (reached[lastIP] unset) declines to
+// engage path-down, so its "unreachable" verdict must not read as blind —
+// the outage card fires as a sensor fault. The old shape
+// (canaryBlind = !canaryClassify) dropped this card with no record.
+func TestDoProbeNeverReachedGatewayAlertsSensorFault(t *testing.T) {
+	withPlainTransport(t, func() {
+		f := newCanaryFixture(t, false) // never answers: reached[lastIP] stays unset
+		hits := canaryBlindProbe(t, f)
+		if f.pw.canaryDown() {
+			t.Fatal("never-answered gateway engaged path-down")
+		}
+		if hits == 0 {
+			t.Fatal("never-answered gateway swallowed the outage card: canaryBlind must come from the latched path-down state, not the reachability verdict")
+		}
+	})
+}
+
+// TestDoProbePathDownSwallowsCard: positive control — once the gateway
+// answered and then fails, path-down engages and the card is swallowed
+// into the blind-window digest. The fix must not over-correct.
+func TestDoProbePathDownSwallowsCard(t *testing.T) {
+	withPlainTransport(t, func() {
+		f := newCanaryFixture(t, true)
+		f.primeReached(t) // evidence latched through the real classify path, then the gateway drops
+		hits := canaryBlindProbe(t, f)
+		if !f.pw.canaryDown() {
+			t.Fatal("setup: post-evidence failure must engage path-down")
+		}
+		if hits != 0 {
+			t.Fatal("path-down engaged: the card must be swallowed into the digest, not fired")
+		}
+	})
+}
+
+// ---- consolidated from canary_cancel_test.go ----
+func receiveCanaryResult(t *testing.T, ch <-chan bool) bool {
+	t.Helper()
+	select {
+	case got := <-ch:
+		return got
+	case <-time.After(3 * time.Second):
+		t.Fatal("canaryClassify did not return")
+		return false
+	}
+}
+
+// TestCanaryLeaderCancelDoesNotEnterPathDown: cancelling the sensor that
+// happens to lead the shared check must not turn that cancellation into a
+// fleet outage. The worker's stopCtx keeps the shared probe alive and the
+// reachable-gateway verdict wins.
+func TestCanaryLeaderCancelDoesNotEnterPathDown(t *testing.T) {
+	f := newCanaryFixture(t, true)
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var once sync.Once
+	f.pw.canaryPing = func(ctx context.Context, _ net.IP) bool {
+		once.Do(func() { close(started) })
+		<-release
+		return ctx.Err() == nil
+	}
+	leaderCtx, leaderCancel := context.WithCancel(context.Background())
+	result := make(chan bool, 1)
+	go func() { result <- f.pw.canaryClassify(leaderCtx) }()
+	<-started
+	leaderCancel()
+	close(release)
+	if got := receiveCanaryResult(t, result); !got {
+		t.Fatal("cancelled sensor leader turned a reachable gateway into path-down")
+	}
+	if f.pw.canaryDown() {
+		t.Fatal("cancelled sensor leader engaged path-down")
+	}
+	if got := f.setting(t); got == "1" {
+		t.Fatal("cancelled sensor leader persisted canary_silent")
+	}
+}
+
+// TestCanaryWorkerCancelAbortsSingleFlight: cancellation of Run's context
+// during the shared probe aborts the transition and broadcasts a non-outage
+// verdict instead of committing a false path-down and mute.
+func TestCanaryWorkerCancelAbortsSingleFlight(t *testing.T) {
+	f := newCanaryFixture(t, false)
+	runCtx, runCancel := context.WithCancel(context.Background())
+	f.pw.runCtx = runCtx
+	t.Cleanup(runCancel)
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var once sync.Once
+	f.pw.canaryPing = func(ctx context.Context, _ net.IP) bool {
+		once.Do(func() { close(started) })
+		<-release
+		return false
+	}
+	result := make(chan bool, 1)
+	go func() { result <- f.pw.canaryClassify(context.Background()) }()
+	<-started
+	runCancel()
+	close(release)
+	if got := receiveCanaryResult(t, result); !got {
+		t.Fatal("worker cancellation was reported as a gateway outage")
+	}
+	if f.pw.canaryDown() {
+		t.Fatal("worker cancellation committed path-down")
+	}
+	if got := f.setting(t); got == "1" {
+		t.Fatal("worker cancellation persisted canary_silent")
+	}
+}
+
+// TestCanaryShutdownDuringSnapshotDoesNotPersistMute: Run's cancellation
+// during the entry snapshot must prevent the background mute write and the
+// keepalive from being started after the snapshot fails.
+func TestCanaryShutdownDuringSnapshotDoesNotPersistMute(t *testing.T) {
+	f := newCanaryFixture(t, false)
+	f.primeReached(t)
+	fcSensor(t, f.db, "cancel-snapshot", "cancel-snapshot", "active")
+	runCtx, runCancel := context.WithCancel(context.Background())
+	f.pw.runCtx = runCtx
+	t.Cleanup(runCancel)
+	snapshotStarted := make(chan struct{})
+	releaseSnapshot := make(chan struct{})
+	oldSeam := canarySnapshotSeam
+	canarySnapshotSeam = func() {
+		close(snapshotStarted)
+		<-releaseSnapshot
+	}
+	t.Cleanup(func() { canarySnapshotSeam = oldSeam })
+	result := make(chan bool, 1)
+	go func() { result <- f.pw.canaryClassify(context.Background()) }()
+	<-snapshotStarted
+	runCancel()
+	close(releaseSnapshot)
+	_ = receiveCanaryResult(t, result)
+	if got := f.setting(t); got == "1" {
+		t.Fatal("shutdown during snapshot persisted canary_silent")
+	}
+}
+
+// ---- consolidated from canary_digest_dnd_test.go ----
+func TestDigestSilentMarksStillDownForReplay(t *testing.T) {
+	db, err := store.NewStore(filepath.Join(t.TempDir(), "digest.db"))
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	defer db.Close()
+	if err := db.InitSchema(); err != nil {
+		t.Fatalf("InitSchema: %v", err)
+	}
+	pw := NewProbeWorker(db)
+	set := func(k, v string) {
+		t.Helper()
+		if err := db.SetSetting(k, v); err != nil {
+			t.Fatalf("SetSetting %s: %v", k, err)
+		}
+		pw.reloadAlertSettings()
+	}
+	digest := func(ids ...string) {
+		refs := make([]canarySensorRef, len(ids))
+		for i, id := range ids {
+			refs[i] = canarySensorRef{id: id, name: id}
+		}
+		pw.deliverCanaryDigest(canaryDigest{recovered: 1, stillDown: refs})
+	}
+	marked := func(id string) bool {
+		pw.alertMemMu.Lock()
+		defer pw.alertMemMu.Unlock()
+		return pw.silentSuppressed[id]
+	}
+
+	// DND window outlasts path-down: still-down ids are marked.
+	set("silent_active", "1")
+	digest("a", "b")
+	if !marked("a") || !marked("b") {
+		t.Fatalf("silent digest did not mark still-down ids (a=%v, b=%v); want both marked for DND-exit replay", marked("a"), marked("b"))
+	}
+
+	// Maintenance suppresses the digest without marking.
+	set("maintenance_mode", "1")
+	digest("c")
+	if marked("c") {
+		t.Fatal("maintenance digest marked a still-down id; want no mark (maintenance exit reports its own)")
+	}
+	set("maintenance_mode", "")
+
+	// Outside a window the digest delivers and marks nothing.
+	set("silent_active", "")
+	digest("d")
+	if marked("d") {
+		t.Fatal("non-silent digest marked a still-down id; want no mark")
+	}
+}
+
+// ---- consolidated from canary_discord_escape_test.go ----
+func TestCanaryDigestMarkdownDiscordEscapesSpoilersWithoutChangingGoogleChat(t *testing.T) {
+	raw := "||@everyone|| _x_"
+	dg := canaryDigest{stillDown: []canarySensorRef{{name: raw}}}
+
+	discord := canaryDigestMarkdown(dg, true)
+	wantDiscord := "\\|\\|@\u200beveryone\\|\\| \\_x\\_"
+	if !strings.Contains(discord, wantDiscord) {
+		t.Fatalf("Discord digest did not escape spoiler pipes and Markdown while neutralizing mentions:\n got: %q\nwant substring: %q", discord, wantDiscord)
+	}
+
+	google := canaryDigestMarkdown(dg, false)
+	if !strings.Contains(google, "||@everyone||") {
+		t.Fatalf("Google Chat digest must keep literal spoiler pipes and mention text: %q", google)
+	}
+	if strings.Contains(google, "\\|") {
+		t.Fatalf("Google Chat digest must not use Discord-only pipe escaping: %q", google)
+	}
+}
+
+// ---- consolidated from canary_engine_dead_test.go ----
+// canary_engine_dead_test.go — MAJ-11 pins: a dead production ICMP engine
+// must not wedge path-down. canaryProbe already treats EngineDead() as
+// canary-unavailable; canaryKeepalive and canaryBootReconcile now do too.
+// The canaryPing==nil guard in both gates keeps test stubs (which set
+// canaryPing) out of EngineDead, so these pins nil the stub to exercise the
+// production path.
+func poisonEngineDead(t *testing.T) {
+	t.Helper()
+	sharedEngineMu.Lock()
+	prevErr := sharedEngineErr
+	sharedEngineErr = errNoIcmpTransport
+	sharedEngineMu.Unlock()
+	if !EngineDead() {
+		sharedEngineMu.Lock()
+		sharedEngineErr = prevErr
+		sharedEngineMu.Unlock()
+		t.Fatal("poison: EngineDead() did not latch true")
+	}
+	t.Cleanup(func() {
+		sharedEngineMu.Lock()
+		sharedEngineErr = prevErr
+		sharedEngineMu.Unlock()
+	})
+}
+
+// TestCanaryBootReconcileEngineDeadClearsMute: a persisted mute with a dead
+// engine at boot must be CLEARED, not re-engaged. The reached-IP is bound to
+// the derivable target so that, WITHOUT the engine-dead gate, reconcile would
+// fall through to the boot ping (false on a dead engine) and RE-ENGAGE — so a
+// clear here proves the gate fired.
+func TestCanaryBootReconcileEngineDeadClearsMute(t *testing.T) {
+	f := newCanaryFixture(t, true)
+	// Production shape: no ping stub, so the EngineDead gate applies.
+	f.pw.canaryPing = nil
+	if err := f.db.SetSetting(canarySilentSetting, "1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.db.SetSetting(canaryReachedIPSetting, "192.168.1.1"); err != nil {
+		t.Fatal(err)
+	}
+	f.pw.reloadAlertSettings()
+	if f.pw.alertsEnabled() {
+		t.Fatal("setup: stale flag must mute before reconcile")
+	}
+	poisonEngineDead(t)
+	f.pw.canaryBootReconcile(context.Background())
+	if got := f.setting(t); got != "0" {
+		t.Fatalf("engine-dead boot reconcile: canary_silent = %q, want 0 (a dead engine must clear the mute, not wedge it)", got)
+	}
+	if f.pw.canaryDown() {
+		t.Fatal("engine-dead boot reconcile: must not re-engage path-down on a dead engine")
+	}
+	if !f.pw.alertsEnabled() {
+		t.Fatal("engine-dead boot reconcile: alerts must be enabled after clearing")
+	}
+}
+
+// TestCanaryKeepaliveEngineDeadGatePresent: canaryKeepalive's exit flow is
+// async (canaryExit runs the unmute on the alert goroutine behind a digest
+// round), so a runtime pin here would race the drain. This source-shape pin
+// pins the structural contract instead: the dead-engine gate exists, is
+// paired with canaryExit, and precedes the recovery ping (a dead engine must
+// not be pinged to prove recovery). The bootReconcile behavioral pin above
+// proves the EngineDead pattern end-to-end on the synchronous sibling.
+func TestCanaryKeepaliveEngineDeadGatePresent(t *testing.T) {
+	src, err := os.ReadFile("canary.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := string(src)
+	i := strings.Index(s, "func (pw *ProbeWorker) canaryKeepalive(")
+	if i < 0 {
+		t.Fatal("canaryKeepalive not found in canary.go")
+	}
+	j := strings.Index(s[i:], "\nfunc ")
+	if j < 0 {
+		t.Fatal("canaryKeepalive end not found")
+	}
+	body := s[i : i+j]
+	gate := strings.Index(body, "(pw.canaryPing == nil && EngineDead())")
+	if gate < 0 {
+		t.Fatal("canaryKeepalive: missing the (pw.canaryPing == nil && EngineDead()) gate — a dead engine would wedge path-down on a false ping")
+	}
+	if !strings.Contains(body, "pw.canaryExit(ctx)") {
+		t.Fatal("canaryKeepalive: the dead-engine gate must exit the mute (canaryExit)")
+	}
+	ping := strings.Index(body, "pw.canaryPingOnce(ctx, target)")
+	if ping < 0 || gate > ping {
+		t.Fatal("canaryKeepalive: the EngineDead gate must precede the recovery ping")
+	}
+}
+
+// ---- consolidated from canary_order_test.go ----
+func waitCanaryOrderDone(t *testing.T, ch <-chan struct{}) {
+	t.Helper()
+	select {
+	case <-ch:
+	case <-time.After(3 * time.Second):
+		t.Fatal("canary operation did not finish")
+	}
+}
+
+func TestCanaryRunBootReconcilePrecedesSensorLoops(t *testing.T) {
+	src := readSource(t, "probe.go")
+	boot := strings.Index(src, "\tpw.canaryBootReconcile(ctx)")
+	sync := strings.Index(src, "\tpw.syncSensors(ctx) // immediate first pass")
+	if boot < 0 || sync < 0 {
+		t.Fatal("Run must contain the boot reconcile and immediate sensor sync calls")
+	}
+	if boot > sync {
+		t.Fatal("Run starts sensor loops before resolving a stale canary mute")
+	}
+}
+
+func TestCanaryRunWarmPrecedesSensorLoops(t *testing.T) {
+	src := readSource(t, "probe.go")
+	boot := strings.Index(src, "\tpw.canaryBootReconcile(ctx)")
+	warm := strings.Index(src, "pw.canaryWarm(ctx)")
+	sync := strings.Index(src, "\tpw.syncSensors(ctx) // immediate first pass")
+	if boot < 0 || warm < 0 || sync < 0 {
+		t.Fatal("Run must contain boot reconcile, warm ping, and immediate sensor sync calls")
+	}
+	if !(boot < warm && warm < sync) {
+		t.Fatal("Run must warm the canary after boot reconcile and before sensor loops")
+	}
+}
+
+func TestCanaryBootReconcileRechecksDownAfterPing(t *testing.T) {
+	f := newCanaryFixture(t, true)
+	if err := f.db.SetSetting(canarySilentSetting, "1"); err != nil {
+		t.Fatal(err)
+	}
+	// The binding key must match the derivable target for reconcile to
+	// reach the boot ping at all (boot binds the mute to the answered
+	// gateway's IP).
+	if err := f.db.SetSetting(canaryReachedIPSetting, "192.168.1.1"); err != nil {
+		t.Fatal(err)
+	}
+	started := make(chan struct{})
+	release := make(chan struct{})
+	f.pw.canaryPing = func(ctx context.Context, _ net.IP) bool {
+		close(started)
+		<-release
+		return true
+	}
+	done := make(chan struct{})
+	go func() {
+		f.pw.canaryBootReconcile(context.Background())
+		close(done)
+	}()
+	<-started
+	// Simulate a sensor error winning the entry race while the boot ping is
+	// in flight. A reachable boot result must not clear that newer mute.
+	f.pw.canary.mu.Lock()
+	f.pw.canary.down = true
+	f.pw.canary.epoch++
+	f.pw.canary.mu.Unlock()
+	close(release)
+	waitCanaryOrderDone(t, done)
+	if got := f.setting(t); got != "1" {
+		t.Fatalf("boot reconcile cleared a concurrent path-down mute: canary_silent=%q", got)
+	}
+}
+
+func TestCanaryEnterEpochGuardKeepsNewerBaseline(t *testing.T) {
+	f := newCanaryFixture(t, false)
+	fcSensor(t, f.db, "old-a", "old-a", "active")
+	// Keepalive goroutines are not the subject of this pin; make them exit
+	// immediately while the entry functions still perform their DB writes.
+	f.pw.stopCancel()
+	f.pw.canary.mu.Lock()
+	f.pw.canary.down = true
+	f.pw.canary.epoch = 1
+	f.pw.canary.mu.Unlock()
+
+	firstStarted := make(chan struct{})
+	releaseFirst := make(chan struct{})
+	oldSeam := canaryEntrySnapshotDoneHook
+	var snapshotCalls int32
+	canaryEntrySnapshotDoneHook = func() {
+		if atomic.AddInt32(&snapshotCalls, 1) == 1 {
+			close(firstStarted)
+			<-releaseFirst
+		}
+	}
+	t.Cleanup(func() { canaryEntrySnapshotDoneHook = oldSeam })
+
+	firstCtx, cancelFirst := context.WithCancel(context.Background())
+	t.Cleanup(cancelFirst)
+	firstDone := make(chan struct{})
+	go func() {
+		f.pw.canaryEnter(firstCtx, 1)
+		close(firstDone)
+	}()
+	<-firstStarted
+
+	// The newer entry owns a different active-sensor baseline.
+	if _, err := f.db.Exec(`DELETE FROM sensors`); err != nil {
+		t.Fatal(err)
+	}
+	fcSensor(t, f.db, "new-b", "new-b", "active")
+	f.pw.canary.mu.Lock()
+	f.pw.canary.epoch = 2
+	f.pw.canary.mu.Unlock()
+	secondDone := make(chan struct{})
+	go func() {
+		f.pw.canaryEnter(context.Background(), 2)
+		close(secondDone)
+	}()
+	waitCanaryOrderDone(t, secondDone)
+
+	// Finish the older snapshot while its context is still live, so only the
+	// epoch guard can reject it; M5's cancellation guard must not mask this pin.
+	close(releaseFirst)
+	waitCanaryOrderDone(t, firstDone)
+
+	f.pw.canary.mu.Lock()
+	entry := append([]canarySensorRef(nil), f.pw.canary.entry...)
+	f.pw.canary.mu.Unlock()
+	if len(entry) != 1 || entry[0].id != "new-b" {
+		t.Fatalf("stale entry overwrote the newer baseline: %#v", entry)
+	}
+}
+
+// ---- consolidated from canary_reached_ip_test.go ----
+// canary_reached_ip_test.go — pins for the per-gateway reached binding:
+// the "gateway has answered" gate is keyed to the CURRENT gateway IP,
+// and boot reconcile re-engages the mute only for a stored answered IP
+// that matches the derivable target. A route change must not carry the
+// evidence (or the mute) to an unproven gateway.
+// History: docs/DECISIONS.md → canary-reached-ip-binding
+func TestCanaryTargetSwapToUnansweredGatewayDeclinesEntry(t *testing.T) {
+	f := newCanaryFixture(t, false)
+	f.primeReached(t) // 192.168.1.1 answered; the gate holds for it only
+	fcSensor(t, f.db, "s1", "sensor-one", "active")
+	f.db.Exec(`UPDATE sensors SET status = 'error' WHERE id = 's1'`)
+
+	// Route change: the derivable gateway is now an IP that never answered.
+	f.pw.canaryGw = func() (net.IP, error) { return net.ParseIP("10.99.99.1"), nil }
+	f.pw.canaryPing = func(ctx context.Context, ip net.IP) bool {
+		f.pings.Add(1)
+		return false // the new gateway never answers
+	}
+	ctx := context.Background()
+	if f.pw.canaryClassify(ctx) {
+		t.Fatal("unreachable gateway: classify must report unreachable")
+	}
+	if f.pw.canaryDown() {
+		t.Fatal("route change: an unanswered new gateway must not inherit the reached gate")
+	}
+	if got := f.setting(t); got == "1" {
+		t.Fatal("route change: canary_silent must stay clear")
+	}
+}
+
+func TestCanaryBootReconcileBindsToAnsweredIP(t *testing.T) {
+	// Stored answered IP differs from the derivable target: clear.
+	f := newCanaryFixture(t, false) // target 192.168.1.1, never answers
+	fcSensor(t, f.db, "b1", "boot-one", "active")
+	if err := f.db.SetSetting(canarySilentSetting, "1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.db.SetSetting(canaryReachedIPSetting, "10.99.99.1"); err != nil {
+		t.Fatal(err)
+	}
+	f.pw.reloadAlertSettings()
+	f.pw.canaryBootReconcile(context.Background())
+	if got := f.setting(t); got != "0" {
+		t.Fatalf("boot: stored IP != target => canary_silent = %q, want 0", got)
+	}
+	if f.pw.canaryDown() {
+		t.Fatal("boot: route-changed gateway must not re-engage path-down")
+	}
+
+	// Legacy install (no stored IP): cannot prove — clear.
+	f2 := newCanaryFixture(t, false)
+	fcSensor(t, f2.db, "b2", "boot-two", "active")
+	if err := f2.db.SetSetting(canarySilentSetting, "1"); err != nil {
+		t.Fatal(err)
+	}
+	f2.pw.reloadAlertSettings()
+	f2.pw.canaryBootReconcile(context.Background())
+	if got := f2.setting(t); got != "0" {
+		t.Fatalf("boot: legacy (no stored IP) => canary_silent = %q, want 0", got)
+	}
+	if f2.pw.canaryDown() {
+		t.Fatal("boot: legacy install must not re-engage path-down")
+	}
+}
+
+// ---- consolidated from canary_retry_rerive_test.go ----
+func TestCanaryProbeRetryReDerivesTarget(t *testing.T) {
+	if EngineDead() {
+		t.Fatal("shared ICMP engine latched dead — pin would not exercise canaryProbe")
+	}
+	ctx := context.Background()
+
+	// Arm A: mid-retry DISABLE -> unavailable after ONE ping.
+	f := newCanaryFixture(t, false)
+	if err := f.db.SetSetting(canaryTargetSetting, "10.9.8.7"); err != nil {
+		t.Fatal(err)
+	}
+	f.pw.canaryPing = func(ctx context.Context, ip net.IP) bool {
+		if f.pings.Add(1) == 1 {
+			f.db.SetSetting(canaryTargetSetting, "off")
+		}
+		return false
+	}
+	if got := f.pw.canaryProbe(ctx); !got || f.pings.Load() != 1 {
+		t.Errorf("mid-retry disable: canaryProbe=%v pings=%d, want (true, 1)", got, f.pings.Load())
+	}
+
+	// Arm B: mid-retry ROUTE LOSS -> unavailable after ONE ping.
+	f2 := newCanaryFixture(t, false)
+	lost := false
+	f2.pw.canaryGw = func() (net.IP, error) {
+		if lost {
+			return nil, nil
+		}
+		return net.ParseIP("192.168.1.1"), nil
+	}
+	f2.pw.canaryPing = func(ctx context.Context, ip net.IP) bool {
+		if f2.pings.Add(1) == 1 {
+			lost = true
+		}
+		return false
+	}
+	if got := f2.pw.canaryProbe(ctx); !got || f2.pings.Load() != 1 {
+		t.Errorf("mid-retry route loss: canaryProbe=%v pings=%d, want (true, 1)", got, f2.pings.Load())
+	}
+
+	// Control C: no flip, all pings fail -> unreachable after all retries.
+	f3 := newCanaryFixture(t, false)
+	if err := f3.db.SetSetting(canaryTargetSetting, "10.9.8.7"); err != nil {
+		t.Fatal(err)
+	}
+	f3.pw.canaryPing = func(ctx context.Context, ip net.IP) bool {
+		f3.pings.Add(1)
+		return false
+	}
+	if got := f3.pw.canaryProbe(ctx); got || f3.pings.Load() != 3 {
+		t.Errorf("unreachable control: canaryProbe=%v pings=%d, want (false, 3)", got, f3.pings.Load())
+	}
+
+	// Control D: second ping answers -> reachable (normal verdict intact).
+	f4 := newCanaryFixture(t, false)
+	if err := f4.db.SetSetting(canaryTargetSetting, "10.9.8.7"); err != nil {
+		t.Fatal(err)
+	}
+	f4.pw.canaryPing = func(ctx context.Context, ip net.IP) bool {
+		return f4.pings.Add(1) == 2
+	}
+	if got := f4.pw.canaryProbe(ctx); !got || f4.pings.Load() != 2 {
+		t.Errorf("success-on-retry control: canaryProbe=%v pings=%d, want (true, 2)", got, f4.pings.Load())
+	}
+}
+
+// ---- consolidated from canary_unmute_retry_test.go ----
+// canary_unmute_retry_test.go — pins for canaryExit's unmute retry loop:
+// a failed canary_silent clear (or a reload that does not take) must be
+// retried until it takes effect, bounded by shutdown and by a newer
+// path-down entry. Without the loop, one transient store error at
+// recovery mutes the fleet until a restart while healthz looks normal.
+// History: docs/DECISIONS.md → canary-unmute-retry
+func TestCanaryUnmuteRetriesAfterFailedClear(t *testing.T) {
+	f := newCanaryFixture(t, false)
+	f.primeReached(t)
+	fcSensor(t, f.db, "c1", "sensor-one", "active")
+	ctx := context.Background()
+	if f.pw.canaryClassify(ctx) {
+		t.Fatal("engage: unreachable gateway must classify unreachable")
+	}
+	if got := f.setting(t); got != "1" {
+		t.Fatalf("engage: canary_silent = %q, want 1", got)
+	}
+
+	// First clear attempt fails (transient store error); the second
+	// performs the real clear. The loop must retry until the live
+	// snapshot shows the mute gone.
+	calls := 0
+	canaryClearSilentSeam = func(pw *ProbeWorker) error {
+		calls++
+		if calls == 1 {
+			return fmt.Errorf("injected: store write failed")
+		}
+		return pw.db.SetSetting(canarySilentSetting, "0")
+	}
+	t.Cleanup(func() { canaryClearSilentSeam = nil })
+
+	f.gwUp.Store(true)
+	f.pw.canaryExit(ctx)
+	f.pw.DrainAlerts(5 * time.Second)
+
+	if got := f.setting(t); got != "0" {
+		t.Fatalf("canary_silent = %q after retry, want 0 (unmute must not wedge)", got)
+	}
+	if calls < 2 {
+		t.Fatalf("clear attempts = %d, want >= 2 (the loop must retry a failed clear)", calls)
+	}
+	if !f.pw.alertsEnabled() {
+		t.Fatal("after unmute: alerts must be enabled again")
+	}
+}
+
+func TestCanaryUnmuteRetryStopsWhenSuperseded(t *testing.T) {
+	f := newCanaryFixture(t, false)
+	f.primeReached(t)
+	fcSensor(t, f.db, "c1", "sensor-one", "active")
+	ctx := context.Background()
+	if f.pw.canaryClassify(ctx) {
+		t.Fatal("engage: unreachable gateway must classify unreachable")
+	}
+
+	// The first clear attempt fails AND a newer path-down entry claims a
+	// new epoch while the loop sleeps. The retry must stop and leave the
+	// mute to the newer entry — unmuting here would silence a live
+	// outage. (Epoch bump only: setting down=true here would also make
+	// the caller's own canaryExit re-enter, racing the pin.)
+	calls := 0
+	canaryClearSilentSeam = func(pw *ProbeWorker) error {
+		calls++
+		if calls == 1 {
+			cw := &pw.canary
+			cw.mu.Lock()
+			cw.epoch++
+			cw.mu.Unlock()
+			return fmt.Errorf("injected: store write failed")
+		}
+		return pw.db.SetSetting(canarySilentSetting, "0")
+	}
+	t.Cleanup(func() { canaryClearSilentSeam = nil })
+
+	f.gwUp.Store(true)
+	f.pw.canaryExit(ctx)
+	f.pw.DrainAlerts(5 * time.Second)
+
+	if calls != 1 {
+		t.Fatalf("clear attempts = %d, want 1 (the loop must stop when superseded)", calls)
+	}
+	if got := f.setting(t); got != "1" {
+		t.Fatalf("canary_silent = %q, want 1 (the newer entry owns the mute)", got)
+	}
+}
+
+// ---- consolidated from canary_warm_wg_test.go ----
+func readSrcPinned(t *testing.T, name string) string {
+	t.Helper()
+	b, err := os.ReadFile(name)
+	if err != nil {
+		t.Fatalf("read %s: %v", name, err)
+	}
+	return string(b)
+}
+
+func TestCanaryWarmTrackedInRunWg(t *testing.T) {
+	src := readSrcPinned(t, "probe.go")
+	if strings.Contains(src, "go pw.canaryWarm(ctx)") {
+		t.Error("canaryWarm is launched as a bare untracked goroutine; it must be inside Run's pw.wg")
+	}
+	idx := strings.Index(src, "pw.canaryWarm(ctx)")
+	if idx < 0 {
+		t.Fatal("canaryWarm launch missing from probe.go")
+	}
+	window := src[max(0, idx-220):idx]
+	if !strings.Contains(window, "pw.wg.Add(1)") || !strings.Contains(window, "defer pw.wg.Done()") {
+		t.Error("canaryWarm is not launched inside a pw.wg-tracked goroutine (pw.wg.Add/defer pw.wg.Done)")
+	}
+}
+
+// ---- consolidated from canary_windows_parse_test.go ----
+func TestWindowsDefaultRouteParseSelectsLowestMetric(t *testing.T) {
+	cases := []struct {
+		name string
+		rows string
+		want string
+	}{
+		{
+			name: "lowest metric wins across NICs",
+			rows: "0.0.0.0 0.0.0.0 192.168.1.1 192.168.1.10 100\n" +
+				"0.0.0.0 0.0.0.0 10.0.0.1 10.0.0.2 50\n",
+			want: "10.0.0.1",
+		},
+		{
+			name: "invalid metric is skipped",
+			rows: "0.0.0.0 0.0.0.0 192.168.1.1 192.168.1.10 invalid\n" +
+				"0.0.0.0 0.0.0.0 10.0.0.1 10.0.0.2 50\n",
+			want: "10.0.0.1",
+		},
+		{
+			name: "zero gateway is skipped",
+			rows: "0.0.0.0 0.0.0.0 0.0.0.0 0.0.0.0 0\n" +
+				"0.0.0.0 0.0.0.0 10.0.0.1 10.0.0.2 50\n",
+			want: "10.0.0.1",
+		},
+		{
+			name: "persistent three-column row is ignored",
+			rows: "0.0.0.0 0.0.0.0 10.0.0.1\n" +
+				"0.0.0.0 0.0.0.0 192.168.1.1 192.168.1.10 25\n",
+			want: "192.168.1.1",
+		},
+		{
+			name: "non-default route is ignored",
+			rows: "10.0.0.0 255.0.0.0 10.0.0.1 10.0.0.2 1\n" +
+				"0.0.0.0 0.0.0.0 192.168.1.1 192.168.1.10 25\n",
+			want: "192.168.1.1",
+		},
+		{name: "no default route", rows: "", want: ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := parseWindowsDefaultRoute([]byte(tc.rows))
+			if tc.want == "" {
+				if err == nil {
+					t.Fatalf("parseWindowsDefaultRoute returned %v, want errNoDefaultRoute", got)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("parseWindowsDefaultRoute: %v", err)
+			}
+			if got.String() != tc.want {
+				t.Fatalf("gateway = %v, want %s", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestWindowsRouteExecutablePathUsesSystemRoot(t *testing.T) {
+	src := readSource(t, "canary_windows.go")
+	if !strings.Contains(src, `filepath.Join(systemRoot, "System32", "route.exe")`) {
+		t.Fatal("route.exe must be resolved from SystemRoot\\System32")
+	}
+	if !strings.Contains(src, "exec.CommandContext(cctx, routeExe,") {
+		t.Fatal("route.exe must be invoked by its resolved absolute path")
+	}
+	if strings.Contains(src, `exec.CommandContext(cctx, "route.exe"`) {
+		t.Fatal("route.exe must not be resolved through PATH")
+	}
+}
+
+func TestWindowsRouteExecutableRefusesMissingSystemRoot(t *testing.T) {
+	src := readSource(t, "canary_windows.go")
+	if !strings.Contains(src, "if systemRoot == \"\"") || !strings.Contains(src, "SystemRoot is not set") {
+		t.Fatal("an unset SystemRoot must fail closed instead of falling back to a relative route.exe")
 	}
 }

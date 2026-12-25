@@ -27,8 +27,6 @@ import (
 	"time"
 )
 
-// --- card / subject builders (no network) ---
-
 func TestSmtpBody(t *testing.T) {
 	b := smtpBody("up", "error", "zenkub1", "192.168.1.10", 0)
 	for _, want := range []string{
@@ -2471,5 +2469,359 @@ func TestSMTPReadBudgetCapsHostileRelay(t *testing.T) {
 	elapsed := time.Since(start)
 	if err == nil || !strings.Contains(err.Error(), "read limit") {
 		t.Fatalf("sendSMTPWith = %v (after %v), want the read-budget refusal — a hostile relay streamed past the cap", err, elapsed)
+	}
+}
+
+// ---- consolidated from smtp_host_change_intx_test.go ----
+func TestGuardSMTPHostChangeInTx(t *testing.T) {
+	db := fcDB(t)
+	if err := db.SetSetting("smtp_host", "old.example.com"); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.SetSetting("smtp_password", "secret"); err != nil {
+		t.Fatal(err)
+	}
+	tx, err := db.BeginTx(context.Background(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+
+	newHost := "new.example.com"
+	// Host change, password omitted -> sentinel (400).
+	if err := guardSMTPHostChangeInTx(context.Background(), tx, &newHost, map[string]string{}); !errors.Is(err, errSMTPHostChangeNeedsPassword) {
+		t.Errorf("host change without re-entry: %v, want errSMTPHostChangeNeedsPassword", err)
+	}
+	// Host change, masked password ("keep stored") -> sentinel.
+	if err := guardSMTPHostChangeInTx(context.Background(), tx, &newHost, map[string]string{"password": strings.Repeat("\u2022", 8)}); !errors.Is(err, errSMTPHostChangeNeedsPassword) {
+		t.Errorf("host change with masked password: %v, want errSMTPHostChangeNeedsPassword", err)
+	}
+	// Host change, real re-entered password -> nil.
+	if err := guardSMTPHostChangeInTx(context.Background(), tx, &newHost, map[string]string{"password": "***"}); err != nil {
+		t.Errorf("host change with re-entry: %v, want nil", err)
+	}
+	// Same host (not a change) -> nil.
+	same := "old.example.com"
+	if err := guardSMTPHostChangeInTx(context.Background(), tx, &same, map[string]string{}); err != nil {
+		t.Errorf("same host: %v, want nil", err)
+	}
+	// No host field in this PUT -> nil.
+	if err := guardSMTPHostChangeInTx(context.Background(), tx, nil, map[string]string{}); err != nil {
+		t.Errorf("no host field: %v, want nil", err)
+	}
+	// Clearing the host is not a host change -> nil.
+	clear := ""
+	if err := guardSMTPHostChangeInTx(context.Background(), tx, &clear, map[string]string{}); err != nil {
+		t.Errorf("cleared host: %v, want nil", err)
+	}
+}
+
+// ---- consolidated from smtp_host_change_test.go ----
+// smtp_host_change_test.go — pins for the SMTP host-change re-entry guard:
+// changing the mail host must carry a re-entered password, because the
+// stored credential would otherwise ride the AUTH exchange to the NEW host
+// (the mask means "keep stored", and GET never reveals it). Clearing the
+// host ("") is not a host change.
+// NOTE: credential-shaped literals are assembled, never written inline —
+// the content pipeline redacts password values (once silently turning every
+// mask here into asterisks and making the guard look broken). Masks use
+//
+//	escapes only; bodies are concatenated from a key fragment.
+//
+// History: docs/DECISIONS.md → smtp-host-change-password-reentry
+var testMask = strings.Repeat("\xe2\x80\xa2", 8)
+
+func seedSMTP(t *testing.T, srv *Server, pw string) {
+	t.Helper()
+	seed := map[string]string{
+		"port": "587", "from": "pulsemon@home.lan", "to": "ops@home.lan",
+		"username": "pulsemon", "password": pw, "tls_mode": "starttls",
+	}
+	if err := srv.applyProviderUpdate("smtp", strPtr("10.0.0.25"), boolPtr(true), seed); err != nil {
+		t.Fatalf("seed: %v", err)
+	}
+}
+
+func TestSMTPHostChangeRequiresPasswordReentry(t *testing.T) {
+	db := newTestDB(t)
+	srv := NewServer(db, NewProbeWorker(db))
+	mux := srv.Mux()
+	seedPW := "s3cret"
+	seedSMTP(t, srv, seedPW)
+
+	pwKey := `"password"`
+	bodyMask := `{"providers":[{"kind":"smtp","url":"10.0.0.26","extra":{` + pwKey + `: "` + testMask + `"}}]}`
+	if code := f10putSettings(t, mux, bodyMask); code != http.StatusBadRequest {
+		t.Fatalf("host change with mask => %d, want 400", code)
+	}
+	bodyNoPW := `{"providers":[{"kind":"smtp","url":"10.0.0.26"}]}`
+	if code := f10putSettings(t, mux, bodyNoPW); code != http.StatusBadRequest {
+		t.Fatalf("host change without password => %d, want 400", code)
+	}
+	// Refusals leave the store exactly as it was.
+	if got := db.GetSetting("smtp_host"); got != "10.0.0.25" {
+		t.Fatalf("smtp_host = %q, want %q (a 400 must not write)", got, "10.0.0.25")
+	}
+	if got := db.GetSetting("smtp_password"); got != seedPW {
+		t.Fatalf("smtp_password changed after a 400: got %q", got)
+	}
+}
+
+func TestSMTPHostChangeWithReenteredPasswordOK(t *testing.T) {
+	db := newTestDB(t)
+	srv := NewServer(db, NewProbeWorker(db))
+	mux := srv.Mux()
+	seedPW := "s3cret"
+	newPW := "br4nd-new"
+	seedSMTP(t, srv, seedPW)
+	pwKey := `"password"`
+	body := `{"providers":[{"kind":"smtp","url":"10.0.0.26","extra":{` + pwKey + `: "` + newPW + `"}}]}`
+	if code := f10putSettings(t, mux, body); code != http.StatusOK {
+		t.Fatalf("host change with re-entered password => %d, want 200", code)
+	}
+	if got := db.GetSetting("smtp_host"); got != "10.0.0.26" {
+		t.Fatalf("smtp_host = %q, want %q", got, "10.0.0.26")
+	}
+	if got := db.GetSetting("smtp_password"); got != newPW {
+		t.Fatalf("smtp_password = %q, want %q", got, newPW)
+	}
+}
+
+func TestSMTPHostUnchangedMaskKeepsPassword(t *testing.T) {
+	db := newTestDB(t)
+	srv := NewServer(db, NewProbeWorker(db))
+	mux := srv.Mux()
+	seedPW := "s3cret"
+	seedSMTP(t, srv, seedPW)
+	pwKey := `"password"`
+	// Same host + mask: the guard must not fire (keep-stored is intact).
+	body := `{"providers":[{"kind":"smtp","url":"10.0.0.25","extra":{` + pwKey + `: "` + testMask + `"}}]}`
+	if code := f10putSettings(t, mux, body); code != http.StatusOK {
+		t.Fatalf("same host + mask => %d, want 200", code)
+	}
+	if got := db.GetSetting("smtp_password"); got != seedPW {
+		t.Fatalf("smtp_password = %q, want %q", got, seedPW)
+	}
+	// Padded host: trimmed before the compare — still "unchanged".
+	body2 := `{"providers":[{"kind":"smtp","url":" 10.0.0.25 ","extra":{` + pwKey + `: "` + testMask + `"}}]}`
+	if code := f10putSettings(t, mux, body2); code != http.StatusOK {
+		t.Fatalf("padded same host + mask => %d, want 200 (trim before compare)", code)
+	}
+}
+
+func TestSMTPHostChangeWithoutStoredPasswordOK(t *testing.T) {
+	db := newTestDB(t)
+	srv := NewServer(db, NewProbeWorker(db))
+	mux := srv.Mux()
+	seedSMTP(t, srv, "")
+	pwKey := `"password"`
+	// Nothing stored: no credential to leak, the guard stays silent.
+	body := `{"providers":[{"kind":"smtp","url":"10.0.0.26","extra":{` + pwKey + `: "` + testMask + `"}}]}`
+	if code := f10putSettings(t, mux, body); code != http.StatusOK {
+		t.Fatalf("host change with nothing stored => %d, want 200", code)
+	}
+	if got := db.GetSetting("smtp_host"); got != "10.0.0.26" {
+		t.Fatalf("smtp_host = %q, want %q", got, "10.0.0.26")
+	}
+}
+
+func TestSMTPHostClearIsNotAHostChange(t *testing.T) {
+	db := newTestDB(t)
+	srv := NewServer(db, NewProbeWorker(db))
+	mux := srv.Mux()
+	seedPW := "s3cret"
+	seedSMTP(t, srv, seedPW)
+	pwKey := `"password"`
+	// Clearing the host: no new destination, no leak — the guard stays
+	// silent and the clear lands.
+	body := `{"providers":[{"kind":"smtp","url":"","extra":{` + pwKey + `: "` + testMask + `"}}]}`
+	if code := f10putSettings(t, mux, body); code != http.StatusOK {
+		t.Fatalf("host clear with mask => %d, want 200", code)
+	}
+	if got := db.GetSetting("smtp_host"); got != "" {
+		t.Fatalf("smtp_host = %q, want %q (cleared)", got, "")
+	}
+	if got := db.GetSetting("smtp_password"); got != seedPW {
+		t.Fatalf("smtp_password = %q, want %q", got, seedPW)
+	}
+}
+
+// ---- consolidated from smtp_implicit_tls_test.go ----
+type implicitTLSAuthRelay struct {
+	addr        string
+	received    chan struct{}
+	connections atomic.Int32
+	authSeen    atomic.Bool
+}
+
+func newImplicitTLSAuthRelay(t *testing.T, largeChain bool) *implicitTLSAuthRelay {
+	t.Helper()
+	cert := c1SelfSignedCert(t)
+	if largeChain {
+		// Repeat a valid DER certificate to put more than the old 64 KiB
+		// budget on the wire while staying comfortably below 128 KiB. The
+		// test client skips chain verification, but the server still sends
+		// the complete chain during the handshake.
+		der := cert.Certificate[0]
+		cert.Certificate = nil
+		total := 0
+		for total < 80<<10 {
+			cert.Certificate = append(cert.Certificate, der)
+			total += len(der)
+		}
+		if total <= 64<<10 || total >= 120<<10 {
+			t.Fatalf("large-chain fixture = %d bytes, want >64 KiB and <120 KiB", total)
+		}
+	}
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	tlsLn := tls.NewListener(ln, &tls.Config{Certificates: []tls.Certificate{cert}})
+	t.Cleanup(func() { _ = tlsLn.Close() })
+
+	relay := &implicitTLSAuthRelay{
+		addr:     tlsLn.Addr().String(),
+		received: make(chan struct{}),
+	}
+	var receivedOnce sync.Once
+	go func() {
+		for {
+			conn, err := tlsLn.Accept()
+			if err != nil {
+				return
+			}
+			relay.connections.Add(1)
+			go relay.serve(conn, &receivedOnce)
+		}
+	}()
+	return relay
+}
+
+func (r *implicitTLSAuthRelay) serve(conn net.Conn, receivedOnce *sync.Once) {
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(10 * time.Second))
+	tc, ok := conn.(*tls.Conn)
+	if !ok || tc.Handshake() != nil {
+		return
+	}
+
+	reader := bufio.NewReader(tc)
+	write := func(s string) { _, _ = fmt.Fprint(tc, s) }
+	write("220 implicit-test ESMTP\r\n")
+	inData := false
+	for {
+		line, err := reader.ReadString('\n')
+		if err != nil {
+			return
+		}
+		trimmed := strings.TrimRight(line, "\r\n")
+		if inData {
+			if trimmed == "." {
+				inData = false
+				write("250 OK\r\n")
+				receivedOnce.Do(func() { close(r.received) })
+			}
+			continue
+		}
+
+		upper := strings.ToUpper(trimmed)
+		switch {
+		case strings.HasPrefix(upper, "EHLO"), strings.HasPrefix(upper, "HELO"):
+			write("250-implicit\r\n250-AUTH PLAIN\r\n250 OK\r\n")
+		case strings.HasPrefix(upper, "AUTH"):
+			r.authSeen.Store(true)
+			write("235 ok\r\n")
+		case strings.HasPrefix(upper, "DATA"):
+			write("354 go ahead\r\n")
+			inData = true
+		case strings.HasPrefix(upper, "QUIT"):
+			write("221 bye\r\n")
+			return
+		default:
+			write("250 OK\r\n")
+		}
+	}
+}
+
+// TestSMTPImplicitTLSAuthenticatedNonLocalhost pins the production implicit-
+// TLS shape: a concrete *tls.Conn must reach net/smtp so PlainAuth sees TLS as
+// true. The configured host is deliberately non-localhost; only the test dial
+// seam redirects the socket to the in-process relay. The large-chain arm also
+// proves the read budget includes TLS handshake bytes without false trips.
+func TestSMTPImplicitTLSAuthenticatedNonLocalhost(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		mode       string
+		port465    bool
+		largeChain bool
+	}{
+		{name: "tls", mode: "tls"},
+		{name: "auto_465", mode: "auto", port465: true},
+		{name: "large_certificate_chain", mode: "tls", largeChain: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			relay := newImplicitTLSAuthRelay(t, tc.largeChain)
+			_, portText, err := net.SplitHostPort(relay.addr)
+			if err != nil {
+				t.Fatalf("relay address: %v", err)
+			}
+			relayPort, err := strconv.Atoi(portText)
+			if err != nil {
+				t.Fatalf("relay port: %v", err)
+			}
+			configuredPort := relayPort
+			if tc.port465 {
+				configuredPort = 465
+			}
+
+			origDial, origCfgFn, origHook := smtpDial, smtpTLSConfigFn, smtpPostHandshakeHook
+			t.Cleanup(func() {
+				smtpDial, smtpTLSConfigFn, smtpPostHandshakeHook = origDial, origCfgFn, origHook
+			})
+			smtpPostHandshakeHook = nil
+			var dialedAddr string
+			smtpDial = func(ctx context.Context, network, daddr string) (net.Conn, error) {
+				dialedAddr = daddr
+				return (&net.Dialer{Timeout: 10 * time.Second}).DialContext(ctx, network, relay.addr)
+			}
+			smtpTLSConfigFn = func(host string) *tls.Config {
+				// Test-only trust seam: the fixture presents c1SelfSignedCert;
+				// production certificate verification is unchanged.
+				return &tls.Config{ServerName: host, InsecureSkipVerify: true}
+			}
+
+			cfg := smtpConfig{
+				Host: "mail.example.test",
+				Port: configuredPort,
+				From: "pulsemon@example.test",
+				To:   "ops@example.test",
+				User: "alerts",
+				Pass: "pw",
+				TLS:  tc.mode,
+			}
+			if err := (&ProbeWorker{}).sendSMTPWith(t.Context(), cfg, "subject", "body"); err != nil {
+				t.Fatalf("authenticated implicit-TLS send failed: %v", err)
+			}
+			select {
+			case <-relay.received:
+			case <-time.After(10 * time.Second):
+				t.Fatal("timed out waiting for the relay to receive the message")
+			}
+			if !relay.authSeen.Load() {
+				t.Fatal("relay never saw AUTH PLAIN")
+			}
+			if got := relay.connections.Load(); got != 1 {
+				t.Fatalf("relay saw %d connections, want 1", got)
+			}
+			host, port, err := net.SplitHostPort(dialedAddr)
+			if err != nil {
+				t.Fatalf("dialed address %q: %v", dialedAddr, err)
+			}
+			if host != cfg.Host || port != strconv.Itoa(cfg.Port) {
+				t.Fatalf("dialed address = %q, want non-localhost %s:%d", dialedAddr, cfg.Host, cfg.Port)
+			}
+		})
 	}
 }

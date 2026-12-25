@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"go/ast"
 	"go/parser"
@@ -9,18 +10,11 @@ import (
 	"os"
 	"path/filepath"
 	"pulsemon/internal/store"
+	"runtime"
 	"strings"
 	"testing"
 )
 
-// TestDispatch pins the command-line structure: known commands dispatch,
-// unknown flags are rejected (previously they fell through to a normal server
-// start — pulsemon -invalid booted a dashboard instead of surfacing the typo).
-//
-// PULSEMON_TEST_NOFATAL keeps the unknown-flag path from os.Exit(1)ing inside
-// the test process; dispatch returns dExit1 instead, and main (the only
-// caller) still exits 1 — verified against the real binary in the release
-// verification step.
 func TestDispatch(t *testing.T) {
 	t.Setenv("PULSEMON_TEST_NOFATAL", "1")
 
@@ -316,5 +310,172 @@ func TestUsageTextCoversEveryDispatchedCase(t *testing.T) {
 		if !strings.Contains(usageCmd, want) {
 			t.Errorf("usage text omits %q — the old duplicated literals did too", want)
 		}
+	}
+}
+
+// ---- consolidated from auth_user_readonly_test.go ----
+func TestAuthUserRejectsInvalidArgsBeforeDBOpen(t *testing.T) {
+	tests := []struct {
+		name string
+		args []string
+	}{
+		{name: "unknown action", args: []string{"bogus"}},
+		{name: "add missing user", args: []string{"add"}},
+		{name: "add ambiguous password", args: []string{"add", "alice", "secret", "--password-stdin"}},
+		{name: "remove missing user", args: []string{"remove"}},
+		{name: "remove extra arg", args: []string{"remove", "alice", "extra"}},
+		{name: "list extra arg", args: []string{"list", "extra"}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "auth.db")
+			t.Setenv("PULSEMON_DB", path)
+			stubUnitEnvBus(t, "")
+			if k := dispatch(append([]string{"pulsemon", "auth-user"}, tc.args...)); k != dExit2 {
+				t.Fatalf("dispatch(%v) = %v, want dExit2", tc.args, k)
+			}
+			if _, err := os.Stat(path); !os.IsNotExist(err) {
+				t.Fatalf("invalid invocation created DB %s (stat err = %v)", path, err)
+			}
+			for _, suffix := range []string{"-wal", "-shm"} {
+				if _, err := os.Stat(path + suffix); !os.IsNotExist(err) {
+					t.Fatalf("invalid invocation created sidecar %s (stat err = %v)", path+suffix, err)
+				}
+			}
+		})
+	}
+}
+
+// TestAuthUserListMissingDBIsZeroUsers pins the read-only missing-file path:
+// list reports an empty user set and does not create the database.
+func TestAuthUserListMissingDBIsZeroUsers(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "missing.db")
+	t.Setenv("PULSEMON_DB", path)
+	stubUnitEnvBus(t, "")
+	if k := dispatch([]string{"pulsemon", "auth-user", "list"}); k != dExit0 {
+		t.Fatalf("auth-user list on missing DB = %v, want dExit0", k)
+	}
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatalf("auth-user list created missing DB %s (stat err = %v)", path, err)
+	}
+}
+
+// TestAuthUserListDoesNotWriteDB pins M10's read-only list invariant on an
+// existing store: the file bytes stay identical and no WAL/SHM sidecars appear.
+func TestAuthUserListDoesNotWriteDB(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "existing.db")
+	db, err := store.NewStore(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.InitSchema(); err != nil {
+		db.Close()
+		t.Fatal(err)
+	}
+	if err := NewAuthState(db).AddUser(t.Context(), "alice", "secret-password"); err != nil {
+		db.Close()
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	// Start from a clean standalone DB so the assertion covers sidecar creation,
+	// not pre-existing files from the seeding connection.
+	for _, suffix := range []string{"-wal", "-shm"} {
+		_ = os.Remove(path + suffix)
+	}
+	before, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	t.Setenv("PULSEMON_DB", path)
+	stubUnitEnvBus(t, "")
+	if k := dispatch([]string{"pulsemon", "auth-user", "list"}); k != dExit0 {
+		t.Fatalf("auth-user list on existing DB = %v, want dExit0", k)
+	}
+	after, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(before, after) {
+		t.Fatal("auth-user list changed the database bytes")
+	}
+	for _, suffix := range []string{"-wal", "-shm"} {
+		if _, err := os.Stat(path + suffix); !os.IsNotExist(err) {
+			t.Fatalf("auth-user list created sidecar %s (stat err = %v)", path+suffix, err)
+		}
+	}
+}
+
+// TestAuthUserListEscapedPathDoesNotUseRWConstructor distinguishes the two
+// constructors behaviorally: NewStore rejects '?' in a DB path, while the
+// read-only URI constructor must escape it and still list the existing DB.
+func TestAuthUserListEscapedPathDoesNotUseRWConstructor(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows filenames cannot contain '?', the discriminator used by this escaped-path fixture")
+	}
+	dir := t.TempDir()
+	plain := filepath.Join(dir, "auth.db")
+	db, err := store.NewStore(plain)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.InitSchema(); err != nil {
+		db.Close()
+		t.Fatal(err)
+	}
+	if err := NewAuthState(db).AddUser(t.Context(), "alice", "secret-password"); err != nil {
+		db.Close()
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	weird := filepath.Join(dir, "auth?db")
+	if err := os.Rename(plain, weird); err != nil {
+		t.Fatal(err)
+	}
+	for _, base := range []string{plain, weird} {
+		for _, suffix := range []string{"-wal", "-shm"} {
+			_ = os.Remove(base + suffix)
+		}
+	}
+
+	t.Setenv("PULSEMON_DB", weird)
+	stubUnitEnvBus(t, "")
+	if k := dispatch([]string{"pulsemon", "auth-user", "list"}); k != dExit0 {
+		t.Fatalf("auth-user list on escaped DB path = %v, want dExit0 (RW constructor must not be used)", k)
+	}
+}
+
+// ---- consolidated from stdin_cap_test.go ----
+type n5CountingReader struct {
+	r io.Reader
+	n int64
+}
+
+func (r *n5CountingReader) Read(p []byte) (int, error) {
+	n, err := r.r.Read(p)
+	r.n += int64(n)
+	return n, err
+}
+
+func TestReadPasswordLineBoundsNewlineFreeInput(t *testing.T) {
+	input := strings.Repeat("x", 16384)
+	cr := &n5CountingReader{r: strings.NewReader(input)}
+	got, err := readPasswordLine(cr)
+	if err != nil {
+		t.Fatalf("readPasswordLine: %v", err)
+	}
+	if cr.n != 4096 {
+		t.Fatalf("underlying reader supplied %d bytes, want the 4096-byte cap", cr.n)
+	}
+	if len(got) != 4096 || got != strings.Repeat("x", 4096) {
+		t.Fatalf("returned password length = %d, want 4096", len(got))
+	}
+
+	if got, err := readPasswordLine(strings.NewReader("short\n")); err != nil || got != "short" {
+		t.Fatalf("short-line control = %q, %v; want short, nil", got, err)
 	}
 }

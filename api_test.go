@@ -11,6 +11,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"io"
 	"log"
 	"math"
@@ -21,18 +24,15 @@ import (
 	neturl "net/url"
 	"os"
 	"path/filepath"
+	"pulsemon/internal/store"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
-
-	"pulsemon/internal/store"
 )
 
-// TestValidSensorName pins the stored-XSS name gate: names that could escape
-// their string context in a consumer (inline event handler, alert card) are
-// rejected at the API layer, while ordinary operator labels pass.
 func TestValidSensorName(t *testing.T) {
 	cases := []struct {
 		name string
@@ -2903,5 +2903,239 @@ func TestWebhookTransportIdleConnsMatchActive(t *testing.T) {
 	}
 	if webhookTransport.MaxIdleConnsPerHost != 8 {
 		t.Fatalf("MaxIdleConnsPerHost=%d, want 8", webhookTransport.MaxIdleConnsPerHost)
+	}
+}
+
+// ---- consolidated from api_method_contract_test.go ----
+func methodNotAllowedAllows(t *testing.T, filename string) []string {
+	t.Helper()
+	src := readSource(t, filename)
+	file, err := parser.ParseFile(token.NewFileSet(), filename, src, 0)
+	if err != nil {
+		t.Fatalf("parse %s: %v", filename, err)
+	}
+	var allows []string
+	ast.Inspect(file, func(n ast.Node) bool {
+		call, ok := n.(*ast.CallExpr)
+		if !ok {
+			return true
+		}
+		var callName string
+		switch fun := call.Fun.(type) {
+		case *ast.Ident:
+			callName = fun.Name
+		case *ast.SelectorExpr:
+			callName = fun.Sel.Name
+		default:
+			return true
+		}
+		if callName == "respondWithError" {
+			if len(call.Args) >= 2 {
+				if status, ok := call.Args[1].(*ast.SelectorExpr); ok && status.Sel.Name == "StatusMethodNotAllowed" {
+					t.Errorf("%s still calls respondWithError directly for 405", filename)
+				}
+			}
+			return true
+		}
+		if callName != "respondMethodNotAllowed" {
+			return true
+		}
+		if len(call.Args) < 2 {
+			t.Errorf("%s: respondMethodNotAllowed is missing Allow", filename)
+			return true
+		}
+		lit, ok := call.Args[1].(*ast.BasicLit)
+		if !ok || lit.Kind != token.STRING {
+			t.Errorf("%s: Allow argument must be a string literal", filename)
+			return true
+		}
+		allow, err := strconv.Unquote(lit.Value)
+		if err != nil {
+			t.Errorf("%s: invalid Allow literal: %v", filename, err)
+			return true
+		}
+		allows = append(allows, allow)
+		return true
+	})
+	return allows
+}
+
+func TestAPIMethodNotAllowedContract(t *testing.T) {
+	api := readSource(t, "api.go")
+	if strings.Contains(api, "registered ones never fall through") {
+		t.Error("api.go retains the stale claim that registered routes never reach the static catch-all")
+	}
+	if !strings.Contains(api, "method mismatch the mux did not answer") {
+		t.Error("api.go static catch-all comment does not describe unmatched method patterns")
+	}
+	expected := map[string][]string{
+		"api.go":           {"GET", "GET, HEAD"},
+		"api_sensors.go":   {"GET, POST", "GET, PATCH, DELETE", "POST", "GET", "DELETE", "DELETE", "POST", "GET, DELETE", "GET", "GET, DELETE"},
+		"api_settings.go":  {"GET", "PUT", "POST"},
+		"auth_handlers.go": {"GET", "POST", "POST", "GET, POST", "POST", "DELETE", "POST"},
+		"update_api.go":    {"POST"},
+		"maint_api.go":     {"GET, POST", "PATCH, DELETE"},
+	}
+	for filename, want := range expected {
+		t.Run(filename, func(t *testing.T) {
+			got := methodNotAllowedAllows(t, filename)
+			if len(got) != len(want) {
+				t.Fatalf("%s: Allow call count = %d, want %d (got %q)", filename, len(got), len(want), got)
+			}
+			for i := range want {
+				if got[i] != want[i] {
+					t.Errorf("%s: Allow call %d = %q, want %q", filename, i+1, got[i], want[i])
+				}
+			}
+		})
+	}
+}
+
+func newAPIContractServer(t *testing.T) (*Server, *ProbeWorker) {
+	t.Helper()
+	db := newTestDB(t)
+	pw := NewProbeWorker(db)
+	t.Cleanup(pw.StopAlerts)
+	return NewServer(db, pw), pw
+}
+
+func TestHealthzHeadMethodContract(t *testing.T) {
+	srv, _ := newAPIContractServer(t)
+	req := httptest.NewRequest(http.MethodHead, "/api/healthz", nil)
+	w := httptest.NewRecorder()
+	srv.Mux().ServeHTTP(w, req)
+	if w.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("HEAD /api/healthz status = %d, want 405", w.Code)
+	}
+	if got := w.Header().Get("Allow"); got != "GET" {
+		t.Fatalf("HEAD /api/healthz Allow = %q, want GET", got)
+	}
+}
+
+func TestStaticMethodNotAllowedAllow(t *testing.T) {
+	srv, _ := newAPIContractServer(t)
+	req := httptest.NewRequest(http.MethodPost, "/index.html", nil)
+	w := httptest.NewRecorder()
+	srv.Mux().ServeHTTP(w, req)
+	if w.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("POST /index.html status = %d, want 405", w.Code)
+	}
+	if got := w.Header().Get("Allow"); got != "GET, HEAD" {
+		t.Fatalf("POST /index.html Allow = %q, want GET, HEAD", got)
+	}
+}
+
+func TestSettingsMethodNotAllowedAllow(t *testing.T) {
+	srv := &Server{}
+	req := httptest.NewRequest(http.MethodPost, "/api/settings", nil)
+	w := httptest.NewRecorder()
+	srv.handleSettingsGet(w, req)
+	if w.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("POST settings GET handler status = %d, want 405", w.Code)
+	}
+	if got := w.Header().Get("Allow"); got != "GET" {
+		t.Fatalf("POST settings GET handler Allow = %q, want GET", got)
+	}
+}
+
+func TestPingNow429RetryAfter(t *testing.T) {
+	t.Run("cooldown", func(t *testing.T) {
+		db := newTestDB(t)
+		const id = "n2-ping-cooldown"
+		fcSensor(t, db, id, id, "active")
+		pw := NewProbeWorker(db)
+		t.Cleanup(pw.StopAlerts)
+		srv := NewServer(db, pw)
+		pw.mu.Lock()
+		pw.lastPulse[id] = time.Now()
+		pw.mu.Unlock()
+
+		req := httptest.NewRequest(http.MethodPost, "/api/sensors/"+id+"/ping", nil)
+		w := httptest.NewRecorder()
+		srv.Mux().ServeHTTP(w, req)
+		if w.Code != http.StatusTooManyRequests {
+			t.Fatalf("cooldown ping status = %d, want 429", w.Code)
+		}
+		if got := w.Header().Get("Retry-After"); got != "2" {
+			t.Fatalf("cooldown ping Retry-After = %q, want 2", got)
+		}
+	})
+
+	t.Run("busy", func(t *testing.T) {
+		db := newTestDB(t)
+		const id = "n2-ping-busy"
+		fcSensor(t, db, id, id, "active")
+		pw := NewProbeWorker(db)
+		t.Cleanup(pw.StopAlerts)
+		srv := NewServer(db, pw)
+		for i := 0; i < cap(pw.pulseSem); i++ {
+			pw.pulseSem <- struct{}{}
+		}
+		defer func() {
+			for i := 0; i < cap(pw.pulseSem); i++ {
+				<-pw.pulseSem
+			}
+		}()
+
+		req := httptest.NewRequest(http.MethodPost, "/api/sensors/"+id+"/ping", nil)
+		w := httptest.NewRecorder()
+		srv.Mux().ServeHTTP(w, req)
+		if w.Code != http.StatusTooManyRequests {
+			t.Fatalf("busy ping status = %d, want 429", w.Code)
+		}
+		if got := w.Header().Get("Retry-After"); got != "1" {
+			t.Fatalf("busy ping Retry-After = %q, want 1", got)
+		}
+	})
+}
+
+// ---- consolidated from csrf_header_values_test.go ----
+func TestCSRFHeadersAllowedRejectsDuplicateAndMalformedValues(t *testing.T) {
+	db := newTestDB(t)
+	pw := NewProbeWorker(db)
+	t.Cleanup(pw.StopAlerts)
+	srv := NewServer(db, pw)
+	tests := []struct {
+		name    string
+		sfs     []string
+		origins []string
+		host    string
+		want    bool
+	}{
+		{name: "no headers", want: true},
+		{name: "same origin", sfs: []string{"same-origin"}, origins: []string{"http://example.com"}, want: true},
+		{name: "none", sfs: []string{"none"}, want: true},
+		{name: "same site refused", sfs: []string{"same-site"}, want: false},
+		{name: "duplicate fetch site", sfs: []string{"same-origin", "cross-origin"}, want: false},
+		{name: "duplicate origin", origins: []string{"http://example.com", "http://example.com"}, want: false},
+		{name: "empty origin line ignored", origins: []string{"", "http://example.com"}, want: true},
+		{name: "userinfo", origins: []string{"http://user@example.com"}, want: false},
+		{name: "path", origins: []string{"http://example.com/"}, want: false},
+		{name: "query", origins: []string{"http://example.com/?x=1"}, want: false},
+		{name: "force query", origins: []string{"http://example.com?"}, want: false},
+		{name: "fragment", origins: []string{"http://example.com/#x"}, want: false},
+		{name: "comma list", origins: []string{"http://example.com,http://evil.example"}, want: false},
+		{name: "null", origins: []string{"null"}, want: false},
+		{name: "default port", origins: []string{"http://example.com:80"}, want: true},
+		{name: "cross port", origins: []string{"http://example.com:8080"}, want: false},
+		{name: "cross scheme", origins: []string{"https://example.com"}, want: false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodPost, "http://example.com/api/auth/disable", nil)
+			req.Host = "example.com"
+			if tt.host != "" {
+				req.Host = tt.host
+			}
+			for _, value := range tt.sfs {
+				req.Header.Add("Sec-Fetch-Site", value)
+			}
+			for _, value := range tt.origins {
+				req.Header.Add("Origin", value)
+			}
+			if got := srv.csrfHeadersAllowed(req); got != tt.want {
+				t.Fatalf("csrfHeadersAllowed = %v, want %v (SFS=%q Origin=%q)", got, tt.want, tt.sfs, tt.origins)
+			}
+		})
 	}
 }

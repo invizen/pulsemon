@@ -24,6 +24,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"pulsemon/internal/store"
 	"strconv"
 	"strings"
 	"sync"
@@ -31,15 +32,8 @@ import (
 	"testing"
 	"time"
 	"unicode/utf8"
-
-	"pulsemon/internal/store"
 )
 
-// M3 (2026-12-10 review): delivery is tri-state. Permanent failures (HTTP
-// 3xx / non-429 4xx, SMTP 5xx) must NOT feed any outer retry loop — only
-// deliveryRetryable does, and never during shutdown.
-
-// statusServer answers every request with code and counts hits.
 func statusServer(t *testing.T, code int) (*httptest.Server, *atomic.Int32) {
 	t.Helper()
 	var hits atomic.Int32
@@ -5118,5 +5112,674 @@ func TestAlertTransportLogsSanitizeURL(t *testing.T) {
 		if strings.Contains(line, "log.Printf(") && strings.Contains(line, ", url") {
 			t.Errorf("alerts_transport.go:%d logs a bare url: %s", i+1, strings.TrimSpace(line))
 		}
+	}
+}
+
+// ---- consolidated from alerts_m16_test.go ----
+func TestResolveDestsGetTrimsEnvFallback(t *testing.T) {
+	const want = "https://chat.googleapis.com/v1/spaces/s/messages?key=K"
+	t.Setenv("GOOGLE_CHAT_WEBHOOK_URL", " \t"+want+" \n")
+	get := func(k string) (string, error) {
+		if k == "google_chat_enabled" {
+			return "1", nil
+		}
+		return "", nil
+	}
+	dests, err := resolveDestsGet(get)
+	if err != nil {
+		t.Fatalf("resolveDestsGet: %v", err)
+	}
+	if len(dests) != 1 || dests[0].url != want {
+		t.Fatalf("env fallback dests = %+v, want one URL %q without surrounding whitespace", dests, want)
+	}
+}
+
+func TestResolveDestsGetIgnoresWhitespaceEnvFallback(t *testing.T) {
+	t.Setenv("GOOGLE_CHAT_WEBHOOK_URL", " \t\n")
+	get := func(k string) (string, error) {
+		if k == "google_chat_enabled" {
+			return "1", nil
+		}
+		return "", nil
+	}
+	dests, err := resolveDestsGet(get)
+	if err != nil {
+		t.Fatalf("resolveDestsGet: %v", err)
+	}
+	if len(dests) != 0 {
+		t.Fatalf("whitespace-only env fallback produced %d destinations, want none", len(dests))
+	}
+}
+
+func TestProviderStatusesFromTrimsEnvFallback(t *testing.T) {
+	t.Setenv("GOOGLE_CHAT_WEBHOOK_URL", "  https://chat.googleapis.com/hook  ")
+	statuses, err := providerStatusesFrom(map[string]string{"google_chat_enabled": "1"})
+	if err != nil {
+		t.Fatalf("providerStatusesFrom: %v", err)
+	}
+	for _, status := range statuses {
+		if status.Kind == "google_chat" {
+			if status.URL != "https://chat.googleapis.com/***" || status.Source != "env" {
+				t.Fatalf("google_chat status = %+v, want trimmed env URL and env source", status)
+			}
+			return
+		}
+	}
+	t.Fatal("google_chat status missing")
+}
+
+func TestAlertEnvReadsUseTrimmedHelper(t *testing.T) {
+	src := readSource(t, "alerts_transport.go")
+	if strings.Contains(src, "os.Getenv(p.EnvFallback)") || strings.Contains(src, `os.Getenv("GOOGLE_CHAT_WEBHOOK_URL")`) {
+		t.Fatal("provider env fallbacks must go through the trimming helper")
+	}
+	if !strings.Contains(src, "strings.TrimSpace(os.Getenv(key))") {
+		t.Fatal("alert env helper must trim surrounding whitespace")
+	}
+}
+
+func TestPostJSON503HonorsRetryAfter(t *testing.T) {
+	withPlainTransport(t, func() {
+		old := alertRetryDelays
+		alertRetryDelays = []time.Duration{5 * time.Millisecond, 5 * time.Millisecond}
+		defer func() { alertRetryDelays = old }()
+		pw := NewProbeWorker(nil)
+		var mu sync.Mutex
+		var hits []time.Time
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			mu.Lock()
+			hits = append(hits, time.Now())
+			n := len(hits)
+			mu.Unlock()
+			if n == 1 {
+				w.Header().Set("Retry-After", "1")
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer srv.Close()
+		if err := pw.postJSON(srv.URL, map[string]any{"text": "x"}); err != nil {
+			t.Fatalf("503 with Retry-After then 200 should succeed: %v", err)
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		if len(hits) != 2 {
+			t.Fatalf("hits = %d, want 2", len(hits))
+		}
+		if gap := hits[1].Sub(hits[0]); gap < 950*time.Millisecond {
+			t.Fatalf("503 retry gap = %v, want >= ~1s from Retry-After", gap)
+		}
+	})
+}
+
+func TestPostJSON408IsRetryable(t *testing.T) {
+	withPlainTransport(t, func() {
+		old := alertRetryDelays
+		alertRetryDelays = []time.Duration{5 * time.Millisecond, 5 * time.Millisecond}
+		defer func() { alertRetryDelays = old }()
+		pw := NewProbeWorker(nil)
+		var mu sync.Mutex
+		hits := 0
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			mu.Lock()
+			hits++
+			n := hits
+			mu.Unlock()
+			if n == 1 {
+				w.WriteHeader(http.StatusRequestTimeout)
+				return
+			}
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer srv.Close()
+		if err := pw.postJSON(srv.URL, map[string]any{"text": "x"}); err != nil {
+			t.Fatalf("408 then 200 should retry and succeed: %v", err)
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		if hits != 2 {
+			t.Fatalf("408 attempts = %d, want 2", hits)
+		}
+	})
+}
+
+func TestSMTPMessageIDUsesNormalizedEnvelope(t *testing.T) {
+	src := readSource(t, "smtp.go")
+	if strings.Contains(src, "mail.ParseAddress(from)") {
+		t.Fatal("sendSMTP must not parse the already-normalized envelope address again")
+	}
+	if !strings.Contains(src, "smtpMsgIDDomain(from, cfg.Host)") {
+		t.Fatal("Message-ID domain must be derived directly from the normalized envelope sender")
+	}
+}
+
+// ---- consolidated from alerts_queue_gate_test.go ----
+func TestSendWebhookDeliverRechecksAlertsEnabledWhenQueued(t *testing.T) {
+	orig := deliverDestinations
+	t.Cleanup(func() { deliverDestinations = orig })
+	for _, tc := range []struct {
+		name     string
+		settings *alertSettings
+	}{
+		{name: "maintenance", settings: &alertSettings{maintenance: true}},
+		{name: "silent", settings: &alertSettings{silent: true}},
+		{name: "canary_path_down", settings: &alertSettings{canarySilent: true}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pw := &ProbeWorker{}
+			pw.alertCfg.Store(tc.settings)
+			called := false
+			deliverDestinations = func(*ProbeWorker) ([]dest, bool) {
+				called = true
+				return nil, false
+			}
+			if got := pw.sendWebhookDeliver("s1", "s1", "10.0.0.1", "up", "error", 0, false); got != deliveryOK {
+				t.Fatalf("silenced queued delivery = %v, want deliveryOK (consumed, not retried)", got)
+			}
+			if called {
+				t.Fatal("silenced queued delivery resolved destinations; a provider could fire")
+			}
+		})
+	}
+}
+
+// ---- consolidated from alerts_retry_guard_test.go ----
+// alerts_retry_guard_test.go — M15 pins: a stale in-flight sendRealert
+// completing with deliveryRetryable must not backdate a NEWER stamp
+// (ResetAlertStates / a fresh error transition) — the retry is
+// conditional on the stamp it was scheduled for, and bails entirely
+// while alerts are silenced (maintenance).
+func TestStaleRealertRetryCannotBackdateNewerStamp(t *testing.T) {
+	db := newTestDB(t)
+	if err := db.SetSetting("realert_min", "30"); err != nil {
+		t.Fatal(err)
+	}
+	pw := NewProbeWorker(db)
+	fcSensor(t, db, "s1", "s1", "active")
+	t0 := time.Now().UTC().Add(-40 * time.Minute)
+	pw.setAlertState(context.Background(), "s1", "error", t0)
+
+	// A newer stamp lands during the ~57s retry window (maintenance
+	// reset / a fresh error transition).
+	t1 := time.Now().UTC()
+	if _, err := db.Exec(`UPDATE alert_state SET last_ts = ? WHERE sensor_id = 's1'`, store.FormatTS(t1)); err != nil {
+		t.Fatal(err)
+	}
+	pw.alertMemMu.Lock()
+	if cur, ok := pw.alertMem["s1"]; ok {
+		cur.ts = t1
+		pw.alertMem["s1"] = cur
+	}
+	pw.alertMemMu.Unlock()
+
+	// The stale in-flight retry completes with its ORIGINAL stamp.
+	pw.scheduleAlertRetry("s1", "error", t0)
+
+	var ts string
+	if err := db.QueryRow(`SELECT last_ts FROM alert_state WHERE sensor_id = 's1'`).Scan(&ts); err != nil {
+		t.Fatal(err)
+	}
+	last, err := parseTSForRealert(ts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !last.Equal(t1) {
+		t.Fatalf("stale retry backdated a newer stamp: last_ts = %v, want %v", last, t1)
+	}
+	pw.alertMemMu.Lock()
+	mem := pw.alertMem["s1"]
+	pw.alertMemMu.Unlock()
+	if !mem.ts.Equal(t1) {
+		t.Fatalf("alertMem backdated: ts = %v, want %v", mem.ts, t1)
+	}
+}
+
+func TestRealertRetryBailsWhileAlertsSilenced(t *testing.T) {
+	db := newTestDB(t)
+	if err := db.SetSetting("realert_min", "30"); err != nil {
+		t.Fatal(err)
+	}
+	pw := NewProbeWorker(db)
+	fcSensor(t, db, "s2", "s2", "active")
+	t0 := time.Now().UTC().Add(-40 * time.Minute)
+	pw.setAlertState(context.Background(), "s2", "error", t0)
+
+	// Maintenance silences alerts — the same state ResetAlertStates
+	// rides; a stale retry must bail, not backdate.
+	pw.alertCfg.Store(&alertSettings{
+		maintenance: true,
+		scope:       "all",
+		filter:      map[string]bool{},
+		realertMin:  30,
+	})
+	pw.scheduleAlertRetry("s2", "error", t0)
+
+	var ts string
+	if err := db.QueryRow(`SELECT last_ts FROM alert_state WHERE sensor_id = 's2'`).Scan(&ts); err != nil {
+		t.Fatal(err)
+	}
+	last, err := parseTSForRealert(ts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !last.Equal(t0) {
+		t.Fatalf("retry backdated while silenced: last_ts = %v, want %v (unchanged)", last, t0)
+	}
+}
+
+// ---- consolidated from scope_tag_gate_test.go ----
+func setScopeFilter(t *testing.T, db *store.Store, pw *ProbeWorker, scope, filter string) {
+	t.Helper()
+	if err := db.SetSetting("alert_scope", scope); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.SetSetting("alert_filter", filter); err != nil {
+		t.Fatal(err)
+	}
+	pw.reloadAlertSettings()
+}
+
+func TestAlertRetryMayFireScopeGatesTagRead(t *testing.T) {
+	db := fcDB(t)
+	pw := NewProbeWorker(db)
+	defer pw.StopAlerts()
+	insertStormSensor(t, db, "s1")
+	if _, err := db.Exec(`UPDATE sensors SET status = 'error' WHERE id = 's1'`); err != nil {
+		t.Fatal(err)
+	}
+	setScopeFilter(t, db, pw, "sensors", `["other"]`)
+
+	// Baseline (tags table alive): s1 excluded by the ID filter.
+	if pw.alertRetryMayFire("s1", "error") {
+		t.Error("baseline: excluded sensor passed the sensors-scope gate")
+	}
+
+	// Discriminator: tag read fails (table dropped). Pre-fix the gate
+	// skipped shouldAlert on the error and failed OPEN; post-fix the
+	// scope check is tag-independent and suppresses.
+	if _, err := db.Exec(`DROP TABLE sensor_tags`); err != nil {
+		t.Fatal(err)
+	}
+	if pw.alertRetryMayFire("s1", "error") {
+		t.Error("tag-read failure failed open under sensors scope — excluded sensor passed")
+	}
+
+	// Control: "all" scope ignores tags entirely.
+	setScopeFilter(t, db, pw, "all", `[]`)
+	if !pw.alertRetryMayFire("s1", "error") {
+		t.Error("all-scope control: sensor suppressed")
+	}
+
+	// Control: "tags" scope keeps the documented fail-open on a tag-read
+	// error.
+	setScopeFilter(t, db, pw, "tags", `["any"]`)
+	if !pw.alertRetryMayFire("s1", "error") {
+		t.Error("tags-scope fail-open control: suppressed on tag-read error")
+	}
+}
+
+func TestStormEntryAlertableScopeGate(t *testing.T) {
+	db := fcDB(t)
+	pw := NewProbeWorker(db)
+	defer pw.StopAlerts()
+	setScopeFilter(t, db, pw, "sensors", `["other"]`)
+	rc := stormRecheck{tagsErr: errors.New("injected tag-read failure")}
+	if pw.stormEntryAlertable("s1", rc) {
+		t.Error("tag-read failure failed open under sensors scope — entry kept")
+	}
+	setScopeFilter(t, db, pw, "all", `[]`)
+	if !pw.stormEntryAlertable("s1", rc) {
+		t.Error("all-scope control: entry dropped")
+	}
+}
+
+func TestSilentReplayScopeGatesTagRead(t *testing.T) {
+	withPlainTransport(t, func() {
+		noRetrySleep(t)
+		db := fcDB(t)
+		pw := NewProbeWorker(db)
+		defer pw.StopAlerts()
+		setRealertMin(t, db, pw, 0)
+		insertStormSensor(t, db, "srs")
+		srv, _ := statusServer(t, 200)
+		fcProviders(t, db, map[string]string{"discord": srv.URL})
+		setScopeFilter(t, db, pw, "sensors", `["other"]`)
+		if _, err := db.Exec(`DROP TABLE sensor_tags`); err != nil {
+			t.Fatal(err)
+		}
+		if err := db.SetSetting("silent_active", "1"); err != nil {
+			t.Fatal(err)
+		}
+		pw.reloadAlertSettings()
+		if _, err := db.Exec(`UPDATE sensors SET status = 'error' WHERE id = 'srs'`); err != nil {
+			t.Fatal(err)
+		}
+		pw.markSilentSuppressed("srs")
+		if err := db.SetSetting("silent_active", ""); err != nil {
+			t.Fatal(err)
+		}
+		pw.reloadAlertSettings()
+		pw.replaySilentSuppressed(context.Background())
+		pw.DrainAlerts(3 * time.Second)
+		var n int
+		if err := db.QueryRow(`SELECT COUNT(*) FROM alert_state WHERE sensor_id = 'srs'`).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		if n != 0 {
+			t.Error("excluded sensor replayed under sensors scope despite tag-read failure — fail-open leak")
+		}
+	})
+
+	// Control: in-scope sensor under the same failing-tags conditions
+	// still replays (the gate suppresses only out-of-scope sensors).
+	withPlainTransport(t, func() {
+		noRetrySleep(t)
+		db := fcDB(t)
+		pw := NewProbeWorker(db)
+		defer pw.StopAlerts()
+		setRealertMin(t, db, pw, 0)
+		insertStormSensor(t, db, "srs")
+		srv, _ := statusServer(t, 200)
+		fcProviders(t, db, map[string]string{"discord": srv.URL})
+		setScopeFilter(t, db, pw, "sensors", `["srs"]`)
+		if _, err := db.Exec(`DROP TABLE sensor_tags`); err != nil {
+			t.Fatal(err)
+		}
+		if err := db.SetSetting("silent_active", "1"); err != nil {
+			t.Fatal(err)
+		}
+		pw.reloadAlertSettings()
+		if _, err := db.Exec(`UPDATE sensors SET status = 'error' WHERE id = 'srs'`); err != nil {
+			t.Fatal(err)
+		}
+		pw.markSilentSuppressed("srs")
+		if err := db.SetSetting("silent_active", ""); err != nil {
+			t.Fatal(err)
+		}
+		pw.reloadAlertSettings()
+		pw.replaySilentSuppressed(context.Background())
+		pw.DrainAlerts(3 * time.Second)
+		var n int
+		if err := db.QueryRow(`SELECT COUNT(*) FROM alert_state WHERE sensor_id = 'srs'`).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		if n != 1 {
+			t.Errorf("in-scope sensor alert_state rows = %d, want 1 (replay must proceed)", n)
+		}
+	})
+}
+
+// ---- consolidated from storm_arm_stop_test.go ----
+func TestStormShutdownArmedTimerDoesNotStallPreDrain(t *testing.T) {
+	withPlainTransport(t, func() {
+		db := newTestDB(t)
+		pw := NewProbeWorker(db)
+		defer pw.stopCancel()
+		var hits atomic.Int32
+		relay := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			hits.Add(1)
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer relay.Close()
+		pw.alertCfg.Store(&alertSettings{
+			maintenance: false,
+			scope:       "all",
+			filter:      map[string]bool{},
+			realertMin:  30,
+			dests:       []dest{{p: providerList[0], url: relay.URL}},
+		})
+		oBudget, oWindow := stormBudget, stormWindow
+		defer func() { stormBudget, stormWindow = oBudget, oWindow }()
+		stormBudget = 0                // everything queues (and arms the flush)
+		stormWindow = 10 * time.Minute // due FAR beyond the pre-drain
+		if pw.stormAdmit("s1", "n1", "192.0.2.1", "up", "error", 0, false) {
+			t.Fatal("budget 0 must queue the alert, not admit it")
+		}
+		oldPre, oldClean := shutdownPreDrain, shutdownCleanupDrain
+		shutdownPreDrain, shutdownCleanupDrain = 500*time.Millisecond, 300*time.Millisecond
+		t.Cleanup(func() { shutdownPreDrain, shutdownCleanupDrain = oldPre, oldClean })
+
+		buf := captureLogTo(t)
+		start := time.Now()
+		shutdownAlerts(pw)
+		elapsed := time.Since(start)
+
+		if hits.Load() != 1 {
+			t.Fatalf("relay hits = %d, want 1 — the shutdown flush must deliver the pending summary", hits.Load())
+		}
+		if s := buf.String(); strings.Contains(s, "drain timed out") {
+			t.Fatalf("pre-drain timed out (%v) — the armed storm timer held alertWG: %q", elapsed, s)
+		}
+		if elapsed > 400*time.Millisecond {
+			t.Fatalf("shutdownAlerts took %v — an armed timer stalled the pre-drain", elapsed)
+		}
+	})
+}
+
+// ---- consolidated from m18_storm_batch_test.go ----
+
+// m18: the storm paths batch their status re-check (SensorStatusesFor +
+// in-memory preference) instead of a per-entry currentStatus point
+// query, and currentStatus survives a nil db instead of panicking the
+// alert goroutine.
+// History: docs/DECISIONS.md -> m-batch-20261214-m18-storm-batch-status.
+func TestM18StormBatchStatus(t *testing.T) {
+	src := readSource(t, "alerts_storm.go")
+	if !strings.Contains(src, "SensorStatusesFor") {
+		t.Fatal("storm paths never batch the status read")
+	}
+	if strings.Contains(src, "pw.currentStatus(pw.stopCtx, e.id)") {
+		t.Fatal("per-entry currentStatus fallback still present")
+	}
+
+	// currentStatus with a nil db: error, not panic.
+	pw := &ProbeWorker{}
+	if _, err := pw.currentStatus(nil, "ghost"); err == nil {
+		t.Fatal("nil-db currentStatus returned no error")
+	}
+
+	// currentStatus itself keeps the nil-db guard.
+	psrc := readSource(t, "probe.go")
+	if !strings.Contains(psrc, "if pw.db == nil {") {
+		t.Fatal("currentStatus nil-db guard missing")
+	}
+}
+
+// ---- consolidated from m20_storm_mention_test.go ----
+
+// m20: the storm summary mention neutralizer (\u200b insertion) applies
+// to DISCORD ONLY — on Google Chat it corrupts copy-pasteable URLs
+// containing @here/@everyone (the single Google Chat card omits it).
+// History: docs/DECISIONS.md -> m-batch-20261214-m20-storm-mention-scope.
+func TestM20StormMentionScope(t *testing.T) {
+	entries := []stormEntry{
+		{id: "a", name: "db@here", target: "https://host/x", oldState: "up", state: "error"},
+	}
+	chat := stormSummaryMarkdown(entries, 0, stormDirOutage, false)
+	if strings.Contains(chat, "\u200b") {
+		t.Fatal("Google Chat storm summary carries \\u200b mention neutralization")
+	}
+	if !strings.Contains(chat, "db@here") {
+		t.Fatal("Google Chat summary lost the name")
+	}
+	discord := stormSummaryMarkdown(entries, 0, stormDirOutage, true)
+	if !strings.Contains(discord, "\u200b") {
+		t.Fatal("Discord storm summary missing mention neutralization")
+	}
+}
+
+// ---- consolidated from storm_dnd_handoff_test.go ----
+// storm_dnd_handoff_test.go — pins for MAJ-10: a transition queued in a
+// storm, a delayed retry, or the per-sensor FIFO when DND starts is handed
+// off to the silent-replay sets instead of being dropped — the exit edge
+// replays it, the same contract deliverCanaryDigest applies to still-down
+// sensors. Maintenance and canary silences keep their own semantics (no
+// replay / digest handoff). History: docs/DECISIONS.md →
+// dnd-queued-transition-handoff
+func TestStormOutageSwallowedByDNDReplaysAtExit(t *testing.T) {
+	withPlainTransport(t, func() {
+		noRetrySleep(t)
+		db := fcDB(t)
+		pw := NewProbeWorker(db)
+		setRealertMin(t, db, pw, 0)
+		fcSensor(t, db, "sdh1", "storm-swallow", "active")
+		var hits atomic.Int32
+		var body atomic.Value
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			hits.Add(1)
+			var p map[string]any
+			json.NewDecoder(r.Body).Decode(&p)
+			body.Store(p["content"])
+			w.WriteHeader(200)
+		}))
+		defer srv.Close()
+		fcProviders(t, db, map[string]string{"discord": srv.URL})
+		pw.reloadAlertSettings()
+		ctx := context.Background()
+
+		// Queue the outage transition directly into the bucket (bypassing
+		// the arm path, which would leave a flush-timer job in alertWG
+		// this pin does not need to join).
+		e := stormEntry{id: "sdh1", name: "storm-swallow", target: "10.0.0.1", oldState: "up", state: "error", rttMs: 1}
+		pw.stormMu.Lock()
+		b := &pw.storms[stormDirOutage]
+		b.queueIdx = map[string]int{}
+		b.queue = appendStormEntry(b.queue, b.queueIdx, e)
+		armedAt := b.windowStart
+		pw.stormMu.Unlock()
+
+		// The window opens before the flush fires: the flush must hand
+		// the queued outage off, not drop it.
+		if err := db.SetSetting("silent_active", "1"); err != nil {
+			t.Fatal(err)
+		}
+		pw.reloadAlertSettings()
+		pw.flushStorm(stormDirOutage, armedAt)
+		if got := hits.Load(); got != 0 {
+			t.Fatalf("storm summary delivered during DND: hits=%d", got)
+		}
+		if !pw.hasSilentSuppressed() {
+			t.Fatal("queued outage not handed off for replay")
+		}
+
+		// The window ends: the exit edge replays the swallowed outage
+		// (the sensor is still down — the card belongs).
+		if _, err := db.Exec(`UPDATE sensors SET status = 'error' WHERE id = 'sdh1'`); err != nil {
+			t.Fatal(err)
+		}
+		if err := db.SetSetting("silent_active", ""); err != nil {
+			t.Fatal(err)
+		}
+		pw.reloadAlertSettings()
+		pw.replaySilentSuppressed(ctx)
+		pw.DrainAlerts(3 * time.Second)
+
+		if got := hits.Load(); got != 1 {
+			t.Fatalf("provider hits = %d, want exactly 1 replayed outage card", got)
+		}
+		content, _ := body.Load().(string)
+		if !strings.Contains(content, "storm-swallow") {
+			t.Fatalf("replayed card missing sensor name:\n%s", content)
+		}
+	})
+}
+
+func TestRetryRecoverySwallowedByDNDReplaysAtExit(t *testing.T) {
+	withPlainTransport(t, func() {
+		noRetrySleep(t)
+		db := fcDB(t)
+		pw := NewProbeWorker(db)
+		setRealertMin(t, db, pw, 0)
+		fcSensor(t, db, "sdh2", "retry-swallow", "active")
+		var hits atomic.Int32
+		var body atomic.Value
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			hits.Add(1)
+			var p map[string]any
+			json.NewDecoder(r.Body).Decode(&p)
+			body.Store(p["content"])
+			w.WriteHeader(200)
+		}))
+		defer srv.Close()
+		fcProviders(t, db, map[string]string{"discord": srv.URL})
+		pw.reloadAlertSettings()
+		ctx := context.Background()
+
+		// The outage alerted BEFORE the window (the derived row the
+		// replay's recovered card rides on).
+		pw.setAlertState(ctx, "sdh2", "error", time.Now().UTC())
+		if _, err := db.Exec(`UPDATE sensors SET status = 'error' WHERE id = 'sdh2'`); err != nil {
+			t.Fatal(err)
+		}
+
+		// The window opens; the sensor recovers inside it and its retry
+		// is scheduled. DND swallows the retry at fire time: the handoff
+		// must mark it, not drop it.
+		if err := db.SetSetting("silent_active", "1"); err != nil {
+			t.Fatal(err)
+		}
+		pw.reloadAlertSettings()
+		if _, err := db.Exec(`UPDATE sensors SET status = 'up' WHERE id = 'sdh2'`); err != nil {
+			t.Fatal(err)
+		}
+		pw.scheduleRecoveryRetry("sdh2", "retry-swallow", "10.0.0.2", "error", "up", 1.0)
+		pw.DrainAlerts(5 * time.Second)
+		if got := hits.Load(); got != 0 {
+			t.Fatalf("recovery delivered during DND: hits=%d", got)
+		}
+		if !pw.hasSilentSuppressed() {
+			t.Fatal("swallowed recovery not handed off for replay")
+		}
+
+		// The window ends: the exit edge replays the recovery.
+		if err := db.SetSetting("silent_active", ""); err != nil {
+			t.Fatal(err)
+		}
+		pw.reloadAlertSettings()
+		pw.replaySilentSuppressed(ctx)
+		pw.DrainAlerts(3 * time.Second)
+
+		if got := hits.Load(); got != 1 {
+			t.Fatalf("provider hits = %d, want exactly 1 replayed recovery card", got)
+		}
+		content, _ := body.Load().(string)
+		if !strings.Contains(content, "retry-swallow") || !strings.Contains(content, "recovered") {
+			t.Fatalf("replayed card missing recovery content:\n%s", content)
+		}
+	})
+}
+
+// TestDNDHandoffCoversEveryDropSite: the handoff rides every cited drop
+// path — storm flush, storm summary (direct + retry), the error/recovery
+// retry gates, and the per-sensor FIFO — and the helper fires only when
+// silent is the SOLE gate.
+func TestDNDHandoffCoversEveryDropSite(t *testing.T) {
+	sites := []struct{ file, fn string }{
+		{"alerts_storm.go", "func (pw *ProbeWorker) flushStorm("},
+		{"alerts_storm.go", "func (pw *ProbeWorker) deliverStormSummary("},
+		{"alerts_storm.go", "func (pw *ProbeWorker) scheduleStormSummaryRetry("},
+		{"alerts_state.go", "func (pw *ProbeWorker) scheduleErrorRetry("},
+		{"alerts_state.go", "func (pw *ProbeWorker) scheduleRecoveryRetry("},
+		{"alerts_transport.go", "func (pw *ProbeWorker) sendWebhookDeliver("},
+	}
+	for _, s := range sites {
+		src := readSource(t, s.file)
+		i := strings.Index(src, s.fn)
+		if i < 0 {
+			t.Fatalf("%s: %s not found", s.file, s.fn)
+		}
+		rest := src[i:]
+		body := rest
+		if j := strings.Index(rest[1:], "\nfunc "); j >= 0 {
+			body = rest[:j+1]
+		}
+		if !strings.Contains(body, "handoffSilentDrops(") {
+			t.Errorf("%s: %s has no DND handoff", s.file, s.fn)
+		}
+	}
+	srcH := readSource(t, "alerts_state.go")
+	if !strings.Contains(srcH, "!s.silent || s.maintenance || s.canarySilent") {
+		t.Error("handoffSilentDrops does not gate on DND-only (silent as sole gate)")
 	}
 }

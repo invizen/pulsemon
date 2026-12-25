@@ -11,28 +11,11 @@ import (
 	"net/http"
 	"net/http/cookiejar"
 	"net/http/httptest"
+	"pulsemon/internal/store"
 	"strings"
 	"testing"
-
-	"pulsemon/internal/store"
 )
 
-// M16 pin: settings + maintenance commit atomically. The TLS
-// port-save-rollback pin lives in m16_tls_port_linux_test.go (it needs
-// newTLSTestServer, which is //go:build linux). History:
-// docs/DECISIONS.md → m16-settings-maintenance-atomic,
-// m16-tls-port-save-rollback.
-
-// TestM16SettingsAndMaintenanceCommitAtomically pins M16 part 1: the
-// maintenance transition runs INSIDE applySettingsTx's transaction, so
-// settings and maintenance commit together or roll back together. The
-// pre-M16 shape committed settings FIRST and ran the transition
-// afterwards — a transition that 400'd (stale pre-check: the last active
-// sensor paused/deleted in between) left the other fields committed
-// behind an error the client reads as "nothing changed". The failure
-// shape is pinned by TestSettingsPutMaintenanceFailureRollsBackSettings
-// (settings_patch_test.go, inverted from the old commit-first pin); this
-// file pins the refused-transition 400 and the atomic success path.
 func TestM16SettingsAndMaintenanceCommitAtomically(t *testing.T) {
 	t.Run("success-lands-both", func(t *testing.T) {
 		srv, db := fixServerWithDB(t)
@@ -1473,5 +1456,81 @@ func TestSettingsPayloadBlankEnvWebhookNotConfigured(t *testing.T) {
 	}
 	if payload["webhook_url"] != "https://chat.googleapis.com/***" {
 		t.Fatalf("webhook_url = %v, want the masked form of the trimmed URL", payload["webhook_url"])
+	}
+}
+
+// ---- consolidated from provider_cap_test.go ----
+// provider_cap_test.go — M12 pin: the raw-stored SMTP credential cap.
+// username/password persist RAW (untrimmed), so the 256-byte cap must
+// be checked against the raw length — whitespace padding would
+// otherwise slip under the trimmed check.
+func TestSettingsPutCapsRawSMTPCredPadding(t *testing.T) {
+	srv, _ := fixServerWithDB(t)
+	// "a" + 500_000 spaces: trims to 1 byte (passes a trimmed check),
+	// stores raw (500_001 bytes) pre-fix.
+	padded := "a" + strings.Repeat(" ", 500_000)
+	body, _ := json.Marshal(map[string]any{"providers": []map[string]any{
+		{"kind": "smtp", "extra": map[string]string{"username": padded, "password": "x"}},
+	}})
+	req := httptest.NewRequest("PUT", "/api/settings", strings.NewReader(string(body)))
+	rr := httptest.NewRecorder()
+	srv.handleSettingsPut(rr, req)
+	if rr.Code != http.StatusBadRequest {
+		t.Fatalf("PUT padded smtp username: %d, want 400: %s", rr.Code, rr.Body.String())
+	}
+	if got := srv.db.GetSetting("smtp_username"); len(got) > maxProviderFieldLen {
+		t.Fatalf("padded username persisted: %d bytes > cap", len(got))
+	}
+}
+
+// Control: a credential at exactly the cap is accepted (the raw check
+// must not over-refuse a legitimate max-length credential).
+func TestSettingsPutAcceptsCapLengthSMTPCred(t *testing.T) {
+	srv, _ := fixServerWithDB(t)
+	atCap := strings.Repeat("a", maxProviderFieldLen)
+	body, _ := json.Marshal(map[string]any{"providers": []map[string]any{
+		{"kind": "smtp", "extra": map[string]string{"username": atCap, "password": "x"}},
+	}})
+	req := httptest.NewRequest("PUT", "/api/settings", strings.NewReader(string(body)))
+	rr := httptest.NewRecorder()
+	srv.handleSettingsPut(rr, req)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("PUT cap-length smtp username: %d, want 200: %s", rr.Code, rr.Body.String())
+	}
+}
+
+// ---- consolidated from provider_enable_test.go ----
+func TestApplyProviderUpdateEnableRequiresURL(t *testing.T) {
+	db := newTestDB(t)
+	ctx := context.Background()
+
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if err := applyProviderUpdateInTx(ctx, tx, "telegram", nil, boolPtr(true), nil, nil); err == nil ||
+		!strings.Contains(err.Error(), "cannot be enabled without a URL") {
+		t.Fatalf("enable without stored URL: %v, want 'cannot be enabled without a URL'", err)
+	}
+	if err := applyProviderUpdateInTx(ctx, tx, "telegram", strPtr("https://api.telegram.org/botT/sendMessage"), boolPtr(true), nil, nil); err != nil {
+		t.Fatalf("enable with URL: %v, want nil", err)
+	}
+}
+
+func TestApplyProviderUpdateEnableUsesStoredURL(t *testing.T) {
+	db := newTestDB(t)
+	if _, err := db.Exec(`INSERT INTO settings (setting_key, value, updated_at)
+		VALUES ('discord_url', 'https://discord.com/api/webhooks/1/x', ?)`, store.Now()); err != nil {
+		t.Fatal(err)
+	}
+	tx, err := db.BeginTx(context.Background(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	if err := applyProviderUpdateInTx(context.Background(), tx, "discord", nil, boolPtr(true), nil, nil); err != nil {
+		t.Fatalf("enable with stored URL (url omitted): %v, want nil", err)
 	}
 }

@@ -21,6 +21,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"pulsemon/internal/store"
 	"strconv"
 	"strings"
 	"sync"
@@ -28,22 +29,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
-
-	"pulsemon/internal/store"
 )
 
-// Linux-only: the pin drives handleTLSSettingsPut through
-// newTLSTestServer (tls_race_test.go, //go:build linux) and the
-// tlsTestBind seam. The fixture m14aECFixture lives in the untagged
-// m14_tls_http_test.go (same package).
-
-// TestM14aFullchainPEMRunsUpfront pins item 3 of the m14 finding: the
-// full-chain canonicalization runs in the UPFRONT validation pass,
-// before the preflight bind probe and the tlsSettingsMu critical
-// section. A malformed chain (corrupt intermediate under a valid leaf
-// header) must 400 WITHOUT probing the port — the old shape ran
-// fullchainPEM inside the lock after the probe, so a rejected upload
-// still held the mutex and paid for a port probe.
 func TestM14aFullchainPEMRunsUpfront(t *testing.T) {
 	srv, _ := newTLSTestServer(t)
 	var probes int32
@@ -1358,5 +1345,66 @@ func TestTLSPutSkipsProbeOnLiveListenerPort(t *testing.T) {
 	}
 	if got := atomic.LoadInt32(&probes); got != 1 {
 		t.Fatalf("PUT cert on other port: %d probe(s), want 1 (probe must still fire for non-live ports)", got)
+	}
+}
+
+// ---- consolidated from tls_rename_linux_test.go ----
+func TestTLSCertRenameFailureOnlyRollsBackKey(t *testing.T) {
+	srv, dir := newTLSTestServer(t)
+	oldCert, oldKey, _ := makeTestCert(t, "ec")
+	newCert, newKey, _ := makeTestCert(t, "ec")
+	certPath := filepath.Join(dir, "cert.pem")
+	keyPath := filepath.Join(dir, "key.pem")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(certPath, []byte(oldCert), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(keyPath, []byte(oldKey), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	oldTime := time.Unix(1_600_000_000, 0)
+	if err := os.Chtimes(certPath, oldTime, oldTime); err != nil {
+		t.Fatal(err)
+	}
+
+	originalRename := tlsCertRename
+	failed := false
+	tlsCertRename = func(from, to string) error {
+		if to == certPath && !failed {
+			failed = true
+			return errors.New("simulated cert rename failure")
+		}
+		return originalRename(from, to)
+	}
+	t.Cleanup(func() { tlsCertRename = originalRename })
+
+	if code := tlsPut(srv, t, newCert, newKey); code != 500 {
+		t.Fatalf("PUT after cert rename failure = %d, want 500", code)
+	}
+	if !failed {
+		t.Fatal("cert rename failure seam was not exercised")
+	}
+	gotCert, err := os.ReadFile(certPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(gotCert) != oldCert {
+		t.Fatal("cert.pem bytes changed after the cert rename failure")
+	}
+	info, err := os.Stat(certPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !info.ModTime().Equal(oldTime) {
+		t.Errorf("cert.pem was rewritten during key-only rollback: mtime = %v, want %v", info.ModTime(), oldTime)
+	}
+	gotKey, err := os.ReadFile(keyPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(gotKey) != oldKey {
+		t.Error("key.pem was not restored to its pre-install bytes")
 	}
 }

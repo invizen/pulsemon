@@ -19,22 +19,6 @@ import (
 	"time"
 )
 
-// TestDocCommentsAttachedToDeclarations pins the doc-attachment
-// contract: a blank line between a comment and its declaration makes the
-// Go parser drop the association (Decl.Doc == nil), so go doc and gopls
-// hover silently ignore the comment. Leftovers from the api.go four-way file
-// split left ~50 detached docs (some on the WRONG symbol, e.g. the
-// webhookMasked text above normalizeProbeType).
-//
-// The test walks every non-test .go file and fails if a comment group is
-// separated from the next top-level declaration (or any code) by one or more
-// blank lines. Exempt — intentional, not doc comments:
-//   - //go:build / // +build tags (the blank line after a build tag is REQUIRED)
-//   - all-dash section dividers (// ----------) — labels, not docs
-//   - trailing comments on a code line (the group's line contains code)
-//
-// A positive control asserts the scanner still SEES attached docs, so a
-// broken scanner cannot pass vacuously.
 func TestDocCommentsAttachedToDeclarations(t *testing.T) {
 	var violations []string
 	attachedDocs := 0
@@ -1251,5 +1235,47 @@ func TestNitHTTPSDowngradeBackstopUsesSentinel(t *testing.T) {
 	}
 	if n := strings.Count(src, "errHTTPSDowngrade"); n < 3 {
 		t.Errorf("errHTTPSDowngrade referenced %d times, want definition + 2 return sites", n)
+	}
+}
+
+// ---- consolidated from stale_comments_test.go ----
+func TestN6StaleCommentsCorrected(t *testing.T) {
+	settings := readSource(t, "api_settings.go")
+	if !strings.Contains(settings, "validateWebhookURL/validateSMTPHost using the request context") {
+		t.Error("api_settings.go comment does not describe request-context DNS validation")
+	}
+	if strings.Contains(settings, "provider triggers a 5s context.Background() DNS lookup") {
+		t.Error("api_settings.go still claims validation uses context.Background")
+	}
+
+	status := readSource(t, "status.go")
+	if !strings.Contains(status, "reaching this branch does not by itself") {
+		t.Error("status.go comment still asserts an unconditional newest-probe loss")
+	}
+	if strings.Contains(status, "newest probe is a loss here") {
+		t.Error("status.go retains the inaccurate newest-probe-loss comment")
+	}
+
+	alerts := readSource(t, "alerts_transport.go")
+	if got := strings.Count(alerts, "History: docs/DECISIONS.md -> n4-alert-transport-hardening."); got != 2 {
+		t.Errorf("alerts_transport.go n4 History pointers = %d, want 2", got)
+	}
+	if strings.Contains(alerts, "m16-alert-transport-hardening") {
+		t.Error("alerts_transport.go retains the old History slug")
+	}
+	smtp := readSource(t, "smtp.go")
+	if got := strings.Count(smtp, "History: docs/DECISIONS.md -> n4-alert-transport-hardening."); got != 1 {
+		t.Errorf("smtp.go n4 History pointers = %d, want 1", got)
+	}
+	if strings.Contains(smtp, "m16-alert-transport-hardening") {
+		t.Error("smtp.go retains the old History slug")
+	}
+
+	decisions := readSource(t, "docs/DECISIONS.md")
+	if !strings.Contains(decisions, "later m17-watchdog-restore-exit-contract entry supersedes only the exit-code assertion.") {
+		t.Error("windows triage entry does not scope the supersession to the exit-code assertion")
+	}
+	if strings.Contains(decisions, "restore anchor, exit 0, live DB untouched") {
+		t.Error("windows triage entry retains the stale exit-code parenthetical")
 	}
 }

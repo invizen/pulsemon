@@ -9,17 +9,14 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"pulsemon/internal/store"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
 	"testing"
 	"time"
-
-	"pulsemon/internal/store"
 )
-
-// ---------------------------------------------------------------- M10a
 
 func TestFix_M10a_DeriveStatusReadsMemoryWhenWarm(t *testing.T) {
 	db := fcDB(t)
@@ -2598,5 +2595,214 @@ func TestM14CarryOverKeepsSameMsTwins(t *testing.T) {
 	pw.statsMu.RUnlock()
 	if n != 3 {
 		t.Fatalf("merged series holds %d entries, want 3 (DB row + both same-ms live twins — the dynamic threshold dropped the twin)", n)
+	}
+}
+
+// ---- consolidated from stats_cancel_test.go ----
+type cancelOnArmedDoneContext struct {
+	context.Context
+	mu    sync.Mutex
+	armed bool
+	once  sync.Once
+	done  chan struct{}
+}
+
+func newCancelOnArmedDoneContext() *cancelOnArmedDoneContext {
+	return &cancelOnArmedDoneContext{Context: context.Background(), done: make(chan struct{})}
+}
+
+func (c *cancelOnArmedDoneContext) arm() {
+	c.mu.Lock()
+	c.armed = true
+	c.mu.Unlock()
+}
+
+func (c *cancelOnArmedDoneContext) Done() <-chan struct{} {
+	c.mu.Lock()
+	armed := c.armed
+	c.mu.Unlock()
+	if !armed {
+		return nil
+	}
+	c.once.Do(func() { close(c.done) })
+	return c.done
+}
+
+func (c *cancelOnArmedDoneContext) Err() error {
+	select {
+	case <-c.done:
+		return context.Canceled
+	default:
+		return nil
+	}
+}
+
+func TestWarmStatsCancelledDuringPublishQueryPublishesNothing(t *testing.T) {
+	db := fcDB(t)
+	fcSensor(t, db, "m9cancel", "m9cancel", "active")
+	fcProbe(t, db, "m9cancel", time.Now().Add(-time.Minute), 5.0)
+
+	ctx := newCancelOnArmedDoneContext()
+	oldSeam := warmPrePublishSeam
+	warmPrePublishSeam = func(*ProbeWorker) { ctx.arm() }
+	t.Cleanup(func() { warmPrePublishSeam = oldSeam })
+
+	pw := &ProbeWorker{db: db, statsCache: make(map[string]*probeSeries), sensors: make(map[string]*ProbeState)}
+	pw.warmStats(ctx)
+	if len(pw.statsCache) != 0 {
+		t.Fatalf("cancellation during publish QueryContext published %d series, want 0", len(pw.statsCache))
+	}
+
+	pw = &ProbeWorker{db: db, statsCache: make(map[string]*probeSeries), sensors: make(map[string]*ProbeState)}
+	pw.warmStats(context.Background())
+	if len(pw.statsCache) != 1 {
+		t.Fatalf("live-context control published %d series, want 1", len(pw.statsCache))
+	}
+}
+
+// ---- consolidated from stats_reset_isolation_test.go ----
+func requireWarmResetSeriesControl(t *testing.T, pw *ProbeWorker, id string) {
+	t.Helper()
+	pw.warmStats(context.Background())
+	pw.statsMu.RLock()
+	s := pw.statsCache[id]
+	n := 0
+	if s != nil {
+		n = s.len()
+	}
+	pw.statsMu.RUnlock()
+	if n == 0 {
+		t.Fatalf("fixture: plain warm loaded no series for %s", id)
+	}
+}
+
+// TestWarmStatsSingleClearPreservesOtherSensors pins the reset-generation
+// split: clearing one sensor during warm-up must not invalidate every warm
+// publish, and per-ID reset state must not survive the warm-up or grow during
+// later runtime clears.
+func TestWarmStatsSingleClearPreservesOtherSensors(t *testing.T) {
+	db := fcDB(t)
+	for _, id := range []string{"reset-a", "reset-b"} {
+		fcSensor(t, db, id, id, "active")
+		fcProbe(t, db, id, time.Now().UTC().Add(-time.Minute), 1.0)
+	}
+	requireWarmResetSeriesControl(t, NewProbeWorker(db), "reset-b")
+
+	pw := NewProbeWorker(db)
+	old := warmPrePublishSeam
+	warmPrePublishSeam = func(p *ProbeWorker) {
+		p.ResetStatsFor("reset-a")
+	}
+	t.Cleanup(func() { warmPrePublishSeam = old })
+
+	pw.warmStats(context.Background())
+
+	pw.statsMu.RLock()
+	_, clearedPublished := pw.statsCache["reset-a"]
+	other := pw.statsCache["reset-b"]
+	perID := pw.statsResetPerID
+	pw.statsMu.RUnlock()
+	if clearedPublished {
+		t.Fatal("cleared sensor was republished from the pre-clear history")
+	}
+	if other == nil || other.len() == 0 {
+		t.Fatal("clearing one sensor blanked another sensor's warmed 24h series")
+	}
+	if perID != nil {
+		t.Fatal("per-ID reset state survived warmStats")
+	}
+
+	// Runtime clears have no warm publish to invalidate, so they must not
+	// allocate a process-lifetime tombstone map.
+	pw.ResetStatsFor("reset-b")
+	pw.statsMu.RLock()
+	perID = pw.statsResetPerID
+	pw.statsMu.RUnlock()
+	if perID != nil {
+		t.Fatal("runtime history clear allocated per-ID reset state")
+	}
+}
+
+func TestWarmStatsFleetClearStillSkipsEverySensor(t *testing.T) {
+	db := fcDB(t)
+	for _, id := range []string{"reset-all-a", "reset-all-b"} {
+		fcSensor(t, db, id, id, "active")
+		fcProbe(t, db, id, time.Now().UTC().Add(-time.Minute), 1.0)
+	}
+	requireWarmResetSeriesControl(t, NewProbeWorker(db), "reset-all-b")
+
+	pw := NewProbeWorker(db)
+	old := warmPrePublishSeam
+	warmPrePublishSeam = func(p *ProbeWorker) {
+		p.ResetStatsAll()
+	}
+	t.Cleanup(func() { warmPrePublishSeam = old })
+
+	pw.warmStats(context.Background())
+
+	pw.statsMu.RLock()
+	defer pw.statsMu.RUnlock()
+	for _, id := range []string{"reset-all-a", "reset-all-b"} {
+		if _, ok := pw.statsCache[id]; ok {
+			t.Fatalf("fleet clear was followed by a stale publish for %s", id)
+		}
+	}
+	if pw.statsResetPerID != nil {
+		t.Fatal("fleet clear left per-ID reset state behind")
+	}
+}
+
+// ---- consolidated from warm_len_race_test.go ----
+func TestWarmMergeLenReadUnderLock(t *testing.T) {
+	db, err := store.NewStore(filepath.Join(t.TempDir(), "warm-len.db"))
+	if err != nil {
+		t.Fatalf("store.NewStore: %v", err)
+	}
+	defer db.Close()
+	if err := db.InitSchema(); err != nil {
+		t.Fatalf("InitSchema: %v", err)
+	}
+	const id = "warmlen"
+	m3SeedSensor(t, db, id, 1)
+
+	pw := &ProbeWorker{db: db, statsCache: make(map[string]*probeSeries), sensors: make(map[string]*ProbeState)}
+	pw.sensors[id] = &ProbeState{} // recordProbe's liveness guard
+	now := time.Now().Unix()
+	old := &probeSeries{}
+	old.append(probeEntry{ts: now, rtt: 4.2, manual: true}) // live entry, no ms clock
+	pw.statsCache[id] = old
+
+	fetched := make(chan struct{})
+	proceed := make(chan struct{})
+	done := make(chan struct{})
+	recordProbeFetchedSeam = func() {
+		close(fetched)
+		<-proceed
+	}
+	t.Cleanup(func() { recordProbeFetchedSeam = nil })
+
+	// The racing recordProbe: fetches the pointer (old), releases
+	// statsMu, then parks in the seam — the same window the m3 pin
+	// exploits, held until AFTER the warm merge releases old.mu.
+	go func() {
+		pw.recordProbe(id, probeEntry{ts: now + 5, rtt: 1.0})
+		close(done)
+	}()
+	<-fetched
+
+	// Fires after warm releases old.mu: release the parked recordProbe
+	// and wait for its append, so the resumed warmStats runs against the
+	// post-append series — exactly the old shape's unlocked-read window.
+	warmMergeUnlockedSeam = func() {
+		close(proceed)
+		<-done
+	}
+	t.Cleanup(func() { warmMergeUnlockedSeam = nil })
+
+	buf := captureLog(t)
+	pw.warmStats(context.Background())
+
+	if s := buf.String(); !strings.Contains(s, "loaded 2 probes for 1 sensors") {
+		t.Errorf("warm published count includes the live append: log = %q (want 'loaded 2 probes for 1 sensors' — the merged length must be read under the series lock)", s)
 	}
 }

@@ -9,16 +9,16 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"database/sql"
+	"errors"
 	"fmt"
-	"github.com/google/uuid"
 	"math/big"
-	_ "modernc.org/sqlite"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"os"
 	"path/filepath"
+	"pulsemon/internal/store"
 	"runtime"
 	"strings"
 	"sync"
@@ -27,11 +27,10 @@ import (
 	"testing"
 	"time"
 
-	"pulsemon/internal/store"
+	"github.com/google/uuid"
+	_ "modernc.org/sqlite"
 )
 
-// baseProbeTime is the start of the synthetic probe timeline; each probe in
-// a test is 1s after the previous one so ORDER BY ts_ms is deterministic.
 var baseProbeTime = time.Now().Add(-time.Minute).UTC().Truncate(time.Second)
 
 var probeSeq int
@@ -4014,5 +4013,639 @@ func TestSetPausedResumeSignalsSync(t *testing.T) {
 	case <-pw.syncReq:
 		t.Fatal("pause with no live state must not signal syncReq")
 	default:
+	}
+}
+
+// ---- consolidated from pause_drops_inflight_test.go ----
+func TestPauseDropsInflightProbe(t *testing.T) {
+	db, err := store.NewStore(filepath.Join(t.TempDir(), "pause.db"))
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	defer db.Close()
+	if err := db.InitSchema(); err != nil {
+		t.Fatalf("InitSchema: %v", err)
+	}
+	fcSensor(t, db, "a", "a", "active")
+	pw := NewProbeWorker(db)
+	pw.sensors["a"] = &ProbeState{id: "a", lastStatus: "up"}
+	old := pw.probe
+	defer func() { pw.probe = old }()
+	c := sensorConfig{id: "a", sk: sensorSK(t, db, "a"), name: "a", target: "10.0.0.1", probeType: "icmp", intervalS: 60, timeoutMS: 100, lossWarn: 25, downAfter: 2}
+
+	// Hold the probe in flight, pause mid-flight, then release it.
+	started := make(chan struct{})
+	release := make(chan struct{})
+	done := make(chan struct{})
+	pw.probe = func(ctx context.Context, typ, target string, d time.Duration) probeOutcome {
+		close(started)
+		<-release
+		return probeOutcome{lost: true}
+	}
+	go func() {
+		pw.doProbe(context.Background(), c)
+		close(done)
+	}()
+	<-started
+	pw.SetPaused("a", true)
+	close(release)
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("doProbe did not finish after pause")
+	}
+
+	var rows int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM probes WHERE sk = ?`, c.sk).Scan(&rows); err != nil {
+		t.Fatalf("probe row count: %v", err)
+	}
+	if rows != 0 {
+		t.Fatalf("paused sensor recorded %d probe rows from an in-flight probe; want 0", rows)
+	}
+	var st string
+	if err := db.QueryRow(`SELECT status FROM sensors WHERE id = 'a'`).Scan(&st); err != nil {
+		t.Fatal(err)
+	}
+	if st != "up" {
+		t.Fatalf("status = %q, want up (in-flight result must be dropped on pause)", st)
+	}
+	if got := pw.sensors["a"].lastStatus; got != "up" {
+		t.Fatalf("lastStatus = %q, want up", got)
+	}
+
+	// Control: the same loss, unpaused, records exactly one row.
+	pw.probe = func(ctx context.Context, typ, target string, d time.Duration) probeOutcome {
+		return probeOutcome{lost: true}
+	}
+	pw.doProbe(context.Background(), c)
+	if err := db.QueryRow(`SELECT COUNT(*) FROM probes WHERE sk = ?`, c.sk).Scan(&rows); err != nil {
+		t.Fatalf("probe row count: %v", err)
+	}
+	if rows != 1 {
+		t.Fatalf("unpaused loss inserted %d probe rows; want 1", rows)
+	}
+}
+
+// ---- consolidated from probe_broken_not_sample_test.go ----
+func TestDoProbeBrokenIsNotASample(t *testing.T) {
+	db, err := store.NewStore(filepath.Join(t.TempDir(), "broken.db"))
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	defer db.Close()
+	if err := db.InitSchema(); err != nil {
+		t.Fatalf("InitSchema: %v", err)
+	}
+	fcSensor(t, db, "a", "a", "active")
+	pw := NewProbeWorker(db)
+	pw.sensors["a"] = &ProbeState{id: "a", lastStatus: "up"}
+	old := pw.probe
+	defer func() { pw.probe = old }()
+	c := sensorConfig{id: "a", sk: sensorSK(t, db, "a"), name: "a", target: "10.0.0.1", probeType: "icmp", intervalS: 60, timeoutMS: 100, lossWarn: 25, downAfter: 2}
+
+	// Engine dead: no row, no series entry, but the status still reads
+	// warning via probeBroken.
+	pw.probe = func(ctx context.Context, typ, target string, d time.Duration) probeOutcome {
+		return probeOutcome{broken: true}
+	}
+	pw.doProbe(context.Background(), c)
+
+	var rows int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM probes WHERE sk = ?`, c.sk).Scan(&rows); err != nil {
+		t.Fatalf("probe row count: %v", err)
+	}
+	if rows != 0 {
+		t.Fatalf("broken probe inserted %d probe rows; want 0 (never attempted)", rows)
+	}
+	if pw.statsCache["a"] != nil {
+		t.Fatalf("broken probe created a stats series; want none")
+	}
+	var st string
+	if err := db.QueryRow(`SELECT status FROM sensors WHERE id = 'a'`).Scan(&st); err != nil {
+		t.Fatal(err)
+	}
+	if st != "warning" {
+		t.Fatalf("status = %q, want warning (probeBroken path must still run)", st)
+	}
+
+	// Control: a genuine loss still records exactly one row.
+	pw.probe = func(ctx context.Context, typ, target string, d time.Duration) probeOutcome {
+		return probeOutcome{lost: true}
+	}
+	pw.doProbe(context.Background(), c)
+	if err := db.QueryRow(`SELECT COUNT(*) FROM probes WHERE sk = ?`, c.sk).Scan(&rows); err != nil {
+		t.Fatalf("probe row count: %v", err)
+	}
+	if rows != 1 {
+		t.Fatalf("genuine loss inserted %d probe rows; want 1", rows)
+	}
+}
+
+// ---- consolidated from probe_reason_test.go ----
+func TestClassifyProbeErr(t *testing.T) {
+	if got := classifyProbeErr(nil); got != "" {
+		t.Errorf("nil -> %q, want empty", got)
+	}
+	if got := classifyProbeErr(fmt.Errorf("dial tcp 10.0.0.5:22: %w", syscall.ECONNREFUSED)); got != "connection refused" {
+		t.Errorf("ECONNREFUSED -> %q", got)
+	}
+	if got := classifyProbeErr(context.DeadlineExceeded); got != "timed out" {
+		t.Errorf("DeadlineExceeded -> %q", got)
+	}
+	if got := classifyProbeErr(errors.New("x509: certificate has expired or is not yet valid")); got != "TLS certificate error" {
+		t.Errorf("cert error -> %q", got)
+	}
+	if got := classifyProbeErr(errors.New("dial tcp: i/o timeout")); got != "timed out" {
+		t.Errorf("i/o timeout -> %q", got)
+	}
+	long := strings.Repeat("x", 200)
+	if got := classifyProbeErr(errors.New(long)); len([]rune(got)) > 73 {
+		t.Errorf("long error not capped: %d runes", len([]rune(got)))
+	}
+}
+
+func TestHTTPProbeCheckedNamesBodyCheckFailure(t *testing.T) {
+	ct := newCertTracker()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("degraded"))
+	}))
+	defer srv.Close()
+
+	r := probeHTTPChecked(context.Background(), srv.URL, 5*time.Second, ct, httpChecks{BodyContains: "healthy"})
+	if !r.Lost {
+		t.Fatal("200 without expected body must be lost")
+	}
+	if r.Status == nil || *r.Status != 200 {
+		t.Fatalf("status = %v, want 200 (the card keeps the 200 badge)", r.Status)
+	}
+	if r.Err == nil || r.Err.Error() != "body check failed" {
+		t.Fatalf("Err = %v, want 'body check failed'", r.Err)
+	}
+}
+
+func TestHTTPProbeCheckedNamesStatusFailure(t *testing.T) {
+	ct := newCertTracker()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	defer srv.Close()
+
+	r := probeHTTPChecked(context.Background(), srv.URL, 5*time.Second, ct, httpChecks{})
+	if !r.Lost {
+		t.Fatal("503 must be lost")
+	}
+	if r.Err == nil || r.Err.Error() != "HTTP 503 (expected 2xx)" {
+		t.Fatalf("Err = %v, want 'HTTP 503 (expected 2xx)'", r.Err)
+	}
+}
+
+func TestHTTPProbeCheckedSuccessHasNoErr(t *testing.T) {
+	ct := newCertTracker()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("healthy"))
+	}))
+	defer srv.Close()
+
+	r := probeHTTPChecked(context.Background(), srv.URL, 5*time.Second, ct, httpChecks{BodyContains: "healthy"})
+	if r.Lost || r.Err != nil {
+		t.Fatalf("healthy 200: Lost=%v Err=%v, want up with no error", r.Lost, r.Err)
+	}
+}
+
+// ---- consolidated from probe_write_fail_alert_test.go ----
+// probe_write_fail_alert_test.go — pins for the one-shot write-fail alert:
+// a failure persisting past the healthz threshold pages once per episode,
+// a blip does not, and recovery re-arms. Without this, a full disk is only
+// visible to whatever polls healthz — the alert channel stays silent.
+// History: docs/DECISIONS.md → probe-write-fail-alert
+func TestProbeWriteFailAlertOneShotPerEpisode(t *testing.T) {
+	db := newTestDB(t)
+	srv := NewServer(db, NewProbeWorker(db))
+	pw := srv.probeWorker
+	tsrv, _ := statusServer(t, 200)
+	// The sensor-status alert rides the real transport: a loopback dest
+	// dies on the webhook guard and spawns a ~12s retry chain that leaks
+	// into later tests (a global alertRetryDelays write then races it).
+	// Guard-satisfying dest, same shape as newProbeWriteFailAlertFixture.
+	withFakeResolver(t, map[string][]net.IP{"relay.test": {net.ParseIP("10.255.255.1")}})
+	origDialer := webhookDialer
+	webhookDialer = relayWebhookDialer{addr: tsrv.Listener.Addr().String()}
+	t.Cleanup(func() { webhookDialer = origDialer })
+	pw.alertCfg.Store(&alertSettings{
+		scope:      "all",
+		filter:     map[string]bool{},
+		realertMin: 30,
+		dests:      []dest{{p: providerList[0], url: "http://relay.test/hook"}},
+	})
+	fcSensor(t, db, "pwa", "pwa", "active")
+	pw.sensors["pwa"] = &ProbeState{id: "pwa"}
+	pw.probe = func(ctx context.Context, typ, target string, d time.Duration) probeOutcome {
+		return probeOutcome{lost: true}
+	}
+	c := sensorConfig{id: "pwa", sk: sensorSK(t, db, "pwa"), name: "pwa", target: "10.0.0.1", probeType: "icmp", intervalS: 60, timeoutMS: 100, lossWarn: 25, downAfter: 1}
+
+	var fired atomic.Int64
+	probeWriteFailAlertSeam = func() { fired.Add(1) }
+	probeInsertSeam = func() error { return fmt.Errorf("injected: store write failed") }
+	t.Cleanup(func() {
+		probeWriteFailAlertSeam = nil
+		probeInsertSeam = nil
+	})
+
+	// 1. Fresh failure (blip): marker set, age ~0 < threshold => no page.
+	// Bounded drain FIRST: launchAlert is async, so asserting without it
+	// would race the seam (a sabotage that fires here must fail
+	// deterministically, not by scheduling luck).
+	pw.doProbe(context.Background(), c)
+	pw.DrainAlerts(2 * time.Second)
+	if fired.Load() != 0 {
+		t.Fatalf("blip fired the alert (%d), want 0 (threshold suppression)", fired.Load())
+	}
+	if pw.probeWriteFailSince.Load() == 0 {
+		t.Fatal("marker = 0 after failed INSERT, want the failure timestamp")
+	}
+
+	// 2. Failure persists past the threshold: exactly one page.
+	pw.probeWriteFailSince.Store(time.Now().Unix() - probeWriteFailThresholdSec - 1)
+	pw.doProbe(context.Background(), c)
+	pw.DrainAlerts(5 * time.Second)
+	if got := fired.Load(); got != 1 {
+		t.Fatalf("sustained failure fired %d alerts, want 1", got)
+	}
+
+	// 3. Further failures in the same episode: the latch holds.
+	pw.doProbe(context.Background(), c)
+	pw.DrainAlerts(5 * time.Second)
+	if got := fired.Load(); got != 1 {
+		t.Fatalf("episode re-fired (%d), want the latch to hold at 1", got)
+	}
+
+	// 4. Recovery re-arms: blip silent, sustained failure fires again.
+	probeInsertSeam = nil
+	pw.doProbe(context.Background(), c) // success: marker cleared, latch reset
+	if pw.probeWriteFailSince.Load() != 0 || pw.probeWriteFailAlerted.Load() {
+		t.Fatal("recovery did not clear the marker/latch")
+	}
+	probeInsertSeam = func() error { return fmt.Errorf("injected: store write failed") }
+	pw.doProbe(context.Background(), c) // blip again: still silent
+	pw.DrainAlerts(5 * time.Second)
+	if got := fired.Load(); got != 1 {
+		t.Fatalf("post-recovery blip fired (%d), want still 1", got)
+	}
+	pw.probeWriteFailSince.Store(time.Now().Unix() - probeWriteFailThresholdSec - 1)
+	pw.doProbe(context.Background(), c)
+	pw.DrainAlerts(5 * time.Second)
+	if got := fired.Load(); got != 2 {
+		t.Fatalf("post-recovery sustained failure fired %d total, want 2", got)
+	}
+}
+
+// relayWebhookDialer redirects every webhook dial to the fixture's counting
+// relay regardless of the checked (fake-resolved) address: the guard sees a
+// private IP, the connection lands on the loopback relay.
+type relayWebhookDialer struct{ addr string }
+
+func (d relayWebhookDialer) DialContext(ctx context.Context, network, _ string) (net.Conn, error) {
+	var dialer net.Dialer
+	return dialer.DialContext(ctx, network, d.addr)
+}
+
+// newProbeWriteFailAlertFixture stands up a ProbeWorker with one provider
+// pointed at a counting test server, an active dummy sensor, a failing
+// probe seam, and a failing INSERT seam with the episode marker already
+// aged past the threshold — the next write failure fires the one-shot
+// deterministically. settings == nil uses the alert-enabled default.
+// The webhook guard rejects loopback targets, so the provider URL is a
+// hostname the fake resolver maps to a private (cleartext-allowed) IP,
+// and the dialer seam redirects the checked dial onto the counting relay.
+// History: docs/DECISIONS.md → probe-write-fail-alert-direct.
+func newProbeWriteFailAlertFixture(t *testing.T, settings *alertSettings) (*ProbeWorker, *atomic.Int32, sensorConfig) {
+	t.Helper()
+	db := newTestDB(t)
+	srv := NewServer(db, NewProbeWorker(db))
+	pw := srv.probeWorker
+	tsrv, hits := statusServer(t, 200)
+	withFakeResolver(t, map[string][]net.IP{"relay.test": {net.ParseIP("10.255.255.1")}})
+	origDialer := webhookDialer
+	webhookDialer = relayWebhookDialer{addr: tsrv.Listener.Addr().String()}
+	t.Cleanup(func() { webhookDialer = origDialer })
+	if settings == nil {
+		settings = &alertSettings{scope: "all", filter: map[string]bool{}, realertMin: 30}
+	}
+	settings.dests = []dest{{p: providerList[0], url: "http://relay.test/hook"}}
+	pw.alertCfg.Store(settings)
+	fcSensor(t, db, "pwa", "pwa", "active")
+	pw.sensors["pwa"] = &ProbeState{id: "pwa"}
+	pw.probe = func(ctx context.Context, typ, target string, d time.Duration) probeOutcome {
+		return probeOutcome{lost: true}
+	}
+	probeInsertSeam = func() error { return fmt.Errorf("injected: store write failed") }
+	t.Cleanup(func() { probeInsertSeam = nil })
+	pw.probeWriteFailSince.Store(time.Now().Unix() - probeWriteFailThresholdSec - 1)
+	c := sensorConfig{id: "pwa", sk: sensorSK(t, db, "pwa"), name: "pwa", target: "10.0.0.1", probeType: "icmp", intervalS: 60, timeoutMS: 100, lossWarn: 25, downAfter: 1}
+	return pw, hits, c
+}
+
+// TestProbeWriteFailAlertDeliversDuringDND pins MAJ-6: silent hours must
+// NOT swallow a storage-failure alert — the decision says DND mutes sensor
+// flake, not storage failure. Pre-fix the alert rode sendAlert →
+// sendWebhookDeliver, whose alertsEnabled check dropped it silently while
+// the episode latch stayed consumed for the whole outage.
+func TestProbeWriteFailAlertDeliversDuringDND(t *testing.T) {
+	pw, hits, c := newProbeWriteFailAlertFixture(t, &alertSettings{
+		scope: "all", filter: map[string]bool{}, realertMin: 30, silent: true,
+	})
+	pw.doProbe(context.Background(), c)
+	pw.DrainAlerts(5 * time.Second)
+	if hits.Load() == 0 {
+		t.Fatal("storage-failure alert dropped during silent hours: want delivered (DND mutes sensor flake, not storage failure)")
+	}
+}
+
+// TestProbeWriteFailAlertDeliversScopedOut pins MAJ-6: an alert_scope of
+// tags/sensors must not drop the storage-failure alert — the synthetic
+// "pulsemon" identity is in no filter, and the old storm-entry path
+// dropped it whenever the scope excluded it.
+func TestProbeWriteFailAlertDeliversScopedOut(t *testing.T) {
+	pw, hits, c := newProbeWriteFailAlertFixture(t, &alertSettings{
+		scope: "sensors", filter: map[string]bool{"other": true}, realertMin: 30,
+	})
+	pw.doProbe(context.Background(), c)
+	pw.DrainAlerts(5 * time.Second)
+	if hits.Load() == 0 {
+		t.Fatal("storage-failure alert dropped by sensor scope: want delivered (synthetic identity is not in any filter)")
+	}
+}
+
+// TestProbeWriteFailAlertRetryableRearmsLatch pins MAJ-6: a transient
+// delivery failure (dial refused → retryable) must re-arm the episode
+// latch instead of permanently consuming the one-shot for the episode.
+func TestProbeWriteFailAlertRetryableRearmsLatch(t *testing.T) {
+	pw, _, c := newProbeWriteFailAlertFixture(t, nil)
+	// No retry sleeps: the default 2s/10s schedule would keep the delivery
+	// goroutine alive ~12s (past any drain) and race the assertion — the
+	// latch re-arm rides the retry chain's RETURN, so the chain must be
+	// allowed to finish. Dial-refused classifies retryable (not permanent).
+	noRetrySleep(t)
+	// Dial-refused on a checked private address is retryable: point the
+	// dialer seam at a dead port. The URL keeps riding the fake-resolved
+	// hostname so the failure is connectivity, not a guard policy error
+	// (which is permanent and would not re-arm the latch).
+	webhookDialer = relayWebhookDialer{addr: "127.0.0.1:1"}
+	pw.doProbe(context.Background(), c)
+	pw.DrainAlerts(5 * time.Second)
+	if pw.probeWriteFailAlerted.Load() {
+		t.Fatal("retryable delivery failure left the episode latch consumed: want re-armed")
+	}
+}
+
+// TestProbeWriteFailAlertDirectDeliversOnce pins the happy path of the new
+// direct route: exactly one provider hit per episode, latch holds across
+// further failures, deliveryOK leaves the latch consumed.
+func TestProbeWriteFailAlertDirectDeliversOnce(t *testing.T) {
+	pw, hits, c := newProbeWriteFailAlertFixture(t, nil)
+	pw.doProbe(context.Background(), c)
+	pw.DrainAlerts(5 * time.Second)
+	if got := hits.Load(); got != 1 {
+		t.Fatalf("provider received %d alerts, want exactly 1", got)
+	}
+	if !pw.probeWriteFailAlerted.Load() {
+		t.Fatal("successful delivery must leave the episode latch consumed (one alert per episode)")
+	}
+	pw.doProbe(context.Background(), c)
+	pw.DrainAlerts(5 * time.Second)
+	if got := hits.Load(); got != 1 {
+		t.Fatalf("provider received %d alerts after a second failure, want 1 (latch)", got)
+	}
+}
+
+// ---- consolidated from probe_write_fail_test.go ----
+// probe_write_fail_test.go — pins for the probe-write-fail visibility:
+// a store that cannot take probe rows must flip healthz to 503 once the
+// failure persists, and recover when rows land again. Without this, a
+// full or read-only disk freezes the fleet at its last status while the
+// COUNT-based health check still says ok.
+// History: docs/DECISIONS.md → probe-write-fail-visibility
+func TestHealthzProbeWriteFail(t *testing.T) {
+	db := newTestDB(t)
+	srv := NewServer(db, NewProbeWorker(db))
+	get := func() int {
+		rr := httptest.NewRecorder()
+		srv.handleHealthz(rr, httptest.NewRequest(http.MethodGet, "/api/healthz", nil))
+		return rr.Code
+	}
+	if code := get(); code != http.StatusOK {
+		t.Fatalf("healthy healthz => %d, want 200", code)
+	}
+	// Fresh failure (< 120s): still ok — a blip is not an outage.
+	srv.probeWorker.probeWriteFailSince.Store(time.Now().Unix() - 60)
+	if code := get(); code != http.StatusOK {
+		t.Fatalf("fresh write failure => %d, want 200 (threshold not reached)", code)
+	}
+	// Stuck failure (>= 120s): 503 — the fleet is frozen.
+	srv.probeWorker.probeWriteFailSince.Store(time.Now().Unix() - 121)
+	if code := get(); code != http.StatusServiceUnavailable {
+		t.Fatalf("stuck write failure => %d, want 503", code)
+	}
+	// Rows land again: marker cleared, health returns.
+	srv.probeWorker.probeWriteFailSince.Store(0)
+	if code := get(); code != http.StatusOK {
+		t.Fatalf("recovered healthz => %d, want 200", code)
+	}
+}
+
+func TestDoProbeWriteFailSetsAndClearsMarker(t *testing.T) {
+	db := newTestDB(t)
+	srv := NewServer(db, NewProbeWorker(db))
+	pw := srv.probeWorker
+	tsrv, _ := statusServer(t, 200)
+	pw.alertCfg.Store(&alertSettings{
+		scope:      "all",
+		filter:     map[string]bool{},
+		realertMin: 30,
+		dests:      []dest{{p: providerList[0], url: tsrv.URL}},
+	})
+	fcSensor(t, db, "pwf", "pwf", "active")
+	pw.sensors["pwf"] = &ProbeState{id: "pwf"}
+	pw.probe = func(ctx context.Context, typ, target string, d time.Duration) probeOutcome {
+		return probeOutcome{lost: true}
+	}
+	c := sensorConfig{id: "pwf", sk: sensorSK(t, db, "pwf"), name: "pwf", target: "10.0.0.1", probeType: "icmp", intervalS: 60, timeoutMS: 100, lossWarn: 25, downAfter: 1}
+
+	// INSERT fails: the marker is set to the first failure's timestamp.
+	probeInsertSeam = func() error { return fmt.Errorf("injected: store write failed") }
+	t.Cleanup(func() { probeInsertSeam = nil })
+	pw.doProbe(context.Background(), c)
+	if pw.probeWriteFailSince.Load() == 0 {
+		t.Fatal("probeWriteFailSince = 0 after a failed INSERT, want the failure timestamp")
+	}
+
+	// INSERT succeeds: the marker clears.
+	probeInsertSeam = nil
+	pw.doProbe(context.Background(), c)
+	if pw.probeWriteFailSince.Load() != 0 {
+		t.Fatalf("probeWriteFailSince = %d after a successful INSERT, want 0", pw.probeWriteFailSince.Load())
+	}
+	pw.DrainAlerts(5 * time.Second)
+}
+
+// ---- consolidated from setpaused_test.go ----
+// setpaused_test.go — M7 pins: (1) a create-then-resume inside the 5s
+// sync window still gets the capped first tick, (2) a bulk resume drops
+// live loops so syncSensors respawns them through the cap path instead
+// of kicking N loops phase-locked.
+func TestCreateThenResumeFirstTickCapped(t *testing.T) {
+	db := newTestDB(t)
+	id := ""
+	for i := 0; ; i++ {
+		candidate := fmt.Sprintf("m7-create-%d", i)
+		if staggerPhase(candidate, time.Hour) > 5*time.Second {
+			id = candidate
+			break
+		}
+	}
+	if _, err := db.Exec(`INSERT INTO sensors (id, name, target, type, interval_s, timeout_ms, loss_warn, down_after, spike_mult, state, status, created_at)
+		VALUES (?, ?, '127.0.0.1', 'icmp', 3600, 200, 25, 2, 3, 'paused', 'up', ?)`,
+		id, id, time.Now().UTC().Format(time.RFC3339Nano)); err != nil {
+		t.Fatal(err)
+	}
+	pw := NewProbeWorker(db)
+	var stamps int32
+	pw.probe = func(ctx context.Context, probeType, target string, timeout time.Duration) probeOutcome {
+		atomic.AddInt32(&stamps, 1)
+		return probeOutcome{lost: true}
+	}
+
+	// Resume BEFORE any sync pass — the <5s create-then-resume window.
+	pw.SetPaused(id, false)
+	pw.mu.Lock()
+	marked := pw.wasPaused[id]
+	pw.mu.Unlock()
+	if !marked {
+		t.Fatal("resume with no live state did not mark wasPaused — the spawn would wait the full staggerPhase")
+	}
+	// The API writes the row active before resuming; mirror that, then
+	// drive the immediate sync pass the resume requested.
+	if _, err := db.Exec(`UPDATE sensors SET state = 'active' WHERE id = ?`, id); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	pw.syncSensors(ctx)
+
+	deadline := time.Now().Add(2500 * time.Millisecond)
+	for atomic.LoadInt32(&stamps) == 0 && time.Now().Before(deadline) {
+		time.Sleep(25 * time.Millisecond)
+	}
+	if atomic.LoadInt32(&stamps) == 0 {
+		t.Fatal("no probe within 2.5s — the create-then-resume first tick was NOT capped")
+	}
+}
+
+// TestBulkResumeDropsLoopsForCappedRespawn: a maintenance-OFF resume of
+// N sensors with live loops must drop them (cancel+delete) so the next
+// sync pass respawns across the batch-scaled cap. Kicking N live loops
+// instead wakes them in the same millisecond and phase-locks the fleet.
+func TestBulkResumeDropsLoopsForCappedRespawn(t *testing.T) {
+	db := newTestDB(t)
+	ids := []string{"m7-bulk-a", "m7-bulk-b", "m7-bulk-c"}
+	for _, id := range ids {
+		if _, err := db.Exec(`INSERT INTO sensors (id, name, target, type, interval_s, timeout_ms, loss_warn, down_after, spike_mult, state, status, created_at)
+			VALUES (?, ?, '127.0.0.1', 'icmp', 60, 200, 25, 2, 3, 'active', 'up', ?)`,
+			id, id, time.Now().UTC().Format(time.RFC3339Nano)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	pw := NewProbeWorker(db)
+	pw.probe = func(ctx context.Context, probeType, target string, timeout time.Duration) probeOutcome {
+		return probeOutcome{lost: true}
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	pw.syncSensors(ctx) // 3 live loops
+
+	pw.mu.Lock()
+	if len(pw.loops) != len(ids) {
+		pw.mu.Unlock()
+		t.Fatalf("seeded loops = %d, want %d", len(pw.loops), len(ids))
+	}
+	pw.mu.Unlock()
+
+	pw.SetPausedMany(ids, false)
+
+	pw.mu.Lock()
+	loopsAfter := len(pw.loops)
+	pw.mu.Unlock()
+	if loopsAfter != 0 {
+		t.Fatalf("loops after bulk resume = %d, want 0 — live loops were kicked instead of dropped (phase-lock herd)", loopsAfter)
+	}
+
+	pw.syncSensors(ctx) // the immediate pass the drop requested
+
+	pw.mu.Lock()
+	respawned := len(pw.loops)
+	pw.mu.Unlock()
+	if respawned != len(ids) {
+		t.Fatalf("respawned loops = %d, want %d", respawned, len(ids))
+	}
+}
+
+// TestBulkResumeDropsStateForFreshRespawn (C4): SetPausedMany's resume must
+// delete the pw.sensors entry alongside the loop, mirroring Restart and the
+// sync-paused drop. A lingering ProbeState keeps its buffered kick, which
+// SetPaused fills and the respawned loop consumes on its first select —
+// probing immediately and re-creating the phase-lock the loop-drop exists to
+// prevent. Dropping the state forces a fresh ProbeState (empty kick) so the
+// respawn-cap stagger holds. TestBulkResumeDropsLoopsForCappedRespawn only
+// counts loops, so it stays green while the state lingers — this pin is the
+// discriminator.
+// History: docs/DECISIONS.md -> c4-bulkresume-state-lingering
+func TestBulkResumeDropsStateForFreshRespawn(t *testing.T) {
+	db := newTestDB(t)
+	ids := []string{"c4-bulk-a", "c4-bulk-b", "c4-bulk-c"}
+	for _, id := range ids {
+		if _, err := db.Exec(`INSERT INTO sensors (id, name, target, type, interval_s, timeout_ms, loss_warn, down_after, spike_mult, state, status, created_at)
+			VALUES (?, ?, '127.0.0.1', 'icmp', 60, 200, 25, 2, 3, 'active', 'up', ?)`,
+			id, id, time.Now().UTC().Format(time.RFC3339Nano)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	pw := NewProbeWorker(db)
+	pw.probe = func(ctx context.Context, probeType, target string, timeout time.Duration) probeOutcome {
+		return probeOutcome{lost: true}
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	pw.syncSensors(ctx) // live loops + states
+
+	pw.mu.Lock()
+	if len(pw.sensors) != len(ids) {
+		pw.mu.Unlock()
+		t.Fatalf("seeded states = %d, want %d", len(pw.sensors), len(ids))
+	}
+	pw.mu.Unlock()
+
+	pw.SetPausedMany(ids, false)
+
+	pw.mu.Lock()
+	statesAfter := 0
+	for _, id := range ids {
+		if _, ok := pw.sensors[id]; ok {
+			statesAfter++
+		}
+	}
+	pw.mu.Unlock()
+	if statesAfter != 0 {
+		t.Fatalf("states after bulk resume = %d, want 0 — the state lingered and its stale kick would phase-lock the respawn", statesAfter)
+	}
+
+	pw.syncSensors(ctx) // the immediate pass the drop requested
+	pw.mu.Lock()
+	respawned := len(pw.loops)
+	pw.mu.Unlock()
+	if respawned != len(ids) {
+		t.Fatalf("respawned loops = %d, want %d", respawned, len(ids))
 	}
 }
