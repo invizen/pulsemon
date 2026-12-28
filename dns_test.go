@@ -349,6 +349,40 @@ func TestProbeDNSTCPFallback(t *testing.T) {
 	}
 }
 
+// TestDNSAnswerExactAddress pins the dns-answer-exact-address fix: an A/AAAA
+// expected that is a full IP must match only an exact parsed address — the
+// substring match let "192.168.1.7" accept "192.168.1.70" (a false-up on a
+// resolver returning the wrong host). TXT and partial values keep substring.
+// History: docs/DECISIONS.md → dns-answer-exact-address
+func TestDNSAnswerExactAddress(t *testing.T) {
+	// The defect: substring matching accepts a longer address.
+	if dnsAnswerContains([]string{"192.168.1.70"}, "192.168.1.7", "A") {
+		t.Fatal("A answer 192.168.1.70 must not match expected 192.168.1.7 (substring false-up)")
+	}
+	// Exact match is accepted, among other answers.
+	if !dnsAnswerContains([]string{"10.0.0.5", "192.168.1.7"}, "192.168.1.7", "A") {
+		t.Fatal("exact A match must be accepted")
+	}
+	// AAAA is exact too.
+	if dnsAnswerContains([]string{"2001:db8::1"}, "2001:db8::10", "AAAA") {
+		t.Fatal("AAAA answer must not match a different address by substring")
+	}
+	// TXT keeps substring matching.
+	if !dnsAnswerContains([]string{"v=spf1 include:_spf.example.com"}, "include:_spf.example", "TXT") {
+		t.Fatal("TXT substring match must be accepted")
+	}
+	// A partial address does not parse, so it stays a substring (existing
+	// sensors that rely on prefix matching keep working).
+	if !dnsAnswerContains([]string{"192.168.1.70"}, "192.168.1.", "A") {
+		t.Fatal("partial address must still substring-match")
+	}
+	// End-to-end: a resolver returning the wrong host is a loss.
+	f := startFakeCheckDNS(t, map[uint16][]string{1: {"192.168.1.70"}}, false)
+	if r := probeDNS(context.Background(), f.addr(), "example.com", "A", "192.168.1.7", 2*time.Second); !r.Lost {
+		t.Fatal("A expected 192.168.1.7 with answer 192.168.1.70: want lost (false-up)")
+	}
+}
+
 // ---- consolidated from dns_target_bound_test.go ----
 func TestSensorSpecDNSTargetBound(t *testing.T) {
 	// Oversized dns target rejected (was unbounded; echoed on every poll).

@@ -11961,3 +11961,22 @@ dropCanaryUntold clears), TestCanaryUntoldRecoveryOwesNoCard (marked recovery
 fires no card; unmarked positive control fires). Sabotage-verified: reverting
 the doProbe gate → the recovery pin reds; reverting the mark-set arm → both
 pins red; tree MD5-verified restored.
+
+## dns-answer-exact-address (dns.go, 2026-12-28)
+
+**Decision:** dnsAnswerContains matches an A/AAAA expected that parses as a
+full IP address by exact parsed-address comparison (netip.ParseAddr on both
+sides), not substring. TXT, and any expected that does not parse (a partial
+value such as "192.168.1."), keep substring matching. Narrows the dns-sensor
+decision's "contain" rule: it holds for TXT and partial values, but a full IP
+must match exactly.
+
+**Why:** substring matching let "192.168.1.7" accept "192.168.1.70" — a
+resolver returning the wrong host read as healthy (false-up), the exact
+placeholder shape the form suggests.
+
+**Pinned by:** TestDNSAnswerExactAddress (192.168.1.7 does not match
+192.168.1.70; exact match accepted; AAAA exact; TXT substring; partial stays
+substring; end-to-end wrong-host answer is a loss). Sabotage-verified:
+reverting the exact comparison to a substring check reds the defect
+assertion; tree MD5-verified restored.

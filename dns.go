@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/netip"
 	"strings"
 	"time"
 
@@ -106,7 +107,7 @@ func probeDNS(ctx context.Context, server, name, qtype, expected string, timeout
 		return dnsProbeResult{Elapsed: time.Since(start), Lost: true,
 			Err: errors.New("dns query returned no answer records")}
 	}
-	if expected != "" && !dnsAnswerContains(answers, expected) {
+	if expected != "" && !dnsAnswerContains(answers, expected, qtype) {
 		return dnsProbeResult{Elapsed: time.Since(start), Lost: true, IP: firstAnswer(qtype, answers),
 			Err: fmt.Errorf("dns answer did not contain %q", expected)}
 	}
@@ -225,10 +226,24 @@ func dnsServerAddr(server string) (string, error) {
 	return net.JoinHostPort(host, port), nil
 }
 
-// dnsAnswerContains reports whether any answer contains expected as a
-// case-insensitive substring. IPs are digit/dot/hex strings, so the
-// case fold is a no-op there and a real match for TXT payloads.
-func dnsAnswerContains(answers []string, expected string) bool {
+// dnsAnswerContains reports whether any answer matches expected. For A/AAAA
+// queries whose expected value is a full IP address the match is an exact
+// parsed-address comparison: a substring match would let "192.168.1.7" accept
+// "192.168.1.70", a false-up on a resolver returning the wrong host. TXT keeps
+// substring matching, and a partial value such as "192.168.1." does not parse
+// as an address, so it (and any non-address expected) stays a substring.
+// History: docs/DECISIONS.md → dns-answer-exact-address
+func dnsAnswerContains(answers []string, expected, qtype string) bool {
+	if qtype != "TXT" {
+		if want, err := netip.ParseAddr(expected); err == nil {
+			for _, a := range answers {
+				if got, err := netip.ParseAddr(a); err == nil && got == want {
+					return true
+				}
+			}
+			return false
+		}
+	}
 	needle := strings.ToLower(expected)
 	for _, a := range answers {
 		if strings.Contains(strings.ToLower(a), needle) {
