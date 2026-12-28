@@ -11999,3 +11999,21 @@ DNS moved) read as UP forever.
 **Pinned by:** TestHTTPFreshDialForcesFreshConn (two within-window probes reuse
 one conn; a stale dial forces a second). Sabotage-verified: reverting the gate
 to a bare Do reds the fresh-dial assertion; tree MD5-verified restored.
+
+## redirect-expected-status-stop (http.go, 2026-12-28)
+
+**Decision:** an expected status that IS a redirect (e.g. 302) is judged, not
+followed. probeHTTPChecked stashes the parsed expected-statuses allowlist in
+the request context; CheckRedirect returns ErrUseLastResponse when the redirect
+response's status is in that list, so the 3xx is kept for httpStatusUp instead
+of the client riding to the destination. A non-3xx expectation is unaffected
+(the redirect is followed as before).
+
+**Why:** parseExpectedStatuses accepts 100-599, so a user can set 302, but
+CheckRedirect always followed — the probe judged the destination's status and
+the expected 3xx never matched (a false-down on a legitimate redirect).
+
+**Pinned by:** TestExpectedRedirectStatusIsJudged (expected 302 judged UP with
+the destination never fetched; positive control: expected 200 still follows).
+Sabotage-verified: removing the CheckRedirect stop reds the defect case; tree
+MD5-verified restored.

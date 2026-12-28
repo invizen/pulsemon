@@ -246,6 +246,13 @@ type redirectPins struct {
 // pinsKey is the context key for *redirectPins.
 type pinsKey struct{}
 
+// expectedStatusesKey carries the parsed expected-statuses allowlist as a
+// context VALUE so CheckRedirect can stop following a redirect whose status
+// the operator explicitly expects (e.g. 302). Without it the client rides to
+// the destination and judges the final status, so an expected 3xx never
+// matches. History: docs/DECISIONS.md → redirect-expected-status-stop
+type expectedStatusesKey struct{}
+
 // tlsUserinfoKey is the context key for the bool "this probe's target URL
 // carries userinfo (https://user:pass@host)". probeHTTP sets it from the
 // parsed target; probeDialTLS reads it and passes it to verifyHTTPCert,
@@ -719,6 +726,20 @@ var httpClient = &http.Client{
 		// requests already made; the next one would be the (len+1)th.
 		if len(via) > maxHTTPRedirects {
 			return http.ErrUseLastResponse
+		}
+		// An expected status that IS a redirect (e.g. 302) must be judged,
+		// not followed: the operator asked for that status, so stop here and
+		// keep the 3xx response — its status is what httpStatusUp judges.
+		// req.Response is the redirect response net/http is about to follow.
+		// History: docs/DECISIONS.md → redirect-expected-status-stop
+		if req.Response != nil {
+			if want, _ := req.Context().Value(expectedStatusesKey{}).([]int); len(want) > 0 {
+				for _, n := range want {
+					if n == req.Response.StatusCode {
+						return http.ErrUseLastResponse
+					}
+				}
+			}
 		}
 		// Redirect census (see redirectCensusOn): one line per in-policy
 		// hop — from host, to host, hop number. Downgrade-refused hops are
@@ -1276,6 +1297,13 @@ func probeHTTPChecked(ctx context.Context, target string, timeout time.Duration,
 	// its hostname for SNI and cert verification. A fresh map per probe so
 	// pins never leak across sensors.
 	ctx = context.WithValue(ctx, pinsKey{}, &redirectPins{m: make(map[string][]net.IP)})
+	// Stash the expected-statuses allowlist so CheckRedirect can stop
+	// following a redirect whose status the operator explicitly expects (e.g.
+	// 302) and judge it instead of riding to the destination. History:
+	// docs/DECISIONS.md → redirect-expected-status-stop
+	if allow, aerr := parseExpectedStatuses(checks.ExpectedStatuses); aerr == nil && len(allow) > 0 {
+		ctx = context.WithValue(ctx, expectedStatusesKey{}, allow)
+	}
 	// the per-probe timeout rides as a context VALUE — the transport
 	// strips the request deadline from the dial context, values survive
 	// the strip, so this is how dialWithProbeTimeout bounds each dial to

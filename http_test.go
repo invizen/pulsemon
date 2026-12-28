@@ -3733,3 +3733,54 @@ func TestRedirectCensusGated(t *testing.T) {
 		t.Fatalf("census logged with census OFF: %q", s)
 	}
 }
+
+// TestExpectedRedirectStatusIsJudged pins the redirect-expected-status-stop
+// fix: an expected status that IS a redirect (e.g. 302) must be judged, not
+// followed. Without it the client rides to the destination and httpStatusUp
+// judges the final status, so an expected 3xx never matches. The positive
+// control proves a non-3xx expectation still follows the redirect.
+// History: docs/DECISIONS.md → redirect-expected-status-stop
+func TestExpectedRedirectStatusIsJudged(t *testing.T) {
+	newSrv := func() (*httptest.Server, *atomic.Int32) {
+		var hits atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/redirect" {
+				http.Redirect(w, r, "/final", http.StatusFound) // 302 -> /final
+				return
+			}
+			hits.Add(1)
+			_, _ = w.Write([]byte("ok")) // /final -> 200
+		}))
+		t.Cleanup(srv.Close)
+		return srv, &hits
+	}
+	ct := newCertTracker()
+	ctx := context.Background()
+
+	// Defect case: expected 302 must be judged, not followed to the 200.
+	srv, hits := newSrv()
+	res := probeHTTPChecked(ctx, srv.URL+"/redirect", 5*time.Second, ct, httpChecks{ExpectedStatuses: "302"})
+	if res.Lost {
+		t.Fatalf("expected 302 judged DOWN: %+v", res)
+	}
+	if res.Status == nil || *res.Status != 302 {
+		t.Fatalf("expected status 302, got %v", res.Status)
+	}
+	if hits.Load() != 0 {
+		t.Fatalf("destination fetched %d times; the expected 302 must stop the redirect", hits.Load())
+	}
+
+	// Positive control: expected 200 (not a 3xx) -> the redirect is followed
+	// and the final 200 is judged.
+	srv2, hits2 := newSrv()
+	res2 := probeHTTPChecked(ctx, srv2.URL+"/redirect", 5*time.Second, ct, httpChecks{ExpectedStatuses: "200"})
+	if res2.Lost {
+		t.Fatalf("expected 200 judged DOWN after following redirect: %+v", res2)
+	}
+	if res2.Status == nil || *res2.Status != 200 {
+		t.Fatalf("expected final status 200, got %v", res2.Status)
+	}
+	if hits2.Load() != 1 {
+		t.Fatalf("destination fetched %d times; expected 200 must follow the redirect", hits2.Load())
+	}
+}
