@@ -865,17 +865,68 @@ type certTracker struct {
 	notAfter  map[string]time.Time
 	lastPrune time.Time
 	freshness time.Duration
+	// dialTimes is the plain-HTTP analogue of readTimes: when each http host's
+	// connection was last freshly dialed, so a pooled conn cannot hide a dead
+	// listener indefinitely. Separate map so the cert keys (readTimes/notAfter)
+	// stay clean; pruned on the same freshness window.
+	// History: docs/DECISIONS.md → http-fresh-dial
+	dialTimes     map[string]time.Time
+	dialLastPrune time.Time
 }
 
 func newCertTracker() *certTracker {
 	return &certTracker{
 		readTimes: make(map[string]time.Time),
 		notAfter:  make(map[string]time.Time),
+		dialTimes: make(map[string]time.Time),
 		freshness: 10 * time.Minute,
 	}
 }
 
 var defaultCert = newCertTracker()
+
+// dialStale reports whether a plain-HTTP host's connection is old enough to
+// force a fresh dial — the http analogue of the cert freshness gate. A host
+// seen for the first time is stamped and reported NOT stale (normal pool
+// reuse is kept); afterwards it is stale once the last fresh dial is older
+// than freshness. The caller must stampDial after a SUCCESSFUL forced dial, so
+// a failed fresh dial keeps forcing fresh dials until the service returns.
+// History: docs/DECISIONS.md → http-fresh-dial
+func (c *certTracker) dialStale(key string) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	now := time.Now()
+	if c.dialTimes == nil {
+		c.dialTimes = map[string]time.Time{}
+	}
+	last, ok := c.dialTimes[key]
+	if !ok {
+		c.dialTimes[key] = now
+		return false
+	}
+	return now.Sub(last) > c.freshness
+}
+
+// stampDial records a successful fresh dial for key and prunes entries older
+// than the freshness window on the same cadence readTimes uses.
+// History: docs/DECISIONS.md → http-fresh-dial
+func (c *certTracker) stampDial(key string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	now := time.Now()
+	if c.dialTimes == nil {
+		c.dialTimes = map[string]time.Time{}
+	}
+	c.dialTimes[key] = now
+	if now.Sub(c.dialLastPrune) > c.freshness {
+		c.dialLastPrune = now
+		for k, v := range c.dialTimes {
+			if now.Sub(v) > c.freshness {
+				delete(c.dialTimes, k)
+			}
+		}
+	}
+}
 
 // certVerifyError is a TLS verification failure carrying the leaf
 // certificate that failed. verifyHTTPCert now runs inside probeDialTLS
@@ -1355,8 +1406,22 @@ func probeHTTPChecked(ctx context.Context, target string, timeout time.Duration,
 			req.Close = true
 		}
 	}
+	// A plain-HTTP host gets the same freshness rule the cert tracker applies
+	// to HTTPS: force a fresh connection once the last fresh dial is older than
+	// the window, so a pooled conn cannot hide a dead listener (new dials
+	// refused, a firewall blocking only new conns, DNS moved). Stamp only on a
+	// successful forced dial, so a failed fresh dial keeps forcing until the
+	// service returns. History: docs/DECISIONS.md → http-fresh-dial
+	forceFreshDial := false
+	if req.URL.Scheme == "http" && cert.dialStale(certHostKey(req.URL)) {
+		forceFreshDial = true
+		req.Close = true
+	}
 	start := time.Now()
 	resp, err := httpClient.Do(req)
+	if err == nil && forceFreshDial {
+		cert.stampDial(certHostKey(req.URL))
+	}
 	el := time.Since(start)
 	// Reported RTT = final-connection-established (GotConn) -> response
 	// headers. The DNS/TCP/TLS cost before connAt is the probe's own

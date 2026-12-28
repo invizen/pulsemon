@@ -11980,3 +11980,22 @@ placeholder shape the form suggests.
 substring; end-to-end wrong-host answer is a loss). Sabotage-verified:
 reverting the exact comparison to a substring check reds the defect
 assertion; tree MD5-verified restored.
+
+## http-fresh-dial (http.go, 2026-12-28)
+
+**Decision:** plain-HTTP probes get the same freshness rule the cert tracker
+applies to HTTPS: once the last fresh dial for a host is older than the
+10-minute window, the probe forces a fresh connection (req.Close routes to the
+non-pooled transport). certTracker gains dialTimes/stampDial — its own map, so
+the cert keys (readTimes/notAfter) stay clean — pruned on the same window.
+Stamp only on a successful forced dial, so a failed fresh dial keeps forcing
+fresh dials until the service returns.
+
+**Why:** plain HTTP had no such limit; while the interval is shorter than the
+idle timeouts the same pooled conn is reused indefinitely, so a listener that
+refuses NEW conns while old ones survive (or a firewall blocking new conns, or
+DNS moved) read as UP forever.
+
+**Pinned by:** TestHTTPFreshDialForcesFreshConn (two within-window probes reuse
+one conn; a stale dial forces a second). Sabotage-verified: reverting the gate
+to a bare Do reds the fresh-dial assertion; tree MD5-verified restored.

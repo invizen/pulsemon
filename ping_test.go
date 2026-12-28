@@ -1801,6 +1801,58 @@ func TestExpiredCachedNotAfterForcesFreshDial(t *testing.T) {
 	}
 }
 
+// TestHTTPFreshDialForcesFreshConn pins the http-fresh-dial fix: a plain-HTTP
+// sensor gets the same 10-minute freshness rule HTTPS certs get, so a pooled
+// conn cannot hide a dead listener. Two within-window probes must reuse ONE
+// connection; after the last fresh dial goes stale, the next probe must dial
+// fresh (a second connection). The defect: plain HTTP reused the pooled conn
+// indefinitely, reading UP while fresh dials were refused.
+// History: docs/DECISIONS.md → http-fresh-dial
+func TestHTTPFreshDialForcesFreshConn(t *testing.T) {
+	ct := newCertTracker()
+	ct.freshness = time.Second // shrink the window so the test is self-contained
+	var mu sync.Mutex
+	seen := map[string]bool{}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		seen[r.RemoteAddr] = true
+		mu.Unlock()
+		_, _ = w.Write([]byte("ok"))
+	}))
+	defer srv.Close()
+	t.Cleanup(func() {
+		httpClient.Transport.(uaRoundTripper).base.(*http.Transport).CloseIdleConnections()
+	})
+	ctx := context.Background()
+	// Probe 1 dials + pools; probe 2 reuses the pooled conn (still one conn).
+	for i := 0; i < 2; i++ {
+		if res := probeHTTP(ctx, srv.URL, 5*time.Second, ct); res.Lost {
+			t.Fatalf("probe %d lost: %+v", i+1, res)
+		}
+	}
+	mu.Lock()
+	n := len(seen)
+	mu.Unlock()
+	if n != 1 {
+		t.Fatalf("server saw %d conns over 2 within-window probes, want 1 (pool reuse)", n)
+	}
+	// Age the last fresh dial past the window -> the next probe forces fresh.
+	ct.mu.Lock()
+	for k := range ct.dialTimes {
+		ct.dialTimes[k] = time.Now().Add(-2 * time.Second)
+	}
+	ct.mu.Unlock()
+	if res := probeHTTP(ctx, srv.URL, 5*time.Second, ct); res.Lost {
+		t.Fatalf("probe 3 lost: %+v", res)
+	}
+	mu.Lock()
+	n = len(seen)
+	mu.Unlock()
+	if n != 2 {
+		t.Fatalf("server saw %d conns, want 2 (a stale plain-HTTP dial must force a fresh conn)", n)
+	}
+}
+
 // ---- consolidated from ping_cancel_test.go ----
 func TestPingHostCancelledCtxNotBroken(t *testing.T) {
 	orig := newEngineSeam
