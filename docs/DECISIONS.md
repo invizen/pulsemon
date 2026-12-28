@@ -12017,3 +12017,21 @@ the expected 3xx never matched (a false-down on a legitimate redirect).
 the destination never fetched; positive control: expected 200 still follows).
 Sabotage-verified: removing the CheckRedirect stop reds the defect case; tree
 MD5-verified restored.
+
+## dns-wire-exchange-cancel (dns.go, 2026-12-28)
+
+**Decision:** dnsWireExchange registers a `context.AfterFunc` that sets an
+immediate socket deadline when the probe context terminates, so a bare
+cancellation interrupts a waiting read — not just a context deadline.
+
+**Why:** only the ctx deadline was applied to the socket, so cancelling the
+probe context (edit, delete, shutdown) left the read parked until the
+sensor timeout (up to 30s), past the 10s shutdown budget — the database
+could close while a DNS probe was still running. An HTTP probe returned
+at 200ms on the same cancel; the DNS probe waited 5s.
+
+**Pinned by:** TestDNSWireExchangeCancelAbortsRead (blackhole server:
+cancel at 200ms against a 5s deadline returns promptly; control arm:
+no cancel returns at the 500ms deadline). Sabotage-verified: removing
+the AfterFunc reds the defect arm on its own timing assertion; tree
+MD5-verified restored.

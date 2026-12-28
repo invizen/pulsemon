@@ -383,6 +383,58 @@ func TestDNSAnswerExactAddress(t *testing.T) {
 	}
 }
 
+// TestDNSWireExchangeCancelAbortsRead pins the dns-wire-exchange-cancel
+// fix: a bare context cancellation must interrupt a waiting read, not
+// just a deadline. A blackhole server (reads datagrams, never replies)
+// against a 5s deadline returns at ~200ms once cancelled; without the
+// AfterFunc the read waits out the full 5s deadline. The control arm
+// proves the deadline path itself is intact (no cancel → returns at
+// the 500ms deadline, not instantly).
+// History: docs/DECISIONS.md → dns-wire-exchange-cancel
+func TestDNSWireExchangeCancelAbortsRead(t *testing.T) {
+	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("blackhole DNS listen: %v", err)
+	}
+	defer pc.Close()
+	go func() {
+		buf := make([]byte, 4096)
+		for {
+			if _, _, err := pc.ReadFrom(buf); err != nil {
+				return
+			}
+		}
+	}()
+	addr := pc.LocalAddr().String()
+
+	// Defect arm: cancel at 200ms against a 5s deadline.
+	ctx, cancel := context.WithCancel(context.Background())
+	go func() {
+		time.Sleep(200 * time.Millisecond)
+		cancel()
+	}()
+	start := time.Now()
+	r := probeDNS(ctx, addr, "example.com", "A", "", 5*time.Second)
+	elapsed := time.Since(start)
+	if !r.Lost {
+		t.Fatal("cancelled probe: want lost")
+	}
+	if elapsed > 2*time.Second {
+		t.Fatalf("cancelled DNS probe returned after %v, want prompt return (read waited out the 5s deadline)", elapsed)
+	}
+
+	// Control arm: no cancel — the deadline still bounds the read.
+	start = time.Now()
+	r = probeDNS(context.Background(), addr, "example.com", "A", "", 500*time.Millisecond)
+	elapsed = time.Since(start)
+	if !r.Lost {
+		t.Fatal("deadline probe: want lost")
+	}
+	if elapsed < 400*time.Millisecond || elapsed > 2*time.Second {
+		t.Fatalf("deadline probe returned after %v, want ~500ms (deadline path)", elapsed)
+	}
+}
+
 // ---- consolidated from dns_target_bound_test.go ----
 func TestSensorSpecDNSTargetBound(t *testing.T) {
 	// Oversized dns target rejected (was unbounded; echoed on every poll).

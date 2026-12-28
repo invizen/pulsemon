@@ -173,6 +173,13 @@ func dnsWireExchange(ctx context.Context, addr, network string, wire []byte) (*d
 	if d, ok := ctx.Deadline(); ok {
 		conn.SetDeadline(d)
 	}
+	// A bare cancellation must interrupt a waiting read, not just a
+	// deadline: edit/delete/shutdown cancel the probe ctx, and without
+	// this the read waits out the sensor timeout (up to 30s) against the
+	// 10s shutdown budget. AfterFunc fires on any ctx termination.
+	// History: docs/DECISIONS.md → dns-wire-exchange-cancel
+	stop := context.AfterFunc(ctx, func() { _ = conn.SetDeadline(time.Now()) })
+	defer stop()
 	if network == "tcp" {
 		var lb [2]byte
 		binary.BigEndian.PutUint16(lb[:], uint16(len(wire)))
