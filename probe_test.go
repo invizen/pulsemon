@@ -277,6 +277,44 @@ func TestDeriveStatus(t *testing.T) {
 	}
 }
 
+// TestDeriveStatusErrorAfterRaiseStaysError pins the error-after-raise fix:
+// raising down_after above a sensor's current loss run must not demote an
+// already-ERROR sensor to warning while its probes still fail. error ->
+// warning is an alertable "partial recovery", so the fall-through would tell
+// the user the host is partly back while every probe still fails. Once probes
+// succeed (consec == 0) the fast-recovery up-rule takes over. The control
+// proves the guard is scoped to lastStatus == "error": a non-error sensor
+// with the same raised down_after and loss run still reads warning.
+// History: docs/DECISIONS.md → error-after-raise-stays-error
+func TestDeriveStatusErrorAfterRaiseStaysError(t *testing.T) {
+	probeErrCount.Store(0)
+	db, err := store.NewStore(filepath.Join(t.TempDir(), "raise.db"))
+	if err != nil {
+		t.Fatalf("store.NewStore: %v", err)
+	}
+	defer db.Close()
+	if err := db.InitSchema(); err != nil {
+		t.Fatalf("InitSchema: %v", err)
+	}
+
+	// down_after raised to 5; the loss run is 3 (5 successes then 3 losses).
+	// Window (newest 8) = 5 good + 3 lost = 37.5% >= loss_warn 25.
+	rtt := append(f(10, 10, 10, 10, 10), nil, nil, nil)
+	pw := seedSensor(t, db, "raise-err", 25, 5, 3, rtt)
+	c := sensorConfig{id: "raise-err", sk: sensorSK(t, db, "raise-err"), lossWarn: 25, downAfter: 5}
+	if got := pw.deriveStatus(context.Background(), c, "error"); got != "error" {
+		t.Fatalf("ERROR sensor with down_after raised above the loss run = %q, want error (a demotion to warning is a false partial recovery)", got)
+	}
+
+	// Control: a NON-error sensor with the same raised down_after and loss
+	// run still reads warning — the guard must not over-apply.
+	pw2 := seedSensor(t, db, "raise-warn", 25, 5, 3, rtt)
+	c2 := sensorConfig{id: "raise-warn", sk: sensorSK(t, db, "raise-warn"), lossWarn: 25, downAfter: 5}
+	if got := pw2.deriveStatus(context.Background(), c2, "warning"); got != "warning" {
+		t.Fatalf("non-error sensor with raised down_after = %q, want warning (the guard must be scoped to lastStatus == error)", got)
+	}
+}
+
 // TestAlertPolicy locks which transitions send an alert: warning is
 // dashboard-only in BOTH directions (up<->warning flapping never alerts);
 // everything involving error alerts — into error, error->warning (partial

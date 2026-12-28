@@ -12107,3 +12107,22 @@ the pin cannot pass because the lock is never taken), then cancels the ctx
 so SetSettingCtx fails on cancellation; after canaryEnter returns
 persistMu must be acquirable. Sabotage-verified: removing the unlock reds
 the leak assertion; tree MD5-verified restored.
+
+## error-after-raise-stays-error (status.go, 2026-12-28)
+
+**Decision:** deriveStatus keeps an already-ERROR sensor in error while its
+probes still fail (`consec > 0 && lastStatus == "error"`), even when
+down_after was raised above the current loss run.
+
+**Why:** raising down_after above the loss run made `consec >= downAfter`
+fail, so the next failed probe fell through to the loss_warn gate and read
+warning. error -> warning is an alertable "partial recovery", so users were
+told a host was partly back while every probe still failed. Once probes
+succeed (consec == 0) the fast-recovery up-rule takes over, so recovery is
+unaffected. The guard is scoped to lastStatus == "error": a non-error sensor
+with the same raised down_after still reads warning.
+
+**Pinned by:** TestDeriveStatusErrorAfterRaiseStaysError (ERROR sensor,
+down_after raised above a 3-loss run, window 37.5% >= loss_warn → error;
+control: a non-error sensor with identical stats → warning). Sabotage-
+verified: removing the guard reds the demotion; tree MD5-verified restored.

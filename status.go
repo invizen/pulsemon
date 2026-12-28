@@ -171,13 +171,23 @@ func (pw *ProbeWorker) deriveStatus(ctx context.Context, c sensorConfig, lastSta
 		return "error"
 	}
 
-	// WARNING: loss% over the status window meets loss_warn. This is the
-	// SOLE warning gate: loss_warn is a real threshold, not a decoration.
-	// A sensor whose window loss is below it reads "up" even when the
-	// newest probe is a single loss — the LOSS metric and the red
-	// sparkline bar still show the blip. (A zeroed loss_warn — impossible
-	// via the API — meets this test for any loss, so a corrupted row
-	// degrades loudly rather than reading up while dropping packets.)
+	// A sensor already confirmed ERROR that is STILL dropping probes stays
+	// error even when down_after was raised above the current loss run:
+	// error -> warning is an alertable "partial recovery", so falling
+	// through to the warning gate here would tell the user the host is
+	// partly back while every probe still fails. Once probes succeed
+	// (consec == 0) the fast-recovery up-rule above takes over. Scoped to
+	// lastStatus == "error": a non-error sensor with the same raised
+	// down_after still reads warning.
+	// History: docs/DECISIONS.md → error-after-raise-stays-error
+	if consec > 0 && lastStatus == "error" {
+		return "error"
+	}
+
+	// WARNING: loss% over the status window meets loss_warn (the SOLE
+	// warning gate). A zeroed loss_warn — impossible via the API — meets
+	// this test for any loss, so a corrupted row degrades loudly rather
+	// than reading up while dropping packets.
 	if lossPct >= float64(c.lossWarn) {
 		return "warning"
 	}
