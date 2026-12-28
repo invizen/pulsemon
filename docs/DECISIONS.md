@@ -12087,3 +12087,23 @@ open (CI runners) the one-shot failure latches EngineDead() process-wide
 and every later unreachable-gateway pin reads reachable (four fast fails
 plus the snapshot-seam pin hanging to the 25m timeout). Both tests now
 stub the seam and drain the warm.
+
+## canary-enter-cancel-unlock (canary.go, 2026-12-28)
+
+**Decision:** canaryEnter's ctx-cancel early return releases `persistMu`
+before returning. The cancel window is tiny and shutdown-only today; the
+unlock is for the next caller that reaches this path.
+
+**Why:** persistMu is locked above the mute write and cw.mu is already
+released there. The early return skipped the unlock, so a later canaryExit
+would block forever on the mute write. [CONFLICTS:
+canary-persist-serialization] reconciled: the serialization decision
+holds; this exit path was simply missed — the lock is still taken and
+released on every other path, the cancelled-write path now joins them.
+
+**Pinned by:** TestCanaryEnterCancelReleasesPersistMu — a seam fires right
+before the mute write: it first asserts persistMu IS held there (control:
+the pin cannot pass because the lock is never taken), then cancels the ctx
+so SetSettingCtx fails on cancellation; after canaryEnter returns
+persistMu must be acquirable. Sabotage-verified: removing the unlock reds
+the leak assertion; tree MD5-verified restored.

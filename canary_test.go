@@ -1293,6 +1293,52 @@ func TestCanaryPersistSerialization(t *testing.T) {
 	}
 }
 
+// TestCanaryEnterCancelReleasesPersistMu pins the canary-enter-cancel-unlock
+// fix: the ctx-cancel early return in canaryEnter must release persistMu, or
+// a later canaryExit blocks forever on the mute write. The seam fires right
+// before the mute write: it first asserts persistMu IS held there (the
+// control — the pin cannot pass because the lock is never taken), then
+// cancels the ctx so SetSettingCtx fails on cancellation. After canaryEnter
+// returns, persistMu must be acquirable.
+// History: docs/DECISIONS.md → canary-enter-cancel-unlock
+func TestCanaryEnterCancelReleasesPersistMu(t *testing.T) {
+	f := newCanaryFixture(t, true)
+	cw := &f.pw.canary
+	t.Cleanup(func() { canaryEnterPersistHook = nil })
+
+	// Prime: path-down committed, entry epoch known.
+	f.pw.canary.mu.Lock()
+	f.pw.canary.down = true
+	f.pw.canary.epoch = 1
+	f.pw.canary.mu.Unlock()
+
+	var heldDuringEnter bool
+	cancelCtx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	canaryEnterPersistHook = func() {
+		// Mid-enter, before the mute write: persistMu MUST be held by
+		// canaryEnter. TryLock returns false while it is held (we did not
+		// acquire, so no Unlock); a true result means canaryEnter never
+		// took it — unlock to restore state and fail the control.
+		if cw.persistMu.TryLock() {
+			cw.persistMu.Unlock()
+			heldDuringEnter = false
+		} else {
+			heldDuringEnter = true
+		}
+		cancel() // SetSettingCtx must fail on this cancellation
+	}
+	f.pw.canaryEnter(cancelCtx, 1)
+
+	if !heldDuringEnter {
+		t.Fatal("canaryEnter did not hold persistMu before the mute write: the control is invalid — the pin could pass because the lock is never taken")
+	}
+	if !cw.persistMu.TryLock() {
+		t.Fatal("ctx-cancel early return leaked persistMu: a later canaryExit would block forever on the mute write")
+	}
+	cw.persistMu.Unlock()
+}
+
 // ---- consolidated from canary_blind_test.go ----
 // canary_blind_test.go — pins for the latched-state blind verdict (CRIT-1):
 // a gateway that never answered ICMP must not swallow the outage card, and

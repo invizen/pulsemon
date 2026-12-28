@@ -131,6 +131,13 @@ var (
 	// (same discipline as the getAllSettingsCtx seam: testability, not
 	// behavior). Production: nil.
 	canaryClearSilentSeam func(pw *ProbeWorker) error
+	// canaryEnterPersistHook fires inside canaryEnter right before the
+	// canary_silent mute write, after the re-check under both locks: a
+	// pin cancels the ctx there so SetSettingCtx fails with a live-vs-
+	// cancelled boundary and the persistMu unlock on that path is
+	// observable. Production: nil.
+	// History: docs/DECISIONS.md → canary-enter-cancel-unlock
+	canaryEnterPersistHook func()
 )
 
 // canaryPingFunc is the test seam for one gateway ping.
@@ -586,9 +593,19 @@ func (pw *ProbeWorker) canaryEnter(ctx context.Context, myEpoch uint64) {
 		return // superseded before the mute write landed
 	}
 	cw.mu.Unlock()
+	if canaryEnterPersistHook != nil {
+		canaryEnterPersistHook()
+	}
 	if pw.db != nil {
 		if err := pw.db.SetSettingCtx(ctx, canarySilentSetting, "1"); err != nil {
 			if ctx.Err() != nil {
+				// persistMu is held (locked above) and cw.mu was already
+				// released: unlock before returning, or a later canaryExit
+				// blocks forever on the mute write. The ctx-cancel window
+				// is tiny and shutdown-only today; the unlock is for the
+				// next caller that reaches this path.
+				// History: docs/DECISIONS.md → canary-enter-cancel-unlock
+				cw.persistMu.Unlock()
 				return
 			}
 			log.Printf("canary: failed to set %s: %v", canarySilentSetting, err)
