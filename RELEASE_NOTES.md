@@ -1,3 +1,27 @@
+# pulsemon v1.6.6
+
+## What's new
+
+### Probe correctness
+- A sensor that is still failing stays in **error** — raising `down_after` above the current loss run no longer demotes it to "warning" and reports the host as partly back while every probe fails.
+- Clearing a sensor's history now also clears the stale failure reason, so the card stops showing the pre-clear error.
+- The gateway canary **warms a new `canary_target`** the moment it is saved, so the first path-drop after a change has reached-evidence instead of one alert per sensor.
+- Recovery cards are no longer sent for outages that path-down already swallowed.
+- DNS expected answers (A/AAAA) match by **exact address**, not substring; DNS reads are interruptible on cancel.
+
+### HTTP
+- HTTP seeds the stale-DNS cache on dial and reserves half the timeout budget when a cached answer exists.
+- Plain-HTTP sensors force a fresh connection past the freshness window.
+- HTTP judges an expected redirect status instead of following it.
+
+### Security
+- Failure reasons (`last_error`) now **redact target credentials** — a stored `user:pass@host` no longer leaks into cards or logs; DNS failures are named explicitly.
+
+### Docs and assets
+- README refreshed (DNS sensor type, HTTP checks, Windows install, API + layout); the brand archive carries the current icon set.
+
+Twenty commits of probe, canary, and HTTP hardening — the fleet keeps its pulse.
+
 # pulsemon v1.6.5
 
 ## What's new
