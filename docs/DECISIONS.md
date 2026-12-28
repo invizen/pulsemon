@@ -12078,3 +12078,12 @@ the new target must still answer before reached-evidence latches for it.
 drain the alert goroutine, assert the ping hit the NEW target — control:
 not the old one or the derived default). Sabotage-verified: removing the
 warm reds "did not warm"; tree MD5-verified restored.
+
+**Follow-up (CI red on 0afb368d, same day):** the warm runs on EVERY valid
+canary_target PUT, so the settings-PUT pins must stub pw.canaryPing —
+TestCanaryTargetSettingPut and TestCanaryTargetTrimMappedVisible built
+unstubbed workers, so the warm reached the real engine; where ICMP cannot
+open (CI runners) the one-shot failure latches EngineDead() process-wide
+and every later unreachable-gateway pin reads reachable (four fast fails
+plus the snapshot-seam pin hanging to the 25m timeout). Both tests now
+stub the seam and drain the warm.

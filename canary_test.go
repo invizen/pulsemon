@@ -511,7 +511,15 @@ func TestCanaryTargetSettingPut(t *testing.T) {
 	if err := db.SetSetting("auth_bootstrapped", "1"); err != nil {
 		t.Fatal(err)
 	}
-	srv := NewServer(db, NewProbeWorker(db))
+	// The valid PUT below warms the new target off the request path
+	// (canary-warm-on-target-change): stub the ping seam so the warm
+	// cannot reach the real engine — where ICMP cannot open (CI
+	// runners) the one-shot failure latches EngineDead() process-wide
+	// and every later unreachable-gateway pin reads reachable.
+	pw := NewProbeWorker(db)
+	t.Cleanup(pw.stopCancel)
+	pw.canaryPing = func(ctx context.Context, ip net.IP) bool { return true }
+	srv := NewServer(db, pw)
 	httpSrv := httptest.NewServer(srv.authGate())
 	defer httpSrv.Close()
 
@@ -546,6 +554,7 @@ func TestCanaryTargetSettingPut(t *testing.T) {
 	if got := db.GetSetting("canary_target"); got != "10.0.0.1" {
 		t.Fatalf("canary_target = %q, want 10.0.0.1", got)
 	}
+	pw.DrainAlerts(2 * time.Second) // join the warm before the DB closes
 }
 
 // TestCanaryTargetChangeWarmsNewTarget pins the canary-warm-on-target-change

@@ -1995,7 +1995,14 @@ func TestCanaryTargetTrimMappedVisible(t *testing.T) {
 	if err := db.SetSetting("auth_bootstrapped", "1"); err != nil {
 		t.Fatal(err)
 	}
-	srv := NewServer(db, NewProbeWorker(db))
+	// The valid PUT below warms the new target off the request path
+	// (canary-warm-on-target-change): stub the ping seam so the warm
+	// cannot reach the real engine and latch EngineDead() for the
+	// rest of the suite on a runner where ICMP cannot open.
+	pw := NewProbeWorker(db)
+	t.Cleanup(pw.stopCancel)
+	pw.canaryPing = func(ctx context.Context, ip net.IP) bool { return true }
+	srv := NewServer(db, pw)
 	httpSrv := httptest.NewServer(srv.authGate())
 	defer httpSrv.Close()
 
@@ -2025,6 +2032,7 @@ func TestCanaryTargetTrimMappedVisible(t *testing.T) {
 	if got := db.GetSetting("canary_target"); got != "10.0.0.1" {
 		t.Fatalf("stored canary_target = %q, want the trimmed form", got)
 	}
+	pw.DrainAlerts(2 * time.Second) // join the warm before the DB closes
 	// Read-back: the GET payload carries it (was write-only).
 	payload, err := srv.settingsPayload(context.Background())
 	if err != nil {
