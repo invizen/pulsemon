@@ -12059,3 +12059,22 @@ cancel inside the check via the ping seam → card fires) +
 TestDoProbeShutdownDuringGatewayCheckDropsCard (control: stopCtx cancel
 → card still suppressed, the arm is narrowed not removed).
 Sabotage-verified: reverting to `ctx.Err()` reds the edit pin.
+
+## canary-warm-on-target-change (api_settings.go, 2026-12-28)
+
+**Decision:** a PUT /api/settings that changes canary_target warms the new
+target immediately (off the request path, via the alert goroutine), so the
+first path-drop after the change has reached-evidence.
+
+**Why:** path-down needs proof the gateway answered (the reached-IP gate).
+After the target changes, nothing pinged the new one until a sensor failed
+or the process restarted — so a first path-drop gave one alert per sensor
+instead of a path-down. The warm pings once via canaryWarm; it is a no-op
+for "" (auto-derive) and "off". [CONFLICTS: canary-reached-ip-binding]
+reconciled: the binding decision holds — the warm only supplies the probe,
+the new target must still answer before reached-evidence latches for it.
+
+**Pinned by:** TestCanaryTargetChangeWarmsNewTarget (PUT a new canary_target,
+drain the alert goroutine, assert the ping hit the NEW target — control:
+not the old one or the derived default). Sabotage-verified: removing the
+warm reds "did not warm"; tree MD5-verified restored.

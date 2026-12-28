@@ -723,6 +723,19 @@ func (s *Server) handleSettingsPut(w http.ResponseWriter, r *http.Request) {
 	// committed atomically with the settings — snapshot swap,
 	// pause flags, alert-state reset, in the transition's order.
 	s.applyMaintenanceEffects(maintRes)
+	// A new canary_target must be proven reachable before it can gate
+	// path-down. Warm the (new) target now, off the request path via the
+	// alert goroutine, so the first sensor failure after the change has
+	// reached-evidence instead of one alert per sensor. canaryWarm reads
+	// the setting from the committed row and pings once; it is a no-op for
+	// "" (auto-derive) and "off". Compatible with the reached-IP binding:
+	// the new target must still answer before it counts.
+	// History: docs/DECISIONS.md → canary-warm-on-target-change
+	if req.CanaryTarget != nil {
+		s.probeWorker.launchAlert(func() {
+			s.probeWorker.canaryWarm(s.probeWorker.stopCtx)
+		})
+	}
 	echo, err := s.settingsPayload(r.Context())
 	if err != nil {
 		// The save committed; only the read-back echo failed. Say so with

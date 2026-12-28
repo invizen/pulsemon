@@ -548,6 +548,61 @@ func TestCanaryTargetSettingPut(t *testing.T) {
 	}
 }
 
+// TestCanaryTargetChangeWarmsNewTarget pins the canary-warm-on-target-change
+// fix: a PUT that changes canary_target must ping the NEW target right away
+// (off the request path via the alert goroutine), so the first path-drop
+// after the change has reached-evidence instead of one alert per sensor.
+// Without the warm, nothing pings the new target until a sensor fails or the
+// process restarts. The control asserts the ping hit the NEW target (read
+// from the committed row), not the old one or the derived default route.
+// History: docs/DECISIONS.md → canary-warm-on-target-change
+func TestCanaryTargetChangeWarmsNewTarget(t *testing.T) {
+	db := fcDB(t)
+	if err := db.SetSetting("auth_bootstrapped", "1"); err != nil {
+		t.Fatal(err)
+	}
+	pw := NewProbeWorker(db)
+	t.Cleanup(pw.stopCancel)
+	var mu sync.Mutex
+	var pinged []string
+	pw.canaryGw = func() (net.IP, error) { return net.ParseIP("192.168.1.1"), nil }
+	pw.canaryPing = func(ctx context.Context, ip net.IP) bool {
+		mu.Lock()
+		pinged = append(pinged, ip.String())
+		mu.Unlock()
+		return true
+	}
+	srv := NewServer(db, pw)
+	httpSrv := httptest.NewServer(srv.authGate())
+	defer httpSrv.Close()
+
+	req, _ := http.NewRequest(http.MethodPut, httpSrv.URL+"/api/settings",
+		strings.NewReader(`{"canary_target":"10.0.0.1"}`))
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want 200", resp.StatusCode)
+	}
+
+	// The warm runs on the alert goroutine (launchAlert); join it.
+	pw.DrainAlerts(3 * time.Second)
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(pinged) == 0 {
+		t.Fatal("canary_target change did not warm the new target: path-down would lack reached-evidence until the next sensor failure or restart")
+	}
+	for _, ip := range pinged {
+		if ip != "10.0.0.1" {
+			t.Fatalf("warm pinged %s, want the new canary_target 10.0.0.1", ip)
+		}
+	}
+}
+
 // TestCanaryTargetOffAccepted: "off" (any case, padded) is a valid
 // canary_target and stores normalized as "off".
 func TestCanaryTargetOffAccepted(t *testing.T) {
