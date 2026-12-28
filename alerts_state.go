@@ -158,6 +158,44 @@ func (pw *ProbeWorker) shouldMarkSilentRecovered(ctx context.Context, c sensorCo
 	return pw.shouldAlert(c.id, c.tags)
 }
 
+// canaryUntold maintains the path-down "untold" mark and reports whether the
+// current transition is a recovery whose outage was swallowed by a blind
+// window. error while blind → mark it (the outage card was swallowed). error
+// while not blind → clear it (a normal outage alerts). any other status →
+// return the mark, and clear it once the sensor is up. The doProbe alert gate
+// uses !untold to suppress the recovery card for a sensor nobody was told
+// went down; canaryExit clears the marks for digest-listed still-down sensors.
+// History: docs/DECISIONS.md → canary-untold-recovery
+func (pw *ProbeWorker) canaryUntold(id, newStatus string, canaryBlind bool) bool {
+	pw.alertMemMu.Lock()
+	defer pw.alertMemMu.Unlock()
+	switch {
+	case newStatus == "error" && canaryBlind:
+		if pw.canaryUntoldMarks == nil {
+			pw.canaryUntoldMarks = map[string]bool{}
+		}
+		pw.canaryUntoldMarks[id] = true
+		return false
+	case newStatus == "error":
+		delete(pw.canaryUntoldMarks, id)
+		return false
+	default:
+		marked := pw.canaryUntoldMarks[id]
+		if newStatus == "up" {
+			delete(pw.canaryUntoldMarks, id)
+		}
+		return marked
+	}
+}
+
+// dropCanaryUntold clears a sensor's untold mark (sensor removed, or the
+// digest named it still-down). History: docs/DECISIONS.md → canary-untold-recovery
+func (pw *ProbeWorker) dropCanaryUntold(id string) {
+	pw.alertMemMu.Lock()
+	delete(pw.canaryUntoldMarks, id)
+	pw.alertMemMu.Unlock()
+}
+
 // replaySilentSuppressed replays the error transitions the silent gate
 // swallowed when a DND window ends (MAJOR-1): with realert_min=0 there is
 // no cadence to fall back on, and the transition already happened, so the

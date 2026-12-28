@@ -749,6 +749,14 @@ func (pw *ProbeWorker) canaryExit(ctx context.Context) {
 				return
 			}
 		}
+		// Clear the untold marks for sensors the digest lists as still down:
+		// users WERE told about those (the digest names them), so their later
+		// recovery owes a real card. Recovered sensors keep their mark (the
+		// digest already announced them), so their recovery card stays
+		// suppressed. History: docs/DECISIONS.md → canary-untold-recovery
+		for _, ref := range dg.stillDown {
+			pw.dropCanaryUntold(ref.id)
+		}
 		pw.deliverCanaryDigest(dg)
 		log.Printf("canary: gateway reachable — path-down OFF; digest: %d recovered, %d still down", dg.recovered, len(dg.stillDown))
 	})

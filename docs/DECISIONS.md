@@ -11936,3 +11936,28 @@ and TestDialProbeAddrDialsBeforeStaleDNSFallback still pass. Sabotage-verified:
 removing the seed block → the seeding pin reds on its own assertion; removing
 the half-budget cap → the capped arm reds (deadline = full budget); tree
 MD5-verified restored.
+
+## canary-untold-recovery (probe.go, alerts_state.go, canary.go, 2026-12-28)
+
+**Decision:** an error transition swallowed by an engaged path-down (canary
+blind window) records an "untold" mark for that sensor (canaryUntoldMarks,
+alertMemMu family). doProbe's alert gate gains `!untold`: a recovery whose
+outage was never delivered owes no lone "recovered" card — the exit digest
+already covered the fleet. canaryExit clears the marks for sensors the digest
+lists as still-down (users WERE told about those, so their recovery card is
+owed); Remove(id) clears the mark too. Reconciles gateway-canary: its goal
+(suppress the per-sensor recovery wave) holds, but its reasoning was wrong —
+the stored transition is error→up, not the dashboard-only warning→up, so the
+wave is NOT structurally silent and needs the explicit mark.
+
+**Why:** after canaryExit sent the digest and unmuted, each sensor's next good
+probe was error→up; alertableTransition allows it and nothing recorded that
+the outage card was swallowed, so users got the digest plus one "recovered"
+card per sensor (8/8 repro: 1 digest + 5 cards).
+
+**Pinned by:** TestCanaryUntoldStateMachine (mark set on blind error, returned
++ cleared on recovery, unmarked recovery unaffected, non-blind error clears,
+dropCanaryUntold clears), TestCanaryUntoldRecoveryOwesNoCard (marked recovery
+fires no card; unmarked positive control fires). Sabotage-verified: reverting
+the doProbe gate → the recovery pin reds; reverting the mark-set arm → both
+pins red; tree MD5-verified restored.
