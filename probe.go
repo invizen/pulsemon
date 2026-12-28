@@ -8,6 +8,7 @@ import (
 	"hash/fnv"
 	"log"
 	"math"
+	"net"
 	"net/netip"
 	"regexp"
 	"runtime/debug"
@@ -1899,9 +1900,23 @@ type probeOutcome struct {
 // the classification keeps the cause ("connection refused") without
 // the noise. Unknown errors pass through, capped so a verbose TLS
 // chain cannot flood the card.
+//
+// The first step strips the request URL out of a *url.Error (redactErr):
+// for HTTP probes the transport error is a *url.Error whose text embeds
+// the FULL target URL, and a token-in-path health URL would leak its path
+// to viewers through last_error (viewerRedact hides the path in "target"
+// but not here). The inner error keeps its cause, so every downstream
+// classification is unchanged. A DNS failure is named explicitly rather
+// than passed through, so a resolver error never rides the raw fall-through.
+// History: docs/DECISIONS.md → viewer-lasterror-redaction
 func classifyProbeErr(err error) string {
 	if err == nil {
 		return ""
+	}
+	err = redactErr(err)
+	var dnsErr *net.DNSError
+	if errors.As(err, &dnsErr) && !dnsErr.IsTimeout {
+		return "DNS lookup failed"
 	}
 	if errors.Is(err, context.DeadlineExceeded) {
 		return "timed out"

@@ -11879,3 +11879,31 @@ unavailable after one ping; route-loss arm; unreachable + success-on-
 retry controls).
 
 **Gate:** full two-package -race green on zentest (ok pulsemon 679.755s, ok pulsemon/internal/store 15.992s); targeted pins green; sabotage RED_ALL 2/2; gofmt/vet clean.
+
+## viewer-lasterror-redaction (probe.go, 2026-12-28)
+
+**Decision:** classifyProbeErr strips the request URL out of a *url.Error
+(redactErr) before classifying, and names a bare *net.DNSError "DNS lookup
+failed" (skipping IsTimeout, which falls through to the timeout arms). The
+transport error that reaches last_error is now the inner cause only, never
+the full target URL. Reconciles viewer-path-redaction (MINOR-4): that
+decision hides the path in "target" for viewers, but the same path rode
+last_error raw — the goal holds; the code now delivers it for both fields.
+
+**Why:** an HTTP probe loss is a *url.Error whose Error() embeds the FULL
+target URL; a token-in-path health URL leaked its path to viewers through
+GET /api/sensors last_error and POST /api/sensors/{id}/ping, defeating the
+viewer path redaction. The 72-rune cap also cut off the real cause for long
+URLs.
+
+**Pinned by:** TestClassifyProbeErrRedactsURLFromLastError (a *url.Error
+wrapping io.EOF over a secret-path URL must not leak the token or "/api/"
+and must classify as the inner cause "EOF"),
+TestClassifyProbeErrNamesDNSLookupFailure (a bare DNSError names "DNS lookup
+failed"), TestClassifyProbeErrDNSTimeoutNotMisnamed (positive control: an
+IsTimeout DNSError is NOT misnamed — the guard holds),
+TestClassifyProbeErrKeepsExistingClassifications (positive control: wrapped
+ECONNREFUSED still "connection refused"; a plain error passes redactErr
+unchanged). Sabotage-verified: reverting the redactErr+DNS block and the
+orphaned net import → the leak and naming pins fail on their own assertions
+(genuine URL text, no compile error); tree MD5-verified restored.
