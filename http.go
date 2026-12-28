@@ -382,6 +382,35 @@ func dialPinnedIPs(ctx context.Context, port string, ips []net.IP) (net.Conn, er
 	return dialIPsSlicedWith(dctx, probeDialer, "tcp", port, ips)
 }
 
+// dialHostname dials addr for a non-pinned hostname sensor: the normal
+// dial-first path (http-stale-dns-dial-first is kept), but when the stale-DNS
+// cache already holds a usable address for host the first dial is capped at
+// half the probe budget, so a hanging resolver cannot spend the whole budget
+// and leave nothing for dialProbeAddr's stale fallback. On success the
+// resolved address is seeded into the cache, so a host monitored ONLY by HTTP
+// still has a fallback address (ICMP/TCP populate it through their own
+// lookups; HTTP previously never did, so its fallback had nothing to serve).
+// Literal IPs skip both the cap and the seed. The b/2 cap rides dctx's
+// deadline, which dialWithProbeTimeout's child context inherits. History:
+// docs/DECISIONS.md → http-stale-dns-cache-seed
+func dialHostname(ctx context.Context, host, addr string) (net.Conn, error) {
+	dctx := ctx
+	if net.ParseIP(host) == nil && defaultDNS.hasEntry(host) {
+		if b, berr := probeDialBudget(ctx); berr == nil {
+			var cancel context.CancelFunc
+			dctx, cancel = context.WithTimeout(ctx, b/2)
+			defer cancel()
+		}
+	}
+	conn, err := dialWithProbeTimeout(dctx, addr)
+	if err == nil && net.ParseIP(host) == nil {
+		if ta, ok := conn.RemoteAddr().(*net.TCPAddr); ok {
+			defaultDNS.storeCache(strings.ToLower(host), &net.IPAddr{IP: ta.IP})
+		}
+	}
+	return conn, err
+}
+
 // dialProbeAddr is the shared dial step of probeDial / probeDialTLS: pinned
 // hop → its checked IPs, anything else → addr via the resolver. Returns the
 // URL hostname alongside the conn.
@@ -408,7 +437,7 @@ func dialProbeAddr(ctx context.Context, addr string) (host string, conn net.Conn
 	// AAAA-only hosts of their budget. resolveICMP refuses a cancelled ctx
 	// (shutdown/remove must abort).
 	// History: docs/DECISIONS.md → http-stale-dns-dial-first
-	conn, err = dialWithProbeTimeout(ctx, addr)
+	conn, err = dialHostname(ctx, host, addr)
 	var dnsErr *net.DNSError
 	if err != nil && ctx.Err() == nil && net.ParseIP(host) == nil && errors.As(err, &dnsErr) {
 		budget, berr := probeDialBudget(ctx)

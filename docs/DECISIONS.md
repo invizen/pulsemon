@@ -11907,3 +11907,32 @@ ECONNREFUSED still "connection refused"; a plain error passes redactErr
 unchanged). Sabotage-verified: reverting the redactErr+DNS block and the
 orphaned net import → the leak and naming pins fail on their own assertions
 (genuine URL text, no compile error); tree MD5-verified restored.
+
+## http-stale-dns-cache-seed (ping.go, http.go, 2026-12-28)
+
+**Decision:** dialHostname (the non-pinned dial path of dialProbeAddr) now
+seeds the stale-DNS cache with the address a successful hostname dial resolved
+to, so a host monitored ONLY by HTTP has a fallback address (ICMP/TCP already
+populate it through their own lookups). When the cache already holds a usable
+entry (hasEntry: fresh, or expired within staleMax — the same condition
+resolveICMP serves), the first dial is capped at half the probe budget so a
+hanging resolver cannot spend it all and leave nothing for the stale fallback.
+Dial-first order is kept (http-stale-dns-dial-first); the
+http-stale-dns-fallback fallback is unchanged — it simply has something to
+serve now. Literal IPs skip the cap and the seed.
+
+**Why:** HTTP probes never wrote the cache, so a dead LAN resolver
+false-downed every hostname-only HTTP sensor on the next idle-connection
+recycle with no fallback to catch it; and even with a cached address, a
+resolver that HUNG (not refused) consumed the whole probe budget in the first
+dial, leaving none for the fallback.
+
+**Pinned by:** TestDialHostnameSeedsStaleCache (a successful hostname dial
+seeds the cache with the resolved IPv4), TestDNSResolverHasEntry (fresh /
+expired-within-staleMax present; absent and expired-past-staleMax absent),
+TestDialHostnameHalfBudgetWhenCached (cached arm's dial deadline ≈ budget/2;
+uncapped control ≈ full budget). Existing TestDialProbeAddrStaleDNSFallback
+and TestDialProbeAddrDialsBeforeStaleDNSFallback still pass. Sabotage-verified:
+removing the seed block → the seeding pin reds on its own assertion; removing
+the half-budget cap → the capped arm reds (deadline = full budget); tree
+MD5-verified restored.

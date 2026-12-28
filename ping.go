@@ -999,6 +999,22 @@ func (d *dnsResolver) storeCache(target string, ip *net.IPAddr) {
 	d.mu.Unlock()
 }
 
+// hasEntry reports whether the cache holds a USABLE fallback for target: a
+// fresh entry, or one expired but still within the staleness window — the
+// same condition resolveICMP serves. dialHostname uses it to decide whether
+// a stale fallback is worth reserving half the dial budget for. Reads under
+// RLock. History: docs/DECISIONS.md → http-stale-dns-cache-seed
+func (d *dnsResolver) hasEntry(target string) bool {
+	target = strings.ToLower(target)
+	d.mu.RLock()
+	e, ok := d.cache[target]
+	d.mu.RUnlock()
+	if !ok {
+		return false
+	}
+	return time.Now().Before(e.expires.Add(d.staleMax))
+}
+
 // resolveICMP resolves target to an IPv4 address through the
 // short-TTL cache, with bounded staleness: when re-resolution FAILS,
 // the last good IP is served for up to dnsStaleMaxAge past the last
