@@ -684,8 +684,9 @@ func (pw *ProbeWorker) canaryKeepalive(ctx context.Context) {
 // FRESH EVIDENCE (v1.5.3): the blind window poisons the status window, so
 // the card is built by pulsing the entry sensors in a bounded round and
 // counting the fresh results — not by reading the stale status column (a
-// genuinely-up sensor still reads error until down_after consecutive
-// successes flush the window; the column-based card over-lists it as
+// genuinely-up sensor still reads error off the poisoned column until ONE
+// fresh good probe lands — fast recovery flips ERROR→up on a single reply,
+// not down_after successes — so the column-based card over-lists it as
 // "still down").
 //
 // The whole exit flow (round → digest → unmute → deliver) runs on the

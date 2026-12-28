@@ -12145,3 +12145,25 @@ contradicted.
 cleared fields are still asserted). Sabotage-verified: removing both
 `ps.lastErr = ""` lines reds both pins ("lastErr = ... want \"\" (cleared)");
 tree MD5-verified restored.
+
+## docs-stale-claims-corrected (canary.go, README.md, 2026-12-28)
+
+**Decision:** correct three stale claims. (1) The canaryExit comment now says a
+genuinely-up sensor reads error off the poisoned blind-window column until ONE
+fresh good probe lands — fast recovery flips ERROR→up on a single reply, not
+down_after consecutive successes. (2) The README credential-target paragraph now
+says the verbatim target goes only to admins (and open installs, auth off); with
+auth on, non-admin viewers get the redacted `scheme://host[:port]`. (3) The
+project-layout line now cites `golang:1.27.5-alpine` (the Dockerfile pin).
+
+**Why:** the canaryExit comment's "down_after consecutive successes" claim is
+false against status.go's fast recovery (one good reply reads up) — and that
+false belief is what hid the per-sensor recovered-card bug (each sensor's next
+good probe fires error→up). The README claimed targets are verbatim to anyone
+who can read the list, but viewerRedact redacts them for non-admin viewers when
+auth is on. The README cited golang:1.27.4-alpine; the Dockerfile uses 1.27.5.
+All three verified against live code before editing. Reviewer noted the text
+rides with the M-1/M-3 fixes; the corrections are current-truth either way.
+
+**Pinned by:** nothing (docs + 1 comment; no behavior change). Gate: gofmt/vet/
+build clean (the comment is the only compiled change).
