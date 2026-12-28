@@ -853,8 +853,9 @@ func (pw *ProbeWorker) GetStatsFor(ids []string) map[string]*SensorStats {
 // ProbeState (used by the clear-history endpoint so neither the cache nor
 // the loop state outlives the DB rows it mirrors). Without the ProbeState
 // reset, a cleared failing HTTP sensor keeps serving its stale
-// lastHTTPStatus (the card shows "up" with an "HTTP 503" badge) and its
-// fastRetry cadence until the next probe tick overwrites them. isPaused is
+// lastHTTPStatus (the card shows "up" with an "HTTP 503" badge), its stale
+// failure reason (lastErr), and its fastRetry cadence until the next probe
+// tick overwrites them. isPaused is
 // deliberately untouched — pause is operator state, not history.
 // Lock order: pw.mu (ProbeState) then pw.statsMu (cache); the only other
 // path taking both (Remove) uses the same order, so it can't invert.
@@ -865,6 +866,7 @@ func (pw *ProbeWorker) ResetStatsFor(id string) {
 		ps.fastRetry = false
 		ps.lastHTTPStatus = nil
 		ps.lastCertExpiry = nil
+		ps.lastErr = ""
 		ps.gen++ // invalidate any in-flight doProbe status write
 	}
 	pw.mu.Unlock()
@@ -893,6 +895,7 @@ func (pw *ProbeWorker) ResetStatsAll() {
 		ps.fastRetry = false
 		ps.lastHTTPStatus = nil
 		ps.lastCertExpiry = nil
+		ps.lastErr = ""
 		ps.gen++ // invalidate any in-flight doProbe status write
 	}
 	pw.mu.Unlock()

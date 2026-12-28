@@ -414,6 +414,13 @@ func probeStateOf(t *testing.T, pw *ProbeWorker, id string) ProbeState {
 // this test.
 func TestClearHistoryResetsProbeState(t *testing.T) {
 	_, pw, srv := seedFailingHTTPSensor(t, "clr1", "clr1")
+	// A stale failure reason must not survive the clear (n-1): the card
+	// would keep showing the pre-clear error until the next probe.
+	pw.mu.Lock()
+	if ps, ok := pw.sensors["clr1"]; ok {
+		ps.lastErr = "dial tcp 10.0.0.1:80: connect: connection refused"
+	}
+	pw.mu.Unlock()
 
 	req := httptest.NewRequest(http.MethodDelete, "/api/sensors/clr1/history", nil)
 	w := httptest.NewRecorder()
@@ -435,6 +442,9 @@ func TestClearHistoryResetsProbeState(t *testing.T) {
 	if ps.lastCertExpiry != nil {
 		t.Errorf("lastCertExpiry = %v, want nil (cleared)", ps.lastCertExpiry)
 	}
+	if ps.lastErr != "" {
+		t.Errorf("lastErr = %q, want \"\" (cleared)", ps.lastErr)
+	}
 	if st, ce := pw.LastHTTPStatus("clr1"); st != nil || ce != nil {
 		t.Errorf("LastHTTPStatus = (%v, %v), want (nil, nil)", st, ce)
 	}
@@ -450,7 +460,10 @@ func TestClearAllHistoryResetsProbeState(t *testing.T) {
 	// A second sensor with its own stale state.
 	code := 503
 	pw.mu.Lock()
-	pw.sensors["clr2b"] = &ProbeState{id: "clr2b", lastStatus: "error", fastRetry: true, lastHTTPStatus: &code}
+	if ps, ok := pw.sensors["clr2"]; ok {
+		ps.lastErr = "context deadline exceeded"
+	}
+	pw.sensors["clr2b"] = &ProbeState{id: "clr2b", lastStatus: "error", fastRetry: true, lastHTTPStatus: &code, lastErr: "connection reset by peer"}
 	pw.mu.Unlock()
 	pw.recordProbe("clr2b", probeEntry{ts: time.Now().Unix() - 30, rtt: float32(math.NaN())})
 
@@ -462,7 +475,7 @@ func TestClearAllHistoryResetsProbeState(t *testing.T) {
 	}
 	for _, id := range []string{"clr2", "clr2b"} {
 		ps := probeStateOf(t, pw, id)
-		if ps.lastStatus != "" || ps.fastRetry || ps.lastHTTPStatus != nil || ps.lastCertExpiry != nil {
+		if ps.lastStatus != "" || ps.fastRetry || ps.lastHTTPStatus != nil || ps.lastCertExpiry != nil || ps.lastErr != "" {
 			t.Errorf("%s: ProbeState not fully cleared: %+v", id, ps)
 		}
 		if s := pw.GetStats(id); s != nil {

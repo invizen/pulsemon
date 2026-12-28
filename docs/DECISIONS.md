@@ -12126,3 +12126,22 @@ with the same raised down_after still reads warning.
 down_after raised above a 3-loss run, window 37.5% >= loss_warn → error;
 control: a non-error sensor with identical stats → warning). Sabotage-
 verified: removing the guard reds the demotion; tree MD5-verified restored.
+
+## clear-history-lasterr (stats.go, 2026-12-28)
+
+**Decision:** ResetStatsFor and ResetStatsAll clear `lastErr` alongside the
+other ProbeState fields on a history clear.
+
+**Why:** the clear-history ProbeState reset (2026-10-13) wiped lastStatus,
+fastRetry, lastHTTPStatus and lastCertExpiry but missed lastErr, so a cleared
+failing sensor kept serving its stale failure reason on the card / sensor list
+(via LastErrorsFor) until the next probe overwrote it. doProbe writes lastErr
+under the same pw.mu + gen guard as the other fields, so clearing it before the
+gen bump is race-safe. Completes the 2026-10-13 reset; no prior decision
+contradicted.
+
+**Pinned by:** TestClearHistoryResetsProbeState + TestClearAllHistoryResetsProbeState
+— both seed a non-empty lastErr, clear, and assert it is gone (control: the other
+cleared fields are still asserted). Sabotage-verified: removing both
+`ps.lastErr = ""` lines reds both pins ("lastErr = ... want \"\" (cleared)");
+tree MD5-verified restored.
