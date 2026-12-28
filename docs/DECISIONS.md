@@ -12035,3 +12035,27 @@ cancel at 200ms against a 5s deadline returns promptly; control arm:
 no cancel returns at the 500ms deadline). Sabotage-verified: removing
 the AfterFunc reds the defect arm on its own timing assertion; tree
 MD5-verified restored.
+
+## canary-blind-stopctx (probe.go, 2026-12-28)
+
+**Decision:** doProbe's gateway-check blind arm reads the WORKER's
+`stopCtx` (`pw.stopCtx.Err()`), not the per-sensor loop ctx. A card is
+suppressed only when the worker itself is stopping — never when an edit
+cancels the loop.
+
+**Why:** the error status is already committed when the gateway check
+runs. An edit (Restart) cancels the sensor's loop ctx in that window;
+the old `ctx.Err()` arm read it as "blind" and dropped the card. The
+new loop sees no transition, so it never sends one either — with
+realert_min=0 the outage is never reported. [CONFLICTS:
+canary-blind-latched-state] reconciled: the latched-state decision
+holds; this corrects the arm's scope. That entry called the ctx arm a
+"narrow shutdown-time arm", but per-sensor edits reach it too. Reading
+stopCtx is what the decision intended — the arm fires on real worker
+shutdown only.
+
+**Pinned by:** TestDoProbeEditDuringGatewayCheckStillAlerts (loop-ctx
+cancel inside the check via the ping seam → card fires) +
+TestDoProbeShutdownDuringGatewayCheckDropsCard (control: stopCtx cancel
+→ card still suppressed, the arm is narrowed not removed).
+Sabotage-verified: reverting to `ctx.Err()` reds the edit pin.

@@ -1291,6 +1291,78 @@ func TestDoProbePathDownSwallowsCard(t *testing.T) {
 	})
 }
 
+// TestDoProbeEditDuringGatewayCheckStillAlerts pins the canary-blind-stopctx
+// fix: an edit (Restart cancels the per-sensor loop ctx) landing inside the
+// gateway-check window must not drop the outage card — the error status is
+// already committed and the new loop sees no transition. The blind arm reads
+// the worker's stopCtx, not the loop ctx. The ping seam cancels the loop ctx
+// mid-check while reporting the gateway reachable (sensor fault).
+// History: docs/DECISIONS.md → canary-blind-stopctx
+func TestDoProbeEditDuringGatewayCheckStillAlerts(t *testing.T) {
+	withPlainTransport(t, func() {
+		f := newCanaryFixture(t, true)
+		srv, hits := statusServer(t, 200)
+		f.pw.alertCfg.Store(&alertSettings{
+			scope:      "all",
+			filter:     map[string]bool{},
+			realertMin: 30,
+			dests:      []dest{{p: providerList[0], url: srv.URL}},
+		})
+		fcSensor(t, f.db, "edit1", "edit1", "active")
+		f.pw.sensors["edit1"] = &ProbeState{id: "edit1"}
+		f.pw.probe = func(ctx context.Context, typ, target string, d time.Duration) probeOutcome {
+			return probeOutcome{lost: true}
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		f.pw.canaryPing = func(pctx context.Context, ip net.IP) bool {
+			cancel() // the edit lands inside the check window
+			return true
+		}
+		c := sensorConfig{id: "edit1", sk: sensorSK(t, f.db, "edit1"), name: "edit1", target: "10.0.0.1", probeType: "icmp", intervalS: 60, timeoutMS: 100, lossWarn: 25, downAfter: 1}
+		f.pw.doProbe(ctx, c)
+		f.pw.DrainAlerts(5 * time.Second)
+		if f.pw.canaryDown() {
+			t.Fatal("reachable gateway must not engage path-down")
+		}
+		if hits.Load() == 0 {
+			t.Fatal("loop-ctx cancellation during the gateway check dropped the outage card: the blind arm must read stopCtx, not the per-sensor ctx")
+		}
+	})
+}
+
+// TestDoProbeShutdownDuringGatewayCheckDropsCard is the control for
+// canary-blind-stopctx: the shutdown arm still suppresses the card when
+// the WORKER is stopping (stopCtx cancelled inside the check). The fix
+// narrows the arm to real shutdown — it does not remove it.
+// History: docs/DECISIONS.md → canary-blind-stopctx
+func TestDoProbeShutdownDuringGatewayCheckDropsCard(t *testing.T) {
+	withPlainTransport(t, func() {
+		f := newCanaryFixture(t, true)
+		srv, hits := statusServer(t, 200)
+		f.pw.alertCfg.Store(&alertSettings{
+			scope:      "all",
+			filter:     map[string]bool{},
+			realertMin: 30,
+			dests:      []dest{{p: providerList[0], url: srv.URL}},
+		})
+		fcSensor(t, f.db, "shut1", "shut1", "active")
+		f.pw.sensors["shut1"] = &ProbeState{id: "shut1"}
+		f.pw.probe = func(ctx context.Context, typ, target string, d time.Duration) probeOutcome {
+			return probeOutcome{lost: true}
+		}
+		f.pw.canaryPing = func(pctx context.Context, ip net.IP) bool {
+			f.pw.stopCancel() // the worker is stopping inside the check
+			return true
+		}
+		c := sensorConfig{id: "shut1", sk: sensorSK(t, f.db, "shut1"), name: "shut1", target: "10.0.0.1", probeType: "icmp", intervalS: 60, timeoutMS: 100, lossWarn: 25, downAfter: 1}
+		f.pw.doProbe(context.Background(), c)
+		f.pw.DrainAlerts(5 * time.Second)
+		if hits.Load() != 0 {
+			t.Fatalf("shutdown during the gateway check sent %d cards, want 0 (the blind arm must still suppress on stopCtx)", hits.Load())
+		}
+	})
+}
+
 // ---- consolidated from canary_cancel_test.go ----
 func receiveCanaryResult(t *testing.T, ch <-chan bool) bool {
 	t.Helper()

@@ -2385,11 +2385,15 @@ func (pw *ProbeWorker) doProbe(ctx context.Context, c sensorConfig) {
 	if pw.canaryCheckOnTransition(newStatus) {
 		// The blind verdict is the LATCHED path-down state, never the raw
 		// reachability verdict: a never-answered gateway's "unreachable"
-		// means sensor fault, not blind. The ctx arm skips the card when
-		// the probe context dies during the check window.
+		// means sensor fault, not blind. The shutdown arm reads the
+		// WORKER's stopCtx, not the per-sensor loop ctx: an edit cancels
+		// the loop during the check window, but the error status is
+		// already committed and the new loop sees no transition — dropping
+		// the card would lose the outage (realert_min=0 never reports it).
 		// History: docs/DECISIONS.md → canary-blind-latched-state
+		// History: docs/DECISIONS.md → canary-blind-stopctx
 		pw.canaryClassify(ctx)
-		canaryBlind = pw.canaryDown() || ctx.Err() != nil
+		canaryBlind = pw.canaryDown() || pw.stopCtx.Err() != nil
 	}
 	// MAJOR-1: the silent (DND) gate mutes delivery while probes keep
 	// running — a swallowed error transition has no transition to fall
