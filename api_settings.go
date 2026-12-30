@@ -416,17 +416,20 @@ func (s *Server) applySettingsTx(w http.ResponseWriter, r *http.Request, req *se
 	}
 	for i, prov := range req.Providers {
 		if err := applyProviderUpdateInTx(r.Context(), tx, prov.Kind, prov.URL, prov.Enabled, prov.Extra, storedExtras[i]); err != nil {
-			if errors.Is(err, errSMTPNoneWithCreds) || errors.Is(err, errSMTPHostChangeNeedsPassword) {
+			if errors.Is(err, errSMTPNoneWithCreds) || errors.Is(err, errSMTPHostChangeNeedsPassword) ||
+				errors.Is(err, errProviderNeedsURL) {
 				// Reachable now (in-tx re-check): a concurrent admin PUT
 				// committed between this request's pre-flight validation
 				// and its write tx, so the EFFECTIVE state this save would
-				// complete violates the rule. 400; deferred rollback leaves
-				// the store untouched.
+				// complete violates the rule. errProviderNeedsURL is plain
+				// client input (enable with no effective URL) — the
+				// pre-flight pass cannot judge it, the stored state decides.
+				// All three: 400; deferred rollback leaves the store
+				// untouched.
 				respondWithError(w, http.StatusBadRequest, err.Error())
 				return maintenanceOutcome{}, false
 			}
-			// Other validation errors stay unreachable after the pass
-			// above; a 500 covers write failures.
+			// Remaining errors are write failures: a 500 covers them.
 			respondInternal(w, "apply provider "+prov.Kind, err)
 			return maintenanceOutcome{}, false
 		}
@@ -960,6 +963,13 @@ var errSMTPNoneWithCreds = errors.New("smtp tls_mode=none cannot use credentials
 // TOCTOU window where a sibling request stores the password after the snapshot.
 var errSMTPHostChangeNeedsPassword = errors.New("changing the SMTP host requires re-entering the SMTP password")
 
+// errProviderNeedsURL: enabling a provider with no effective URL (no
+// incoming value, nothing stored). Normal client input — the settings PUT
+// must answer 400, not 500. Same errors.Is -> 400 mapping as the two
+// sentinels above. History: docs/DECISIONS.md ->
+// provider-enable-without-url-400
+var errProviderNeedsURL = errors.New("cannot be enabled without a URL")
+
 // guardSMTPNoCredsOverTLSInTx re-applies the tls_mode=none + credentials
 // rule against the LIVE in-tx settings snapshot (found independently by two
 // review streams): the handler's pre-flight guard
@@ -1251,7 +1261,9 @@ func applyProviderUpdateInTx(ctx context.Context, tx *sql.Tx, kind string, url *
 			eff = strings.TrimSpace(v)
 		}
 		if eff == "" {
-			return fmt.Errorf("%s cannot be enabled without a URL", kind)
+			// %w keeps the sentinel chain for applySettingsTx's
+			// errors.Is -> 400 mapping; the message text is unchanged.
+			return fmt.Errorf("%s %w", kind, errProviderNeedsURL)
 		}
 	}
 	if enabled != nil {

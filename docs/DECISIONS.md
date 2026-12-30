@@ -12167,3 +12167,34 @@ rides with the M-1/M-3 fixes; the corrections are current-truth either way.
 
 **Pinned by:** nothing (docs + 1 comment; no behavior change). Gate: gofmt/vet/
 build clean (the comment is the only compiled change).
+
+## provider-enable-without-url-400 (api_settings.go, 2026-12-30)
+
+**Decision:** applyProviderUpdateInTx's enable-without-effective-URL refusal
+now wraps a sentinel — errProviderNeedsURL, via fmt.Errorf("%s %w", kind,
+errProviderNeedsURL) — instead of an untyped fmt.Errorf, and applySettingsTx's
+provider-loop 400 mapping accepts it alongside errSMTPNoneWithCreds /
+errSMTPHostChangeNeedsPassword. Rule in force: a PUT enabling a provider with
+no effective URL (no incoming value, nothing stored) answers 400 with the
+refusal text and the write tx rolls back; every OTHER applyProviderUpdateInTx
+error stays a 500 (write failure). The refusal message text is unchanged, so
+the existing direct-call assertion (TestApplyProviderUpdateEnableRequiresURL)
+still holds.
+
+**Why:** the pre-flight pass cannot judge enable-without-URL — it needs the
+stored state, which only the in-tx check sees — so the error surfaces in-tx
+only; with just the two SMTP sentinels mapped to 400, ordinary client input
+(e.g. PUT {"providers":[{"kind":"discord","enabled":true}]} with no stored
+URL, or "url":"") answered 500 "internal error" and logged an internal-error
+line on every such save. No data corruption: the tx rolled back either way —
+the defect was the status code and the log pollution.
+
+**Pinned by:** TestSettingsPutEnableWithoutURLIs400 (400 + refusal message +
+store rolled back), TestProviderNeedsURLSentinelChain (errors.Is chain +
+message text — a %v regression reds here even if some other path satisfied
+the API pin), controls TestSettingsPutEnableWithURLStillSaves and
+TestSettingsPutEnableWithStoredURLStillSaves (200, no over-refusal; TEST-NET
+literal keeps the DNS pass hermetic). Sabotage-verified: V1 (mapping clause
+removed) -> API pin reds at the status assertion; V2 (%w -> plain
+fmt.Errorf) -> both pins red; tree md5-verified restored. Gate:
+full-package go test -race green on esthero-zentest (670.2s).
