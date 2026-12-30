@@ -12279,3 +12279,30 @@ bus -> xdg=1, system bus -> xdg=0; Linux-only exec arm).
 **Gate:** full-package go test -race green on esthero-zentest (673.4s);
 sabotage removed the copy line -> the user-bus arm reded, md5-verified
 restore. Commit (backfilled).
+
+## realert-storm-dnd-no-handoff — re-alert storms swallowed by DND do not hand off for replay (external review, 2026-12-30)
+
+**Status:** built.
+**Context:** the three DND drop sites in alerts_storm.go (flushStorm,
+deliverStormSummary, scheduleStormSummaryRetry) called
+handoffSilentDrops(ids, dir == stormDirOutage) without checking for
+stormDirRealert. For a re-alert storm, dir == stormDirOutage is false,
+so every sustained-error sensor in the queue was marked RECOVERED. At
+DND exit replaySilentSuppressed unions both replay sets and checks
+st == "error" first: a bogus "up -> error" outage card (ignoring
+realert_min) for sensors whose outage was already alerted before DND —
+or, after a history reset, a false "recovered" card. The
+dnd-queued-transition-handoff decision already states the rule the
+storm sites violated ("sendWebhookDeliver hands off first deliveries
+only — re-alerts are repeats of an already-delivered transition"):
+code drift; the decision stands unchanged.
+**Decision:** guard the handoff with dir != stormDirRealert at all three
+sites, matching sendWebhookDeliver's reAlert exclusion.
+**Pinned by:** TestRealertStormFlushNoHandoff (re-alert -> no mark;
+outage + recovery controls -> mark), TestRealertStormSummaryNoHandoff
+(direct delivery + delayed retry, both directions),
+TestRealertStormHandoffGuardedAtEverySite (source-shape: all three
+sites carry the guard).
+**Gate:** full-package go test -race green on esthero-zentest (677.3s);
+sabotage reverted one site's guard per vector (3/3 red at the matching
+arm), md5-verified restore. Commit (backfilled).

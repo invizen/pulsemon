@@ -323,12 +323,18 @@ func (pw *ProbeWorker) flushStorm(dir stormDir, armedAt time.Time) {
 	// must never land in a chat the operator has silenced.
 	if !pw.alertsEnabled() {
 		// DND-only swallow: hand the queued transitions off for the
-		// exit-edge replay (dnd-queued-transition-handoff).
-		ids := make([]string, 0, len(q))
-		for _, e := range q {
-			ids = append(ids, e.id)
+		// exit-edge replay (dnd-queued-transition-handoff). Re-alerts
+		// are excluded: the outage==false handoff would mark every
+		// queued sensor RECOVERED and fire a bogus card at DND exit
+		// (same rule as sendWebhookDeliver). History:
+		// docs/DECISIONS.md -> realert-storm-dnd-no-handoff.
+		if dir != stormDirRealert {
+			ids := make([]string, 0, len(q))
+			for _, e := range q {
+				ids = append(ids, e.id)
+			}
+			pw.handoffSilentDrops(ids, dir == stormDirOutage)
 		}
-		pw.handoffSilentDrops(ids, dir == stormDirOutage)
 		return
 	}
 	// The queue holds ONE entry per sensor by construction (appendStormEntry
@@ -407,12 +413,15 @@ func (pw *ProbeWorker) deliverStormSummary(entries []stormEntry, dir stormDir, r
 	// a summary never lands in a chat silenced in the gap.
 	if !pw.alertsEnabled() {
 		// DND-only swallow: hand the entries off for the exit-edge
-		// replay (dnd-queued-transition-handoff).
-		ids := make([]string, 0, len(entries))
-		for _, e := range entries {
-			ids = append(ids, e.id)
+		// replay (dnd-queued-transition-handoff). Re-alerts are
+		// excluded — see flushStorm (realert-storm-dnd-no-handoff).
+		if dir != stormDirRealert {
+			ids := make([]string, 0, len(entries))
+			for _, e := range entries {
+				ids = append(ids, e.id)
+			}
+			pw.handoffSilentDrops(ids, dir == stormDirOutage)
 		}
-		pw.handoffSilentDrops(ids, dir == stormDirOutage)
 		return
 	}
 	// Re-check each entry's status immediately before building the summary:
@@ -570,13 +579,17 @@ func (pw *ProbeWorker) scheduleStormSummaryRetry(entries []stormEntry, dir storm
 			return
 		}
 		if !pw.alertsEnabled() {
-			// DND-only swallow: hand the entries off for the exit-edge
-			// replay (dnd-queued-transition-handoff).
-			ids := make([]string, 0, len(entries))
-			for _, e := range entries {
-				ids = append(ids, e.id)
+			// DND-only swallow: hand the entries off for the
+			// exit-edge replay (dnd-queued-transition-handoff).
+			// Re-alerts are excluded — see flushStorm
+			// (realert-storm-dnd-no-handoff).
+			if dir != stormDirRealert {
+				ids := make([]string, 0, len(entries))
+				for _, e := range entries {
+					ids = append(ids, e.id)
+				}
+				pw.handoffSilentDrops(ids, dir == stormDirOutage)
 			}
-			pw.handoffSilentDrops(ids, dir == stormDirOutage)
 			return
 		}
 		pw.deliverStormSummary(entries, dir, true)
