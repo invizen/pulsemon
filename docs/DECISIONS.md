@@ -12306,3 +12306,34 @@ sites carry the guard).
 **Gate:** full-package go test -race green on esthero-zentest (677.3s);
 sabotage reverted one site's guard per vector (3/3 red at the matching
 arm), md5-verified restore. Commit (backfilled).
+
+## retry-gate-dnd-sole-handoff — the delayed-retry handoff fires only when DND is the sole gate (external review, 2026-12-30)
+
+**Status:** built.
+**Context:** scheduleRecoveryRetry and scheduleErrorRetry called
+handoffSilentDrops unconditionally whenever alertRetryMayFire returned
+false — but false carries five reasons (deleted, paused, flap-back,
+alerts disabled, out of scope). During a DND window, a retry waking for
+a deleted/paused/flapped/out-of-scope sensor inserted a ghost entry into
+the replay sets (handoffSilentDrops gates only on DND STATE, not on the
+reason): ghosts fire bogus cards at the DND exit edge, and a stale error
+retry's silentSuppressed mark silently no-ops a later genuine recovery's
+markSilentRecovered. The dnd-queued-transition-handoff decision's rule
+("only live, in-scope transitions swallowed by DND should hand off")
+holds; the retry sites over-applied it.
+**Decision:** alertRetryGate returns allow/drop/silenced — state, status,
+and scope are checked BEFORE alertsEnabled, so "silenced" means DND is
+the SOLE gate. Both retry sites hand off only on the silenced verdict.
+alertRetryMayFire stays as the boolean wrapper (== allow): the false-set
+is identical, only the reason is now distinguishable. The
+dnd-queued-transition-handoff decision stands unchanged.
+**Pinned by:** TestAlertRetryGateVerdicts (allow/silenced/drop per
+reason, incl. the out-of-scope+DND ordering discriminator),
+TestRetryDNDGhostNoHandoff (paused sensor under DND -> no ghost mark,
+both directions; live control -> still hands off),
+TestRetrySitesUseVerdictGate (source-shape: both sites drive the gate).
+**Gate:** full-package go test -race green on esthero-zentest (671.1s);
+sabotage 3/3 red (unconditional handoff -> ghost arms; reordered gate ->
+ordering arm; never-silence -> verdict pin — the FIFO handoff masks the
+never-silence vector at the ghost-control arm, so the verdict pin is its
+discriminator), md5-verified restore. Commit (backfilled).

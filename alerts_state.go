@@ -651,16 +651,39 @@ func retryJitter(base time.Duration) time.Duration {
 // the same fail-open call the storm summary makes). History: docs/DECISIONS.md
 // → m12-alert-retry-fire-gate
 func (pw *ProbeWorker) alertRetryMayFire(id, newStatus string) bool {
+	return pw.alertRetryGate(id, newStatus) == retryGateAllow
+}
+
+// retryGateVerdict is WHY a delayed retry may not fire: a drop verdict
+// (sensor gone, paused, flapped back, out of scope) must NOT hand off
+// to the DND replay sets — only a transition swallowed by DND ALONE is
+// owed a replay, and a ghost mark from a drop verdict fires a bogus
+// card at the DND exit edge. History: docs/DECISIONS.md ->
+// retry-gate-dnd-sole-handoff
+type retryGateVerdict int
+
+const (
+	retryGateAllow retryGateVerdict = iota
+	retryGateDrop
+	retryGateSilenced
+)
+
+// alertRetryGate is the verdict form of alertRetryMayFire: the checks
+// run active/status/scope FIRST and alertsEnabled LAST, so "silenced"
+// means DND is the SOLE gate that suppressed the retry (the boolean
+// false-set is identical — only the reason differs). History:
+// docs/DECISIONS.md -> retry-gate-dnd-sole-handoff, m12-alert-retry-fire-gate
+func (pw *ProbeWorker) alertRetryGate(id, newStatus string) retryGateVerdict {
+	if pw.db == nil {
+		return retryGateDrop
+	}
 	var state, status string
 	if err := pw.db.QueryRowContext(pw.stopCtx,
 		`SELECT state, status FROM sensors WHERE id = ?`, id).Scan(&state, &status); err != nil {
-		return false
+		return retryGateDrop
 	}
 	if state != "active" || status != newStatus {
-		return false
-	}
-	if !pw.alertsEnabled() {
-		return false
+		return retryGateDrop
 	}
 	// (external review): only "tags" scope consults tags — under
 	// "all"/"sensors" the read is wasted work AND its fail-open error
@@ -670,12 +693,15 @@ func (pw *ProbeWorker) alertRetryMayFire(id, newStatus string) bool {
 	// History: docs/DECISIONS.md → scope-gated-tag-reads
 	if pw.alertSettings().scope == "tags" {
 		if tags, err := pw.db.SensorTags(pw.stopCtx, id); err == nil && !pw.shouldAlert(id, tags) {
-			return false
+			return retryGateDrop
 		}
 	} else if !pw.shouldAlert(id, nil) {
-		return false
+		return retryGateDrop
 	}
-	return true
+	if !pw.alertsEnabled() {
+		return retryGateSilenced
+	}
+	return retryGateAllow
 }
 
 // scheduleRecoveryRetry re-offers a recovery / partial-recovery alert
@@ -718,11 +744,15 @@ func (pw *ProbeWorker) scheduleRecoveryRetry(id, name, target, oldStatus, newSta
 		case <-pw.retrySleepCtx.Done():
 			return
 		}
-		if !pw.alertRetryMayFire(id, newStatus) {
+		switch pw.alertRetryGate(id, newStatus) {
+		case retryGateDrop:
+			return // flapped back, paused, mid-delete, or out of scope
+		case retryGateSilenced:
 			// DND-only swallow: hand off for the exit-edge replay
-			// (dnd-queued-transition-handoff).
+			// (dnd-queued-transition-handoff). Drop verdicts must NOT
+			// hand off — a ghost mark fires a bogus card at DND exit.
+			// History: docs/DECISIONS.md -> retry-gate-dnd-sole-handoff
 			pw.handoffSilentDrops([]string{id}, newStatus == "error")
-			return // flapped back, paused, mid-delete, maintenance, or out of scope
 		}
 		if out := pw.sendAlert(id, name, target, oldStatus, newStatus, rttMs); out != deliveryOK {
 			log.Printf("alert: recovery retry for sensor %s failed again (%s); notification dropped (state rows are correct)", logSafe(id), out) // s-logsafe-consistency
@@ -750,11 +780,15 @@ func (pw *ProbeWorker) scheduleErrorRetry(id, name, target, oldStatus, newStatus
 		case <-pw.retrySleepCtx.Done():
 			return
 		}
-		if !pw.alertRetryMayFire(id, newStatus) {
+		switch pw.alertRetryGate(id, newStatus) {
+		case retryGateDrop:
+			return // flapped back, paused, mid-delete, or out of scope
+		case retryGateSilenced:
 			// DND-only swallow: hand off for the exit-edge replay
-			// (dnd-queued-transition-handoff).
+			// (dnd-queued-transition-handoff). Drop verdicts must NOT
+			// hand off — a ghost mark fires a bogus card at DND exit.
+			// History: docs/DECISIONS.md -> retry-gate-dnd-sole-handoff
 			pw.handoffSilentDrops([]string{id}, newStatus == "error")
-			return // flapped back, paused, mid-delete, maintenance, or out of scope
 		}
 		if out := pw.sendAlert(id, name, target, oldStatus, newStatus, rttMs); out != deliveryOK {
 			log.Printf("alert: error retry for sensor %s failed again (%s); notification dropped (state rows are correct)", logSafe(id), out) // s-logsafe-consistency
