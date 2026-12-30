@@ -12198,3 +12198,32 @@ literal keeps the DNS pass hermetic). Sabotage-verified: V1 (mapping clause
 removed) -> API pin reds at the status assertion; V2 (%w -> plain
 fmt.Errorf) -> both pins red; tree md5-verified restored. Gate:
 full-package go test -race green on esthero-zentest (670.2s).
+
+## webhook-port-strictport-drift (webhook.go, 2026-12-30)
+
+**Decision:** validateWebhookURLNoDNS gates the URL port with strictPort
+(1-5 digits, 1..65535, no leading zero, no sign) instead of
+strconv.Atoi + a range check. This is the contract m10
+(m10-webhook-validation-caps-and-dns-bound) already documented — the code
+had drifted from it, so this change ALIGNS the code with the decision; the
+m10 entry stands unchanged (no scope narrowing needed). The error text is
+unchanged ("port %q out of range (1-65535)"); the strconv import goes with
+the Atoi call (its only user in the file).
+
+**Why:** Atoi reads "0080" as 80, so the old check ACCEPTED leading-zero
+port forms while every other port-bearing validator (http.go, dns.go,
+tcp.go, sensor_spec.go) refused them via strictPort — validation
+inconsistency between webhook URLs and everything else, and drift from the
+documented contract. Overstatement note (probe-verified on the gate box,
+old code path): the finding's ":+443" cited form was NOT accepted by the old
+code — url.Parse itself refuses a signed port before the check is reached.
+":0080" and ":080" WERE accepted (probe: nil) and are the pin's
+discriminators; the class fix (strictPort) stands regardless.
+
+**Pinned by:** TestValidateWebhookURLNoDNSRejectsNonCanonicalPorts —
+discriminators :0080/:080/:00080 (the old code accepted all three; the pin
+reds under the Atoi revert), refusal controls :0/:65536/:99999/:+443,
+positive controls :1/:443/:65535/portless. Sabotage-verified: V1 (strictPort
+-> Atoi revert with the strconv import restored) -> the pin reds at the
+discriminator assertion (no build red); tree md5-verified restored. Gate:
+full-package go test -race green on esthero-zentest (677.5s).

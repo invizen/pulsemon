@@ -8,7 +8,6 @@ import (
 	"net/http"
 	"net/url"
 	"os"
-	"strconv"
 	"strings"
 	"time"
 )
@@ -335,9 +334,14 @@ func validateWebhookURLNoDNS(raw string) (string, string, error) {
 		return "", "", errors.New("not a valid URL")
 	}
 	// strictPort — url.Parse accepts any digit run, so:0 and:99999
-	// saved cleanly and then failed every delivery.
+	// saved cleanly and then failed every delivery. Atoi is NOT the
+	// grammar gate: it reads "0080" as 80, so the check must be
+	// strictPort (1-5 digits, 1..65535, no leading zero, no sign) —
+	// the same rule every other port-bearing input (http.go, dns.go,
+	// tcp.go, sensor_spec.go) already enforces. History:
+	// docs/DECISIONS.md -> webhook-port-strictport-drift
 	if p := u.Port(); p != "" {
-		if n, perr := strconv.Atoi(p); perr != nil || n < 1 || n > 65535 {
+		if !strictPort(p) {
 			return "", "", fmt.Errorf("port %q out of range (1-65535)", p)
 		}
 	}
