@@ -1,3 +1,27 @@
+# pulsemon v1.6.7
+
+## What's new
+
+### Alert DND correctness
+- Re-alert storms swallowed by DND no longer hand off for replay — re-alerts are repeats of an already-delivered transition, so DND exit no longer emits spurious "up → error" outage cards for hosts already reported.
+- Delayed-retry handoff fires only when DND is the sole gate — sensors deleted, paused, flapped back, or out of routing scope during the retry window no longer have their drops replayed.
+- Clearing a sensor's history now also clears the DND replay marks — a sensor marked recovered during a silent window can no longer emit a stale "recovered" card after the wipe.
+
+### Update safety
+- The rollback watchdog spawns with the server's own user-bus environment — on lingering user-service installs `systemd-run --user` can reach the bus, so a failed self-update no longer restarts unguarded.
+- Post-update healthz pollers accept only 200 and no longer interpolate response bodies into error text.
+
+### Validation
+- Enabling an alert provider without a URL answers 400 instead of 500.
+- Webhook URL ports are gated with the same strict parser as every other port input — non-canonical forms like `:0080` are rejected.
+
+### Canary + API
+- An interrupted active-sensor snapshot is logged instead of silently truncating the recovery digest baseline.
+- The canary unmute retry exits on stopCtx as well — callers that only StopAlerts no longer wait out the keepalive.
+- `fillHTTPView`/`fillHTTPViews` bail on a nil probe worker instead of panicking.
+
+Ten commits of DND, update, and canary hardening from an external review — the fleet keeps its pulse.
+
 # pulsemon v1.6.6
 
 ## What's new
