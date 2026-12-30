@@ -12381,3 +12381,29 @@ TestCanarySnapshotChecksRowsErr (source-shape: the check exists).
 sabotage removed the check -> seam uncalled, removed the log ->
 interruption unlogged (2/2 red), md5-verified restore. Commit
 (backfilled).
+
+## canary-unmute-stopctx-bound — the unmute retry exits on stopCtx as well as retrySleepCtx (external review, 2026-12-30)
+
+**Status:** built.
+**Context:** canaryExit's unmute retry sleep selected on
+time.After(canaryKeepEvery()) and retrySleepCtx.Done() only.
+shutdownAlerts cancels retrySleepCtx before StopAlerts, so the normal
+shutdown path is bounded — but any caller that StopAlerts WITHOUT
+CancelRetrySleeps (the retrySleepCancel seam) waits out the keepalive
+(30s default) for the goroutine, and DrainAlerts only logs a timeout
+warning, so callers/tests that cancel just stopCtx hang.
+**Decision:** stopCtx.Done() joins the select as a second shutdown
+bound. canary-unmute-retry's decision stands unchanged (its retry
+contract and seams are untouched; the bound widens to cover both
+cancels).
+**Pinned by:** TestCanaryUnmuteRetryStopsOnStopCtxOnly — gwUp stays
+false so the keepalive's own exit path (ping succeeds -> canaryExit)
+cannot race the pin's direct call; the clear never succeeds; StopAlerts
+alone; the retry JOB is bounded through alertWG (post-fix it drains in
+well under 1s; pre-fix DrainAlerts blocks its full 5s window). The
+first draft keyed off canaryExit's return, which closes the moment
+launchAlert queues the job — it could not discriminate; the drain
+bound does.
+**Gate:** full-package go test -race green on esthero-zentest (673.0s);
+sabotage removed the stopCtx case -> drain took 5.0s -> pin red (1/1),
+md5-verified restore. Commit (backfilled).

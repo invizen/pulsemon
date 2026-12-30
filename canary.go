@@ -761,8 +761,14 @@ func (pw *ProbeWorker) canaryExit(ctx context.Context) {
 				break
 			}
 			log.Printf("canary: unmute did not take effect (%v); retrying", err)
+			// stopCtx joins retrySleepCtx as a shutdown bound: callers
+			// that StopAlerts without shutdownAlerts would otherwise
+			// wait out the keepalive. History: docs/DECISIONS.md ->
+			// canary-unmute-stopctx-bound
 			select {
 			case <-time.After(pw.canaryKeepEvery()):
+			case <-pw.stopCtx.Done():
+				return
 			case <-pw.retrySleepCtx.Done():
 				return
 			}
