@@ -12358,3 +12358,26 @@ other sensors keep theirs; clear-all: every mark drops).
 **Gate:** full-package go test -race green on esthero-zentest (675.4s);
 sabotage reverted one function's clears per vector (2/2 red), md5-verified
 restore. Commit (backfilled).
+
+## canary-snapshot-rows-err — an interrupted active-sensor snapshot is logged, not swallowed (external review, 2026-12-30)
+
+**Status:** built.
+**Context:** canarySnapshotActive built the path-down recovery digest
+baseline from rows.Next() without checking rows.Err(). A mid-stream I/O
+error or context cancellation returned a silently truncated baseline:
+sensors missing from it drop out of the recovery digest AND from the
+dg.stillDown loop that clears canaryUntoldMarks — still-down sensors go
+unreported and their eventual recovery cards stay suppressed.
+**Decision:** check rows.Err() after the loop and log the interruption
+(warm-reset-generation-split's Phase-1/Phase-2 rows.Err() discipline,
+same class: a truncated read must not publish as complete). The seam
+canarySnapshotRowsErrSeam follows warmChunkRowsErrSeam (a mid-stream
+read fault is not otherwise drivable); the pin pairs the defect shape
+with a positive control proving the seam drives the branch.
+**Pinned by:** TestCanarySnapshotRowsErrLogged (seam -> branch logged,
+rows read before the fault still returned) +
+TestCanarySnapshotChecksRowsErr (source-shape: the check exists).
+**Gate:** full-package go test -race green on esthero-zentest (670.3s);
+sabotage removed the check -> seam uncalled, removed the log ->
+interruption unlogged (2/2 red), md5-verified restore. Commit
+(backfilled).

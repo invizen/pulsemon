@@ -780,6 +780,11 @@ func (pw *ProbeWorker) canaryExit(ctx context.Context) {
 	})
 }
 
+// canarySnapshotRowsErrSeam is a test seam replacing rows.Err() at the
+// interrupted-snapshot decision point (warmChunkRowsErrSeam discipline:
+// a mid-stream read fault is not otherwise drivable).
+var canarySnapshotRowsErrSeam func() error
+
 // canarySnapshotActive is the digest baseline: every sensor the worker
 // probes when path-down engages.
 func (pw *ProbeWorker) canarySnapshotActive(ctx context.Context) []canarySensorRef {
@@ -802,6 +807,17 @@ func (pw *ProbeWorker) canarySnapshotActive(ctx context.Context) []canarySensorR
 			continue
 		}
 		out = append(out, r)
+	}
+	err = rows.Err()
+	if canarySnapshotRowsErrSeam != nil {
+		err = canarySnapshotRowsErrSeam()
+	}
+	if err != nil {
+		// A silent truncation drops sensors from the recovery digest AND
+		// from the dg.stillDown clear — still-down sensors go unreported
+		// and their eventual recovery cards stay suppressed.
+		// History: docs/DECISIONS.md -> canary-snapshot-rows-err
+		log.Printf("canary: active-sensor snapshot interrupted: %v", err)
 	}
 	return out
 }
