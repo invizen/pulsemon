@@ -530,7 +530,13 @@ func waitHealthyWithTimeout(db *store.Store, timeout time.Duration) (bool, strin
 			if err == nil {
 				body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 				resp.Body.Close()
-				if resp.StatusCode < 400 && healthzPayloadOK(string(body)) {
+				// Only a 200 counts (same contract as
+				// runHealthcheckHTTP): a 3xx whose body happens to
+				// match the payload is not a healthy service — the
+				// poller must not report the update verified on a
+				// proxy redirect. History: docs/DECISIONS.md ->
+				// healthz-pollers-200-only
+				if resp.StatusCode == http.StatusOK && healthzPayloadOK(string(body)) {
 					return true, target
 				}
 				lastErr = fmt.Errorf("HTTP %d without pulsemon healthz payload", resp.StatusCode)
@@ -683,14 +689,17 @@ func waitSensorCount(db *store.Store, timeout time.Duration) (count int, ok bool
 			if err == nil {
 				body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 				resp.Body.Close()
-				if resp.StatusCode < 400 && healthzPayloadOK(string(body)) {
+				if resp.StatusCode == http.StatusOK && healthzPayloadOK(string(body)) {
 					var hz struct {
 						Sensors *int `json:"sensors"`
 					}
 					if jerr := json.Unmarshal(body, &hz); jerr == nil && hz.Sensors != nil {
 						return *hz.Sensors, true, target
 					}
-					lastErr = fmt.Errorf("pulsemon healthz payload without a sensors field: %s", body)
+					// No body dump: the payload is up to 4 KiB and
+					// would otherwise land in the error log / CLI
+					// output verbatim.
+					lastErr = errors.New("pulsemon healthz payload without a sensors field")
 				} else {
 					lastErr = fmt.Errorf("HTTP %d without pulsemon healthz payload", resp.StatusCode)
 				}

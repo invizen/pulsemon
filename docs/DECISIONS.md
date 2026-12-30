@@ -12227,3 +12227,30 @@ positive controls :1/:443/:65535/portless. Sabotage-verified: V1 (strictPort
 -> Atoi revert with the strconv import restored) -> the pin reds at the
 discriminator assertion (no build red); tree md5-verified restored. Gate:
 full-package go test -race green on esthero-zentest (677.5s).
+
+## healthz-pollers-200-only (update_install.go, 2026-12-30)
+
+**Decision:** waitHealthyWithTimeout and waitSensorCount accept only
+resp.StatusCode == http.StatusOK (the runHealthcheckHTTP contract in
+main.go), not `< 400`. The waitSensorCount "payload without a sensors
+field" error becomes a fixed message (errors.New, wording preserved minus
+the body): the old shape interpolated up to 4 KiB of raw response body
+into lastErr, which flows into the error log and the CLI output.
+
+**Why:** a 3xx response whose body happened to match healthzPayloadOK — a
+proxy redirect on a candidate port; CheckRedirect keeps the last response,
+so the 3xx reaches the check — was treated as healthy and verified the
+update; and a malformed body could dump 4 KiB into logs.
+
+**Pinned by:** TestWaitHealthyRejectsNon200WithHealthzPayload (302 + valid
+payload -> not healthy),
+TestWaitSensorCountRejectsNon200WithHealthzPayload,
+TestWaitSensorCountOmitsBodyFromSensorsFieldError (string sensors value ->
+reject; the no-dump half is a SOURCE pin — lastErr always carries the LAST
+target's error on any box (a :443 answer on the gate box, a refused dial on
+CI), so the detail string can never expose the body), positive control
+TestWaitSensorCountAccepts200WithSensors (200 + sensors:3 -> healthy).
+Sabotage-verified: V1/V2 (either poller's gate -> < 400) -> its 302 pin
+reds; V3 (body dump restored) -> the source pin reds; tree md5-verified
+restored. Gate: full-package go test -race green on esthero-zentest
+(674.9s).
