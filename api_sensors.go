@@ -340,9 +340,13 @@ func (s *Server) fetchSensors(ctx context.Context) ([]Sensor, error) {
 // the card renders the status code + cert-expiry note from these, and both
 // stay omitted from the JSON for ICMP (pointer omitempty + nil).
 func (s *Server) fillHTTPView(v *SensorView) {
-	if s.probeWorker != nil {
-		v.LastError = s.probeWorker.LastError(v.ID)
+	// The LastHTTP* accessors lock pw.mu unguarded: a nil worker must
+	// not reach them at all. History: docs/DECISIONS.md ->
+	// fill-http-view-nil-worker
+	if s.probeWorker == nil {
+		return
 	}
+	v.LastError = s.probeWorker.LastError(v.ID)
 	if v.Type != "http" {
 		return
 	}
@@ -354,6 +358,9 @@ func (s *Server) fillHTTPView(v *SensorView) {
 // single-view callers.
 // History: docs/DECISIONS.md -> m-batch-20261214-m35-pollscalability.
 func (s *Server) fillHTTPViews(views []SensorView) {
+	if s.probeWorker == nil { // see fillHTTPView
+		return
+	}
 	httpIDs := make([]string, 0, len(views))
 	allIDs := make([]string, 0, len(views))
 	for _, v := range views {

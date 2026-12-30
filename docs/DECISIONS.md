@@ -12407,3 +12407,21 @@ bound does.
 **Gate:** full-package go test -race green on esthero-zentest (673.0s);
 sabotage removed the stopCtx case -> drain took 5.0s -> pin red (1/1),
 md5-verified restore. Commit (backfilled).
+
+## fill-http-view-nil-worker — fillHTTPView(s) bail on a nil probe worker (external review, 2026-12-30)
+
+**Status:** built.
+**Context:** fillHTTPView guarded LastError with s.probeWorker != nil but
+then called LastHTTPStatus unguarded for http sensors; fillHTTPViews
+called LastHTTPStatusesFor unguarded and guarded LastErrorsFor. The
+LastHTTP* accessors lock pw.mu unconditionally, so a minimal Server
+without a ProbeWorker (test fixtures, partially-initialized servers)
+panics on the first http sensor despite the apparent guards.
+**Decision:** both helpers return early when s.probeWorker == nil. The
+partial guards were the defect's shape — a nil check that covers one
+accessor while another dereferences.
+**Pinned by:** TestFillHTTPViewsNilWorkerNoPanic (nil worker + http view:
+no panic, no fields touched).
+**Gate:** full-package go test -race green on esthero-zentest (674.4s);
+sabotage restored each helper's old guard shape -> the pin panics (2/2
+red), md5-verified restore. Commit (backfilled).
