@@ -681,6 +681,12 @@ func spawnUpdateWatchdog(exe, bus string) (func(), error) {
 		ctx, cancel := context.WithTimeout(context.Background(), watchdogSpawnTimeout)
 		defer cancel()
 		bcmd := exec.CommandContext(ctx, cmd.Path, cmd.Args[1:]...)
+		// The re-wrap starts from a FRESH Cmd: buildWatchdogCommand's
+		// userBusEnv injection rides on cmd.Env and dies here unless
+		// copied — a lingering user unit spawning without
+		// XDG_RUNTIME_DIR fails before any watchdog exists. History:
+		// docs/DECISIONS.md → user-bus-env-all-sites.
+		bcmd.Env = cmd.Env
 		bcmd.WaitDelay = 2 * time.Second
 		if err := bcmd.Run(); err != nil {
 			return nil, err

@@ -1017,4 +1017,35 @@ func TestUserBusEnvWiredAtWatchdogSites(t *testing.T) {
 			t.Fatalf("user-bus unit stop probe = %q, want xdg=1", got)
 		}
 	})
+
+	// The re-wrap in spawnUpdateWatchdog builds a FRESH exec.Cmd: the
+	// userBusEnv injection rides on cmd.Env and must be copied onto
+	// bcmd.Env, or the spawned systemd-run inherits the server's raw
+	// env and a lingering user unit dies before any watchdog exists.
+	// This arm exercises the REAL spawn path (the probe script stands
+	// in for systemd-run), not just buildWatchdogCommand's return.
+	t.Run("spawn rewrap", func(t *testing.T) {
+		// c1Fixture installs its own systemdRunPath seam — take the
+		// fixture FIRST, then override the seam (cleanups run LIFO).
+		exe := c1Fixture(t)
+		oldRun := systemdRunPath
+		systemdRunPath = func() string { return script }
+		t.Cleanup(func() { systemdRunPath = oldRun })
+
+		truncateProbe(t)
+		if _, err := spawnUpdateWatchdog(exe, "user"); err != nil {
+			t.Fatalf("user-bus spawn: %v", err)
+		}
+		if got := readProbe(t); !strings.Contains(got, "xdg=1") {
+			t.Fatalf("user-bus spawn probe = %q, want xdg=1 (bcmd.Env must copy cmd.Env)", got)
+		}
+
+		truncateProbe(t)
+		if _, err := spawnUpdateWatchdog(exe, "system"); err != nil {
+			t.Fatalf("system-bus spawn: %v", err)
+		}
+		if got := readProbe(t); strings.Contains(got, "xdg=1") {
+			t.Fatalf("system-bus spawn must not inject %q: %q", wantXDG, got)
+		}
+	})
 }

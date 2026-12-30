@@ -12254,3 +12254,28 @@ Sabotage-verified: V1/V2 (either poller's gate -> < 400) -> its 302 pin
 reds; V3 (body dump restored) -> the source pin reds; tree md5-verified
 restored. Gate: full-package go test -race green on esthero-zentest
 (674.9s).
+
+## watchdog-spawn-env-copy — the spawnUpdateWatchdog re-wrap copies the injected user-bus env (external review, 2026-12-30)
+
+**Status:** built.
+**Context:** buildWatchdogCommand injects userBusEnv into cmd.Env when
+bus=="user" (user-bus-env-all-sites), but spawnUpdateWatchdog rebuilt a
+fresh exec.Cmd via exec.CommandContext for the bounded synchronous run
+and never copied cmd.Env — bcmd.Env stayed nil and inherited the server's
+raw env. On a lingering systemd --user install whose unit env lacks
+XDG_RUNTIME_DIR, systemd-run --user fails before any watchdog exists:
+handleUpdate logs the spawn failure, deletes the .preupdate DB backup,
+and proceeds with the self-update restart unguarded (no rollback
+watchdog, no post-restart sensor-count verifier). The existing pin
+inspected buildWatchdogCommand's returned cmd.Env only and never
+exercised the re-wrap, so the dropped env went undetected.
+**Decision:** bcmd.Env = cmd.Env at the re-wrap. The user-bus-env-all-sites
+decision stands unchanged: this site's injection was unintentionally
+discarded on re-wrap (code drift, not a policy change). For bus != "user"
+cmd.Env is nil and the copy is a no-op (the child inherits, unchanged).
+**Pinned by:** TestUserBusEnvWiredAtWatchdogSites ("spawn rewrap" subtest:
+a fake systemd-run probe script records XDG_RUNTIME_DIR presence — user
+bus -> xdg=1, system bus -> xdg=0; Linux-only exec arm).
+**Gate:** full-package go test -race green on esthero-zentest (673.4s);
+sabotage removed the copy line -> the user-bus arm reded, md5-verified
+restore. Commit (backfilled).
