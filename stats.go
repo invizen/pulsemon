@@ -883,6 +883,14 @@ func (pw *ProbeWorker) ResetStatsFor(id string) {
 	pw.statsMu.Unlock()
 	pw.alertMemMu.Lock()
 	delete(pw.alertMem, id) // alert_state rows were wiped with the history
+	// The DND replay marks must not outlive the sensor's history either:
+	// a stale silentRecovered mark makes replaySilentSuppressed fire a
+	// bogus "recovered" card for a wiped sensor at DND exit. Same set
+	// removeSensorState drops. History: docs/DECISIONS.md ->
+	// stats-reset-clears-silent-marks
+	delete(pw.silentSuppressed, id)
+	delete(pw.silentRecovered, id)
+	delete(pw.canaryUntoldMarks, id)
 	pw.alertMemMu.Unlock()
 }
 
@@ -910,6 +918,10 @@ func (pw *ProbeWorker) ResetStatsAll() {
 	pw.statsMu.Unlock()
 	pw.alertMemMu.Lock()
 	pw.alertMem = make(map[string]alertMemEntry)
+	// Same replay-mark set as ResetStatsFor (stats-reset-clears-silent-marks).
+	pw.silentSuppressed = nil
+	pw.silentRecovered = nil
+	pw.canaryUntoldMarks = nil
 	pw.alertMemMu.Unlock()
 }
 

@@ -12337,3 +12337,24 @@ sabotage 3/3 red (unconditional handoff -> ghost arms; reordered gate ->
 ordering arm; never-silence -> verdict pin — the FIFO handoff masks the
 never-silence vector at the ghost-control arm, so the verdict pin is its
 discriminator), md5-verified restore. Commit (backfilled).
+
+## stats-reset-clears-silent-marks — a history reset clears the DND replay marks (external review, 2026-12-30)
+
+**Status:** built.
+**Context:** ResetStatsFor/ResetStatsAll (DELETE /api/sensors/{id}/history
+and DELETE /api/history) delete only pw.alertMem, leaving
+silentSuppressed, silentRecovered, and canaryUntoldMarks populated —
+removeSensorState (the DELETE / sensor path) drops the same set under
+alertMemMu. A sensor marked silentRecovered during an active DND window
+whose history is then cleared (e.g. after repointing) stays marked: at
+DND exit replaySilentSuppressed sees status == "up" with a recovered
+mark and emits a stale "recovered" card for the wiped sensor; stale
+suppressed/untold marks likewise survive.
+**Decision:** ResetStatsFor deletes the sensor's three marks alongside
+alertMem; ResetStatsAll nils all three. removeSensorState's set is the
+contract; the reset paths now match it.
+**Pinned by:** TestResetStatsClearsSilentMarks (per-ID: the marks drop,
+other sensors keep theirs; clear-all: every mark drops).
+**Gate:** full-package go test -race green on esthero-zentest (675.4s);
+sabotage reverted one function's clears per vector (2/2 red), md5-verified
+restore. Commit (backfilled).
